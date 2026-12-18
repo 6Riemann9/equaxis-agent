@@ -90,6 +90,7 @@ export const App: React.FC = () => {
   const applyProjectBoundLayoutPreset = useDesktopStore((s) => s.applyProjectBoundLayoutPreset);
 
   const [draggingSidebar, setDraggingSidebar] = useState(false);
+  const [tooltipLayerReady, setTooltipLayerReady] = useState(false);
   const [trustPromptStatus, setTrustPromptStatus] = useState<WorkspaceTrustStatus | null>(null);
   const [trustSubmitting, setTrustSubmitting] = useState(false);
   const [trustError, setTrustError] = useState<string | null>(null);
@@ -132,9 +133,10 @@ export const App: React.FC = () => {
     restoreSavedAppZoom();
   }, []);
 
-  // 首帧渲染就绪后在浏览器空闲期轻量预取 SettingsModal 外壳 chunk，降低首次打开设置的冷启动延迟
+  // 首帧渲染就绪后延迟安排浏览器空闲期预取 SettingsModal 外壳与全局 Tooltip 层，避免在 FCP 前抢占冷启动请求
   useEffect(() => {
     if (typeof window === "undefined") return;
+    const SETTINGS_PREFETCH_DELAY_MS = 2000;
     let cancelled = false;
     let idleHandle: number | null = null;
     let idleTimeoutHandle: number | null = null;
@@ -144,9 +146,18 @@ export const App: React.FC = () => {
     };
     const prefetchSettingsModal = () => {
       if (cancelled) return;
+      setTooltipLayerReady(true);
       void import("./components/SettingsModal").catch(() => {
         // catch-ok: 空闲预取 SettingsModal 失败时忽略，实际打开时仍会按需重新加载
       });
+    };
+    const enqueueIdlePrefetch = () => {
+      if (cancelled) return;
+      if (typeof win.requestIdleCallback === "function") {
+        idleHandle = win.requestIdleCallback(prefetchSettingsModal, { timeout: 2500 });
+      } else {
+        prefetchSettingsModal();
+      }
     };
     const scheduleIdlePrefetch = () => {
       if (cancelled) return;
@@ -156,11 +167,7 @@ export const App: React.FC = () => {
           // catch-ok: 首帧性能埋点上报失败时不影响渲染主流程
         });
       }
-      if (typeof win.requestIdleCallback === "function") {
-        idleHandle = win.requestIdleCallback(prefetchSettingsModal, { timeout: 2500 });
-      } else {
-        idleTimeoutHandle = window.setTimeout(prefetchSettingsModal, 1200);
-      }
+      idleTimeoutHandle = window.setTimeout(enqueueIdlePrefetch, SETTINGS_PREFETCH_DELAY_MS);
     };
     let rafHandle: number | null = null;
     let rafFallbackTimeout: number | null = null;
@@ -186,6 +193,34 @@ export const App: React.FC = () => {
       }
     };
   }, []);
+
+  // 首次指针移动/悬停、按键或键盘聚焦到带 title 元素时立即激活 GlobalTooltipLayer，避免冷启动首帧提前拉取 AppOverlays
+  useEffect(() => {
+    if (tooltipLayerReady || typeof document === "undefined") return;
+    const activate = () => setTooltipLayerReady(true);
+    const onFocusIn = (e: FocusEvent) => {
+      const target = e.target as Element | null;
+      if (!target || typeof target.matches !== "function") return;
+      try {
+        if (target.matches(":focus-visible") && target.closest("[title]")) {
+          activate();
+        }
+      } catch {
+        // catch-ok: 忽略不支持 :focus-visible 的环境
+      }
+    };
+    const opts: AddEventListenerOptions = { capture: true, passive: true };
+    document.addEventListener("pointermove", activate, opts);
+    document.addEventListener("pointerover", activate, opts);
+    document.addEventListener("keydown", activate, opts);
+    document.addEventListener("focusin", onFocusIn, opts);
+    return () => {
+      document.removeEventListener("pointermove", activate, opts);
+      document.removeEventListener("pointerover", activate, opts);
+      document.removeEventListener("keydown", activate, opts);
+      document.removeEventListener("focusin", onFocusIn, opts);
+    };
+  }, [tooltipLayerReady]);
 
   useEffect(() => {
     const cleanCwd = typeof cwd === "string" ? cwd.trim() : "";
@@ -673,7 +708,9 @@ export const App: React.FC = () => {
             }}
           />
         ) : null}
-        <GlobalTooltipLayer />
+        {tooltipLayerReady || commandPaletteOpen || shortcutCheatsheetOpen || Boolean(trustPromptStatus) ? (
+          <GlobalTooltipLayer />
+        ) : null}
       </Suspense>
     </div>
   );

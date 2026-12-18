@@ -417,6 +417,14 @@ function resolveManualChunk(id: string): string | undefined {
     return "vendor-pierre-diffs";
   }
 
+  // tts-text-splitter 与 tts-player 均为零 store 依赖且始终成对导入，合并减少一次请求与一个碎片 chunk
+  if (
+    normalized.endsWith("/src/renderer/lib/tts-player.ts") ||
+    normalized.endsWith("/src/renderer/lib/tts-text-splitter.ts")
+  ) {
+    return "tts-player";
+  }
+
   // Keep built-in synchronous translations cacheable across UI-only changes.
   if (normalized.includes("/src/renderer/lib/locales/")) return "translations";
 
@@ -575,7 +583,8 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: resolveManualChunk
+        manualChunks: resolveManualChunk,
+        experimentalMinChunkSize: 4_000
       }
     }
   }

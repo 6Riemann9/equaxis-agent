@@ -40,7 +40,7 @@ import { isAskUserApprovalItem } from "../lib/approval-display";
 import { createTranslator, useT } from "../lib/i18n";
 import { resolveSessionActiveSwarm } from "../lib/swarm-sessions";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
-import { ChatThreadPane } from "./ChatThreadPane";
+import { ChatThreadPaneSlot } from "./chat/ChatThreadEmptyPane";
 import { summarizeTrackedDiff } from "./changes/ChangesDiffHelpers";
 import { PaneHeaderSlotContext } from "./workspace/PaneHeaderSlotContext";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
@@ -463,7 +463,7 @@ export const CodeWorkspace: React.FC = () => {
     const tileSessionId = extractSessionPaneId(pane);
     if (tileSessionId) {
       return (
-        <ChatThreadPane
+        <ChatThreadPaneSlot
           sessionId={tileSessionId}
           isWorkspaceTile
           findScopeId={`code-tile:${pane}`}
@@ -476,9 +476,9 @@ export const CodeWorkspace: React.FC = () => {
         if (splitSessionId && !openPanes.includes(makeSessionPaneId(splitSessionId))) {
           const isVerticalSplit = splitCompareSide === "top" || splitCompareSide === "bottom";
           const compareFirst = splitCompareSide === "left" || splitCompareSide === "top";
-          const activePaneNode = <ChatThreadPane findScopeId="code-primary" isPrimaryFindPane />;
+          const activePaneNode = <ChatThreadPaneSlot findScopeId="code-primary" isPrimaryFindPane />;
           const comparePaneNode = (
-            <ChatThreadPane
+            <ChatThreadPaneSlot
               sessionId={splitSessionId}
               isSplitCompare
               findScopeId={`code-split:${splitSessionId}`}
@@ -573,7 +573,7 @@ export const CodeWorkspace: React.FC = () => {
             </div>
           );
         }
-        return <ChatThreadPane isWorkspaceTile={isMultiPane} findScopeId="code-primary" isPrimaryFindPane />;
+        return <ChatThreadPaneSlot isWorkspaceTile={isMultiPane} findScopeId="code-primary" isPrimaryFindPane />;
       case "diff":
         return <ChangesPane />;
       case "files":
