@@ -267,6 +267,15 @@ export const EqNewProjectIcon = std((m, w, props) => (
   </>
 ));
 
+/** 从列表移除项目（Folder Minus · 开口书函 + 平切减号，与永久删除 trash 区分） */
+export const EqFolderMinusIcon = std((m, w, props) => (
+  <>
+    {props.active && <path d={EQ_PATHS.folder} fill={ACTIVE_WASH} stroke="none" />}
+    <path d={EQ_PATHS.folderOpen} />
+    <line x1="14.8" y1="17.2" x2="21.6" y2="17.2" strokeWidth={m.h} />
+  </>
+));
+
 // =============================================================================
 // 二、设置面板核心（12 枚）
 // =============================================================================
@@ -823,6 +832,7 @@ export const EQUAXIS_ICON_MAP = {
   swarm: EqSwarmIcon,
   sandbox: EqSandboxIcon,
   "new-project": EqNewProjectIcon,
+  "folder-minus": EqFolderMinusIcon,
   settings: EqSettingsIcon,
   sun: EqSunIcon,
   sparkles: EqSparklesIcon,
@@ -891,7 +901,7 @@ export interface EquaxisIconMeta {
   component: React.FC<EquaxisIconProps>;
 }
 
-/** 全部 55 枚图标单一事实源清单（Batch 1 28 枚 + Batch 2A 14 枚 + Batch 2B 13 枚，供印张自检、图鉴与资产打包复用） */
+/** 全部 56 枚图标单一事实源清单（Batch 1 28 枚 + Batch 2A 14 枚 + Batch 2B 14 枚，供印张自检、图鉴与资产打包复用） */
 export const EQUAXIS_ICON_LIST: readonly EquaxisIconMeta[] = [
   { id: "chat", name: "EqChatIcon", label: "对话", category: "workspace", keyline: "20×16", hasCompact: false, component: EqChatIcon },
   { id: "code", name: "EqCodeIcon", label: "代码", category: "workspace", keyline: "20×14", hasCompact: false, component: EqCodeIcon },
@@ -905,6 +915,7 @@ export const EQUAXIS_ICON_LIST: readonly EquaxisIconMeta[] = [
   { id: "swarm", name: "EqSwarmIcon", label: "蜂群协作", category: "workspace", keyline: "16×16", hasCompact: true, component: EqSwarmIcon },
   { id: "sandbox", name: "EqSandboxIcon", label: "沙箱安全", category: "workspace", keyline: "16×20", hasCompact: false, component: EqSandboxIcon },
   { id: "new-project", name: "EqNewProjectIcon", label: "新建项目", category: "workspace", keyline: "20×16", hasCompact: false, component: EqNewProjectIcon },
+  { id: "folder-minus", name: "EqFolderMinusIcon", label: "移除项目", category: "workspace", keyline: "20×16", hasCompact: false, component: EqFolderMinusIcon },
   { id: "settings", name: "EqSettingsIcon", label: "通用设置", category: "settings", keyline: "Ø19", hasCompact: false, component: EqSettingsIcon },
   { id: "sun", name: "EqSunIcon", label: "外观主题", category: "settings", keyline: "Ø20", hasCompact: false, component: EqSunIcon },
   { id: "sparkles", name: "EqSparklesIcon", label: "灵韵 AI", category: "settings", keyline: "18×18", hasCompact: false, component: EqSparklesIcon },

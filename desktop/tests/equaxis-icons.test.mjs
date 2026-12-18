@@ -82,10 +82,10 @@ test("stroke metrics cover all 6 weights and compact clamps horizontal >= 1px wh
   assert.deepEqual(geometry.resolveIconPresentation(14, "bold", "standard"), { optical: "standard", weight: "bold" });
 });
 
-test("EquaxisIcons exports 55 unique icons, unified EqIcon, and 19 compact 16x16 glyphs", () => {
+test("EquaxisIcons exports 56 unique icons, unified EqIcon, and 19 compact 16x16 glyphs", () => {
   const list = icons.EQUAXIS_ICON_LIST;
-  assert.equal(list.length, 55);
-  assert.equal(new Set(list.map((m) => m.id)).size, 55);
+  assert.equal(list.length, 56);
+  assert.equal(new Set(list.map((m) => m.id)).size, 56);
 
   const legacyNames = [
     "EqChatIcon", "EqCodeIcon", "EqTasksIcon", "EqObservabilityIcon",
