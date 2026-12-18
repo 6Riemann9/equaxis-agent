@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronUp, X } from "lucide-react";
 import { EqIcon } from "../EquaxisIcons";
 import type { ChatMessage } from "@shared/protocol";
 import {
@@ -80,13 +79,13 @@ export const ChatFindBar: React.FC<ChatFindBarProps> = ({
         {countLabel}
       </span>
       <button type="button" data-testid="chat-find-prev-btn" disabled={totalHits === 0} onClick={onPrev} aria-label={t("chatTools.findPrev")} title={t("chatTools.findPrev")} className={navBtnCls}>
-        <ChevronUp className="h-3.5 w-3.5" />
+        <EqIcon name="chevron-up" size={14} className="h-3.5 w-3.5" />
       </button>
       <button type="button" data-testid="chat-find-next-btn" disabled={totalHits === 0} onClick={onNext} aria-label={t("chatTools.findNext")} title={t("chatTools.findNext")} className={navBtnCls}>
-        <ChevronDown className="h-3.5 w-3.5" />
+        <EqIcon name="chevron-down" size={14} className="h-3.5 w-3.5" />
       </button>
       <button type="button" data-testid="chat-find-close-btn" onClick={onClose} aria-label={t("chatTools.findClose")} title={t("chatTools.findClose")} className={navBtnCls}>
-        <X className="h-3.5 w-3.5" />
+        <EqIcon name="x" size={14} className="h-3.5 w-3.5" />
       </button>
     </div>
   );

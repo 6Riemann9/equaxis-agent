@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from "react";
-import { Play } from "lucide-react";
 import { EqIcon } from "./EquaxisIcons";
 import { isRunnableShellCodeBlock } from "../lib/chat-interactions";
 import { highlightCodeToHtml, highlightCodeToHtmlSync } from "../lib/shiki";
@@ -112,7 +111,7 @@ const CodeBlockComponent: React.FC<CodeBlockProps> = ({
               {sentRun ? (
                 <EqIcon name="check" size={12} className="h-3 w-3 text-[var(--status-ok)]" />
               ) : (
-                <Play className="h-3 w-3" />
+                <EqIcon name="play" size={12} className="h-3 w-3" />
               )}
             </button>
           )}

@@ -1,5 +1,5 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, Pin, Plus, Users, X, type LucideIcon } from "lucide-react";
+import { ArrowRight, Users, type LucideIcon } from "lucide-react";
 import { COWORK_ENABLED } from "@shared/protocol";
 import { translate, useT, type I18nKey } from "../lib/i18n";
 import { normalizeProjectPathKey } from "../lib/layout-presets";
@@ -540,7 +540,7 @@ export const SettingsModal: React.FC = () => {
                     aria-label={t("sx.settings.clearSearch")}
                     className="absolute top-2 right-2 rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
-                    <X className="h-4 w-4" />
+                    <EqIcon name="x" size={16} className="h-4 w-4" />
                   </button>
                 )}
               </div>
@@ -601,7 +601,7 @@ export const SettingsModal: React.FC = () => {
                     }}
                     className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                   >
-                    <Plus size={16} />
+                    <EqIcon name="plus" size={16} />
                   </button>
                 </div>
 
@@ -726,7 +726,7 @@ export const SettingsModal: React.FC = () => {
                           <span className="truncate">{proj.name}</span>
                         </span>
                         <span className="flex shrink-0 items-center gap-1">
-                          {proj.pinned && <Pin className="h-2.5 w-2.5 text-[var(--accent-primary)]" />}
+                          {proj.pinned && <EqIcon name="pin" size={10} active className="h-2.5 w-2.5 text-[var(--accent-primary)]" />}
                           {!proj.exists && (
                             <span
                               className="h-1.5 w-1.5 rounded-full bg-red-500"
@@ -763,7 +763,7 @@ export const SettingsModal: React.FC = () => {
                 </div>
                 <button type="button" onClick={() => setOpen(false)} aria-label={translate(locale,"settingsClose")}
                   className="ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
-                  <X className="h-5 w-5" />
+                  <EqIcon name="x" size={20} className="h-5 w-5" />
                 </button>
               </div>
             </div>
