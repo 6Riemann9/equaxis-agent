@@ -17,7 +17,6 @@ import { isSwarmWorkerSession } from "./lib/swarm-sessions";
 import { hasVisibleBlockingOverlay } from "./lib/useFocusTrap";
 import { resetAppZoom, restoreSavedAppZoom, zoomInApp, zoomOutApp } from "./lib/window-zoom";
 import { TopNavBar } from "./components/TopNavBar";
-import { GlobalTooltipLayer } from "./components/ui/GlobalTooltipLayer";
 import { useWindowBootstrap } from "./hooks/useWindowBootstrap";
 import { useDesktopStore } from "./store/useDesktopStore";
 
@@ -60,6 +59,9 @@ const CommandPalette = React.lazy(() =>
 );
 const WorkspaceTrustModal = React.lazy(() =>
   loadAppOverlays().then((m) => ({ default: m.WorkspaceTrustModal }))
+);
+const GlobalTooltipLayer = React.lazy(() =>
+  loadAppOverlays().then((m) => ({ default: m.GlobalTooltipLayer }))
 );
 
 const ROUTE_ORDER = ["chat", "code", "cowork", "scheduled", "observability", "customize"] as const;
@@ -671,8 +673,8 @@ export const App: React.FC = () => {
             }}
           />
         ) : null}
+        <GlobalTooltipLayer />
       </Suspense>
-      <GlobalTooltipLayer />
     </div>
   );
 };
