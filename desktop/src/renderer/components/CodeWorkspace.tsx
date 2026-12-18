@@ -47,13 +47,13 @@ import { summarizeTrackedDiff } from "./changes/ChangesDiffHelpers";
 import { PaneHeaderSlotContext } from "./workspace/PaneHeaderSlotContext";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
 import {
-  NerdChatStreamIcon,
-  NerdCodeWorkspaceIcon,
-  NerdGitDiffIcon,
-  NerdInspectorLayersIcon,
-  NerdPreviewGlobeIcon,
-  NerdTerminalIcon
-} from "./NerdIcons";
+  EqChatIcon,
+  EqDiffIcon,
+  EqFilesIcon,
+  EqPreviewIcon,
+  EqTerminalIcon
+} from "./EquaxisIcons";
+import { NerdInspectorLayersIcon } from "./NerdIcons";
 import { PixelBeeAvatar } from "./swarm/PixelBeeAvatar";
 import { WorkspaceRightMenu } from "./workspace/WorkspaceRightMenu";
 
@@ -123,29 +123,29 @@ function getPaneMeta(
     const title = s ? resolveSessionDisplayTitle(s, sessionMeta[s.id]?.customName) : tileSessionId.slice(0, 8);
     return {
       title,
-      icon: <NerdChatStreamIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+      icon: <EqChatIcon active className="h-3.5 w-3.5 text-[var(--text-primary)]" />
     };
   }
   switch (pane) {
     case "diff":
       return {
         title: t("vm.pane.diff"),
-        icon: <NerdGitDiffIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <EqDiffIcon active className="h-3.5 w-3.5 text-[var(--text-primary)]" />
       };
     case "files":
       return {
         title: t("vm.pane.files"),
-        icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <EqFilesIcon active className="h-3.5 w-3.5 text-[var(--text-primary)]" />
       };
     case "terminal":
       return {
         title: t("vm.pane.terminal"),
-        icon: <NerdTerminalIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <EqTerminalIcon active className="h-3.5 w-3.5 text-[var(--text-primary)]" />
       };
     case "preview":
       return {
         title: t("vm.pane.preview"),
-        icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <EqPreviewIcon active className="h-3.5 w-3.5 text-[var(--text-primary)]" />
       };
     case "sidechat":
       return {
@@ -169,7 +169,7 @@ function getPaneMeta(
         title: activeSession
           ? resolveSessionDisplayTitle(activeSession, sessionMeta[activeSession.id]?.customName)
           : t("vm.pane.chat"),
-        icon: <NerdChatStreamIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <EqChatIcon active className="h-3.5 w-3.5 text-[var(--text-primary)]" />
       };
     }
   }

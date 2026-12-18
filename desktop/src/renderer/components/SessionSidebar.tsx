@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, AlertCircle, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, ListChecks,
-  FolderPlus, Keyboard, ListFilter, MoreHorizontal, Pin, Plus, Search, Settings, SlidersHorizontal,
+  AlertCircle, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown,
+  Keyboard, ListFilter, MoreHorizontal, Pin, Plus, Search, Settings,
   SplitSquareHorizontal, X
 } from "lucide-react";
 import { COWORK_ENABLED, type DesktopSessionInfo, type GitWorktreeInfo } from "@shared/protocol";
@@ -17,7 +17,8 @@ import { buildSidebarProjectGroups, listSidebarSessions, formatCompactRelativeAg
 import { useSpringIndicator } from "../lib/spring";
 import type { WorktreeExitAction } from "../lib/worktree-exit";
 import { useDesktopStore } from "../store/useDesktopStore";
-import { NerdChatStreamIcon, NerdCodeWorkspaceIcon, NerdCoworkMeshIcon } from "./NerdChromeIcons";
+import { NerdCoworkMeshIcon } from "./NerdChromeIcons";
+import { EqChatIcon, EqCodeIcon, EqCustomizeIcon, EqNewProjectIcon, EqObservabilityIcon, EqTasksIcon } from "./EquaxisIcons";
 import { clampPopoverPosition } from "./sidebar/menu-position";
 
 const loadPaChrome = () => import("./pa/lazy-chrome");
@@ -250,19 +251,14 @@ export const SessionSidebar: React.FC = () => {
   );
 
   const projectGroupCount = useMemo(() => projectGroups.filter((g) => g.kind === "project").length, [projectGroups]);
-  const activeProjectGroupKey = useMemo(
-    () => projectGroups.find((g) => g.kind === "project" && g.isActiveProject)?.key ?? "",
-    [projectGroups]
-  );
+  const activeProjectGroupKey = useMemo(() => projectGroups.find((g) => g.kind === "project" && g.isActiveProject)?.key ?? "", [projectGroups]);
   const prevActiveProjectKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!activeProjectGroupKey) return;
     const prevKey = prevActiveProjectKeyRef.current;
     prevActiveProjectKeyRef.current = activeProjectGroupKey;
     if (prevKey !== null && prevKey !== activeProjectGroupKey) {
-      setCollapsedGroups((prev) =>
-        prev[activeProjectGroupKey] ? { ...prev, [activeProjectGroupKey]: false } : prev
-      );
+      setCollapsedGroups((prev) => (prev[activeProjectGroupKey] ? { ...prev, [activeProjectGroupKey]: false } : prev));
     }
   }, [activeProjectGroupKey]);
   const recentTotalCount = pinnedSessions.length + (projectGroups[0]?.totalCount ?? 0);
@@ -495,7 +491,7 @@ export const SessionSidebar: React.FC = () => {
       <div className="border-b border-[var(--border-subtle)] px-2.5 pt-2.5 pb-2">
         <div ref={modeBarRef} role="tablist" aria-label={t("sx.sidebar.workspaceModeAria")} className="relative grid grid-cols-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-[3px]">
           <div ref={modePillRef} aria-hidden="true" className="eq-spring-pill pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-md opacity-0 transition-opacity duration-150" />
-          {([{ id: "chat" as const, labelKey: "navChat" as const, icon: NerdChatStreamIcon }, { id: "code" as const, labelKey: "navCode" as const, icon: NerdCodeWorkspaceIcon }] as const).map(({ id, labelKey, icon: Icon }) => {
+          {([{ id: "chat" as const, labelKey: "navChat" as const, icon: EqChatIcon }, { id: "code" as const, labelKey: "navCode" as const, icon: EqCodeIcon }] as const).map(({ id, labelKey, icon: Icon }) => {
             const active = sidebarView === "sessions" && topMode === id;
             return (
               <button
@@ -503,7 +499,7 @@ export const SessionSidebar: React.FC = () => {
                 onClick={() => getStore().setTopMode(id)}
                 className={`relative z-10 flex h-7 items-center justify-center gap-1.5 rounded-md text-[13px] font-medium transition-colors active:scale-[0.96] ${active ? "font-semibold text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"}`}
               >
-                <Icon className={`h-4 w-4 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-primary)]"}`} />
+                <Icon active={active} className={`h-4 w-4 ${active ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}`} />
                 <span>{t(labelKey)}</span>
               </button>
             );
@@ -532,8 +528,8 @@ export const SessionSidebar: React.FC = () => {
             )}
           </button>
           {!isChatMode && (
-            <button type="button" data-testid="sidebar-new-project-btn" title={t("sx.sidebar.newOrOpenProject")} aria-label={t("sx.sidebar.newOrOpenProject")} onClick={() => setProjectModalOpen(true)} className={`flex h-9 w-9 shrink-0 items-center justify-center ${SURFACE_BTN_CLS} text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-primary)] active:scale-[0.96]`}>
-              <FolderPlus className="h-4 w-4" />
+            <button type="button" data-testid="sidebar-new-project-btn" title={t("sx.sidebar.newOrOpenProject")} aria-label={t("sx.sidebar.newOrOpenProject")} onClick={() => setProjectModalOpen(true)} className={`flex h-9 w-9 shrink-0 items-center justify-center ${SURFACE_BTN_CLS} text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] active:scale-[0.96]`}>
+              <EqNewProjectIcon className="h-4 w-4" />
             </button>
           )}
         </div>
@@ -543,15 +539,15 @@ export const SessionSidebar: React.FC = () => {
             ...(COWORK_ENABLED
               ? [{ id: "cowork" as const, labelKey: "navCowork" as const, icon: NerdCoworkMeshIcon, count: securityApprovals.length, warn: true }]
               : []),
-            { id: "scheduled" as const, labelKey: "vm.center.title" as const, icon: ListChecks, count: pendingApprovalSessionIds.size || runningSessionIds.size, warn: pendingApprovalSessionIds.size > 0 },
-            { id: "observability" as const, labelKey: "navObservability" as const, icon: Activity, count: 0, warn: false },
-            { id: "customize" as const, labelKey: "navCustomize" as const, icon: SlidersHorizontal, count: 0, warn: false }
+            { id: "scheduled" as const, labelKey: "vm.center.title" as const, icon: EqTasksIcon, count: pendingApprovalSessionIds.size || runningSessionIds.size, warn: pendingApprovalSessionIds.size > 0 },
+            { id: "observability" as const, labelKey: "navObservability" as const, icon: EqObservabilityIcon, count: 0, warn: false },
+            { id: "customize" as const, labelKey: "navCustomize" as const, icon: EqCustomizeIcon, count: 0, warn: false }
           ].map(({ id, labelKey, icon: Icon, count, warn }) => {
             const active = sidebarView === id;
             return (
               <button key={id} type="button" data-testid={`sidebar-nav-${id}`} onClick={() => getStore().setSidebarView(active ? "sessions" : id, "sessions")} className={`flex h-9 w-full items-center justify-between rounded-md px-2.5 text-[14px] transition-all active:scale-[0.985] ${active ? ACTIVE_ROW_CLS : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}>
                 <span className="flex items-center gap-2">
-                  <Icon className={`h-4 w-4 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-primary)]"}`} />
+                  <Icon active={active} className={`h-4 w-4 ${active ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}`} />
                   <span>{t(labelKey)}</span>
                 </span>
                 {count > 0 && <span className={`tabular-nums rounded-full px-1.5 py-0.5 font-mono text-[10px] ${warn ? "bg-[var(--status-warn-soft)] font-medium text-[var(--status-warn)]" : "bg-[var(--bg-surface)] text-[var(--text-muted)]"}`}>{count}</span>}
@@ -632,7 +628,7 @@ export const SessionSidebar: React.FC = () => {
               {!isChatMode && !query && !registeredProjects.length && (
                 <button type="button" data-testid="sidebar-open-first-project" onClick={() => setProjectModalOpen(true)}
                   className={`mx-auto flex items-center gap-1.5 ${SURFACE_BTN_CLS} px-3 py-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]`}>
-                  <FolderPlus className="h-3.5 w-3.5" />
+                  <EqNewProjectIcon active className="h-3.5 w-3.5" />
                   {t("sx.sidebar.newOrOpenProject")}
                 </button>
               )}

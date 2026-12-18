@@ -577,6 +577,11 @@ kbd,
   app-region: no-drag;
 }
 
+/* 统一全站 Lucide 通用图标默认线宽，与 EquaxisIcons (1.55px) 保持一致的精致视觉重量 */
+svg.lucide {
+  stroke-width: 1.65;
+}
+
 /* Scrollbars */
 ::-webkit-scrollbar {
   width: 6px;

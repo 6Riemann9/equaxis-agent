@@ -6,13 +6,13 @@ import { BUILTIN_LAYOUT_PRESETS, getPresetPaneSummary, normalizeProjectPathKey }
 import { createTranslator, selectByLocale, useT, type Locale } from "../../lib/i18n";
 import { useDesktopStore, type SecondaryPaneId } from "../../store/useDesktopStore";
 import {
-  NerdChatStreamIcon,
-  NerdCodeWorkspaceIcon,
-  NerdGitDiffIcon,
-  NerdInspectorLayersIcon,
-  NerdPreviewGlobeIcon,
-  NerdTerminalIcon
-} from "../NerdIcons";
+  EqChatIcon,
+  EqDiffIcon,
+  EqFilesIcon,
+  EqPreviewIcon,
+  EqTerminalIcon
+} from "../EquaxisIcons";
+import { NerdInspectorLayersIcon } from "../NerdIcons";
 import { PixelBeeAvatar } from "../swarm/PixelBeeAvatar";
 
 export interface WorkspaceRightMenuProps {
@@ -120,11 +120,11 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
     icon: React.ReactNode;
     shortcut?: string;
   }> = [
-    { id: "chat", label: t("vm.pane.chat"), icon: <NerdChatStreamIcon className="h-3.5 w-3.5" /> },
-    { id: "diff", label: t("vm.pane.diff"), icon: <NerdGitDiffIcon className="h-3.5 w-3.5" /> },
-    { id: "files", label: t("vm.pane.files"), icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5" /> },
-    { id: "terminal", label: t("vm.pane.terminal"), icon: <NerdTerminalIcon className="h-3.5 w-3.5" />, shortcut: terminalShortcut },
-    { id: "preview", label: t("vm.pane.preview"), icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5" /> },
+    { id: "chat", label: t("vm.pane.chat"), icon: <EqChatIcon active={openPanes.includes("chat")} className="h-3.5 w-3.5" /> },
+    { id: "diff", label: t("vm.pane.diff"), icon: <EqDiffIcon active={openPanes.includes("diff")} className="h-3.5 w-3.5" /> },
+    { id: "files", label: t("vm.pane.files"), icon: <EqFilesIcon active={openPanes.includes("files")} className="h-3.5 w-3.5" /> },
+    { id: "terminal", label: t("vm.pane.terminal"), icon: <EqTerminalIcon active={openPanes.includes("terminal")} className="h-3.5 w-3.5" />, shortcut: terminalShortcut },
+    { id: "preview", label: t("vm.pane.preview"), icon: <EqPreviewIcon active={openPanes.includes("preview")} className="h-3.5 w-3.5" /> },
     { id: "sidechat", label: t("vm.pane.sidechat"), icon: <StickyNote className="h-3.5 w-3.5" />, shortcut: sideChatShortcut },
     { id: "inspector", label: t("vm.pane.inspector"), icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5" /> },
     {
