@@ -242,8 +242,8 @@ export const zhCcsChat = {
   "ccs.files.openInIde": "外部 IDE",
   "ccs.files.openInIdeNamed": "在 {ide} 中打开",
   "ccs.files.openInIdeTitle": "在外部 IDE 中打开当前文件（自动定位行号）",
-  "ccs.files.externalIdePref": "首选外部 IDE",
-  "ccs.files.externalIdeAuto": "自动探测",
+  "ccs.files.externalIdeChoose": "选择外部 IDE 打开",
+  "ccs.files.externalIdeNone": "未检测到已安装的外部 IDE",
 
   // MiniPaneRail & mini-rail/*
   "ccs.mini.sideChatIntro": "独立瞬时便签，不污染主会话：",

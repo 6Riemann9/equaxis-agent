@@ -244,8 +244,8 @@ export const enCcsChat = {
   "ccs.files.openInIde": "External IDE",
   "ccs.files.openInIdeNamed": "Open in {ide}",
   "ccs.files.openInIdeTitle": "Open current file in external IDE at cursor line",
-  "ccs.files.externalIdePref": "External IDE",
-  "ccs.files.externalIdeAuto": "Auto-detect",
+  "ccs.files.externalIdeChoose": "Open with External IDE",
+  "ccs.files.externalIdeNone": "No installed external IDE found",
 
   // MiniPaneRail & mini-rail/*
   "ccs.mini.sideChatIntro": "Isolated scratchpad (ephemeral):",

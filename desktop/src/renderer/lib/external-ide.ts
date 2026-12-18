@@ -35,20 +35,6 @@ export function resolvePreferredExternalIde(
   return ides.find((item) => item.available) ?? null;
 }
 
-/** 在 `"auto"` 与所有已安装的外部 IDE 间循环切换首选 IDE。 */
-export function cyclePreferredExternalIde(
-  ides: readonly DetectedExternalIde[],
-  current: ExternalIdePreference
-): ExternalIdePreference {
-  const choices: ExternalIdePreference[] = [
-    "auto",
-    ...ides.filter((item) => item.available).map((item) => item.id)
-  ];
-  if (choices.length <= 1) return "auto";
-  const idx = choices.indexOf(current);
-  return choices[(idx + 1) % choices.length];
-}
-
 /** 统一拉起外部 IDE 打开指定文件或目录（可选精准行/列跳转），失败时写入顶栏提示。 */
 export async function openTargetInExternalIde(params: {
   path: string;

@@ -22,10 +22,10 @@ import { isHtmlFilePath, joinWorkspaceAbsPath } from "../lib/chat-file-links";
 import { getDesktopClient } from "../lib/client";
 import {
   canOpenInExternalIde,
-  cyclePreferredExternalIde,
   openTargetInExternalIde,
   useExternalIdes
 } from "../lib/external-ide";
+import { ExternalIdeOpenButton } from "./ui/ExternalIdeOpenButton";
 import { appendMentionAttachment, appendQuoteAttachment } from "../lib/composer-attachments";
 import { useT } from "../lib/i18n";
 import {
@@ -128,12 +128,7 @@ export const FilesEditorPane: React.FC = () => {
 
   const t = useT(locale);
   const externalIdeSupported = canOpenInExternalIde();
-  const {
-    ides: detectedIdes,
-    activeIde,
-    preferredIde,
-    setPreferredIde
-  } = useExternalIdes(externalIdeSupported);
+  const { activeIde } = useExternalIdes(externalIdeSupported);
   const initialPrefs = useMemo(() => readFilesEditorPrefs(), []);
   const [treeFilter, setTreeFilter] = useState("");
   const [showFileTree, setShowFileTree] = useState(initialPrefs.showFileTree);
@@ -702,20 +697,22 @@ export const FilesEditorPane: React.FC = () => {
               )}
 
               {externalIdeSupported && (currentAbsPath || currentRelPath) && (
-                <button
-                  type="button"
-                  data-testid="files-open-external-ide-btn"
-                  onClick={() => handleOpenInExternalIde()}
-                  title={
-                    activeIde
-                      ? t("ccs.files.openInIdeNamed", { ide: activeIde.label })
-                      : t("ccs.files.openInIdeTitle")
-                  }
-                  className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <ExternalLink className="h-3 w-3 text-[var(--accent-primary)]" />
-                  <span>{activeIde ? activeIde.label : t("ccs.files.openInIde")}</span>
-                </button>
+                <ExternalIdeOpenButton
+                  locale={locale}
+                  targetPath={currentAbsPath || currentRelPath}
+                  testId="files-open-external-ide-btn"
+                  getLine={() => {
+                    const cursor = cmEditorRef.current?.getCursorPosition();
+                    return (
+                      editorSelection?.startLine ??
+                      (cursor && cursor.line > 1 ? cursor.line : activeEditorTargetLine ?? cursor?.line ?? undefined)
+                    );
+                  }}
+                  getColumn={() => {
+                    const cursor = cmEditorRef.current?.getCursorPosition();
+                    return !editorSelection && cursor && cursor.column > 1 ? cursor.column : undefined;
+                  }}
+                />
               )}
 
               <button
@@ -905,28 +902,6 @@ export const FilesEditorPane: React.FC = () => {
                 </span>
               </button>
 
-              {externalIdeSupported && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="files-menu-external-ide-pref"
-                  onClick={() => {
-                    const next = cyclePreferredExternalIde(detectedIdes, preferredIde);
-                    void setPreferredIde(next);
-                  }}
-                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <span>{t("ccs.files.externalIdePref")}</span>
-                  <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                    {preferredIde === "auto"
-                      ? activeIde
-                        ? `${t("ccs.files.externalIdeAuto")} (${activeIde.label})`
-                        : t("ccs.files.externalIdeAuto")
-                      : activeIde?.label ?? preferredIde}
-                  </span>
-                </button>
-              )}
-
               <div className="my-1 border-t border-[var(--border-subtle)]" />
 
               <button
@@ -1096,19 +1071,13 @@ export const FilesEditorPane: React.FC = () => {
                       <FolderOpen className="h-3 w-3" />
                       <span>{t("ccs.files.revealInFolder")}</span>
                     </button>
-                    {externalIdeSupported && (
-                      <button
-                        type="button"
-                        onClick={() => handleOpenInExternalIde()}
+                    {externalIdeSupported && (currentAbsPath || currentRelPath) && (
+                      <ExternalIdeOpenButton
+                        locale={locale}
+                        targetPath={currentAbsPath || currentRelPath}
+                        getLine={() => editorSelection?.startLine ?? activeEditorTargetLine ?? undefined}
                         className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                      >
-                        <Code2 className="h-3 w-3 text-[var(--accent-primary)]" />
-                        <span>
-                          {activeIde
-                            ? t("ccs.files.openInIdeNamed", { ide: activeIde.label })
-                            : t("ccs.files.openInIde")}
-                        </span>
-                      </button>
+                      />
                     )}
                     <button
                       type="button"
