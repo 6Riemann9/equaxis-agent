@@ -4,8 +4,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { sanitizeToolSubprocessEnv } from "#sandbox/os-backends";
 import { killProcessTree, spawnTracked } from "#sandbox/process-tree";
-import { resolveWindowsCmdInvocation } from "#sandbox/spawn-managed";
 import { canonicalFileUri, LspClient } from "./lsp-client.mjs";
+import { resolveProtocolCommand } from "./protocol-transport.mjs";
 import { ownPackageRoot } from "./runtime-root.mjs";
 
 const requireFromHere = createRequire(import.meta.url);
@@ -100,9 +100,18 @@ function createStdioTransport(serverSpec, { workspaceRoot, language, onClose, sp
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true
   };
-  const invocation = process.platform === "win32" && /\.(cmd|bat)$/i.test(serverSpec.command)
-    ? resolveWindowsCmdInvocation(serverSpec.command, serverSpec.args ?? [], rawOptions)
-    : { command: serverSpec.command, args: serverSpec.args ?? [], options: rawOptions };
+  const resolved = !spawnImpl
+    ? resolveProtocolCommand(serverSpec.command, serverSpec.args ?? [], { env: rawOptions.env })
+    : { command: serverSpec.command, args: serverSpec.args ?? [], envPatch: {}, windowsVerbatimArguments: false };
+  const invocation = {
+    command: resolved.command,
+    args: resolved.args,
+    options: {
+      ...rawOptions,
+      env: { ...rawOptions.env, ...resolved.envPatch },
+      ...(resolved.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {})
+    }
+  };
 
   const child = spawnTracked({
     command: invocation.command,

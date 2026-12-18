@@ -11,6 +11,7 @@ import path from "node:path";
 import { Input, fuzzyFilter, matchesKey } from "@earendil-works/pi-tui";
 import { getAtPath, setAtPath } from "../config-sections.mjs";
 import { resolveProjectConfigReadPath, resolveProjectConfigWritePath, resolveEquaxisAgentDir } from "#protocol/equaxis-paths";
+import { inspectAuthEntry } from "#protocol/auth-entry";
 import { loadEquaxisConfigLayers } from "../equaxis-config.mjs";
 import { applyModelSlot, loadBuiltinCatalog, resolveDefaultMainModel, readPiSettingsSafe, readReviewRoutes, readDynamicReviewRule } from "../model-slots.mjs";
 import { defaultThemeAdapter, truncateAnsiWidth } from "./equaxis-tui-view.mjs";
@@ -105,17 +106,28 @@ export function resolveModelsCenterPaths(options = {}) {
 function resolveCredentialInternal(providerId, authDoc, customEntry, env) {
   const envVar = BUILTIN_MAP.get(providerId)?.envVar ?? "";
   const authEntry = authDoc[providerId];
-  if (authEntry && typeof authEntry === "object" && !Array.isArray(authEntry)) {
-    const raw = [authEntry.key, authEntry.token, authEntry.apiKey].find((v) => typeof v === "string" && v.trim());
-    if (raw) return { hasApiKey: true, apiKeySource: "auth.json", apiKeyMask: maskApiKey(raw), rawKey: raw.trim() };
-    if (authEntry.type === "oauth" || authEntry.access) return { hasApiKey: true, apiKeySource: "auth.json", apiKeyMask: "OAuth", rawKey: null };
-  } else if (typeof authEntry === "string" && authEntry.trim()) {
-    return { hasApiKey: true, apiKeySource: "auth.json", apiKeyMask: maskApiKey(authEntry), rawKey: authEntry.trim() };
+  const authInspected = inspectAuthEntry(authEntry, env);
+  if (authInspected.usable) {
+    if (authInspected.kind === "vault" && authInspected.envVar) {
+      const unlocked = String(env?.[authInspected.envVar] ?? "").trim();
+      if (unlocked) return { hasApiKey: true, apiKeySource: "auth.json", apiKeyMask: maskApiKey(unlocked), rawKey: unlocked };
+    }
+    if (authInspected.kind === "oauth") {
+      return { hasApiKey: true, apiKeySource: "auth.json", apiKeyMask: "OAuth", rawKey: null };
+    }
+    const raw =
+      typeof authEntry === "string"
+        ? authEntry.trim()
+        : [authEntry?.key, authEntry?.token, authEntry?.apiKey].find((v) => typeof v === "string" && v.trim())?.trim();
+    if (raw) return { hasApiKey: true, apiKeySource: "auth.json", apiKeyMask: maskApiKey(raw), rawKey: raw };
   }
   const inlineKey = typeof customEntry?.apiKey === "string" ? customEntry.apiKey.trim() : "";
   if (inlineKey) return { hasApiKey: true, apiKeySource: "models.json", apiKeyMask: maskApiKey(inlineKey), rawKey: inlineKey };
   const envVal = envVar && typeof env?.[envVar] === "string" ? env[envVar].trim() : "";
   if (envVal) return { hasApiKey: true, apiKeySource: "env", apiKeyMask: maskApiKey(envVal), rawKey: envVal };
+  if (authInspected.locked) {
+    return { hasApiKey: false, apiKeyLocked: true, apiKeySource: "auth.json (locked)", apiKeyMask: "Locked (Desktop Vault)", rawKey: null };
+  }
   return { hasApiKey: false, apiKeySource: null, apiKeyMask: null, rawKey: null };
 }
 

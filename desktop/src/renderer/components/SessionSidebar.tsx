@@ -150,7 +150,7 @@ export const SessionSidebar: React.FC = () => {
   }, [cwd, hubDaemonManaged]);
 
   useEffect(() => {
-    try { localStorage.setItem(SESSION_SORT_STORAGE_KEY, sortBy); } catch { /* 忽略存储异常 */ }
+    try { localStorage.setItem(SESSION_SORT_STORAGE_KEY, sortBy); } catch { /* catch-ok: 忽略无痕模式或 localStorage 存储配额异常 */ }
   }, [sortBy]);
   useEffect(() => { writeCollapsedGroups(collapsedGroups); }, [collapsedGroups]);
 

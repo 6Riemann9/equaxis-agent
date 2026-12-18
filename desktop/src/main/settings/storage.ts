@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { redactSecretText } from "#protocol/secrets";
 import type { StorageBucketItem, StorageStatsData } from "../../shared/protocol.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import { importRepoModule } from "../paths.js";
@@ -51,7 +52,7 @@ function measureDirectoryStats(
           bytes += st.size;
           files += 1;
         } catch {
-          // 忽略不可读文件
+          // catch-ok: 统计目录占用时安全跳过不可读文件
         }
       }
     }
@@ -231,8 +232,11 @@ export async function clearStorageTarget(
         ) {
           try {
             fs.unlinkSync(path.join(telemetryDir, entry.name));
-          } catch {
-            // 忽略被占用的日志文件
+          } catch (err) {
+            // 忽略被占用的日志文件并输出脱敏告警
+            console.warn(
+              `[Equaxis Storage] failed to remove telemetry file (${entry.name}): ${redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" })}`
+            );
           }
         }
       }

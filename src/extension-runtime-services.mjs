@@ -158,12 +158,12 @@ function evictHubRecord(record) {
     try {
       await record.hub.flush();
     } catch {
-      // best effort flush before dispose
+      // catch-ok: 销毁服务前尽力刷新遥测缓存，失败不阻断释放
     }
     try {
       await record.hub.dispose();
     } catch {
-      // best effort dispose
+      // catch-ok: 释放异常不影响后续服务资源回收
     }
   })();
   record.disposePromise = job;

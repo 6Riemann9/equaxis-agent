@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -231,4 +231,91 @@ test("full profile loads all extensions with lazy defaultActive: false tools and
     await session.dispose();
     await services.modelRuntime.dispose?.();
   }
+});
+
+test("CLI --mode json 真实子进程透传 stdout 并在 stopReason=error / top-level error / aborted 返回非零退出码", (t) => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-json-exit-"));
+  t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+  const entryPath = path.join(repoRoot, "scripts", "equaxis.mjs");
+  const stubPi = path.join(sandbox, "stub-pi.mjs");
+  const baseEnv = {
+    ...process.env,
+    EQUAXIS_HOME: path.join(sandbox, ".equaxis-home"),
+    EQUAXIS_AGENT_DIR: path.join(sandbox, ".equaxis-home", "agent"),
+    EQUAXIS_HUB_PORT: "0",
+    EQUAXIS_PI_ENTRY: stubPi,
+    ELECTRON_RUN_AS_NODE: "1",
+    NO_COLOR: "1"
+  };
+  delete baseEnv.PI_CODING_AGENT_DIR;
+
+  const runStub = (mode, expectedExit) => {
+    const res = spawnSync(
+      process.execPath,
+      [entryPath, "--no-banner", "--mode", "json", "--profile", "raw", "--print", "hi"],
+      {
+        cwd: sandbox,
+        env: { ...baseEnv, STUB_CASE: mode },
+        encoding: "utf8",
+        windowsHide: true
+      }
+    );
+    assert.equal(res.status, expectedExit, `case=${mode} expected exit ${expectedExit}, got ${res.status}, stderr=${res.stderr}`);
+    return res;
+  };
+
+  fs.writeFileSync(
+    stubPi,
+    `
+const mode = process.env.STUB_CASE;
+if (mode === "error_stop") {
+  process.stdout.write(JSON.stringify({ type: "session", id: "s1" }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "401 fail", content: [] } }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", content: [] }] }) + "\\n");
+  process.exit(0);
+}
+if (mode === "retry_recover") {
+  process.stdout.write(JSON.stringify({ type: "error", message: "transient 429" }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "retrying", content: [] } }) + "\\n");
+  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }] } }) + "\\n");
+  process.exit(0);
+}
+if (mode === "top_level_error") {
+  process.stdout.write(JSON.stringify({ type: "error", message: "boom" }) + "\\n");
+  process.exit(0);
+}
+if (mode === "aborted") {
+  process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "aborted", content: [] } }) + "\\n");
+  process.exit(0);
+}
+if (mode === "split_utf8_no_nl") {
+  const line = JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "中文多字节拆分测试完成" }] } });
+  const buf = Buffer.from(line, "utf8");
+  const splitIdx = buf.indexOf(Buffer.from("中")) + 1;
+  process.stdout.write(buf.subarray(0, splitIdx));
+  setTimeout(() => {
+    process.stdout.write(buf.subarray(splitIdx));
+    process.exit(0);
+  }, 20);
+}
+if (mode === "non_pi_stub") {
+  process.stdout.write(JSON.stringify({ argv: process.argv.slice(2) }) + "\\n");
+  process.exit(0);
+}
+`,
+    "utf8"
+  );
+
+  const errRes = runStub("error_stop", 1);
+  assert.match(errRes.stdout, /"stopReason":"error"/);
+
+  runStub("retry_recover", 0);
+  runStub("top_level_error", 1);
+  runStub("aborted", 130);
+
+  const utf8Res = runStub("split_utf8_no_nl", 0);
+  assert.match(utf8Res.stdout, /中文多字节拆分测试完成/);
+
+  const nonPiRes = runStub("non_pi_stub", 0);
+  assert.match(nonPiRes.stdout, /"argv":\[/);
 });

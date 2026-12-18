@@ -28,6 +28,7 @@ async function loadModules() {
           contents: [
             'export * from "./src/main/agent-bridge/runtime-coordinator.ts";',
             'export * from "./src/main/agent-bridge/prompt-runner.ts";',
+            'export { HubDaemonClientError } from "./src/main/hub-daemon-client.ts";',
             'export { sessionsCreateOperation } from "./src/main/agent-bridge/session-helpers.ts";',
             'export { agentSetModelOperation } from "./src/main/agent-bridge/runtime-controls.ts";',
             'export { collectAllowedVaultProviders } from "./src/main/project-model-guard.ts";',
@@ -871,4 +872,156 @@ test("Stage 1 回归: 跨 Vault provider 热切跳过旧进程 setModel 防回�
   assert.equal(oldProcessSetModelCalls, 0);
   assert.equal(runtimes.get("s-vault").pendingRestart, true);
   assert.deepEqual(sessionModels.get("s-vault"), { provider: "anthropic", modelId: "claude-sonnet" });
+});
+
+test("P1-1: list/revokeSessionApprovalRule 对非缺失 Hub 错误显式暴露并脱敏，仅对 404/缺失 Hub 降级", async (t) => {
+  const mods = await loadModules();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pr-p1-"));
+  const origWarn = console.warn;
+  const warnLogs = [];
+  console.warn = (...args) => {
+    warnLogs.push(args.map((a) => String(a)).join(" "));
+  };
+  t.after(() => {
+    console.warn = origWarn;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const makeLocalRuntimes = () =>
+    new Map([
+      [
+        "s-local",
+        {
+          sessionId: "s-local",
+          cwd: tmpDir,
+          backendKind: "pi_rpc",
+          backend: {
+            kind: "pi_rpc",
+            listSessionApprovalRules: () => [
+              { id: "r-local", signature: "bash:echo", createdAt: "2026-12-17T00:00:00.000Z" }
+            ],
+            revokeSessionApprovalRule: async () => 0
+          }
+        }
+      ]
+    ]);
+
+  const makeHubCtx = (errFactory) => ({
+    resolveManagedHubConfig: () => ({ enabled: true, detachOnQuit: false }),
+    hasHubClient: () => true,
+    getOrCreateHubClient: () => ({
+      isRunning: async () => true,
+      listApprovalRules: async () => {
+        throw errFactory();
+      },
+      revokeApprovalRule: async () => {
+        throw errFactory();
+      }
+    })
+  });
+
+  // 1) HubDaemonClientError 500 含敏感凭据：revoke 必 reject、保留类型/code/status、且内外全量脱敏
+  warnLogs.length = 0;
+  await assert.rejects(
+    () =>
+      mods.revokeSessionApprovalRuleOperation(
+        makeLocalRuntimes(),
+        { sessionId: "s-local", cwd: tmpDir, id: "r-local" },
+        makeHubCtx(
+          () =>
+            new mods.HubDaemonClientError(
+              "HTTP 500 sk-secret-token-123456 Bearer abcdef123456",
+              "ECONTROLFAILED",
+              500
+            )
+        )
+      ),
+    (err) => {
+      assert.ok(err instanceof mods.HubDaemonClientError, "应保留 HubDaemonClientError 实例原型");
+      assert.equal(err.code, "ECONTROLFAILED");
+      assert.equal(err.status, 500);
+      assert.equal(err.message.includes("sk-secret-token-123456"), false);
+      assert.equal(err.message.includes("abcdef123456"), false);
+      assert.ok(err.message.includes("[REDACTED]"));
+      return true;
+    }
+  );
+  assert.ok(
+    warnLogs.some((line) => line.includes("revokeApprovalRule failed") && line.includes("[REDACTED]")),
+    "revokeSessionApprovalRuleOperation 失败时必须输出脱敏 warn 日志"
+  );
+  assert.equal(
+    warnLogs.some((line) => line.includes("sk-secret-token-123456") || line.includes("abcdef123456")),
+    false,
+    "warn 日志不得泄露明文密钥"
+  );
+
+  // 2) ETIMEDOUT 含秘钥：revoke 必 reject 并保留 code；list 降级返回本地规则并记录脱敏 warn
+  warnLogs.length = 0;
+  await assert.rejects(
+    () =>
+      mods.revokeSessionApprovalRuleOperation(
+        makeLocalRuntimes(),
+        { sessionId: "s-local", cwd: tmpDir, id: "r-local" },
+        makeHubCtx(() =>
+          Object.assign(new Error("connect ETIMEDOUT token=supersecret999"), { code: "ETIMEDOUT" })
+        )
+      ),
+    (err) => {
+      assert.equal(err.code, "ETIMEDOUT");
+      assert.equal(err.message.includes("supersecret999"), false);
+      return true;
+    }
+  );
+
+  warnLogs.length = 0;
+  const listedOnTimeout = await mods.listSessionApprovalRulesAsyncOperation(
+    {
+      runtimes: makeLocalRuntimes(),
+      ...makeHubCtx(() =>
+        Object.assign(new Error("list ETIMEDOUT sk-list-secret-987654"), { code: "ETIMEDOUT" })
+      )
+    },
+    "s-local",
+    tmpDir
+  );
+  assert.deepEqual(
+    listedOnTimeout.map((r) => r.id),
+    ["r-local"]
+  );
+  assert.ok(
+    warnLogs.some((line) => line.includes("listApprovalRules failed") && line.includes("[REDACTED]")),
+    "listSessionApprovalRulesAsyncOperation 对非缺失 Hub 错误必须输出脱敏 warn"
+  );
+  assert.equal(
+    warnLogs.some((line) => line.includes("sk-list-secret-987654")),
+    false
+  );
+
+  // 3) 404 / ECONNREFUSED / ENO_ACTIVE_HUB / ENOTRUNNING / cause.ENO_ACTIVE_HUB 预期未命中：不 reject 且不刷 warn
+  const expectedMissingCases = [
+    () => new mods.HubDaemonClientError("Not found", "ECONTROLFAILED", 404),
+    () => Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+    () => Object.assign(new Error("no hub"), { code: "ENO_ACTIVE_HUB" }),
+    () => Object.assign(new Error("not running"), { code: "ENOTRUNNING" }),
+    () =>
+      Object.assign(new Error("wrapped missing hub"), {
+        cause: Object.assign(new Error("inner"), { code: "ENO_ACTIVE_HUB" })
+      })
+  ];
+  for (const errFactory of expectedMissingCases) {
+    warnLogs.length = 0;
+    const rev = await mods.revokeSessionApprovalRuleOperation(
+      makeLocalRuntimes(),
+      { sessionId: "s-local", cwd: tmpDir, id: "r-local" },
+      makeHubCtx(errFactory)
+    );
+    assert.equal(rev.ok, true);
+    assert.equal(rev.removed, 0);
+    assert.deepEqual(
+      rev.rules.map((r) => r.id),
+      ["r-local"]
+    );
+    assert.equal(warnLogs.length, 0, "预期缺失 Hub/404 降级分支不应产生错误告警");
+  }
 });

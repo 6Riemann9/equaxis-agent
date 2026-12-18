@@ -654,3 +654,44 @@ test("EQUAXIS_AGENT_DIR 优先于 PI_CODING_AGENT_DIR、展开前导 ~，且仅�
   assert.equal(provIdx !== -1 ? captured.argv[provIdx + 1] : null, "magpie");
   assert.equal(modIdx !== -1 ? captured.argv[modIdx + 1] : null, "auto/eq-home-model");
 });
+
+test("hasCredentials: 识别 equaxis-safe-storage 锁定占位符并支持注入环境变量解锁与 models.json 回退", () => {
+  const home = tmpDir();
+  const agentDir = path.join(home, ".equaxis", "agent");
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(agentDir, "auth.json"),
+    JSON.stringify({
+      deepseek: {
+        type: "api_key",
+        key: "${EQUAXIS_VAULT_KEY_DEEPSEEK_AABBCCDD}",
+        storage: "equaxis-safe-storage",
+        encryptedKey: "AQAAencrypted"
+      }
+    }),
+    "utf8"
+  );
+
+  // 未解锁环境变量时不能误报 ok: true
+  assert.deepEqual(hasCredentials("deepseek", home, {}), {
+    ok: false,
+    source: null,
+    locked: true,
+    reason: "desktop-vault-locked",
+    envVar: "EQUAXIS_VAULT_KEY_DEEPSEEK_AABBCCDD"
+  });
+
+  // Electron 主进程解密注入对应占位环境变量后恢复可用
+  assert.deepEqual(
+    hasCredentials("deepseek", home, { EQUAXIS_VAULT_KEY_DEEPSEEK_AABBCCDD: "sk-unlocked-vault-value" }),
+    { ok: true, source: "auth.json" }
+  );
+
+  // auth.json 锁定同时若 models.json 配有内联 key，仍可回退为可用
+  fs.writeFileSync(
+    path.join(agentDir, "models.json"),
+    JSON.stringify({ providers: { deepseek: { api: "openai-completions", apiKey: "sk-inline-fallback", models: [] } } }),
+    "utf8"
+  );
+  assert.deepEqual(hasCredentials("deepseek", home, {}), { ok: true, source: "models.json" });
+});

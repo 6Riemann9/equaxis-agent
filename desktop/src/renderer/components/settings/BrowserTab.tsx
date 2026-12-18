@@ -101,7 +101,7 @@ export const BrowserTab: React.FC = () => {
       setStatus(st);
       setDetected(det);
     } catch {
-      // ignore initial probe error
+      // catch-ok: 浏览器控制面初始状态探测失败时保留默认未连接态
     }
   };
 

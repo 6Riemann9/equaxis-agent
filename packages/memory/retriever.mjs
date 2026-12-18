@@ -426,7 +426,7 @@ export async function findRelevantMemories(
         if (selected.length > 0) return selected;
       }
     } catch {
-      // fail-open：轻量模型选路异常自动降级为确定性词法检索
+      // catch-ok: fail-open，轻量模型选路异常自动降级为确定性词法检索
     }
   }
 

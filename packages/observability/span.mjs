@@ -155,7 +155,7 @@ export function createSpanTracker({
     try {
       onSpanEnd(record);
     } catch {
-      // 回调隔离，绝不阻断业务路径
+      // catch-ok: 回调隔离，绝不阻断业务路径
     }
   }
 

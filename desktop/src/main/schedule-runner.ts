@@ -25,6 +25,7 @@ import {
 
 import { acquireFileLease } from "#protocol/file-lease";
 import { computeNextRunAt, isScheduleDue } from "#protocol/schedule-spec";
+import { redactSecretText } from "#protocol/secrets";
 export { computeNextRunAt, isScheduleDue, parseCronExpression, parseEveryIntervalMs } from "#protocol/schedule-spec";
 
 type AcquireFileLeaseWithOptions = (
@@ -318,7 +319,7 @@ export async function captureGitWorktreePatch(
       const formattedLines = textLines.map((l) => `+${l}`).join("\n");
       combinedPatch += `\ndiff --git a/${normRel} b/${normRel}\nnew file mode 100644\n--- /dev/null\n+++ b/${normRel}\n@@ -0,0 +1,${textLines.length} @@\n${formattedLines}\n`;
     } catch {
-      // 无法读取的未追踪文件安全跳过
+      // catch-ok: 采集 patch 预览时安全跳过无法读取的未追踪文件
     }
   }
 
@@ -784,8 +785,11 @@ export class DesktopScheduleRunner {
           }
         );
         this.onRunRecorded?.(recorded);
-      } catch {
-        // 历史账本写入异常不阻断主状态回写
+      } catch (err) {
+        // 历史账本写入异常不阻断主状态回写，记录脱敏告警便于排查
+        console.warn(
+          `[Equaxis ScheduleRunner] failed to record schedule run (${task.id}): ${redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" })}`
+        );
       }
 
       const after: Awaited<ReturnType<ScheduleGuard>> | undefined = await guard

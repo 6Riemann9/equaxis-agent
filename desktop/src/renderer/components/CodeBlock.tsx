@@ -60,7 +60,7 @@ const CodeBlockComponent: React.FC<CodeBlockProps> = ({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
-      // ignore clipboard errors
+      // catch-ok: 浏览器剪贴板权限受限时静默跳过已复制状态切换
     }
   };
 

@@ -6,6 +6,7 @@ import path from "node:path";
 import { acquireFileLease } from "#protocol/file-lease";
 import { resolveEquaxisHomeDir } from "#protocol/equaxis-paths";
 import { computeNextRunAt, isScheduleDue } from "#protocol/schedule-spec";
+import { redactSecretText } from "#protocol/secrets";
 import { createWorktree } from "#sandbox/worktree";
 import {
   buildHandoffPacket,
@@ -183,8 +184,11 @@ export async function runScheduleTick({
             now: () => now.toISOString()
           });
           saveHandoffPacket(handoffFile, nextPacket);
-        } catch {
-          // catch-ok: 交接包写入失败不影响已完成的调度记账
+        } catch (err) {
+          // 交接包写入失败不影响已完成的调度记账，记录脱敏告警便于排查
+          console.warn(
+            `[Equaxis Hub] failed to save handoff packet (${task.id}): ${redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" })}`
+          );
         }
 
         results.push({ id: task.id, ...result });

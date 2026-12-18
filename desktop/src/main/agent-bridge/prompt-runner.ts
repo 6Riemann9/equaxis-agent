@@ -1,4 +1,5 @@
 import path from "node:path";
+import { redactSecretText } from "#protocol/secrets";
 import { resolveNetworkProfilePolicy } from "../../shared/network-profile.js";
 import { isSameFsPath } from "../../shared/path-utils.js";
 import type {
@@ -14,7 +15,7 @@ import type { AgentBackendKind } from "../agent-backend.js";
 import { isVaultEncryptedProvider } from "../credential-vault.js";
 import { readDesktopSettings } from "../desktop-settings.js";
 import type { EquaxisServices } from "../equaxis-services.js";
-import type { HubDaemonClient } from "../hub-daemon-client.js";
+import { HubDaemonClientError, type HubDaemonClient } from "../hub-daemon-client.js";
 import type { NativeClient } from "../native-client.js";
 import { validatePermissionModeChange } from "../permission-modes.js";
 import { collectAllowedVaultProviders, readDefaultMainModel } from "../project-model-guard.js";
@@ -584,6 +585,53 @@ export function listSessionApprovalRulesOperation(
   return rules;
 }
 
+/** 判断异常是否仅为远端 Hub 未启动或目标会话不存在导致的预期未命中 */
+function isMissingHubOrSessionError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { status?: unknown; statusCode?: unknown; code?: unknown; cause?: { code?: unknown } };
+  if (e.status === 404 || e.statusCode === 404) return true;
+  const code =
+    typeof e.code === "string"
+      ? e.code
+      : typeof e.cause?.code === "string"
+        ? e.cause.code
+        : "";
+  return (
+    code === "ENO_ACTIVE_HUB" ||
+    code === "ENOTRUNNING" ||
+    code === "ENOTALIVE" ||
+    code === "ECONNREFUSED" ||
+    code === "ENOENT"
+  );
+}
+
+/** 对外日志或重抛异常中的凭据片段做全量脱敏 */
+function formatRedactedErrorMessage(err: unknown): string {
+  return redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" });
+}
+
+/** 构造脱敏后的重抛错误对象，保留原有错误类型与状态码/错误码字段 */
+function redactErrorForRethrow(err: unknown, redacted: string): unknown {
+  if (err instanceof HubDaemonClientError) {
+    return err.message === redacted ? err : new HubDaemonClientError(redacted, err.code, err.status);
+  }
+  if (err instanceof Error) {
+    if (err.message === redacted) return err;
+    const nextErr = new Error(redacted) as Error & {
+      code?: unknown;
+      status?: unknown;
+      statusCode?: unknown;
+    };
+    nextErr.name = err.name;
+    const src = err as Error & { code?: unknown; status?: unknown; statusCode?: unknown };
+    if (src.code !== undefined) nextErr.code = src.code;
+    if (src.status !== undefined) nextErr.status = src.status;
+    if (src.statusCode !== undefined) nextErr.statusCode = src.statusCode;
+    return nextErr;
+  }
+  return err;
+}
+
 export async function listSessionApprovalRulesAsyncOperation(
   ctx: {
     runtimes: Map<string, ManagedSessionRuntime>;
@@ -610,8 +658,13 @@ export async function listSessionApprovalRulesAsyncOperation(
           }
         }
       }
-    } catch {
-      // catch-ok: Hub 未运行时仅返回本地活跃 runtime 的规则列表
+    } catch (err) {
+      // Hub 未运行或会话未匹配时静默回退本地活跃 runtime 规则列表；其余故障记录脱敏告警
+      if (!isMissingHubOrSessionError(err)) {
+        console.warn(
+          `[Equaxis AgentBridge] listApprovalRules failed on Hub daemon: ${formatRedactedErrorMessage(err)}`
+        );
+      }
     }
   }
   return rules;
@@ -671,8 +724,12 @@ export async function revokeSessionApprovalRuleOperation(
           });
           removed += Number(remote.removed ?? 0);
         }
-      } catch {
-        // catch-ok: 远端 Hub 未运行或会话未匹配时忽略
+      } catch (err) {
+        if (!isMissingHubOrSessionError(err)) {
+          const redacted = formatRedactedErrorMessage(err);
+          console.warn(`[Equaxis AgentBridge] revokeApprovalRule failed on Hub daemon: ${redacted}`);
+          throw redactErrorForRethrow(err, redacted);
+        }
       }
     }
   }

@@ -45,7 +45,7 @@ function view(cwd) {
   try {
     piSettings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
   } catch {
-    // no project settings yet
+    // catch-ok: 尚未写入项目配置文件时按空对象继续读取默认值
   }
   process.stdout.write(JSON.stringify({
     sections: CONFIG_SECTIONS.map((section) => ({

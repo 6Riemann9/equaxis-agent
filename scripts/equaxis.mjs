@@ -23,7 +23,7 @@ import {
   resolveInvocationRoot,
   resolvePiEntry
 } from "../src/extension-compat.mjs";
-import { detectTerminalCapabilities, renderCallout, renderErrorBox } from "../src/cli-terminal.mjs";
+import { detectTerminalCapabilities, renderErrorBox } from "../src/cli-terminal.mjs";
 import { resolveRuntimeRoot } from "../src/runtime-root.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -727,11 +727,8 @@ if (
     unifiedConfig
   });
   if (!credCheck.ok) {
-    if (process.stderr.isTTY && !isStructuredLaunch) {
-      process.stderr.write(`${renderCallout({ tone: "warning", title: "No provider key found", lines: ["Run /login inside Equaxis or configure an API key before sending prompts."], nextSteps: ["equaxis model catalog", "/login"], caps: errCaps })}\n`);
-    } else {
-      process.stderr.write("Equaxis: no provider key found — run /login inside the agent (or the Models picker in Equaxis Desktop) to pick a provider.\n");
-    }
+    const { formatMissingCredentialNotice } = await import("../src/cli-formatters.mjs");
+    process.stderr.write(`${formatMissingCredentialNotice(credCheck, { isTTY: Boolean(process.stderr.isTTY), isStructuredLaunch, caps: errCaps })}\n`);
   }
 }
 
@@ -786,14 +783,11 @@ if (!cliArgsWithoutProfile.includes("--pi-help") && !cliArgsWithoutProfile.inclu
   ensureGitInfoExcludeRules(process.cwd(), { ownPackageRoot: packageRoot });
   ensureGitInfoExcludeRules(projectRoot, { ownPackageRoot: packageRoot });
 }
-const { spawnSync } = await import("node:child_process");
-// --no-extensions 禁用 Pi 自动扫描 .pi/extensions/*.ts，仅加载清单筛选后的显式扩展。
-const result = spawnSync(process.execPath, [...titlePreloadArgs, resolvedPiEntry, "--no-extensions", ...extensionArgs, ...externalUiArgs, ...themeArgs, ...defaultToolArgs, ...modelArgs, ...forwardedCliArgs], { cwd: process.cwd(), env: process.env, stdio: "inherit", windowsHide: true });
-
-if (result.error) {
-  process.stderr.write(`${renderErrorBox("Failed to start Equaxis", result.error.message, ["equaxis doctor"], errCaps)}\n`);
-  process.exit(1);
-}
-
-const exitCode = result.signal === "SIGINT" ? 130 : result.signal === "SIGTERM" ? 143 : (result.status ?? 1);
-process.exit(exitCode);
+const piChildArgs = [...titlePreloadArgs, resolvedPiEntry, "--no-extensions", ...extensionArgs, ...externalUiArgs, ...themeArgs, ...defaultToolArgs, ...modelArgs, ...forwardedCliArgs];
+const { launchPiChild } = await import("../src/cli-json-exit.mjs");
+process.exit(await launchPiChild(piChildArgs, {
+  jsonMode: String(modeValue).toLowerCase() === "json",
+  cwd: process.cwd(),
+  env: process.env,
+  onSpawnError: (error) => process.stderr.write(`${renderErrorBox("Failed to start Equaxis", error.message, ["equaxis doctor"], errCaps)}\n`)
+}));

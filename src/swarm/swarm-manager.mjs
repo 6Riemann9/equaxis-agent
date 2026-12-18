@@ -1,4 +1,4 @@
-import { detectOwnedPathOverlaps, auditChangedPathsOwnership } from "./path-ownership.mjs";
+import { detectOwnedPathOverlaps } from "./path-ownership.mjs";
 import { listSwarmWorktreeChangedFiles } from "./worktree-ops.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -17,32 +17,20 @@ import {
   diffSwarmWorktree, mergeSwarmWorktree, requireWorktreeMember
 } from "./worktree-ops.mjs";
 
+import {
+  areAllWorkersIdle,
+  auditWorkerChangedPaths as audit,
+  buildUpstreamDependencyDigest,
+  buildWorkerEnv as buildSwarmWorkerEnv,
+  compactOverviewForTool,
+  isDependencySatisfied,
+  runWithConcurrency,
+  snapshotWorkerStates,
+  validateDependsOnGraph
+} from "./swarm-manager-helpers.mjs";
+
 const VALID_WORKSPACES = new Set(["inherit", "worktree"]);
 const MAX_SPAWN_CONCURRENCY = 3;
-
-async function runWithConcurrency(items, concurrency, fn) {
-  const results = new Array(items.length);
-  let nextIdx = 0;
-  let firstError = null;
-  const workerCount = Math.min(Math.max(1, concurrency), items.length);
-  const runners = Array.from({ length: workerCount }, async () => {
-    while (true) {
-      if (firstError) return;
-      const idx = nextIdx;
-      nextIdx += 1;
-      if (idx >= items.length) return;
-      try {
-        results[idx] = await fn(items[idx], idx);
-      } catch (err) {
-        if (!firstError) firstError = err;
-        return;
-      }
-    }
-  });
-  await Promise.all(runners);
-  if (firstError) throw firstError;
-  return results;
-}
 
 /**
  * 创建 Equaxis Swarm 核心编排管理器：
@@ -140,18 +128,6 @@ export function createSwarmManager({
     return ctx;
   }
 
-  function areAllWorkersIdle(ctx) {
-    const workers = ctx.store.listWorkers({ includeKilled: false });
-    if (workers.length === 0) return false;
-    return workers.every((w) => w.state !== "working" && !w.pendingStart);
-  }
-
-  function snapshotWorkerStates(ctx) {
-    return Object.fromEntries(
-      ctx.store.listWorkers({ includeKilled: false }).map((w) => [w.name, w.pendingStart ? "pending_start" : w.state])
-    );
-  }
-
   function notifyAllIdleWaiters(ctx) {
     if (!ctx?.idleWaiters || ctx.idleWaiters.size === 0) return;
     if (!areAllWorkersIdle(ctx)) return;
@@ -167,18 +143,6 @@ export function createSwarmManager({
     const boardRes = ctx.board.readBoard({ limit: 50 });
     return ctx.store.buildOverview({ headSeq: boardRes.head, recentBoard: boardRes.messages });
   }
-
-  const compactOverviewForTool = (overview) => {
-    if (!overview || typeof overview !== "object") return overview;
-    const board = Array.isArray(overview.recentBoard) ? overview.recentBoard : [];
-    const recentBoard = board.slice(-10).map((msg) => {
-      if (!msg || typeof msg !== "object" || typeof msg.text !== "string" || msg.text.length <= 400) {
-        return msg;
-      }
-      return { ...msg, text: `${msg.text.slice(0, 400)}…` };
-    });
-    return { ...overview, recentBoard };
-  };
 
   function emitUpdate(ctx) {
     const overview = getOverview(ctx.swarmId);
@@ -196,34 +160,7 @@ export function createSwarmManager({
   }
 
   function buildWorkerEnv(ctx, member, traceContext = {}) {
-    const traceId = String(traceContext?.traceId ?? process.env.EQUAXIS_TRACE_ID ?? "").trim();
-    const parentSpanId = String(
-      traceContext?.spanId ??
-        traceContext?.parentSpanId ??
-        process.env.EQUAXIS_PARENT_SPAN_ID ??
-        process.env.EQUAXIS_SPAN_ID ??
-        ""
-    ).trim();
-    const cargoTargetDir =
-      !process.env.CARGO_TARGET_DIR &&
-      member.workspaceMode === "worktree" &&
-      fs.existsSync(path.join(resolvedRoot, "Cargo.toml"))
-        ? path.join(resolvedRoot, "target")
-        : "";
-    const taskGraphFile = process.env.EQUAXIS_TASK_GRAPH_FILE?.trim() || "";
-    return {
-      EQUAXIS_SWARM_ID: ctx.swarmId,
-      EQUAXIS_SWARM_AGENT: member.name,
-      EQUAXIS_SWARM_PARENT: member.parent ?? "coordinator",
-      EQUAXIS_SWARM_DEPTH: String(member.depth),
-      EQUAXIS_SWARM_PROJECT_ROOT: resolvedRoot,
-      EQUAXIS_REQUIRED_EXTENSIONS: "swarm",
-      ...(cargoTargetDir ? { CARGO_TARGET_DIR: cargoTargetDir } : {}),
-      ...(taskGraphFile ? { EQUAXIS_TASK_GRAPH_FILE: taskGraphFile } : {}),
-      ...(hubStateDir ? { EQUAXIS_HUB_STATE_DIR: hubStateDir } : {}),
-      ...(traceId ? { EQUAXIS_TRACE_ID: traceId } : {}),
-      ...(parentSpanId ? { EQUAXIS_PARENT_SPAN_ID: parentSpanId } : {})
-    };
+    return buildSwarmWorkerEnv({ resolvedRoot, hubStateDir }, ctx, member, traceContext);
   }
 
   async function ensureWorkerSession(ctx, member, modelOverride, traceContext) {
@@ -631,72 +568,6 @@ export function createSwarmManager({
     }
   }
 
-  function isDependencySatisfied(ctx, depName) {
-    const dep = ctx.store.getMember(depName);
-    if (!dep || dep.pendingStart) return false;
-    if (dep.state === "working" || dep.state === "killed") return false;
-    if (dep.worktreeMerged === true) return true;
-    if (dep.state === "stopped" && dep.stoppedReason && dep.stoppedReason !== "stopped") {
-      return false;
-    }
-    return dep.completed === true;
-  }
-
-  function validateDependsOnGraph(ctx, specs) {
-    const specNames = new Set(specs.map((s) => s.name));
-    const depsMap = new Map();
-    for (const existing of ctx.store.listWorkers({ includeKilled: false })) {
-      if (existing.dependsOn?.length) depsMap.set(existing.name, [...existing.dependsOn]);
-    }
-    for (const spec of specs) {
-      if (!spec.dependsOn?.length) continue;
-      for (const dep of spec.dependsOn) {
-        if (dep === spec.name) {
-          throw new Error(`Circular dependency detected in swarm: ${spec.name} -> ${spec.name}`);
-        }
-        if (!specNames.has(dep) && !ctx.store.getMember(dep)) {
-          throw new Error(`Worker "${spec.name}" depends on unknown swarm worker "${dep}"`);
-        }
-      }
-      depsMap.set(spec.name, [...spec.dependsOn]);
-    }
-    const visit = new Map();
-    const stack = [];
-    const dfs = (node) => {
-      visit.set(node, 1);
-      stack.push(node);
-      for (const dep of depsMap.get(node) ?? []) {
-        const st = visit.get(dep) ?? 0;
-        if (st === 1) {
-          const cycle = [...stack.slice(stack.indexOf(dep)), dep].join(" -> ");
-          throw new Error(`Circular dependency detected in swarm: ${cycle}`);
-        }
-        if (st === 0 && depsMap.has(dep)) dfs(dep);
-      }
-      stack.pop();
-      visit.set(node, 2);
-    };
-    for (const name of depsMap.keys()) {
-      if (!visit.get(name)) dfs(name);
-    }
-  }
-
-  function buildUpstreamDependencyDigest(ctx, depNames) {
-    if (!Array.isArray(depNames) || depNames.length === 0) return "";
-    const recent = ctx.board.readBoard({ limit: 200 }).messages ?? [];
-    const lines = [];
-    for (const depName of depNames) {
-      const lastDone = [...recent].reverse().find((m) => m.agent === depName && m.kind === "done");
-      const lastAny = lastDone ?? [...recent].reverse().find((m) => m.agent === depName);
-      if (lastAny?.text) {
-        const clipped = lastAny.text.length > 1500 ? `${lastAny.text.slice(0, 1500)}…` : lastAny.text;
-        lines.push(`- @${depName} (#${lastAny.seq}): ${clipped}`);
-      }
-    }
-    if (lines.length === 0) return "";
-    return `[Upstream Swarm Dependencies Completed]\n${lines.join("\n")}\n\n`;
-  }
-
   async function triggerReadyDependentWorkers(ctx) {
     if (ctx.store.getRoster().costBrakeTriggered) return [];
     const pendingWorkers = ctx.store
@@ -760,17 +631,6 @@ export function createSwarmManager({
   }
 
   const pendingOwnerships = new Map();
-  function audit(ctx, member, changedFiles) {
-    if (!member.ownedPaths?.length) return {};
-    const peers = ctx.store.listWorkers().filter(w => w.state !== "killed");
-    const result = auditChangedPathsOwnership({ workerName: member.name, ownedPaths: member.ownedPaths, changedFiles,
-      peerOwnedPathsMap: Object.fromEntries(peers.map(p => [p.name, p.ownedPaths])) });
-    const warnings = [
-      ...result.outOfBoundsFiles.map(f => "out_of_bounds: " + f),
-      ...result.peerConflictFiles.map(f => "peer_conflict: " + f)
-    ];
-    return { ...result, warnings };
-  }
 
   async function getStatusWithOwnershipAudit(swarmId = "default") {
     const ctx = getContext(swarmId);

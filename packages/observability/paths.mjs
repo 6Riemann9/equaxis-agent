@@ -49,7 +49,7 @@ export function resolveGitCommonRoot(cwd, { execFileSyncImpl = execFileSync } = 
       }
     }
   } catch {
-    // 非 Git 仓或未安装 git 时静默回退到 cwd
+    // catch-ok: 非 Git 仓或未安装 git 时静默回退到 cwd
   }
   if (fs.existsSync(resolvedCwd)) {
     try {

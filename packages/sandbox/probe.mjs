@@ -62,7 +62,7 @@ export function detectCurrentSandbox(
         return true;
       }
     } catch {
-      // ignore
+      // catch-ok: 读取 /proc 或容器特征文件受限时按未隔离返回 false（Fail-Closed）
     }
   }
   return false;

@@ -1,8 +1,19 @@
-import { summarizeShellExecution } from "#protocol/sandbox-spec";
 import { createVerificationProjection } from "#protocol/verification";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { killProcessTree } from "#sandbox/process-tree";
+import {
+  buildApprovalRequestArtifacts,
+  buildAskUserRequestArtifacts,
+  buildAutoRetryEventPayload,
+  buildCompactionEventPayload,
+  buildMessageEndEventPayload,
+  buildToolEndEventPayload,
+  isAutoApproveAllowed,
+  matchStagedStructuredApproval,
+  resolveExtensionApprovalMeta
+} from "./pi-rpc-backend-helpers.mjs";
 import {
   isPidAlive,
   nowIso,
@@ -13,13 +24,11 @@ import {
   applyEquaxisStatusEvent,
   buildPiRpcChildEnv,
   buildPiRpcSpawnArgs,
-  countDiffLines,
   createBackendTurnWatchdog,
   createRpcTraceCoordinator,
   deriveFallbackSessionSignature,
   destroyStreamSafe,
   extractAskUserSkeleton,
-  extractAskUserToolData,
   extractTextFromContent,
   extractToolFilePath,
   extractWriteAddedLines,
@@ -30,7 +39,6 @@ import {
   isAskUserDialogRequest,
   isLeadingSlashCommand,
   listPendingApprovalsSnapshot,
-  parseApprovalMetaFallback,
   parseEquaxisStatusPayload,
   pickSelectOptionForDecision,
   recordSessionApprovalRule,
@@ -253,59 +261,19 @@ export function createDefaultPiRpcSessionBackend({
       const rawMessage = String(raw.message ?? "");
       const hasRunningAskUser = [...activeTools.values()].some((t) => t.name === "ask_user");
       const isAskUser = isAskUserDialogRequest(raw, method, hasRunningAskUser);
-      let staged = null;
-      if (
-        !isAskUser &&
-        (method === "confirm" || method === "select") &&
-        stagedStructuredApprovals.length > 0
-      ) {
-        const explicitId =
-          typeof raw.approvalId === "string" && raw.approvalId.trim() ? raw.approvalId.trim() : "";
-        const tagMatch =
-          /\[approval:([^\]]+)\]/.exec(rawTitle) ?? /\[approval:([^\]]+)\]/.exec(rawMessage);
-        const taggedId = tagMatch?.[1]?.trim() || "";
-        let matchIndex = -1;
-        if (explicitId) {
-          matchIndex = stagedStructuredApprovals.findIndex(
-            (entry) => entry.approvalId === explicitId || entry.toolCallId === explicitId
-          );
-        }
-        if (matchIndex === -1 && reqId) {
-          matchIndex = stagedStructuredApprovals.findIndex(
-            (entry) => entry.approvalId === reqId || entry.toolCallId === reqId
-          );
-        }
-        if (matchIndex === -1) {
-          matchIndex = stagedStructuredApprovals.findIndex((entry) => {
-            const id = entry.approvalId;
-            const tcId = entry.toolCallId;
-            return (
-              (id && (rawTitle.includes(`[approval:${id}]`) || rawMessage.includes(`[approval:${id}]`))) ||
-              (tcId && (rawTitle.includes(`[approval:${tcId}]`) || rawMessage.includes(`[approval:${tcId}]`)))
-            );
-          });
-        }
-        if (matchIndex !== -1) {
-          staged = stagedStructuredApprovals.splice(matchIndex, 1)[0];
-        } else if (!explicitId && !taggedId) {
-          staged = stagedStructuredApprovals.shift();
-        }
-      }
+      const staged =
+        !isAskUser && (method === "confirm" || method === "select")
+          ? matchStagedStructuredApproval(stagedStructuredApprovals, raw, reqId, rawTitle, rawMessage)
+          : null;
 
       const isApproval = isApprovalDialogRequest(raw, staged);
       if (!isApproval) {
-        const approvalId = reqId || `ask-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const approvalId = reqId || `ask-${Date.now()}-${randomUUID()}`;
         const rawTimeout =
           typeof raw.timeout === "number" && Number.isFinite(raw.timeout) && raw.timeout > 0
             ? Math.trunc(raw.timeout)
             : 0;
-        const summary = rawMessage.trim() || rawTitle.trim() || `${method} requested`;
         const createdAt = nowIso();
-        const options = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
-        const placeholder =
-          typeof raw.placeholder === "string" && raw.placeholder.trim()
-            ? raw.placeholder.trim()
-            : undefined;
         const existing = pendingApprovalDialogs.get(approvalId);
         if (existing?.timer) clearTimeout(existing.timer);
 
@@ -328,60 +296,26 @@ export function createDefaultPiRpcSessionBackend({
           timer.unref?.();
         }
 
-        pendingApprovalDialogs.set(approvalId, {
-          id: reqId,
+        const { pendingRecord, requestedEvent } = buildAskUserRequestArtifacts({
+          sessionId,
+          reqId,
           approvalId,
           method,
-          options,
-          ...(placeholder ? { placeholder } : {}),
-          toolName: "ask_user",
-          summary,
-          risk: "low",
+          raw,
+          rawTitle,
+          rawMessage,
           createdAt,
-          isEscalation: false,
-          isApproval: false,
-          reason: rawTitle.trim() || summary,
-          timeoutMs: rawTimeout,
+          rawTimeout,
           timer
         });
+        pendingApprovalDialogs.set(approvalId, pendingRecord);
         syncWatchdogHold();
 
-        emit({
-          sessionId,
-          type: "approval_requested",
-          approval: {
-            id: approvalId,
-            toolName: "ask_user",
-            summary,
-            risk: "low",
-            createdAt,
-            status: "pending",
-            interactionKind: "ask_user",
-            dialogMethod: method,
-            ...(options ? { options } : {}),
-            ...(placeholder ? { placeholder } : {}),
-            ...(rawTitle.trim() ? { reason: rawTitle.trim() } : {}),
-            timeoutMs: rawTimeout,
-            isEscalation: false,
-            rememberForSession: false
-          }
-        });
+        emit(requestedEvent);
         return;
       }
 
-      const fallback = parseApprovalMetaFallback(rawTitle, rawMessage, reqId);
-      const meta = {
-        approvalId: staged?.approvalId ?? fallback.approvalId,
-        toolCallId: staged?.toolCallId ?? fallback.toolCallId,
-        isEscalation: staged?.isEscalation ?? fallback.isEscalation,
-        toolName: staged?.toolName ?? fallback.toolName,
-        summary: staged?.summary ?? fallback.summary,
-        risk: staged?.risk ?? fallback.risk ?? "high",
-        sessionSignature: staged?.sessionSignature,
-        ruleId: staged?.ruleId,
-        allowHint: staged?.allowHint,
-        rememberForSession: staged?.rememberForSession
-      };
+      const meta = resolveExtensionApprovalMeta(staged, rawTitle, rawMessage, reqId);
 
       if (permissionMode === "plan" || permissionMode === "dontAsk") {
         sendExtensionUiResponse(reqId, { cancelled: true });
@@ -394,15 +328,7 @@ export function createDefaultPiRpcSessionBackend({
         return;
       }
 
-      const allowAutoApprove =
-        (!meta.isEscalation &&
-          meta.risk !== "high" &&
-          meta.risk !== "blocked" &&
-          permissionMode === "auto") ||
-        (permissionMode === "bypass" && isSandboxed()) ||
-        permissionMode === "zen";
-
-      if (allowAutoApprove) {
+      if (isAutoApproveAllowed(meta, permissionMode, isSandboxed)) {
         if (method === "confirm") {
           sendExtensionUiResponse(reqId, { confirmed: true });
         } else if (method === "select") {
@@ -456,61 +382,22 @@ export function createDefaultPiRpcSessionBackend({
       }, timeoutMs);
       timer.unref?.();
 
-      pendingApprovalDialogs.set(dialogKey, {
-        id: reqId,
-        approvalId: meta.approvalId,
-        toolCallId: meta.toolCallId,
+      const { pendingRecord, requestedEvent, noticeEvent } = buildApprovalRequestArtifacts({
+        sessionId,
+        reqId,
         method,
         options,
-        toolName: meta.toolName,
-        summary: meta.summary,
-        risk: meta.risk,
-        createdAt,
-        isEscalation: meta.isEscalation,
-        isApproval: true,
-        ...(signature ? { signature } : {}),
-        ...(meta.ruleId ? { ruleId: meta.ruleId } : {}),
-        ...(meta.allowHint ? { allowHint: meta.allowHint } : {}),
-        ...(meta.rememberForSession !== undefined
-          ? { rememberForSession: meta.rememberForSession }
-          : {}),
+        meta,
+        signature,
         timeoutMs,
+        createdAt,
         timer
       });
+      pendingApprovalDialogs.set(dialogKey, pendingRecord);
       syncWatchdogHold();
 
-      emit({
-        sessionId,
-        type: "approval_requested",
-        approval: {
-          id: meta.approvalId,
-          ...(meta.toolCallId ? { toolCallId: meta.toolCallId } : {}),
-          toolName: meta.toolName,
-          summary: meta.summary,
-          risk: meta.risk,
-          createdAt,
-          status: "pending",
-          interactionKind: "approval",
-          dialogMethod: method,
-          ...(options ? { options } : {}),
-          ...(signature ? { signature } : {}),
-          ...(meta.ruleId ? { ruleId: meta.ruleId } : {}),
-          ...(meta.allowHint ? { allowHint: meta.allowHint } : {}),
-          ...(meta.rememberForSession !== undefined
-            ? { rememberForSession: meta.rememberForSession }
-            : {}),
-          isEscalation: meta.isEscalation,
-          timeoutMs
-        }
-      });
-      emit({
-        sessionId,
-        type: "system_notice",
-        level: "warn",
-        message: meta.isEscalation
-          ? `Sandbox escalation requested: ${meta.summary} — please approve or deny.`
-          : `Approval requested (${meta.toolName}): ${meta.summary}`
-      });
+      emit(requestedEvent);
+      emit(noticeEvent);
       return;
     }
   };
@@ -565,51 +452,28 @@ export function createDefaultPiRpcSessionBackend({
     if (type === "compaction_start" || type === "auto_compaction_start") {
       isCompacting = true;
       syncWatchdogHold();
-      const reason = typeof raw.reason === "string" && raw.reason.trim()
-        ? raw.reason.trim()
-        : type === "auto_compaction_start" ? "threshold" : undefined;
-      emit({ sessionId, type: "compaction_start", ...(reason ? { reason } : {}) });
+      emit(buildCompactionEventPayload(sessionId, type, raw));
       return;
     }
 
     if (type === "compaction_end" || type === "auto_compaction_end") {
       isCompacting = false;
       syncWatchdogHold();
-      const reason = typeof raw.reason === "string" && raw.reason.trim()
-        ? raw.reason.trim()
-        : type === "auto_compaction_end" ? "threshold" : undefined;
-      const errorMessage = typeof raw.errorMessage === "string" && raw.errorMessage.trim() ? raw.errorMessage.trim() : undefined;
-      emit({
-        sessionId, type: "compaction_end",
-        ...(reason ? { reason } : {}),
-        ...(typeof raw.aborted === "boolean" ? { aborted: raw.aborted } : {}),
-        ...(typeof raw.willRetry === "boolean" ? { willRetry: raw.willRetry } : {}),
-        ...(errorMessage ? { errorMessage } : {})
-      });
+      emit(buildCompactionEventPayload(sessionId, type, raw));
       return;
     }
 
     if (type === "auto_retry_start") {
       isAutoRetrying = true;
       syncWatchdogHold();
-      const attempt = Math.max(1, Number(raw.attempt) || 1);
-      const maxAttempts = Math.max(attempt, Number(raw.maxAttempts) || attempt);
-      const delayMs = Math.max(0, Number(raw.delayMs) || 0);
-      const errorMessage = typeof raw.errorMessage === "string" && raw.errorMessage.trim() ? raw.errorMessage.trim() : undefined;
-      emit({ sessionId, type: "auto_retry_start", attempt, maxAttempts, delayMs, ...(errorMessage ? { errorMessage } : {}) });
+      emit(buildAutoRetryEventPayload(sessionId, type, raw));
       return;
     }
 
     if (type === "auto_retry_end") {
       isAutoRetrying = false;
       syncWatchdogHold();
-      const attempt = Math.max(0, Number(raw.attempt) || 0);
-      const success = Boolean(raw.success);
-      const rawErr =
-        (typeof raw.errorMessage === "string" && raw.errorMessage.trim()) ||
-        (typeof raw.finalError === "string" && raw.finalError.trim()) ||
-        undefined;
-      emit({ sessionId, type: "auto_retry_end", success, attempt, ...(rawErr ? { errorMessage: rawErr, finalError: rawErr } : {}) });
+      emit(buildAutoRetryEventPayload(sessionId, type, raw));
       return;
     }
 
@@ -633,7 +497,7 @@ export function createDefaultPiRpcSessionBackend({
       if (msg?.role === "user") {
         traceCtl.onUserMessageStart();
       } else if (msg?.role === "assistant") {
-        const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const messageId = `msg_${Date.now()}_${randomUUID().slice(0, 8)}`;
         currentMessageId = messageId;
         lastAssistantMessageId = messageId;
         currentModelLabel = msg.provider && msg.model ? `${msg.provider}/${msg.model}` : currentModelLabel;
@@ -643,7 +507,7 @@ export function createDefaultPiRpcSessionBackend({
     }
 
     if (type === "message_update") {
-      const messageId = currentMessageId ?? `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const messageId = currentMessageId ?? `msg_${Date.now()}_${randomUUID().slice(0, 8)}`;
       currentMessageId = messageId;
       lastAssistantMessageId = messageId;
       const ev = raw.assistantMessageEvent;
@@ -661,7 +525,7 @@ export function createDefaultPiRpcSessionBackend({
     if (type === "tool_execution_start") {
       turnHadTools = true;
       stallWatchdog?.noteProgress();
-      const messageId = currentMessageId ?? lastAssistantMessageId ?? `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const messageId = currentMessageId ?? lastAssistantMessageId ?? `msg_${Date.now()}_${randomUUID().slice(0, 8)}`;
       if (!currentMessageId && !lastAssistantMessageId) currentMessageId = messageId;
       lastAssistantMessageId = messageId;
       const toolName = String(raw.toolName ?? "tool");
@@ -705,32 +569,17 @@ export function createDefaultPiRpcSessionBackend({
       toolMessageByCallId.delete(toolId);
       syncWatchdogHold();
       if (!messageId) return;
-      const output = formatToolOutput(raw.result);
-      const resultDetails = !isCheck && raw.result && typeof raw.result === "object" ? raw.result.details : undefined;
-      let diffAdded = activeTool?.diffAdded;
-      let diffRemoved = activeTool?.diffRemoved;
-      if (typeof resultDetails?.diff === "string" && resultDetails.diff.length > 0) {
-        const counted = countDiffLines(resultDetails.diff);
-        diffAdded = counted.added;
-        diffRemoved = counted.removed;
-      }
-      const execution = activeTool?.name === "bash" || activeTool?.name === "powershell"
-        ? summarizeShellExecution(resultDetails?.equaxisExecution) : undefined;
-      const askUser = activeTool?.name === "ask_user"
-        ? extractAskUserToolData(activeTool.askUser, resultDetails, output) : undefined;
-      const toolAborted = Boolean(raw.aborted) ||
-        (Boolean(raw.isError) && (abortRequested || /^\s*(?:Operation|Tool execution|Request)\s+aborted\b/i.test(output)));
-      emit({
-        sessionId, type: "tool_end", messageId, toolId,
-        status: toolAborted ? "aborted" : raw.isError ? "error" : "done",
-        ...(toolAborted ? { aborted: true } : {}),
-        output: isCheck ? "" : output,
-        ...(typeof raw.durationMs === "number" ? { durationMs: raw.durationMs } : {}),
-        ...(diffAdded !== undefined ? { diffAdded } : {}),
-        ...(diffRemoved !== undefined ? { diffRemoved } : {}),
-        ...(execution ? { execution } : {}),
-        ...(askUser ? { askUser } : {})
-      });
+      emit(
+        buildToolEndEventPayload({
+          sessionId,
+          messageId,
+          toolId,
+          raw,
+          activeTool,
+          isCheck,
+          abortRequested
+        })
+      );
       return;
     }
 
@@ -739,7 +588,6 @@ export function createDefaultPiRpcSessionBackend({
       if (msg?.role === "assistant") {
         const messageId = currentMessageId ?? lastAssistantMessageId ?? `msg_${Date.now()}`;
         const stopReason = String(msg.stopReason ?? "");
-        const isAborted = stopReason === "aborted";
         if (review.isChecking()) {
           const blocks = Array.isArray(msg.content) ? msg.content : [];
           const thinking = review.redactCheckText(blocks.filter(b => b?.type === "thinking" && typeof b.thinking === "string").map(b => b.thinking).join("\n\n"));
@@ -750,29 +598,14 @@ export function createDefaultPiRpcSessionBackend({
         if (stopReason === "error") {
           emit({ sessionId, type: "error", message: review.redactCheckText(String(msg.errorMessage || "")) || "Model response failed" });
         }
-        const rawUsage = msg.usage;
-        const inputTokens = Number(rawUsage?.input ?? rawUsage?.inputTokens ?? 0) || 0;
-        const outputTokens = Number(rawUsage?.output ?? rawUsage?.outputTokens ?? 0) || 0;
-        const cacheReadTokens = Number(rawUsage?.cacheRead ?? rawUsage?.cacheReadTokens ?? 0) || 0;
-        const cacheWriteTokens = Number(rawUsage?.cacheWrite ?? rawUsage?.cacheWriteTokens ?? rawUsage?.cacheCreationTokens ?? 0) || 0;
-        const totalTokens = Number(rawUsage?.totalTokens ?? rawUsage?.total ?? 0) || inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
-        const rawCostTotal = Number(rawUsage?.cost?.total ?? rawUsage?.costUsd);
-        const usage = totalTokens > 0
-          ? { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, ...(Number.isFinite(rawCostTotal) && rawCostTotal > 0 ? { costUsd: rawCostTotal } : {}) }
-          : undefined;
-        const provider = typeof msg.provider === "string" ? msg.provider.trim() : "";
-        const model = typeof msg.model === "string" ? msg.model.trim() : "";
-        const modelLabel = provider && model ? `${provider}/${model}` : undefined;
-        if (modelLabel) currentModelLabel = modelLabel;
-        const planPending = permissionMode === "plan" && stopReason !== "toolUse" && stopReason !== "error" && !isAborted;
-        emit({
-          sessionId, type: "message_end", messageId,
-          ...(modelLabel ? { modelLabel } : {}),
-          ...(stopReason === "toolUse" ? { expectingTools: true } : {}),
-          ...(isAborted ? { aborted: true } : {}),
-          ...(planPending ? { planPending: true } : {}),
-          ...(usage ? { usage } : {})
+        const { modelLabel, event } = buildMessageEndEventPayload({
+          sessionId,
+          messageId,
+          msg,
+          permissionMode
         });
+        if (modelLabel) currentModelLabel = modelLabel;
+        emit(event);
         currentMessageId = null;
       }
       return;

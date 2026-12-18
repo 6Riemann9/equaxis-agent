@@ -653,7 +653,7 @@ function extractToolResultText(event) {
     try {
       chunks.push(JSON.stringify(event.structuredContent));
     } catch {
-      // ignore unserializable structuredContent
+      // catch-ok: 安全跳过无法 JSON 序列化的工具 structuredContent 字段
     }
   }
   return chunks.join("\n");

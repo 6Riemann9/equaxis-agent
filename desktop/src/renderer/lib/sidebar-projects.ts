@@ -959,6 +959,6 @@ export function writeCollapsedGroups(map: Record<string, boolean>): void {
   try {
     localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, JSON.stringify(map));
   } catch {
-    // 忽略无痕模式或存储配额限制异常
+    // catch-ok: 忽略无痕模式或 localStorage 存储配额限制异常
   }
 }

@@ -131,7 +131,7 @@ function tryLoadPermissionProtocolSync(repoRoot: string = resolveRepoRoot()): Pe
       return loaded;
     }
   } catch {
-    // 脱离根仓或不支持同步 require(esm) 时由异步 importRepoModule 接管
+    // catch-ok: 脱离根仓或不支持同步 require(esm) 时由异步 importRepoModule 接管
   }
   return null;
 }
@@ -210,7 +210,7 @@ export function detectSandboxEnvironment(
         return true;
       }
     } catch {
-      // ignore
+      // catch-ok: Linux 容器特征探测异常按 Fail-Closed 返回 false，禁止非隔离 bypass
     }
   }
 

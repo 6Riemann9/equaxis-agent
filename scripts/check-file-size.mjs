@@ -11,7 +11,16 @@ export const DEFAULT_MAX_LINES = 1500;
 export const DEFAULT_BASELINE_REL_PATH = path.join("scripts", "file-size-baseline.json");
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const IGNORED_DIRS = new Set(["node_modules", "dist", "target", ".git", "build-resources", "release"]);
+const IGNORED_DIRS = new Set([
+  "node_modules",
+  "dist",
+  "target",
+  ".git",
+  "build-resources",
+  "release",
+  ".dart_tool",
+  ".wrangler"
+]);
 
 const DEFAULT_SCAN_TARGETS = [
   { dir: "desktop/src", exts: /\.(ts|tsx)$/, excludeDirs: new Set() },
@@ -19,7 +28,9 @@ const DEFAULT_SCAN_TARGETS = [
   { dir: "packages", exts: /\.mjs$/, excludeDirs: new Set() },
   { dir: "scripts", exts: /\.mjs$/, excludeDirs: new Set() },
   { dir: ".pi/extensions", exts: /\.(ts|tsx|mjs)$/, excludeDirs: new Set(["vendor"]) },
-  { dir: "crates/equaxis-native/src", exts: /\.rs$/, excludeDirs: new Set() }
+  { dir: "crates/equaxis-native/src", exts: /\.rs$/, excludeDirs: new Set() },
+  { dir: "relay/src", exts: /\.(ts|tsx|mjs|js)$/, excludeDirs: new Set() },
+  { dir: "mobile/lib", exts: /\.dart$/, excludeDirs: new Set() }
 ];
 
 function walkFiles(dir, { exts, excludeDirs = new Set() }) {

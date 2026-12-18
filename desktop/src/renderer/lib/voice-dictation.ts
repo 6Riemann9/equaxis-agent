@@ -139,7 +139,7 @@ export function pickSupportedRecordingMimeType(): string | undefined {
         return mime;
       }
     } catch {
-      // ignore
+      // catch-ok: MediaRecorder MIME 类型探测受浏览器实现差异抛错时跳过该格式
     }
   }
   return undefined;

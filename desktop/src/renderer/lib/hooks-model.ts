@@ -305,7 +305,7 @@ export function parseArgsText(
         return { ok: true, args: parsed };
       }
     } catch {
-      // 非 JSON 数组时继续按命令行参数语法分词
+      // catch-ok: 非合法 JSON 数组文本时继续按命令行参数语法分词
     }
   }
 

@@ -234,3 +234,66 @@ test("--update-baseline 禁止存量回归增长或新增超限，仅允许单�
   );
   assert.equal(tightenCheck.ok, true);
 });
+
+test("collectSourceFiles 与 --baseline 棘轮覆盖 mobile/lib (*.dart) 与 relay/src (*.ts) 且阻断增肥/新增超限", (t) => {
+  const realFiles = new Set(collectSourceFiles(repoRoot).map((item) => item.relFile));
+  assert.equal(
+    realFiles.has("mobile/lib/state/pa_controller.dart"),
+    true,
+    "collectSourceFiles 必须扫描 mobile/lib/state/pa_controller.dart"
+  );
+  assert.equal(
+    realFiles.has("relay/src/index.ts"),
+    true,
+    "collectSourceFiles 必须扫描 relay/src/index.ts"
+  );
+
+  const tempRepo = makeTempRepo(t);
+  fs.mkdirSync(path.join(tempRepo, "mobile", "lib", "state"), { recursive: true });
+  fs.mkdirSync(path.join(tempRepo, "mobile", "lib", ".dart_tool"), { recursive: true });
+  fs.mkdirSync(path.join(tempRepo, "relay", "src"), { recursive: true });
+  fs.mkdirSync(path.join(tempRepo, "relay", "src", ".wrangler"), { recursive: true });
+
+  const makeDart = (n) =>
+    Array.from({ length: n }, (_, i) => `int d_${i}() => ${i};`).join("\n") + "\n";
+  const makeTs = (n) =>
+    Array.from({ length: n }, (_, i) => `export const t_${i}: number = ${i};`).join("\n") + "\n";
+
+  const bigDart = path.join(tempRepo, "mobile", "lib", "big.dart");
+  fs.writeFileSync(bigDart, makeDart(120), "utf8");
+  fs.writeFileSync(path.join(tempRepo, "relay", "src", "small.ts"), makeTs(20), "utf8");
+  // 被忽略目录内的超限产物文件不得干扰扫描
+  fs.writeFileSync(path.join(tempRepo, "mobile", "lib", ".dart_tool", "gen.dart"), makeDart(200), "utf8");
+  fs.writeFileSync(path.join(tempRepo, "relay", "src", ".wrangler", "bundle.ts"), makeTs(200), "utf8");
+
+  const initRes = runCli(["--root", tempRepo, "--max-lines", "100", "--update-baseline"]);
+  assert.equal(initRes.status, 0, initRes.stderr);
+
+  // 1. mobile/lib/big.dart 维持基线时应通过
+  const holdRes = runCli(["--root", tempRepo, "--baseline", "--json"]);
+  assert.equal(holdRes.status, 0, holdRes.stderr);
+  const holdJson = JSON.parse(holdRes.stdout);
+  assert.equal(holdJson.ok, true);
+  assert.equal(holdJson.oversizedCount, 1);
+
+  // 2. mobile/lib/big.dart 超过基线时触发 regressed 阻断
+  fs.writeFileSync(bigDart, makeDart(125), "utf8");
+  const regRes = runCli(["--root", tempRepo, "--baseline", "--json"]);
+  assert.equal(regRes.status, 1);
+  const regJson = JSON.parse(regRes.stdout);
+  assert.equal(regJson.ok, false);
+  assert.equal(regJson.ratchet.ok, false);
+  assert.equal(regJson.ratchet.violations[0].kind, "regressed");
+  assert.equal(regJson.ratchet.violations[0].file, "mobile/lib/big.dart");
+
+  // 恢复 big.dart，再验证 relay/src 新增超限文件触发 new_oversized 阻断
+  fs.writeFileSync(bigDart, makeDart(120), "utf8");
+  fs.writeFileSync(path.join(tempRepo, "relay", "src", "big.ts"), makeTs(105), "utf8");
+  const newRelayRes = runCli(["--root", tempRepo, "--baseline", "--json"]);
+  assert.equal(newRelayRes.status, 1);
+  const newRelayJson = JSON.parse(newRelayRes.stdout);
+  assert.equal(newRelayJson.ok, false);
+  assert.equal(newRelayJson.ratchet.ok, false);
+  assert.equal(newRelayJson.ratchet.violations[0].kind, "new_oversized");
+  assert.equal(newRelayJson.ratchet.violations[0].file, "relay/src/big.ts");
+});

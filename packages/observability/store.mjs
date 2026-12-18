@@ -10,7 +10,7 @@ function pauseSyncMs(ms) {
   try {
     Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
   } catch {
-    // 环境禁用 SharedArrayBuffer 时静默跳过等待
+    // catch-ok: 环境禁用 SharedArrayBuffer 时静默跳过等待
   }
 }
 

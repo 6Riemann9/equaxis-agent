@@ -20,7 +20,7 @@ if (typeof document !== "undefined" && typeof window !== "undefined") {
     root.dataset.brand = brand;
     root.style.backgroundColor = "var(--bg-canvas)";
   } catch {
-    // ignore
+    // catch-ok: 首屏主题预设 DOM 属性设置失败时回退内置样式表默认值
   }
 }
 

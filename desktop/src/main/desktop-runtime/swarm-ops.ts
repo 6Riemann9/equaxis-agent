@@ -1,4 +1,5 @@
 import path from "node:path";
+import { redactSecretText } from "#protocol/secrets";
 import type * as P from "../../shared/protocol.js";
 import type { SwarmRpcSchema } from "../../shared/rpc/domains/swarm.js";
 import type { NativeClient } from "../native-client.js";
@@ -375,8 +376,11 @@ export async function swarmWorktreeMergeOperation(
     try {
       const cp = await importRepoModule<CheckpointManagerModule>("src/checkpoint-manager.mjs", ctx.repoRoot);
       await cp.createTurnCheckpoint({ cwd, label: `pre-swarm-merge:${name}` }, { nativeClient: ctx.nativeClient, repoRoot: ctx.repoRoot });
-    } catch {
-      // catch-ok: 合并前置影子快照失败时记录兜底但不阻断显式合并指令
+    } catch (err) {
+      // 合并前置影子快照失败时记录脱敏告警，但不阻断显式合并指令
+      console.warn(
+        `[Equaxis Swarm] pre-merge checkpoint failed (${name || "default"}): ${redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" })}`
+      );
     }
   }
   const raw = await client.worktreeMerge({

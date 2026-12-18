@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertCircle, AlertTriangle, BookmarkPlus, Check, Copy, ExternalLink, GitCompare, Loader2, Play, Radio, Search, X } from "lucide-react";
-import type { EvalBenchSnapshotResult, ObservabilityTracesResult, PermissionMode, TraceAnalysisResult, TraceDiffSummary, TraceLlmExchange, TraceLlmPayloadsResult, TraceLlmSystemPromptRef, TraceRegressionCase, TraceRegressionSnapshot, TraceReplayResult, TraceRunSummary, TraceTranscriptResult, TraceTranscriptTurnOutput } from "@shared/protocol";
+import { Activity, AlertCircle, AlertTriangle, BookmarkPlus, Check, Copy, ExternalLink, GitCompare, Loader2, Play, Radio, Search } from "lucide-react";
+import type { EvalBenchSnapshotResult, ObservabilityTracesResult, PermissionMode, TraceAnalysisResult, TraceDiffSummary, TraceLlmPayloadsResult, TraceRegressionCase, TraceRegressionSnapshot, TraceReplayResult, TraceRunSummary, TraceTranscriptResult } from "@shared/protocol";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import { getDesktopClient } from "../../lib/client";
 import { useT } from "../../lib/i18n";
@@ -18,13 +18,16 @@ import {
   isKeyStep,
   lockTargetFromTrace,
   resolveSavedCaseReplayTarget,
+  buildTurnOutputByStepId,
+  buildPayloadSummary,
+  buildExchangeByStepId,
   type LockedTraceFormTarget,
-  type PayloadSummaryData,
   type TraceFilterKind
 } from "./trace-regression-helpers";
 import { TraceAnalysisSection } from "./TraceAnalysisSection";
 import { TracePayloadAndTranscriptSection } from "./TracePayloadAndTranscriptSection";
 import { TraceReplayFormCard } from "./TraceReplayFormCard";
+import { TraceSaveCaseForm } from "./TraceSaveCaseForm";
 import { TraceSavedCasesAndBenchSection } from "./TraceSavedCasesAndBenchSection";
 import { TraceStepTimelineSection } from "./TraceStepTimelineSection";
 
@@ -484,128 +487,17 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
     return max;
   }, [visibleSteps]);
 
-  const turnOutputByStepId = useMemo(() => {
-    const map = new Map<string, TraceTranscriptTurnOutput>();
-    if (!activeTrace || !transcript?.found || !transcript.turnOutputs?.length) {
-      return map;
-    }
-    const turnOutputs = transcript.turnOutputs;
-    const byEntryId = new Map<string, TraceTranscriptTurnOutput>();
-    const byIndex = new Map<number, TraceTranscriptTurnOutput>();
-    for (const item of turnOutputs) {
-      if (item.entryId) byEntryId.set(item.entryId, item);
-      byIndex.set(item.turnIndex, item);
-    }
+  const turnOutputByStepId = useMemo(
+    () => buildTurnOutputByStepId(activeTrace, transcript),
+    [activeTrace, transcript]
+  );
 
-    let turnEndSeq = 0;
-    let providerRespSeq = 0;
-    for (const step of activeTrace.steps) {
-      if (step.event === "turn_end") {
-        const matched =
-          (step.messageEntryId ? byEntryId.get(step.messageEntryId) : undefined) ??
-          (typeof step.turnIndex === "number" ? byIndex.get(step.turnIndex) : undefined) ??
-          turnOutputs[turnEndSeq];
-        if (matched) map.set(step.id, matched);
-        turnEndSeq += 1;
-      } else if (
-        step.event === "provider_response" ||
-        step.event === "after_provider_response" ||
-        step.event === "llm_response"
-      ) {
-        const matched =
-          (step.messageEntryId ? byEntryId.get(step.messageEntryId) : undefined) ??
-          (typeof step.turnIndex === "number" ? byIndex.get(step.turnIndex) : undefined) ??
-          turnOutputs[providerRespSeq];
-        if (matched) map.set(step.id, matched);
-        providerRespSeq += 1;
-      }
-    }
-    return map;
-  }, [activeTrace, transcript]);
+  const payloadSummary = useMemo(() => buildPayloadSummary(payloads), [payloads]);
 
-  const payloadSummary = useMemo<PayloadSummaryData>(() => {
-    const exchanges = payloads?.found ? payloads.exchanges : [];
-    const effectiveMode: "raw" | "redacted" =
-      payloads?.mode === "raw" || exchanges.some((ex) => ex.mode === "raw") ? "raw" : "redacted";
-    let totalRedacted = 0;
-    const usageCountBySha = new Map<string, number>();
-    const orderedShas: string[] = [];
-    for (const ex of exchanges) {
-      if (typeof ex.redactedCount === "number" && ex.redactedCount > 0) {
-        totalRedacted += ex.redactedCount;
-      }
-      if (ex.systemPromptSha) {
-        if (!usageCountBySha.has(ex.systemPromptSha)) {
-          orderedShas.push(ex.systemPromptSha);
-        }
-        usageCountBySha.set(ex.systemPromptSha, (usageCountBySha.get(ex.systemPromptSha) ?? 0) + 1);
-      }
-    }
-    const sysMap = payloads?.systemPrompts ?? {};
-    for (const key of Object.keys(sysMap)) {
-      const ref = sysMap[key];
-      if (ref && typeof ref.redactedCount === "number" && ref.redactedCount > 0) {
-        totalRedacted += ref.redactedCount;
-      }
-      if (!usageCountBySha.has(key)) orderedShas.push(key);
-    }
-    const systemPromptEntries: Array<{ ref: TraceLlmSystemPromptRef; usageCount: number }> = [];
-    for (const sha of orderedShas) {
-      const ref = sysMap[sha];
-      if (!ref) continue;
-      systemPromptEntries.push({ ref, usageCount: usageCountBySha.get(sha) ?? 0 });
-    }
-    return { exchanges, effectiveMode, totalRedacted, systemPromptEntries };
-  }, [payloads]);
-
-  const exchangeByStepId = useMemo(() => {
-    const map = new Map<string, { exchange: TraceLlmExchange; callIndex: number }>();
-    if (!activeTrace || !payloads?.found || payloads.exchanges.length === 0) {
-      return map;
-    }
-    const byRecordId = new Map<string, { exchange: TraceLlmExchange; callIndex: number }>();
-    const bySpanId = new Map<string, { exchange: TraceLlmExchange; callIndex: number }>();
-    const byTurnIndex = new Map<number, { exchange: TraceLlmExchange; callIndex: number }>();
-    payloads.exchanges.forEach((exchange, callIndex) => {
-      const entry = { exchange, callIndex };
-      if (exchange.recordId) byRecordId.set(exchange.recordId, entry);
-      if (exchange.spanId && !bySpanId.has(exchange.spanId)) bySpanId.set(exchange.spanId, entry);
-      if (typeof exchange.turnIndex === "number" && !byTurnIndex.has(exchange.turnIndex)) {
-        byTurnIndex.set(exchange.turnIndex, entry);
-      }
-    });
-
-    let turnEndSeq = 0;
-    let providerRespSeq = 0;
-    for (const step of activeTrace.steps) {
-      if (step.event === "turn_end") {
-        const matched =
-          (step.llmPayloadRecordId ? byRecordId.get(step.llmPayloadRecordId) : undefined) ??
-          (step.spanId ? bySpanId.get(step.spanId) : undefined) ??
-          (typeof step.turnIndex === "number" ? byTurnIndex.get(step.turnIndex) : undefined) ??
-          (payloads.exchanges[turnEndSeq]
-            ? { exchange: payloads.exchanges[turnEndSeq], callIndex: turnEndSeq }
-            : undefined);
-        if (matched) map.set(step.id, matched);
-        turnEndSeq += 1;
-      } else if (
-        step.event === "provider_response" ||
-        step.event === "after_provider_response" ||
-        step.event === "llm_response"
-      ) {
-        const matched =
-          (step.llmPayloadRecordId ? byRecordId.get(step.llmPayloadRecordId) : undefined) ??
-          (step.spanId ? bySpanId.get(step.spanId) : undefined) ??
-          (typeof step.turnIndex === "number" ? byTurnIndex.get(step.turnIndex) : undefined) ??
-          (payloads.exchanges[providerRespSeq]
-            ? { exchange: payloads.exchanges[providerRespSeq], callIndex: providerRespSeq }
-            : undefined);
-        if (matched) map.set(step.id, matched);
-        providerRespSeq += 1;
-      }
-    }
-    return map;
-  }, [activeTrace, payloads]);
+  const exchangeByStepId = useMemo(
+    () => buildExchangeByStepId(activeTrace, payloads),
+    [activeTrace, payloads]
+  );
 
   const regressions = casesOverride ?? data?.regressions ?? [];
 
@@ -1314,85 +1206,24 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
 
               {/* 转为回归用例表单 */}
               {saveCaseOpen && (
-                <form
+                <TraceSaveCaseForm
+                  saveCaseTarget={saveCaseTarget}
+                  caseName={caseName}
+                  setCaseName={setCaseName}
+                  caseNotes={caseNotes}
+                  setCaseNotes={setCaseNotes}
+                  casePrompt={casePrompt}
+                  setCasePrompt={setCasePrompt}
+                  caseError={caseError}
+                  savingCase={savingCase}
+                  onClose={() => {
+                    setSaveCaseOpen(false);
+                    setSaveCaseTarget(null);
+                  }}
                   onSubmit={(e) => void handleSaveCase(e)}
-                  data-testid="obs-save-case-form"
-                  className="space-y-3 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-4"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                        {ot("obs.cases.formTitle")}
-                      </span>
-                      {saveCaseTarget?.label && (
-                        <span
-                          data-testid="obs-save-locked-project"
-                          title={saveCaseTarget.cwd}
-                          className="max-w-[200px] truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]"
-                        >
-                          {saveCaseTarget.label}
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      aria-label={t("common.close")}
-                      onClick={() => {
-                        setSaveCaseOpen(false);
-                        setSaveCaseTarget(null);
-                      }}
-                      className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <input
-                      value={caseName}
-                      onChange={(e) => setCaseName(e.target.value)}
-                      placeholder={ot("obs.cases.namePlaceholder")}
-                      className="h-8.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                    />
-                    <input
-                      value={caseNotes}
-                      onChange={(e) => setCaseNotes(e.target.value)}
-                      placeholder={ot("obs.cases.notesPlaceholder")}
-                      className="h-8.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                    />
-                  </div>
-                  <textarea
-                    rows={2}
-                    value={casePrompt}
-                    onChange={(e) => setCasePrompt(e.target.value)}
-                    placeholder={ot("obs.replay.promptPlaceholder")}
-                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] p-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                  />
-                  {caseError && <p className="text-[11.5px] text-[var(--status-danger)]">{caseError}</p>}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      {ot("obs.cases.saveSnapshotHint")}
-                    </span>
-                    <div className="flex justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSaveCaseOpen(false);
-                          setSaveCaseTarget(null);
-                        }}
-                        className="rounded-lg border border-[var(--border-subtle)] px-3 py-1 text-[12px] text-[var(--text-secondary)]"
-                      >
-                        {t("common.cancel")}
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={savingCase}
-                        className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1 text-[12px] font-medium text-[var(--accent-ink)] disabled:opacity-50"
-                      >
-                        {savingCase ? t("common.loading") : t("common.save")}
-                      </button>
-                    </div>
-                  </div>
-                </form>
+                  t={t}
+                  ot={ot}
+                />
               )}
 
               <TraceAnalysisSection

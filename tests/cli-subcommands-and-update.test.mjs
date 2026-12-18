@@ -18,6 +18,7 @@ import {
   translateEquaxisPromptArgs
 } from "../src/cli-subcommands.mjs";
 import { runDoctor } from "../src/runtime-doctor.mjs";
+import { formatPrettyModelList, formatPrettyStatusReport } from "../src/cli-formatters.mjs";
 import { runProductizationCommand } from "../src/productization.mjs";
 import { loadBuiltinCatalog } from "../src/model-slots.mjs";
 import { trustWorkspace } from "../src/workspace-trust.mjs";
@@ -670,4 +671,131 @@ test("显式 EQUAXIS_AGENT_DIR 不串读宿主目录，且损坏 JSON 配置文�
   const corruptCredCheck = docCorrupt.checks.find((c) => c.id === "provider-credentials");
   assert.equal(corruptCredCheck?.warning, true);
   assert.ok(corruptCredCheck?.detail.includes(corruptAuthPath));
+});
+
+test("safeStorage 锁定条目防误报：checkProviderCredentials / detectCliProviderCredentials / runDoctor / formatters 真实报告锁定态", (t) => {
+  const sandbox = makeTempDir(t, "equaxis-vault-lock-");
+  const agentDir = path.join(sandbox, "agent");
+  const workspace = path.join(sandbox, "workspace");
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(agentDir, "auth.json"),
+    JSON.stringify({
+      deepseek: {
+        type: "api_key",
+        key: "${EQUAXIS_VAULT_KEY_DEEPSEEK_11223344}",
+        storage: "equaxis-safe-storage",
+        encryptedKey: "AQAAencryptedPayload"
+      }
+    }),
+    "utf8"
+  );
+
+  const env = cleanProviderEnv({
+    HOME: sandbox,
+    USERPROFILE: sandbox,
+    EQUAXIS_HOME: sandbox,
+    EQUAXIS_AGENT_DIR: agentDir
+  });
+
+  // 1) checkProviderCredentials 与 detectCliProviderCredentials 不得对锁定条目误报 ok: true
+  const checked = checkProviderCredentials("deepseek", { cwd: workspace, projectRoot: workspace, env });
+  assert.equal(checked.ok, false);
+  assert.equal(checked.locked, true);
+  assert.equal(checked.reason, "desktop-vault-locked");
+  assert.equal(checked.envVar, "EQUAXIS_VAULT_KEY_DEEPSEEK_11223344");
+
+  const detectedLocked = detectCliProviderCredentials({
+    defaultMain: { provider: "deepseek", model: "deepseek-chat" },
+    cwd: workspace,
+    projectRoot: workspace,
+    env
+  });
+  assert.equal(detectedLocked.ok, false);
+  assert.equal(detectedLocked.locked, true);
+  assert.equal(detectedLocked.provider, "deepseek");
+
+  // 2) 全量扫描时应跳过 locked 的 deepseek 并命中另一条可用凭据
+  fs.writeFileSync(
+    path.join(agentDir, "auth.json"),
+    JSON.stringify({
+      deepseek: {
+        type: "api_key",
+        key: "${EQUAXIS_VAULT_KEY_DEEPSEEK_11223344}",
+        storage: "equaxis-safe-storage",
+        encryptedKey: "AQAAencryptedPayload"
+      },
+      openai: { type: "api_key", key: "sk-plain-openai-key" }
+    }),
+    "utf8"
+  );
+  const detectedPlain = detectCliProviderCredentials({
+    cwd: workspace,
+    projectRoot: workspace,
+    env
+  });
+  assert.deepEqual(detectedPlain, { ok: true, provider: "openai", source: "auth.json" });
+
+  // 3) 恢复仅 locked auth.json + models.json 存在 magpie 时，runDoctor 与 formatter 均显式标出 safeStorage 锁定提示
+  fs.writeFileSync(
+    path.join(agentDir, "auth.json"),
+    JSON.stringify({
+      deepseek: {
+        type: "api_key",
+        key: "${EQUAXIS_VAULT_KEY_DEEPSEEK_11223344}",
+        storage: "equaxis-safe-storage",
+        encryptedKey: "AQAAencryptedPayload"
+      }
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(agentDir, "models.json"),
+    JSON.stringify({
+      providers: {
+        magpie: { api: "openai-completions", baseUrl: "http://127.0.0.1:3425/v1", apiKey: "magpie-key", models: [{ id: "auto/ds" }] }
+      }
+    }),
+    "utf8"
+  );
+  const doc = runDoctor({
+    projectRoot: workspace,
+    cwd: workspace,
+    env,
+    userExtensionsDir: path.join(sandbox, "empty-ext")
+  });
+  const docCred = doc.checks.find((c) => c.id === "provider-credentials");
+  assert.equal(docCred?.warning, true);
+  assert.match(docCred?.detail ?? "", /magpie \(models\.json\)/);
+  assert.match(docCred?.detail ?? "", /deepseek locked by Desktop safeStorage/);
+
+  // 4) 注入环境变量 DEEPSEEK_API_KEY 后恢复 ok: true
+  const envUnlocked = checkProviderCredentials("deepseek", {
+    cwd: workspace,
+    projectRoot: workspace,
+    env: { ...env, DEEPSEEK_API_KEY: "sk-env-deepseek" }
+  });
+  assert.deepEqual(envUnlocked, { ok: true, provider: "deepseek", source: "DEEPSEEK_API_KEY" });
+
+  // 5) CLI formatter 展示 locked 状态，不得渲染 + ready 或 available
+  const statusText = formatPrettyStatusReport({
+    version: "1.5.0",
+    profile: "full",
+    profileSource: "config",
+    doctor: doc,
+    credCheck: checked
+  });
+  assert.match(statusText, /Desktop safeStorage/);
+  assert.doesNotMatch(statusText, /available \(/);
+
+  const modelListText = formatPrettyModelList({
+    slots: [{ slot: "main", label: "Main", fallback: "none", configured: true, provider: "deepseek", model: "deepseek-chat", resolved: "deepseek/deepseek-chat" }],
+    catalogSize: 1,
+    agentDir,
+    credsByProvider: new Map([["deepseek", checked]])
+  });
+  assert.match(modelListText, /locked \(Desktop safeStorage/);
+  assert.doesNotMatch(modelListText, /ready \(/);
 });

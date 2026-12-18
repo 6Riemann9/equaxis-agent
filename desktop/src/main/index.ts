@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as electronNs from "electron";
 import {
-  app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeTheme,
+  app, BrowserWindow, dialog, globalShortcut, Menu, nativeTheme,
   Notification, powerSaveBlocker, protocol, session, shell, Tray
 } from "electron";
 import { resolveNetworkProfilePolicy } from "../shared/network-profile.js";
@@ -13,29 +13,22 @@ import {
   type BackgroundTasksSnapshot,
   type BrandThemeId,
   type DesktopAppAction,
-  type DesktopSettings,
-  type SystemReloadMode,
-  type SystemReloadResult
+  type DesktopSettings
 } from "../shared/protocol.js";
-import { DESKTOP_RPC_METHODS } from "../shared/rpc/registry.js";
 import { QuickEntryBinding } from "./quick-entry.js";
 import { startDevUiInspector } from "./dev-ui-inspector.js";
 import { MascotWindow } from "./mascot-window.js";
-import { detectQuickEntryApp } from "./quick-entry-windows.js";
 import { createAppIcon, createTrayIcon, resolveAppIconFilePath, resolveNotificationIconPath } from "./app-icons.js";
 import {
   MCP_SANDBOX_SCHEME,
   MCP_SANDBOX_SCHEME_PRIVILEGE,
-  registerMcpSandboxDoc,
   registerMcpSandboxProtocol
 } from "./mcp-sandbox-protocol.js";
 import {
-  assertTrustedIpcSender,
   createRateLimitedWindowOpenHandler,
   installSessionPermissionHandlers,
   installWebContentsNavigationGuards,
   isTrustedAppOrigin,
-  resolveIsTrulyPackaged,
   resolveMainWindowEntryUrl
 } from "./security-hardening.js";
 import {
@@ -44,7 +37,19 @@ import {
   resolveWindowsRelaunchCommand
 } from "./windows-aumid.js";
 import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js";
-import { defaultEquaxisHomeDir, readDesktopSettings, resolvePiAgentDir } from "./desktop-settings.js";
+import { readDesktopSettings, resolvePiAgentDir } from "./desktop-settings.js";
+import {
+  APP_SCHEME,
+  isPathWithinRoot,
+  isTrulyPackagedApp,
+  registerIpcHandlers,
+  resolveCanonicalNearestPath
+} from "./ipc-handlers.js";
+import {
+  installGlobalProcessErrorHandlers,
+  sanitizeProcessErrorText,
+  type GlobalProcessErrorEvent
+} from "./process-error-handlers.js";
 import { importRepoModule, resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
 import { defaultStartupTracer, installStartupWarningFilter, markStartupStage } from "./startup-trace.js";
 import { createDesktopTrayMenuHandlers, createTrayRefreshController, refreshTrayPresentation } from "./tray-controller.js";
@@ -66,7 +71,18 @@ import {
   WindowManager
 } from "./window-manager.js";
 
-const APP_SCHEME = "equaxis";
+export {
+  registerIpcHandlers,
+  type IpcWindowProvider,
+  type RegisterIpcHandlersOptions
+} from "./ipc-handlers.js";
+export {
+  installGlobalProcessErrorHandlers,
+  sanitizeProcessErrorText,
+  type GlobalProcessErrorEvent,
+  type GlobalProcessErrorHandlerDeps,
+  type GlobalProcessErrorHandlerHandle
+} from "./process-error-handlers.js";
 
 const BRAND_WINDOW_CHROME: Record<
   BrandThemeId,
@@ -130,35 +146,6 @@ const DESKTOP_CSP = [
   "form-action 'none'",
   "frame-ancestors 'none'"
 ].join("; ");
-
-function resolveCanonicalNearestPath(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
-  try {
-    return fs.realpathSync.native(resolved);
-  } catch {
-    let probe = resolved;
-    const tail: string[] = [];
-    while (true) {
-      const parent = path.dirname(probe);
-      tail.unshift(path.basename(probe));
-      if (parent === probe) break;
-      probe = parent;
-      try {
-        return path.resolve(fs.realpathSync.native(probe), ...tail);
-      } catch {
-        // catch-ok: 尚未创建的祖先目录继续向上回溯直至命中最近存在的真实父目录
-      }
-    }
-    return resolved;
-  }
-}
-
-function isPathWithinRoot(rootDir: string, targetPath: string): boolean {
-  const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
-  const normTarget = process.platform === "win32" ? targetPath.toLowerCase() : targetPath;
-  const rel = path.relative(normRoot, normTarget);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
-}
 
 function registerEquaxisProtocol(rendererDistDir: string): void {
   protocol.handle(APP_SCHEME, (request) => {
@@ -227,152 +214,6 @@ function registerEquaxisProtocol(rendererDistDir: string): void {
   });
 }
 
-export type IpcWindowProvider = WindowManager | (() => BrowserWindow | null);
-
-export interface RegisterIpcHandlersOptions {
-  mascot?: Pick<MascotWindow, "gesture" | "remark" | "resetPosition">;
-  quickEntry?: QuickEntryBinding;
-  onReload?: (params?: { mode?: SystemReloadMode }) => Promise<SystemReloadResult>;
-}
-
-export function registerIpcHandlers(
-  runtime: DesktopRuntime,
-  windowProvider: IpcWindowProvider,
-  options?: RegisterIpcHandlersOptions
-): void {
-  const isPackaged = isTrulyPackagedApp();
-  const windowManager = typeof windowProvider === "function" ? null : windowProvider;
-  const getMainWindow = typeof windowProvider === "function" ? windowProvider : () => windowProvider.getPrimaryWindow();
-  const getManagedWindows = windowManager ? () => windowManager.getManagedWindows() : undefined;
-
-  const resolveSenderWindow = (event: Electron.IpcMainInvokeEvent): BrowserWindow | null => {
-    const wc = event?.sender;
-    if (windowManager && wc) {
-      const managed = windowManager.getWindowByWebContents(wc)?.win;
-      if (managed) return managed;
-    }
-    const fromWc = (BrowserWindow as unknown as { fromWebContents?: (w: unknown) => BrowserWindow | null })?.fromWebContents;
-    return (typeof fromWc === "function" && wc ? fromWc(wc) : null) ?? getMainWindow();
-  };
-
-  const handleTrusted = (channel: string, handler: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown) => {
-    ipcMain.handle(channel, async (event, ...args) => {
-      assertTrustedIpcSender(event, { getMainWindow, ...(getManagedWindows ? { getManagedWindows } : {}), isPackaged, env: process.env, appScheme: APP_SCHEME });
-      return await handler(event, ...args);
-    });
-  };
-  for (const method of DESKTOP_RPC_METHODS) {
-    handleTrusted(`equaxis:${method}`, (_event, params) => {
-      const shortcut = method === "settingsUpdate" ? params?.patch?.system?.quickEntryShortcut : undefined;
-      const invoke = () => runtime.invokeRpc(method, params);
-      return options?.quickEntry && typeof shortcut === "string"
-        ? options.quickEntry.save(shortcut, invoke)
-        : invoke();
-    });
-  }
-  handleTrusted("equaxis:quickEntryStatus", (_event, rejected) =>
-    options?.quickEntry?.report(rejected) ?? { state: "unsupported" });
-  handleTrusted("equaxis:quickEntryDetect", (event, combo) => {
-    const win = resolveSenderWindow(event);
-    if (!win) return null;
-    return detectQuickEntryApp(win, options?.quickEntry?.diagnosticCombo(combo) ?? null);
-  });
-  handleTrusted("equaxis:windowAction", (event, action: "minimize" | "maximize" | "close") => {
-    const win = resolveSenderWindow(event);
-    if (!win || win.isDestroyed?.()) return;
-    if (action === "minimize") win.minimize();
-    else if (action === "maximize") { if (win.isMaximized()) win.unmaximize(); else win.maximize(); }
-    else if (action === "close") win.close();
-  });
-  handleTrusted("equaxis:windowOpenSession", async (_event, input) => {
-    if (!windowManager) throw new Error("WindowManager is not available");
-    return await windowManager.openSessionWindow(input);
-  });
-  handleTrusted("equaxis:windowSetScope", (event, input) =>
-    windowManager ? windowManager.setWindowScope({ windowId: typeof input?.windowId === "string" ? input.windowId : undefined, webContents: event?.sender }, input ?? {}) : null
-  );
-  handleTrusted("equaxis:windowList", () => (windowManager ? windowManager.listWindows() : []));
-  handleTrusted("equaxis:mascotGesture", (event, action) => options?.mascot?.gesture(resolveSenderWindow(event), action));
-  handleTrusted("equaxis:mascotRemark", (event, kind) => options?.mascot?.remark(resolveSenderWindow(event), kind));
-  handleTrusted("equaxis:resetMascotPosition", () => options?.mascot?.resetPosition());
-  handleTrusted("equaxis:openExternal", async (_event, rawUrl: string) => {
-    const parsed = new URL(String(rawUrl));
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error(`Blocked non-HTTP external URL: ${parsed.protocol}`);
-    if (parsed.username || parsed.password) throw new Error("Blocked external URL with embedded credentials");
-    await shell.openExternal(parsed.toString());
-  });
-  handleTrusted("equaxis:openPath", async (_event, rawTargetPath: string, options?: { mode?: "reveal" | "open" }) => {
-    const raw = typeof rawTargetPath === "string" ? rawTargetPath.trim() : "";
-    if (!raw || raw.includes("\0")) throw new Error("Target path is required");
-    const target = path.resolve(raw);
-    const settings = await runtime.settingsGet();
-    const allowedRoots = [defaultEquaxisHomeDir(), runtime.defaultCwd, settings.cowork.artifactsDir, ...runtime.getAuthorizedWorkspaceRoots()]
-      .filter(Boolean).map((r) => path.resolve(r));
-    const realTarget = resolveCanonicalNearestPath(target);
-    const realRoots = allowedRoots.map((r) => resolveCanonicalNearestPath(r));
-    // 先校验 canonical 边界再检测文件存在性，避免越界路径信息探测及 symlink/macOS /var 误拦截
-    if (!realRoots.some((realRoot) => isPathWithinRoot(realRoot, realTarget)) && !runtime.isAuthorizedReadPath(realTarget)) {
-      throw new Error(`Refusing to open path outside authorized Equaxis directories: ${raw}`);
-    }
-    if (!fs.existsSync(realTarget)) throw new Error(`Target path does not exist: ${raw}`);
-    if (fs.statSync(realTarget).isFile()) {
-      if (options?.mode === "open") {
-        const openErr = await shell.openPath(realTarget);
-        if (openErr) throw new Error(openErr);
-      } else {
-        shell.showItemInFolder(realTarget);
-      }
-    } else {
-      const openErr = await shell.openPath(realTarget);
-      if (openErr) throw new Error(openErr);
-    }
-  });
-  handleTrusted("equaxis:systemFlashAttention", (event) => {
-    const win = resolveSenderWindow(event);
-    if (win && !win.isDestroyed?.() && !win.isFocused?.()) win.flashFrame?.(true);
-  });
-  const resolveElectronClipboard = () => {
-    const ns = electronNs as unknown as {
-      clipboard?: Electron.Clipboard;
-      default?: { clipboard?: Electron.Clipboard };
-    };
-    return ns.clipboard ?? ns.default?.clipboard ?? null;
-  };
-  handleTrusted("equaxis:clipboardReadText", () => {
-    const nativeClipboard = resolveElectronClipboard();
-    if (!nativeClipboard) {
-      throw new Error("Electron clipboard is unavailable");
-    }
-    return nativeClipboard.readText();
-  });
-  handleTrusted("equaxis:clipboardWriteText", (_event, text: unknown) => {
-    if (typeof text !== "string") {
-      throw new Error("Clipboard text must be a string");
-    }
-    const nativeClipboard = resolveElectronClipboard();
-    if (!nativeClipboard) {
-      throw new Error("Electron clipboard is unavailable");
-    }
-    nativeClipboard.writeText(text);
-  });
-  handleTrusted("equaxis:systemReload", async (event, params?: { mode?: SystemReloadMode }) => {
-    const rawMode = params?.mode;
-    const mode: SystemReloadMode =
-      rawMode === "renderer" || rawMode === "relaunch" || rawMode === "smart" ? rawMode : "smart";
-    if (options?.onReload) {
-      return await options.onReload({ mode });
-    }
-    const targetWindows = windowManager
-      ? windowManager.getManagedWindows()
-      : [resolveSenderWindow(event)].filter((w): w is BrowserWindow => Boolean(w));
-    for (const win of targetWindows) {
-      if (!win.isDestroyed?.()) win.webContents?.reloadIgnoringCache?.();
-    }
-    return { action: "reloaded" } as SystemReloadResult;
-  });
-  handleTrusted("equaxis:registerMcpSandboxDoc", (_event, html: string) => registerMcpSandboxDoc(html));
-}
-
 interface E2eIsolationConfig {
   disableTray: boolean;
   userDataDir?: string;
@@ -383,14 +224,6 @@ interface E2eIsolationConfig {
  * 仅在未打包的开发/测试态读取可选 E2E 隔离环境变量，覆盖运行时目录与 CLI 入口；
  * 打包态或未配置任何 E2E 变量时保持 100% 原生产行为。
  */
-function isTrulyPackagedApp(): boolean {
-  return resolveIsTrulyPackaged({
-    appIsPackaged: Boolean((app as { isPackaged?: boolean } | undefined)?.isPackaged),
-    execPath: process.execPath,
-    resourcesPath: (process as { resourcesPath?: string }).resourcesPath
-  });
-}
-
 function resolveE2eIsolationConfig(): E2eIsolationConfig {
   if (isTrulyPackagedApp()) {
     return { disableTray: false, runtimeOptions: {} };
@@ -611,154 +444,7 @@ export function trackAndShowNotification<T extends TrackableNotificationLike>(
   return notification;
 }
 
-const PROCESS_ERROR_TOKEN_PATTERNS: Array<{ re: RegExp; replacement: string }> = [
-  { re: /Bearer\s+[A-Za-z0-9._\-+/=]+/gi, replacement: "Bearer [REDACTED]" },
-  {
-    re: /(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{8,})/g,
-    replacement: "[REDACTED]"
-  },
-  {
-    re: /((?:api[-_]?key|secret|token|password|passwd|authorization|cookie|credential|private[-_]?key)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
-    replacement: "$1[REDACTED]"
-  },
-  {
-    re: /(https?:\/\/)[^/\s:@]+:[^@\s]+@/gi,
-    replacement: "$1[REDACTED]@"
-  }
-];
-
-/** 对主进程未捕获异常文本执行密钥脱敏并限制长度，避免敏感凭据泄露到 stderr 或前端横幅 */
-export function sanitizeProcessErrorText(raw: unknown, maxLen = 2000): string {
-  let text = "";
-  if (raw instanceof Error) {
-    text = raw.stack || raw.message || raw.name || "Unknown Error";
-  } else if (typeof raw === "string") {
-    text = raw;
-  } else {
-    try {
-      text = JSON.stringify(raw) ?? String(raw);
-    } catch {
-      text = String(raw);
-    }
-  }
-  for (const { re, replacement } of PROCESS_ERROR_TOKEN_PATTERNS) {
-    text = text.replace(re, replacement);
-  }
-  const trimmed = text.trim() || "Unknown error";
-  return trimmed.length > maxLen ? `${trimmed.slice(0, Math.max(0, maxLen - 3))}...` : trimmed;
-}
-
-export interface GlobalProcessErrorEvent {
-  kind: "unhandledRejection" | "uncaughtException";
-  message: string;
-  detail: string;
-}
-
-export interface GlobalProcessErrorHandlerDeps {
-  proc?: {
-    on: (
-      event: "unhandledRejection" | "uncaughtException",
-      listener: (...args: any[]) => void
-    ) => unknown;
-    off?: (
-      event: "unhandledRejection" | "uncaughtException",
-      listener: (...args: any[]) => void
-    ) => unknown;
-    removeListener?: (
-      event: "unhandledRejection" | "uncaughtException",
-      listener: (...args: any[]) => void
-    ) => unknown;
-  };
-  writeStderr?: (chunk: string) => void;
-  notifyRenderer?: (event: GlobalProcessErrorEvent) => void;
-  onError?: (event: GlobalProcessErrorEvent) => void;
-  sanitize?: (raw: unknown, maxLen?: number) => string;
-}
-
-export interface GlobalProcessErrorHandlerHandle {
-  installed: boolean;
-  alreadyInstalled: boolean;
-  dispose: () => void;
-}
-
-const installedProcessErrorHandlers = new WeakMap<object, GlobalProcessErrorHandlerHandle>();
 let mainProcessErrorNotifier: ((event: GlobalProcessErrorEvent) => void) | null = null;
-
-/**
- * 幂等注册主进程 `unhandledRejection` 与 `uncaughtException` 兜底处理器：
- * 脱敏写入 stderr 并通知渲染层展示警告，避免静默崩溃或污染测试 runner。
- */
-export function installGlobalProcessErrorHandlers(
-  deps: GlobalProcessErrorHandlerDeps = {}
-): GlobalProcessErrorHandlerHandle {
-  const proc = deps.proc ?? process;
-  const existing = installedProcessErrorHandlers.get(proc);
-  if (existing) {
-    return {
-      installed: true,
-      alreadyInstalled: true,
-      dispose: existing.dispose
-    };
-  }
-
-  const writeStderr = deps.writeStderr ?? ((chunk: string) => process.stderr.write(chunk));
-  const sanitize = deps.sanitize ?? sanitizeProcessErrorText;
-  const notify = deps.notifyRenderer ?? deps.onError;
-  let handling = false;
-
-  const handleFailure = (kind: GlobalProcessErrorEvent["kind"], rawErr: unknown) => {
-    if (handling) return;
-    handling = true;
-    try {
-      const detail = sanitize(rawErr, 2000);
-      const rawMessage =
-        rawErr instanceof Error ? rawErr.message || rawErr.name : typeof rawErr === "string" ? rawErr : detail;
-      const message = sanitize(rawMessage, 280);
-      try {
-        writeStderr(`[Equaxis Main] ${kind}: ${detail}\n`);
-      } catch {
-        // catch-ok: avoid recursive throw if stderr stream itself is closed or unwritable
-      }
-      try {
-        notify?.({ kind, message, detail });
-      } catch {
-        // catch-ok: prevent secondary throw if renderer notification callback fails during error handling
-      }
-    } finally {
-      handling = false;
-    }
-  };
-
-  const onUnhandledRejection = (reason: unknown) => {
-    handleFailure("unhandledRejection", reason);
-  };
-  const onUncaughtException = (error: unknown) => {
-    handleFailure("uncaughtException", error);
-  };
-
-  proc.on("unhandledRejection", onUnhandledRejection);
-  proc.on("uncaughtException", onUncaughtException);
-
-  let disposed = false;
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    const remove = proc.off?.bind(proc) ?? proc.removeListener?.bind(proc);
-    if (remove) {
-      remove("unhandledRejection", onUnhandledRejection);
-      remove("uncaughtException", onUncaughtException);
-    }
-    installedProcessErrorHandlers.delete(proc);
-  };
-
-  const handle: GlobalProcessErrorHandlerHandle = {
-    installed: true,
-    alreadyInstalled: false,
-    dispose
-  };
-  installedProcessErrorHandlers.set(proc, handle);
-  return handle;
-}
 
 function applyChromeToWindow(win: BrowserWindow, settings: DesktopSettings): void {
   if (win.isDestroyed?.()) return;

@@ -899,7 +899,7 @@ export function createSandboxSession(options = {}) {
               result
             });
           } catch {
-            // observer never breaks shell execution
+            // catch-ok: Shell 命令执行观察者回调异常绝不阻断主命令返回
           }
         }
 

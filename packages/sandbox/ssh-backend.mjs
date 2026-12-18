@@ -128,7 +128,7 @@ export function buildSshInvocation(
     try {
       fs.mkdirSync(ctlDir, { recursive: true, mode: 0o700 });
     } catch {
-      // ignore if directory creation mocked/restricted
+      // catch-ok: ControlMaster 控制目录被模拟或受限时交由后续 SSH 连接流程处理
     }
     const controlPath = path.posix.join(String(ctlDir).replaceAll("\\", "/"), "eqx-%C");
     sshArgs.push(

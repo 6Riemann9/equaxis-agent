@@ -241,7 +241,7 @@ const ScheduledEditor: React.FC = () => {
       const picked = await getDesktopClient().pickDirectory();
       if (picked) setTargetCwd(picked);
     } catch {
-      // ignore cancelled dialog
+      // catch-ok: 用户取消目录选择对话框或探测异常时保留原路径
     }
   };
 

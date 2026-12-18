@@ -6,6 +6,7 @@ import {
   resolveUserHomeDir
 } from "#protocol/equaxis-paths";
 import { redactSecretText } from "#protocol/secrets";
+import { inspectAuthEntry } from "#protocol/auth-entry";
 import {
   hasCredentials,
   loadBuiltinCatalog,
@@ -69,7 +70,7 @@ const COMMON_BUILTIN_PROVIDERS = Object.freeze([
   "openai-inprior"
 ]);
 
-const PROVIDER_ENV_VARS = Object.freeze({
+export const PROVIDER_ENV_VARS = Object.freeze({
   openai: ["OPENAI_API_KEY"],
   "openai-inprior": ["OPENAI_API_KEY"],
   "openai-codex": ["OPENAI_API_KEY"],
@@ -368,15 +369,23 @@ function readJsonSafe(filePath) {
   }
 }
 
-function isNonEmptyAuthEntry(entry) {
-  if (typeof entry === "string") return entry.trim().length > 0;
-  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
-  for (const field of ["key", "token", "apiKey", "access", "refresh", "oauthToken"]) {
-    if (typeof entry[field] === "string" && entry[field].trim().length > 0) {
-      return true;
-    }
-  }
-  return false;
+function isNonEmptyAuthEntry(entry, env = process.env) {
+  return inspectAuthEntry(entry, env).usable;
+}
+
+function buildVaultLockedCredentialResult(provider, envVar = null) {
+  const envHint =
+    (PROVIDER_ENV_VARS[provider] ?? [])[0] ??
+    `${String(provider || "PROVIDER").toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY`;
+  return {
+    ok: false,
+    provider,
+    source: "auth.json (desktop safeStorage)",
+    locked: true,
+    reason: "desktop-vault-locked",
+    envHint,
+    ...(envVar ? { envVar } : {})
+  };
 }
 
 function isNonEmptyModelEntry(entry) {
@@ -569,10 +578,17 @@ export function checkProviderCredentials(provider, options = {}) {
     env
   });
 
+  let lockedVault = null;
   for (const dir of dirs) {
     const auth = readJsonSafe(path.join(dir, "auth.json"));
-    if (auth && Object.hasOwn(auth, cleanProvider) && isNonEmptyAuthEntry(auth[cleanProvider])) {
-      return { ok: true, provider: cleanProvider, source: "auth.json" };
+    if (auth && Object.hasOwn(auth, cleanProvider)) {
+      const inspected = inspectAuthEntry(auth[cleanProvider], env);
+      if (inspected.usable) {
+        return { ok: true, provider: cleanProvider, source: "auth.json" };
+      }
+      if (inspected.locked && !lockedVault) {
+        lockedVault = { envVar: inspected.envVar };
+      }
     }
     const models = readJsonSafe(path.join(dir, "models.json"));
     const modelEntry = models?.providers?.[cleanProvider];
@@ -590,6 +606,9 @@ export function checkProviderCredentials(provider, options = {}) {
     if (probed?.ok) {
       return { ok: true, provider: cleanProvider, source: probed.source ?? "auth.json" };
     }
+    if (probed?.locked && !lockedVault) {
+      lockedVault = { envVar: probed.envVar ?? null };
+    }
   } else {
     const defaultHomeAuth =
       readJsonSafe(path.join(homeDir, ".equaxis", "agent", "auth.json")) ??
@@ -597,16 +616,22 @@ export function checkProviderCredentials(provider, options = {}) {
     const hasExplicitEmptyHomeAuth = Boolean(
       defaultHomeAuth &&
         Object.hasOwn(defaultHomeAuth, cleanProvider) &&
-        !isNonEmptyAuthEntry(defaultHomeAuth[cleanProvider])
+        !isNonEmptyAuthEntry(defaultHomeAuth[cleanProvider], env)
     );
     if (options.hasCredentialsImpl || !hasExplicitEmptyHomeAuth) {
       const probed = hasCredsFn(cleanProvider, homeDir, env);
       if (probed?.ok) {
         return { ok: true, provider: cleanProvider, source: probed.source ?? "auth.json" };
       }
+      if (probed?.locked && !lockedVault) {
+        lockedVault = { envVar: probed.envVar ?? null };
+      }
     }
   }
 
+  if (lockedVault) {
+    return buildVaultLockedCredentialResult(cleanProvider, lockedVault.envVar);
+  }
   return { ok: false, provider: cleanProvider, source: null };
 }
 
@@ -653,13 +678,18 @@ export function detectCliProviderCredentials({
     env
   });
 
-  // 1. 扫描所有 auth.json 非空凭据条目（覆盖 /login 写入的 OAuth 与任意自定义 provider）
+  // 1. 扫描所有 auth.json 可用凭据条目（跳过未解密的 Desktop safeStorage 锁定条目）
+  let firstLocked = null;
   for (const dir of dirs) {
     const auth = readJsonSafe(path.join(dir, "auth.json"));
     if (!auth) continue;
     for (const [provider, entry] of Object.entries(auth)) {
-      if (isNonEmptyAuthEntry(entry)) {
+      const inspected = inspectAuthEntry(entry, env);
+      if (inspected.usable) {
         return { ok: true, provider, source: "auth.json" };
+      }
+      if (inspected.locked && !firstLocked) {
+        firstLocked = { provider, envVar: inspected.envVar };
       }
     }
   }
@@ -712,5 +742,8 @@ export function detectCliProviderCredentials({
     }
   }
 
+  if (firstLocked) {
+    return buildVaultLockedCredentialResult(firstLocked.provider, firstLocked.envVar);
+  }
   return { ok: false, provider: null, source: null };
 }
