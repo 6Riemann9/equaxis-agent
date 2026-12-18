@@ -195,6 +195,7 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.3",
     "@lezer/highlight": "^1.2.5",
+    "@pierre/diffs": "^1.7.3",
     "@tanstack/react-virtual": "^3.13.0",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/addon-search": "^0.15.0",

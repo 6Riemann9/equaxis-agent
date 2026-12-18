@@ -122,11 +122,89 @@ function compressCppGrammars(): Plugin {
   };
 }
 
+/**
+ * 约束 @pierre/diffs 仅使用纯 JS 正则 Shiki 引擎（shiki-js）与精选语言子集：
+ * - 阻断对 WASM Oniguruma 引擎的任何静态/动态打包，保证产物零 WASM；
+ * - 主线程将 @pierre/diffs 的全量语言表重定向至精选语言子集（复用既有 Shiki 分包），
+ *   Worker 线程直接桩化为空表（语言统一由主线程预解析后通过 resolvedLanguages 传入）；
+ * - 将未使用的外部主题目录桩化为空表，仅使用 Equaxis 注册的三套品牌主题。
+ */
+function pierreJsEngineOnly(opts: { isWorker?: boolean } = {}): Plugin {
+  const BLOCKED_ONIG_ID = "\0equaxis-blocked-onig-engine";
+  const EMPTY_THEMES_ID = "\0equaxis-pierre-empty-themes";
+  const EMPTY_LANGS_ID = "\0equaxis-pierre-empty-langs";
+  const BLOCKED_HIGHLIGHTS_ID = "\0equaxis-blocked-pierre-highlights";
+  const pierreLangsPath = resolve(__dirname, "src/renderer/lib/pierre-shiki-langs.ts");
+
+  return {
+    name: opts.isWorker ? "equaxis-pierre-js-only-worker" : "equaxis-pierre-js-only",
+    enforce: "pre",
+    resolveId(source, importer) {
+      if (source === "shiki/wasm" || source === "shiki/engine/oniguruma") {
+        return BLOCKED_ONIG_ID;
+      }
+      if (source === "@pierre/highlights" || source.startsWith("@pierre/highlights/")) {
+        return BLOCKED_HIGHLIGHTS_ID;
+      }
+      const normImporter = importer ? importer.replace(/\\/g, "/") : "";
+      const fromPierre = normImporter.includes("/node_modules/@pierre/");
+      if (fromPierre && source === "shiki/langs") {
+        return opts.isWorker ? EMPTY_LANGS_ID : pierreLangsPath;
+      }
+      if (
+        fromPierre &&
+        (source === "@pierre/theming/themes" || source === "shiki/themes")
+      ) {
+        return EMPTY_THEMES_ID;
+      }
+      return null;
+    },
+    load(id) {
+      if (id === BLOCKED_ONIG_ID) {
+        return `
+          export function createOnigurumaEngine() {
+            throw new Error("Oniguruma WASM engine is disabled in Equaxis Desktop; use shiki-js");
+          }
+          export default {};
+        `;
+      }
+      if (id === BLOCKED_HIGHLIGHTS_ID) {
+        return `
+          export class LiveTokenizer {}
+          export function codeToTokens() {
+            throw new Error("Highlights backend is disabled in Equaxis Desktop; use shiki-js");
+          }
+          export function isSupportedLanguage() { return false; }
+          export function registerLanguages() {}
+          export const themes = {};
+          export default {};
+        `;
+      }
+      if (id === EMPTY_THEMES_ID) {
+        return `export const themes = {}; export const bundledThemes = {}; export default {};`;
+      }
+      if (id === EMPTY_LANGS_ID) {
+        return `export const bundledLanguages = {}; export default {};`;
+      }
+      return null;
+    }
+  };
+}
+
 /** 将第三方重型依赖与 Vite 运行时辅助模块稳定拆分至独立 chunk，压降首屏入口体积 */
 function resolveManualChunk(id: string): string | undefined {
   const normalized = id.replace(/\\/g, "/");
   if (normalized.endsWith(".css")) {
     return undefined;
+  }
+
+  // 合并 @pierre/diffs 的虚拟阻断桩与精简语言入口，避免产生 < 3 KB 的碎片 chunk
+  if (
+    normalized.includes("equaxis-blocked-") ||
+    normalized.includes("equaxis-pierre-empty-") ||
+    normalized.includes("/src/renderer/lib/pierre-shiki-langs.ts")
+  ) {
+    return "vendor-pierre-diffs";
   }
 
   // Keep built-in synchronous translations cacheable across UI-only changes.
@@ -143,6 +221,16 @@ function resolveManualChunk(id: string): string | undefined {
 
   if (!normalized.includes("/node_modules/")) {
     return undefined;
+  }
+
+  // @pierre/diffs 差异对比引擎（随 ChangesPane 按需加载，剔除未用后端后单包 < 450 KB）
+  if (
+    normalized.includes("/node_modules/@pierre/") ||
+    normalized.includes("/node_modules/diff/") ||
+    normalized.includes("/node_modules/lru_map/") ||
+    normalized.includes("/node_modules/hast-util-to-html/")
+  ) {
+    return "vendor-pierre-diffs";
   }
 
   // Shiki 语法高亮：主题合并至惰性 shiki-themes，常用小语种合并至 shiki-langs-extra，保留核心与大型语言按需拆包
@@ -233,7 +321,16 @@ function resolveManualChunk(id: string): string | undefined {
 
 export default defineConfig({
   base: "./",
-  plugins: [react(), tailwindcss(), compactTranslations(), compressCppGrammars()],
+  plugins: [react(), tailwindcss(), pierreJsEngineOnly(), compactTranslations(), compressCppGrammars()],
+  worker: {
+    format: "es",
+    plugins: () => [pierreJsEngineOnly({ isWorker: true })],
+    rollupOptions: {
+      output: {
+        inlineDynamicImports: true
+      }
+    }
+  },
   resolve: {
     alias: {
       "#protocol/schedule-spec": resolve(__dirname, "../packages/protocol/schedule-spec.mjs"),
