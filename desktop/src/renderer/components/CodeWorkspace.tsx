@@ -43,6 +43,7 @@ import { createTranslator, useT } from "../lib/i18n";
 import { resolveSessionActiveSwarm } from "../lib/swarm-sessions";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
 import { ChatThreadPane } from "./ChatThreadPane";
+import { summarizeTrackedDiff } from "./changes/ChangesDiffHelpers";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
 import {
   NerdChatStreamIcon,
@@ -483,9 +484,14 @@ export const CodeWorkspace: React.FC = () => {
     ? gitStatus.branch || "HEAD"
     : activeSession?.branch ?? "";
 
-  const addedCount = gitDiff?.added ?? gitStatus?.added ?? 0;
-  const removedCount = gitDiff?.removed ?? gitStatus?.removed ?? 0;
-  const hasDiffChanges = addedCount > 0 || removedCount > 0 || (gitDiff?.files?.length ?? 0) > 0;
+  const trackedDiffSummary = useMemo(
+    () => summarizeTrackedDiff(gitDiff, gitStatus),
+    [gitDiff, gitStatus]
+  );
+  const addedCount = trackedDiffSummary.added;
+  const removedCount = trackedDiffSummary.removed;
+  const hasDiffChanges =
+    addedCount > 0 || removedCount > 0 || trackedDiffSummary.trackedFilesCount > 0;
 
   const hasSecondaryOpen = openPanes.some((p) => p !== "chat") || minimizedPanes.length > 0;
   const isMultiPane = openPanes.length > 1;
@@ -1231,19 +1237,6 @@ export const CodeWorkspace: React.FC = () => {
             >
               <ShieldAlert className="h-3.5 w-3.5" />
               <span className="tabular-nums">{t("vm.workspace.pendingApprovalsBadge", { count: securityApprovals.length })}</span>
-            </button>
-          )}
-          {hasDiffChanges && (
-            <button
-              type="button"
-              onClick={() => togglePane("diff")}
-              title={t("vm.workspace.viewChangesDiffTitle")}
-              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 font-mono text-[11.5px] tabular-nums transition-all duration-150 active:scale-[0.95] ${
-                openPanes.includes("diff") ? "bg-[var(--bg-active)]" : "hover:bg-[var(--bg-hover)]"
-              }`}
-            >
-              <span className="text-[var(--diff-add-text)]">+{addedCount}</span>
-              <span className="text-[var(--diff-del-text)]">-{removedCount}</span>
             </button>
           )}
 

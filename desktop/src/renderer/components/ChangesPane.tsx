@@ -31,6 +31,7 @@ import { useDesktopStore } from "../store/useDesktopStore";
 import {
   applySessionRewindResultToStore,
   collectInitialCollapsedFiles,
+  collectUntrackedPathSet,
   filterProcessedDiffFiles,
   formatFileListPosLabel,
   refreshPreviewFileAfterRestore,
@@ -74,6 +75,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
   const [fileListPos, setFileListPos] = useState<FileListPosition>("auto");
   const [wordWrap, setWordWrap] = useState(false);
   const [hideWhitespace, setHideWhitespace] = useState(false);
+  const [includeUntracked, setIncludeUntracked] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -154,7 +156,31 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
     };
   }, [menuOpen]);
 
-  const rawFiles = useMemo(() => gitDiff?.files ?? [], [gitDiff]);
+  const allDiffFiles = useMemo(() => gitDiff?.files ?? [], [gitDiff]);
+  const untrackedPaths = useMemo(() => collectUntrackedPathSet(gitStatus), [gitStatus]);
+  const untrackedCount = useMemo(
+    () => allDiffFiles.filter((file) => untrackedPaths.has(file.path.replace(/\\/g, "/"))).length,
+    [allDiffFiles, untrackedPaths]
+  );
+  const rawFiles = useMemo(
+    () =>
+      includeUntracked || untrackedCount === 0
+        ? allDiffFiles
+        : allDiffFiles.filter((file) => !untrackedPaths.has(file.path.replace(/\\/g, "/"))),
+    [allDiffFiles, includeUntracked, untrackedCount, untrackedPaths]
+  );
+  const visibleTotals = useMemo(
+    () =>
+      rawFiles.reduce(
+        (acc, file) => {
+          acc.added += file.added;
+          acc.removed += file.removed;
+          return acc;
+        },
+        { added: 0, removed: 0 }
+      ),
+    [rawFiles]
+  );
 
   useEffect(() => {
     setConfirmDiscardHunkKey(null);
@@ -474,9 +500,24 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
             </span>
           )}
           <span className="tabular-nums font-mono text-[11px]">
-            <span className="text-[var(--diff-add-text)]">+{gitDiff?.added ?? 0}</span>{" "}
-            <span className="text-[var(--diff-del-text)]">-{gitDiff?.removed ?? 0}</span>
+            <span className="text-[var(--diff-add-text)]">+{visibleTotals.added}</span>{" "}
+            <span className="text-[var(--diff-del-text)]">-{visibleTotals.removed}</span>
           </span>
+          {untrackedCount > 0 && (
+            <button
+              type="button"
+              data-testid="changes-toggle-untracked-btn"
+              onClick={() => setIncludeUntracked((v) => !v)}
+              title={t("ccs.changes.includeUntrackedTitle")}
+              className={`inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-[10.5px] transition-colors ${
+                includeUntracked
+                  ? "bg-[var(--bg-active)] font-medium text-[var(--accent-primary)]"
+                  : "border border-[var(--border-subtle)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <span>{t("ccs.changes.includeUntracked", { count: untrackedCount })}</span>
+            </button>
+          )}
         </div>
 
         <div ref={menuRef} className="relative flex shrink-0 items-center gap-1">

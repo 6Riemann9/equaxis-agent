@@ -137,6 +137,8 @@ export const enCcsChat = {
   "ccs.changes.notLoaded": "Git changes not loaded",
   "ccs.changes.refresh": "Refresh",
   "ccs.changes.uncommitted": "Uncommitted changes",
+  "ccs.changes.includeUntracked": "Untracked ({count})",
+  "ccs.changes.includeUntrackedTitle": "Toggle showing untracked new files in diff",
   "ccs.changes.codeReviewPrompt": "/code-review Please review all current Git diff changes for bugs, edge cases, and security issues.",
   "ccs.changes.ultraReviewPrompt": "/ultrareview Perform a deep multi-angle code review of the current Git diff covering concurrency, edge cases, performance, and architecture.",
   "ccs.changes.optionsAria": "Changes options",

@@ -3,6 +3,8 @@ import type {
   GitDiffFile,
   GitDiffHunk,
   GitDiffLine,
+  GitDiffResult,
+  GitStatusResult,
   SessionRewindParams,
   SessionRewindResult
 } from "@shared/protocol";
@@ -373,4 +375,57 @@ export function resolveFirstDiffFileLine(file: Pick<GitDiffFile, "hunks">): numb
   const firstHunk = file.hunks?.[0];
   if (!firstHunk) return undefined;
   return firstHunk.lines.find((line) => line.type === "add" && line.newLine)?.newLine ?? firstHunk.newStart ?? undefined;
+}
+
+/** 从 gitStatus 中收集未跟踪文件（untracked）的规范化路径集合 */
+export function collectUntrackedPathSet(gitStatus: GitStatusResult | null | undefined): Set<string> {
+  const set = new Set<string>();
+  if (!gitStatus?.files) return set;
+  for (const item of gitStatus.files) {
+    if (item.status === "untracked" && item.path) {
+      set.add(item.path.replace(/\\/g, "/"));
+    }
+  }
+  return set;
+}
+
+/** 仅统计已跟踪文件（排除未跟踪新建/未忽略文件）的增删行数，避免未忽略产物虚高撑爆统计 */
+export function summarizeTrackedDiff(
+  gitDiff: GitDiffResult | null | undefined,
+  gitStatus: GitStatusResult | null | undefined
+): { added: number; removed: number; trackedFilesCount: number; untrackedFilesCount: number } {
+  const untracked = collectUntrackedPathSet(gitStatus);
+  if (gitDiff?.files) {
+    let added = 0;
+    let removed = 0;
+    let trackedFilesCount = 0;
+    let untrackedFilesCount = 0;
+    for (const file of gitDiff.files) {
+      if (untracked.has(file.path.replace(/\\/g, "/"))) {
+        untrackedFilesCount += 1;
+      } else {
+        trackedFilesCount += 1;
+        added += file.added;
+        removed += file.removed;
+      }
+    }
+    return { added, removed, trackedFilesCount, untrackedFilesCount };
+  }
+  if (gitStatus?.files) {
+    let added = 0;
+    let removed = 0;
+    let trackedFilesCount = 0;
+    let untrackedFilesCount = 0;
+    for (const file of gitStatus.files) {
+      if (file.status === "untracked") {
+        untrackedFilesCount += 1;
+      } else {
+        trackedFilesCount += 1;
+        added += file.added;
+        removed += file.removed;
+      }
+    }
+    return { added, removed, trackedFilesCount, untrackedFilesCount };
+  }
+  return { added: 0, removed: 0, trackedFilesCount: 0, untrackedFilesCount: 0 };
 }

@@ -135,6 +135,8 @@ export const zhCcsChat = {
   "ccs.changes.notLoaded": "尚未加载 Git 变更",
   "ccs.changes.refresh": "刷新",
   "ccs.changes.uncommitted": "未提交变更",
+  "ccs.changes.includeUntracked": "含未跟踪 ({count})",
+  "ccs.changes.includeUntrackedTitle": "切换是否显示未加入 Git 跟踪的新建文件",
   "ccs.changes.codeReviewPrompt": "/code-review 请审查当前工作区全部 Git Diff 变更，重点排查逻辑缺陷、边界与安全问题。",
   "ccs.changes.ultraReviewPrompt": "/ultrareview 请对当前工作区 Git Diff 执行深度多维度审查（并发安全、边界条件、性能瓶颈与架构一致性）。",
   "ccs.changes.optionsAria": "Changes 选项",
