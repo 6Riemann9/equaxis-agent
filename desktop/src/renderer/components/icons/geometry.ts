@@ -355,9 +355,9 @@ export const EQ_PATHS = {
   /** Batch 2A：工作流节点与双层服务器、移动端、停止块（复用精确 g2RectPath） */
   rectNodeTL: g2RectPath(2.25, 2.25, 7.5, 7.5, 1.8, 0.6),
   rectNodeBR: g2RectPath(14.25, 14.25, 7.5, 7.5, 1.8, 0.6),
-  rectServerTop: g2RectPath(2.4, 2.8, 19.2, 7.2, 2.0, 0.6),
-  rectServerBot: g2RectPath(2.4, 14.0, 19.2, 7.2, 2.0, 0.6),
-  rectPhone: g2RectPath(5.4, 2.2, 13.2, 19.6, 2.6, 0.6),
+  rectServerTop: g2RectPath(3.2, 3.0, 17.6, 6.8, 1.8, 0.6),
+  rectServerBot: g2RectPath(3.2, 14.2, 17.6, 6.8, 1.8, 0.6),
+  rectPhone: g2RectPath(6.2, 2.1, 11.6, 19.8, 2.4, 0.6),
   rectStop: g2RectPath(5.0, 5.0, 14.0, 14.0, 2.4, 0.6),
   /** Batch 2A：竖直图钉身（微凹收腰） */
   pinBody:
@@ -383,6 +383,8 @@ export const EQ_COMPACT_PATHS = {
   swarmHexBR: hexCellPath(8 + SWARM_CDX, SWARM_CTOP_Y + SWARM_CDY, SWARM_CR),
   hardDrive:
     "M 1.5 8.5 L 3.8 4.0 C 4.1 3.4, 4.6 3.0, 5.4 3.0 H 10.6 C 11.4 3.0, 11.9 3.4, 12.2 4.0 L 14.5 8.5 V 11.4 C 14.5 12.6, 13.8 13.5, 12.5 13.5 H 3.5 C 2.2 13.5, 1.5 12.6, 1.5 11.4 Z",
-  rectServerTop: g2RectPath(1.5, 2.5, 13.0, 4.0, 1.1, 0.6),
-  rectServerBot: g2RectPath(1.5, 9.5, 13.0, 4.0, 1.1, 0.6)
+  rectServerTop: g2RectPath(2.5, 2.5, 11.0, 4.0, 1.1, 0.6),
+  rectServerBot: g2RectPath(2.5, 9.5, 11.0, 4.0, 1.1, 0.6),
+  puzzle:
+    "M 2.7 4.5 H 4.8 A 1.9 1.9 0 1 1 8.2 4.5 H 10.3 A 1.2 1.2 0 0 1 11.5 5.7 V 7.8 A 1.9 1.9 0 1 1 11.5 11.2 V 13.3 A 1.2 1.2 0 0 1 10.3 14.5 H 8.5 A 2 2 0 0 0 4.5 14.5 H 2.7 A 1.2 1.2 0 0 1 1.5 13.3 V 5.7 A 1.2 1.2 0 0 1 2.7 4.5 Z"
 } as const;

@@ -82,10 +82,10 @@ test("stroke metrics cover all 6 weights and compact clamps horizontal >= 1px wh
   assert.deepEqual(geometry.resolveIconPresentation(14, "bold", "standard"), { optical: "standard", weight: "bold" });
 });
 
-test("EquaxisIcons exports 42 unique icons, unified EqIcon, and 12 compact 16x16 glyphs", () => {
+test("EquaxisIcons exports 52 unique icons, unified EqIcon, and 16 compact 16x16 glyphs", () => {
   const list = icons.EQUAXIS_ICON_LIST;
-  assert.equal(list.length, 42);
-  assert.equal(new Set(list.map((m) => m.id)).size, 42);
+  assert.equal(list.length, 52);
+  assert.equal(new Set(list.map((m) => m.id)).size, 52);
 
   const legacyNames = [
     "EqChatIcon", "EqCodeIcon", "EqTasksIcon", "EqObservabilityIcon",
@@ -123,7 +123,7 @@ test("EquaxisIcons exports 42 unique icons, unified EqIcon, and 12 compact 16x16
   }
   assert.deepEqual(
     compactIds.sort(),
-    ["cpu", "diff", "hard-drive", "history", "keyboard", "preview", "rotate-ccw", "server", "swarm", "tasks", "terminal", "volume"]
+    ["cpu", "diff", "hard-drive", "history", "keyboard", "mic-off", "preview", "puzzle", "rotate-ccw", "server", "swarm", "tasks", "terminal", "trash", "volume", "volume-x"]
   );
 
   // 统一 <EqIcon /> 按 size=14 自动启用 compact + medium，size=16 自动启用 compact + regular

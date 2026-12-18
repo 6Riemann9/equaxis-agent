@@ -1,8 +1,8 @@
 /**
- * Equaxis 原创精密图标体系（Batch 1 + 2A · 42 枚）：
+ * Equaxis 原创精密图标体系（Batch 1 + 2A + 2B · 52 枚）：
  * - 统一入口推荐使用 `<EqIcon name="terminal" size={14} active={selected} />`，组件内部按尺寸自动选择
  *   光学档位与字重（≤14px → compact/medium，15–18px → compact/regular，≥19px → standard/regular）。
- * - 标准画布 24×24（描边中心线约束在 20×20 活区，Bold 2.25 外沿 ≥ 0.875px）；12 枚细节密集或强语义图标
+ * - 标准画布 24×24（描边中心线约束在 20×20 活区，Bold 2.25 外沿 ≥ 0.875px）；16 枚细节密集或强语义图标
  *   内置 16×16 `compact` 半像素对齐简化路径。
  * - 矩形类与文档外框采用精确 G2 连续曲率（κ(0)=0, κ(1)=1/r, s=0.60），有机轮廓（书函/檐铃/玉圭/气泡/盘体）
  *   采用手调三次贝塞尔，花轮采用极坐标二次贝塞尔；端点统一平切（butt），转折 round。
@@ -516,10 +516,11 @@ export const EqPlugIcon = std((m, w) => (
   </>
 ));
 
-/** 插件（Puzzle · 上/右外凸榫 + 底内凹半圆） */
-export const EqPuzzleIcon = std((m, w) => (
-  <path d={EQ_PATHS.puzzle} fill={w} />
-));
+/** 插件（Puzzle · 上/右外凸榫 + 底内凹半圆，提供 16×16 compact 简化版） */
+export const EqPuzzleIcon = dual(
+  (m, w) => <path d={EQ_PATHS.puzzle} fill={w} />,
+  (m, w) => <path d={EQ_COMPACT_PATHS.puzzle} fill={w} />
+);
 
 /** 钩子 / 工作流（Workflow · 双 G2 节点 + 圆润折线相连） */
 export const EqWorkflowIcon = std((m, w) => (
@@ -530,37 +531,39 @@ export const EqWorkflowIcon = std((m, w) => (
   </>
 ));
 
-/** SSH 远程 / 服务器（Server · 双层 G2 机箱，提供 16×16 compact 版） */
+/** SSH 远程 / 服务器（Server · 双层 G2 机箱，0.91× 光学减重并提供 16×16 compact 版） */
 export const EqServerIcon = dual(
   (m, w) => {
-    const led = Number(Math.max(1.3, m.h * 0.96).toFixed(2));
+    const sw = r3(m.v * 0.91);
+    const led = r2(Math.max(1.2, m.h * 0.88));
     return (
       <>
-      <path d={EQ_PATHS.rectServerTop} fill={w} />
-      <path d={EQ_PATHS.rectServerBot} fill={w} />
-      <rect x="5.8" y={r2(6.4 - led / 2)} width={led} height={led} rx={0.15} fill="currentColor" stroke="none" />
-      <rect x="5.8" y={r2(17.6 - led / 2)} width={led} height={led} rx={0.15} fill="currentColor" stroke="none" />
-    </>
+        <path d={EQ_PATHS.rectServerTop} fill={w} strokeWidth={sw} />
+        <path d={EQ_PATHS.rectServerBot} fill={w} strokeWidth={sw} />
+        <rect x="6.2" y={r2(6.4 - led / 2)} width={led} height={led} rx={0.15} fill="currentColor" stroke="none" />
+        <rect x="6.2" y={r2(17.6 - led / 2)} width={led} height={led} rx={0.15} fill="currentColor" stroke="none" />
+      </>
     );
   },
   (m, w) => {
-    const led = Number(Math.min(1.25, Math.max(1.1, m.v * 0.95)).toFixed(2));
+    const sw = m.v >= 1 ? Math.max(1, r3(m.v * 0.91)) : r3(m.v * 0.91);
+    const led = r2(Math.min(1.18, Math.max(1, m.v * 0.88)));
     return (
       <>
-      <path d={EQ_COMPACT_PATHS.rectServerTop} fill={w} />
-      <path d={EQ_COMPACT_PATHS.rectServerBot} fill={w} />
-      <rect x="3.5" y={r2(4.5 - led / 2)} width={led} height={led} rx={0.15} fill="currentColor" stroke="none" />
-      <rect x="3.5" y={r2(11.5 - led / 2)} width={led} height={led} rx={0.15} fill="currentColor" stroke="none" />
-    </>
+        <path d={EQ_COMPACT_PATHS.rectServerTop} fill={w} strokeWidth={sw} />
+        <path d={EQ_COMPACT_PATHS.rectServerBot} fill={w} strokeWidth={sw} />
+        <rect x="4" y={r2(4.5 - led / 2)} width={led} height={led} rx={0.15} fill="currentColor" stroke="none" />
+        <rect x="4" y={r2(11.5 - led / 2)} width={led} height={led} rx={0.15} fill="currentColor" stroke="none" />
+      </>
     );
   }
 );
 
-/** 远程控制 / 移动端（Smartphone · 竖向 G2 机身 + 平切底杠） */
+/** 远程控制 / 移动端（Smartphone · 修长竖向 G2 机身 + 平切底杠） */
 export const EqSmartphoneIcon = std((m, w) => (
   <>
     <path d={EQ_PATHS.rectPhone} fill={w} />
-    <line x1="10.0" y1="18.4" x2="14.0" y2="18.4" strokeWidth={m.h} />
+    <line x1="9.9" y1="18.7" x2="14.1" y2="18.7" strokeWidth={m.h} />
   </>
 ));
 
@@ -585,24 +588,24 @@ export const EqPencilIcon = std((m, w) => (
   </>
 ));
 
-/** 重试 / 逆时针回退（Rotate CCW · 与 history 同源 70° 气口弧，提供 compact 档） */
+/** 重试 / 逆时针回退（Rotate CCW · 92° 左下大开口弧 + 强化 L 箭镞，与 history 拉开轮廓区分） */
 export const EqRotateCcwIcon = dual(
   (m) => {
     const boosted = r3(m.v * 1.06);
     return (
       <>
-      <path d="M 5.283 7.297 A 8.2 8.2 0 1 1 5.283 16.703" strokeWidth={boosted} />
-      <path d="M 5.283 3.9 V 7.297 H 8.68" strokeWidth={boosted} />
-    </>
+        <path d="M 4.87 8.37 A 8 8 0 1 1 8.62 19.25" strokeWidth={boosted} />
+        <path d="M 4.87 3.3 V 8.37 H 9.95" strokeWidth={boosted} />
+      </>
     );
   },
   (m) => {
     const boosted = r3(m.v * 1.06);
     return (
       <>
-      <path d="M 3.495 4.845 A 5.5 5.5 0 1 1 3.495 11.155" strokeWidth={boosted} />
-      <path d="M 3.495 2.4 V 4.845 H 5.95" strokeWidth={boosted} />
-    </>
+        <path d="M 3.1 5.5 A 5.5 5.5 0 1 1 5.68 12.98" strokeWidth={boosted} />
+        <path d="M 3.1 2 V 5.5 H 6.6" strokeWidth={boosted} />
+      </>
     );
   }
 );
@@ -645,6 +648,111 @@ export const EqCheckIcon = std((m) => {
 export const EqStopIcon = std(() => (
   <path d={EQ_PATHS.rectStop} fill="currentColor" stroke="none" />
 ));
+
+// =============================================================================
+// 六、Batch 2B：高频操作图标（10 枚）
+// =============================================================================
+
+const chevron = (d: string) => std((m) => <path d={d} strokeWidth={r3(m.v * 1.12)} />);
+
+/** 新建 / 添加（Plus · 平切正十字，1.12× 光学补偿） */
+export const EqPlusIcon = std((m) => (
+  <>
+    <line x1="12" y1="4" x2="12" y2="20" strokeWidth={r3(m.v * 1.12)} />
+    <line x1="4" y1="12" x2="20" y2="12" strokeWidth={r3(m.h * 1.12)} />
+  </>
+));
+
+/** 关闭 / 取消（X · 45° 平切叉号，与 plus 视觉重量一致） */
+export const EqXIcon = std((m) => (
+  <path d="M 6 6 L 18 18 M 18 6 L 6 18" strokeWidth={r3(m.d * 1.1)} />
+));
+
+/** 展开 / 向下折角箭头（Chevron Down · 90° 平切，1.12× 补偿 + 0.2 光学居中） */
+export const EqChevronDownIcon = chevron("M 6 9.2 L 12 15.2 L 18 9.2");
+/** 前进 / 向右折角箭头（Chevron Right） */
+export const EqChevronRightIcon = chevron("M 9.2 6 L 15.2 12 L 9.2 18");
+/** 收起 / 向上折角箭头（Chevron Up） */
+export const EqChevronUpIcon = chevron("M 6 14.8 L 12 8.8 L 18 14.8");
+
+/** 运行 / 播放（Play · 线性微圆角空心三角，光学右移居中，避免与 stop 过重） */
+export const EqPlayIcon = std((m, w) => (
+  <path d="M 6.75 4.4 L 19.75 12 L 6.75 19.6 Z" fill={w} />
+));
+
+/** 关闭麦克风（Mic Off · 复用 mic 轮廓 + 45° 平切斜杠断线防粘连，含 16×16 compact 版） */
+export const EqMicOffIcon = dual(
+  (m, w, props) => (
+    <>
+      {props.active && <path d={EQ_PATHS.rectMicCapsule} fill={ACTIVE_WASH} stroke="none" />}
+      <path d="M 8.96 5.08 A 3.1 3.1 0 0 1 15.1 5.7 V 9.9 A 3.1 3.1 0 0 1 14.87 11.06" />
+      <path d="M 9.19 11.21 A 3.1 3.1 0 0 0 10.69 12.71" />
+      <path d="M 5.2 10 A 6.8 6.8 0 0 0 14.23 16.43 M 17.62 13.82 A 6.8 6.8 0 0 0 18.8 10" />
+      <line x1="12" y1="16.8" x2="12" y2="20.8" />
+      <line x1="8.2" y1="20.8" x2="15.8" y2="20.8" strokeWidth={m.h} />
+      <line x1="3.2" y1="2.4" x2="21.2" y2="20.4" strokeWidth={r3(m.d * 1.04)} />
+    </>
+  ),
+  (m, w, props) => (
+    <>
+      {props.active && <path d="M 6 3.5 A 2 2 0 0 1 10 3.5 V 6.5 A 2 2 0 0 1 6 6.5 Z" fill={ACTIVE_WASH} stroke="none" />}
+      <path d="M 6.09 2.9 A 2 2 0 0 1 10 3.5 V 6.5" />
+      <path d="M 3.5 6.5 A 4.5 4.5 0 0 0 8.94 10.9 M 11.9 8.75 A 4.5 4.5 0 0 0 12.5 6.5" />
+      <line x1="8" y1="11" x2="8" y2="13.5" />
+      <line x1="5.5" y1="13.5" x2="10.5" y2="13.5" strokeWidth={m.h} />
+      <line x1="2" y1="1.5" x2="14.5" y2="14" strokeWidth={r3(m.d * 1.04)} />
+    </>
+  )
+);
+
+/** 静音 / 关闭朗读（Volume X · 复用 volume 喇叭椎体 + 右侧平切 ×，含 16×16 compact 版） */
+export const EqVolumeXIcon = dual(
+  (m, w) => (
+    <>
+      <path d="M 3.0 9.2 H 7.2 L 12.2 5.0 V 19.0 L 7.2 14.8 H 3.0 Z" fill={w} />
+      <path d="M 15.4 9.2 L 21.0 14.8 M 21.0 9.2 L 15.4 14.8" strokeWidth={r3(m.d * 1.04)} />
+    </>
+  ),
+  (m, w) => (
+    <>
+      <path d="M 2.0 6.0 H 4.8 L 8.2 3.2 V 12.8 L 4.8 10.0 H 2.0 Z" fill={w} />
+      <path d="M 10.4 6.2 L 14.0 9.8 M 14.0 6.2 L 10.4 9.8" strokeWidth={r3(m.v * 0.96)} />
+    </>
+  )
+);
+
+/** 更多操作（More Horizontal · 三枚平切微圆方点，水平居中） */
+export const EqMoreHorizontalIcon = std((m) => {
+  const d = r2(Math.min(3.9, m.v * 1.85));
+  const y = r2(12 - d / 2);
+  return (
+    <>
+      {[5, 12, 19].map((cx) => (
+        <rect key={cx} x={r2(cx - d / 2)} y={y} width={d} height={d} rx={0.3} fill="currentColor" stroke="none" />
+      ))}
+    </>
+  );
+});
+
+/** 删除（Trash · 梯形桶身 + 平切盖檐 + 双竖纹，含 16×16 compact 版） */
+export const EqTrashIcon = dual(
+  (m, w) => (
+    <>
+      <path d="M 9 6.2 V 4.2 A 1.4 1.4 0 0 1 10.4 2.8 H 13.6 A 1.4 1.4 0 0 1 15 4.2 V 6.2" />
+      <line x1="3.4" y1="6.2" x2="20.6" y2="6.2" strokeWidth={m.h} />
+      <path d="M 5.4 6.2 L 6.4 18.8 C 6.5 20 7.3 20.8 8.5 20.8 H 15.5 C 16.7 20.8 17.5 20 17.6 18.8 L 18.6 6.2" fill={w} />
+      <path d="M 9.8 10 V 17 M 14.2 10 V 17" strokeWidth={m.d} />
+    </>
+  ),
+  (m, w) => (
+    <>
+      <path d="M 5.5 4.5 V 2 H 10.5 V 4.5" />
+      <line x1="2" y1="4.5" x2="14" y2="4.5" strokeWidth={m.h} />
+      <path d="M 3.5 4.5 L 4.3 13 C 4.4 13.9 5 14.5 5.9 14.5 H 10.1 C 11 14.5 11.6 13.9 11.7 13 L 12.5 4.5" fill={w} />
+      <path d="M 6.5 7.2 V 11.8 M 9.5 7.2 V 11.8" strokeWidth={m.d} />
+    </>
+  )
+);
 
 // =============================================================================
 // 四、单一事实源清单与统一 <EqIcon /> 调用入口
@@ -692,7 +800,17 @@ export const EQUAXIS_ICON_MAP = {
   volume: EqVolumeIcon,
   send: EqSendIcon,
   check: EqCheckIcon,
-  stop: EqStopIcon
+  stop: EqStopIcon,
+  plus: EqPlusIcon,
+  x: EqXIcon,
+  "chevron-down": EqChevronDownIcon,
+  "chevron-right": EqChevronRightIcon,
+  "chevron-up": EqChevronUpIcon,
+  play: EqPlayIcon,
+  "mic-off": EqMicOffIcon,
+  "volume-x": EqVolumeXIcon,
+  "more-horizontal": EqMoreHorizontalIcon,
+  trash: EqTrashIcon
 } as const;
 
 export type EquaxisIconName = keyof typeof EQUAXIS_ICON_MAP;
@@ -718,7 +836,7 @@ export interface EquaxisIconMeta {
   component: React.FC<EquaxisIconProps>;
 }
 
-/** 全部 42 枚图标单一事实源清单（Batch 1 28 枚 + Batch 2A 14 枚，供印张自检、图鉴与资产打包复用） */
+/** 全部 52 枚图标单一事实源清单（Batch 1 28 枚 + Batch 2A 14 枚 + Batch 2B 10 枚，供印张自检、图鉴与资产打包复用） */
 export const EQUAXIS_ICON_LIST: readonly EquaxisIconMeta[] = [
   { id: "chat", name: "EqChatIcon", label: "对话", category: "workspace", keyline: "20×16", hasCompact: false, component: EqChatIcon },
   { id: "code", name: "EqCodeIcon", label: "代码", category: "workspace", keyline: "20×14", hasCompact: false, component: EqCodeIcon },
@@ -751,15 +869,25 @@ export const EQUAXIS_ICON_LIST: readonly EquaxisIconMeta[] = [
   { id: "globe", name: "EqGlobeIcon", label: "浏览器", category: "settings", keyline: "Ø18", hasCompact: false, component: EqGlobeIcon },
   { id: "book-open", name: "EqBookOpenIcon", label: "技能文档", category: "settings", keyline: "20×16", hasCompact: false, component: EqBookOpenIcon },
   { id: "plug", name: "EqPlugIcon", label: "连接器", category: "settings", keyline: "16×20", hasCompact: false, component: EqPlugIcon },
-  { id: "puzzle", name: "EqPuzzleIcon", label: "插件扩展", category: "settings", keyline: "16×16", hasCompact: false, component: EqPuzzleIcon },
+  { id: "puzzle", name: "EqPuzzleIcon", label: "插件扩展", category: "settings", keyline: "16×16", hasCompact: true, component: EqPuzzleIcon },
   { id: "workflow", name: "EqWorkflowIcon", label: "钩子流程", category: "settings", keyline: "18×18", hasCompact: false, component: EqWorkflowIcon },
-  { id: "server", name: "EqServerIcon", label: "远程服务", category: "settings", keyline: "20×18", hasCompact: true, component: EqServerIcon },
-  { id: "smartphone", name: "EqSmartphoneIcon", label: "远程控制", category: "settings", keyline: "14×20", hasCompact: false, component: EqSmartphoneIcon },
+  { id: "server", name: "EqServerIcon", label: "远程服务", category: "settings", keyline: "18×18", hasCompact: true, component: EqServerIcon },
+  { id: "smartphone", name: "EqSmartphoneIcon", label: "远程控制", category: "settings", keyline: "12×20", hasCompact: false, component: EqSmartphoneIcon },
   { id: "pin", name: "EqPinIcon", label: "置顶消息", category: "action", keyline: "14×18", hasCompact: false, component: EqPinIcon },
   { id: "pencil", name: "EqPencilIcon", label: "编辑内容", category: "action", keyline: "16×16", hasCompact: false, component: EqPencilIcon },
   { id: "rotate-ccw", name: "EqRotateCcwIcon", label: "重试回退", category: "action", keyline: "Ø20", hasCompact: true, component: EqRotateCcwIcon },
   { id: "volume", name: "EqVolumeIcon", label: "语音朗读", category: "action", keyline: "16×14", hasCompact: true, component: EqVolumeIcon },
   { id: "send", name: "EqSendIcon", label: "发送消息", category: "action", keyline: "17×17", hasCompact: false, component: EqSendIcon },
   { id: "check", name: "EqCheckIcon", label: "完成确认", category: "action", keyline: "16×12", hasCompact: false, component: EqCheckIcon },
-  { id: "stop", name: "EqStopIcon", label: "停止操作", category: "action", keyline: "14×14", hasCompact: false, component: EqStopIcon }
+  { id: "stop", name: "EqStopIcon", label: "停止操作", category: "action", keyline: "14×14", hasCompact: false, component: EqStopIcon },
+  { id: "plus", name: "EqPlusIcon", label: "新建添加", category: "action", keyline: "16×16", hasCompact: false, component: EqPlusIcon },
+  { id: "x", name: "EqXIcon", label: "关闭取消", category: "action", keyline: "12×12", hasCompact: false, component: EqXIcon },
+  { id: "chevron-down", name: "EqChevronDownIcon", label: "向下展开", category: "action", keyline: "12×6", hasCompact: false, component: EqChevronDownIcon },
+  { id: "chevron-right", name: "EqChevronRightIcon", label: "向右展开", category: "action", keyline: "6×12", hasCompact: false, component: EqChevronRightIcon },
+  { id: "chevron-up", name: "EqChevronUpIcon", label: "向上收起", category: "action", keyline: "12×6", hasCompact: false, component: EqChevronUpIcon },
+  { id: "play", name: "EqPlayIcon", label: "运行播放", category: "action", keyline: "13×15", hasCompact: false, component: EqPlayIcon },
+  { id: "mic-off", name: "EqMicOffIcon", label: "关闭麦克风", category: "action", keyline: "16×20", hasCompact: true, component: EqMicOffIcon },
+  { id: "volume-x", name: "EqVolumeXIcon", label: "静音关闭", category: "action", keyline: "18×14", hasCompact: true, component: EqVolumeXIcon },
+  { id: "more-horizontal", name: "EqMoreHorizontalIcon", label: "更多操作", category: "action", keyline: "17×3", hasCompact: false, component: EqMoreHorizontalIcon },
+  { id: "trash", name: "EqTrashIcon", label: "删除", category: "action", keyline: "17×18", hasCompact: true, component: EqTrashIcon }
 ] as const;
