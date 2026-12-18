@@ -1,8 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
+import { EqIcon } from "../EquaxisIcons";
 import {
   Check,
-  Eye,
-  EyeOff,
   KeyRound,
   Loader2,
   Plus,
@@ -407,7 +406,7 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
               onClick={onToggleShowKey}
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             >
-              {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              {showKey ? <EqIcon name="eye-off" size={14} className="h-3.5 w-3.5" /> : <EqIcon name="eye" size={14} className="h-3.5 w-3.5" />}
             </button>
           </div>
         </div>

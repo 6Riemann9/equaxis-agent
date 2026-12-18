@@ -6,7 +6,6 @@ import {
   Bot,
   ChevronRight,
   FolderInput,
-  Lock,
   Monitor,
   Smartphone,
   Unlock
@@ -885,7 +884,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
           <span className="flex items-center gap-1.5 font-medium">
             {teleportStatus?.locked ? (
               <>
-                <Lock className="h-3 w-3 text-[var(--status-warn)]" />
+                <EqIcon name="lock" size={12} className="h-3 w-3 text-[var(--status-warn)]" />
                 <span>
                   {t("sx.sidebar.teleportHolderPrefix")}
                   {formatTeleportHolderLabel(teleportStatus.holder)}

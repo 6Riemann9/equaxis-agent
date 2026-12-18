@@ -1,10 +1,10 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { EqIcon } from "../EquaxisIcons";
 import {
   Check,
   ChevronDown,
   ChevronRight,
   Flame,
-  Lock,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -48,7 +48,7 @@ export function ModeIcon({
 }) {
   switch (mode) {
     case "plan":
-      return <Lock className={`${className} text-[var(--status-warn)]`} />;
+      return <EqIcon name="lock" size={14} className={`${className} text-[var(--status-warn)]`} />;
     case "acceptEdits":
       return <ShieldCheck className={`${className} text-[var(--status-ok)]`} />;
     case "auto":

@@ -1,13 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { EqIcon } from "./EquaxisIcons";
 import { resolveSessionDisplayTitle } from "@shared/session-naming";
 import {
   AlertTriangle,
   Archive,
   FolderGit2,
   GitBranch,
-  GitMerge,
-  GitPullRequest,
   Loader2,
   Trash2,
   X
@@ -260,7 +259,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
               {busyAction === "merge" ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <GitMerge className="h-3.5 w-3.5" />
+                <EqIcon name="git-merge" size={14} className="h-3.5 w-3.5" />
               )}
             </span>
             <div className="min-w-0 flex-1">
@@ -285,7 +284,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
               {busyAction === "pr" ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <GitPullRequest className="h-3.5 w-3.5" />
+                <EqIcon name="git-pull-request" size={14} className="h-3.5 w-3.5" />
               )}
             </span>
             <div className="min-w-0 flex-1">

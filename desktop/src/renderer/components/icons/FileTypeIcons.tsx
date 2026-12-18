@@ -80,14 +80,8 @@ export const NerdFolderIcon: React.FC<{
   return <NerdPlainFolderIcon open={open} toneClass={tone} className={className} />;
 };
 
-export const NerdGitPrIcon: React.FC<IconSvgProps> = ({ className }) => (
-  <SvgFrame className={className}>
-    <circle cx="4.75" cy="4" r="1.45" />
-    <circle cx="4.75" cy="12" r="1.45" />
-    <circle cx="11.5" cy="12" r="1.45" />
-    <path d="M4.75 5.5v5M9.5 4h.75a1.25 1.25 0 0 1 1.25 1.25v5.25" />
-    <path d="m10.75 2.75-1.5 1.25 1.5 1.25" />
-  </SvgFrame>
+export const NerdGitPrIcon: React.FC<IconSvgProps> = ({ className, size }) => (
+  <EqIcon name="git-pull-request" size={size ?? inferLegacyIconSize(className)} className={className} />
 );
 
 export const NerdCoworkMeshIcon: React.FC<IconSvgProps> = ({ className }) => (

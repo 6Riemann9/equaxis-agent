@@ -1,13 +1,12 @@
 import { resizeHandle } from "../lib/resize-handle";
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { EqIcon } from "./EquaxisIcons";
 import {
   ArrowLeftRight,
   Columns2,
   GripVertical,
   LayoutGrid,
-  Maximize2,
-  Minimize2,
   PictureInPicture2,
   RotateCcw,
   ShieldAlert,
@@ -769,7 +768,7 @@ export const CodeWorkspace: React.FC = () => {
                             }}
                             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                           >
-                            {isMax ? <Minimize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" /> : <Maximize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />}
+                            {isMax ? <EqIcon name="minimize-2" size={14} className="h-3.5 w-3.5 text-[var(--text-muted)]" /> : <EqIcon name="maximize-2" size={14} className="h-3.5 w-3.5 text-[var(--text-muted)]" />}
                             <span>{isMax ? t("vm.workspace.restore") : t("vm.workspace.maximize")}</span>
                           </button>
 
@@ -835,7 +834,7 @@ export const CodeWorkspace: React.FC = () => {
                   title={t("a11y.restorePane")}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
-                  <Minimize2 className="h-3.5 w-3.5" />
+                  <EqIcon name="minimize-2" size={14} className="h-3.5 w-3.5" />
                 </button>
               )}
 

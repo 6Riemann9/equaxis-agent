@@ -1,5 +1,6 @@
 import React from "react";
-import { CheckCircle2, Clock, ExternalLink, GitMerge, Loader2, RefreshCw, ShieldCheck, Sparkles, XCircle } from "lucide-react";
+import { CheckCircle2, Clock, ExternalLink, Loader2, RefreshCw, ShieldCheck, Sparkles, XCircle } from "lucide-react";
+import { EqIcon } from "./EquaxisIcons";
 import type { PrAutoMergeResult, PrAutofixResult, PrCheckItem, PrStatusSnapshot } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import type { useT } from "../lib/i18n";
@@ -322,7 +323,7 @@ export default function PullRequestPanel({
               {autoMergeLoading ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
-                <GitMerge className="h-3.5 w-3.5" />
+                <EqIcon name="git-merge" size={14} className="h-3.5 w-3.5" />
               )}
               <span>
                 {t("vm.topNav.verifyAutoMerge")}

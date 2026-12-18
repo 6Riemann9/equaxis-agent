@@ -1,6 +1,7 @@
 import { resizeHandle } from "../../lib/resize-handle";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { GripVertical, Maximize2, Minimize2, X } from "lucide-react";
+import { GripVertical, X } from "lucide-react";
+import { EqIcon } from "../EquaxisIcons";
 import type { WorkspacePaneId } from "@shared/protocol";
 import { resolveSessionDisplayTitle } from "@shared/session-naming";
 import { useT } from "../../lib/i18n";
@@ -210,7 +211,7 @@ export const ChatSplitWorkspace: React.FC = () => {
               title={isMax ? t("vm.workspace.restore") : t("vm.workspace.maximize")}
               className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              {isMax ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              {isMax ? <EqIcon name="minimize-2" size={14} className="h-3.5 w-3.5" /> : <EqIcon name="maximize-2" size={14} className="h-3.5 w-3.5" />}
             </button>
             <button
               type="button"
