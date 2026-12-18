@@ -219,14 +219,21 @@ export const CodeWorkspace: React.FC = () => {
     Partial<Record<WorkspacePaneId, HTMLDivElement | null>>
   >({});
   const paneHeaderSlotRefs = useRef<Partial<Record<WorkspacePaneId, HTMLDivElement | null>>>({});
-  const registerPaneHeaderSlot = useCallback(
-    (paneId: WorkspacePaneId) => (el: HTMLDivElement | null) => {
-      if (paneHeaderSlotRefs.current[paneId] === el) return;
-      paneHeaderSlotRefs.current[paneId] = el;
-      setPaneHeaderSlots((prev) => (prev[paneId] === el ? prev : { ...prev, [paneId]: el }));
-    },
-    []
-  );
+  const paneHeaderSlotCallbacksRef = useRef<
+    Map<WorkspacePaneId, (el: HTMLDivElement | null) => void>
+  >(new Map());
+  const registerPaneHeaderSlot = useCallback((paneId: WorkspacePaneId) => {
+    let cb = paneHeaderSlotCallbacksRef.current.get(paneId);
+    if (!cb) {
+      cb = (el: HTMLDivElement | null) => {
+        if (paneHeaderSlotRefs.current[paneId] === el) return;
+        paneHeaderSlotRefs.current[paneId] = el;
+        setPaneHeaderSlots((prev) => (prev[paneId] === el ? prev : { ...prev, [paneId]: el }));
+      };
+      paneHeaderSlotCallbacksRef.current.set(paneId, cb);
+    }
+    return cb;
+  }, []);
   const [resizeDrag, setResizeDrag] = useState<ResizeDragState | null>(null);
   const [paneDrag, setPaneDrag] = useState<PaneDragState | null>(null);
   const [workspaceSize, setWorkspaceSize] = useState<{ width: number; height: number }>({
