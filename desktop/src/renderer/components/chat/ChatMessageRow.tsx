@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import { VerificationCard } from "./VerificationCard";
 import { AlertCircle } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
@@ -14,7 +14,7 @@ import { PlanConfirmationCard } from "../PlanConfirmationCard";
 import { isSwarmToolName, SwarmMessageActionBanner } from "../swarm/SwarmLaunchCard";
 import { UserAvatar } from "../UserAvatar";
 import { AskUserSummaryCard } from "./AskUserSummaryCard";
-import { AssistantMessageHeader } from "./AssistantMessageHeader";
+import { AssistantCollapsedPreview, AssistantMessageHeader } from "./AssistantMessageHeader";
 import {
   AssistantTurnWorkFold,
   CompactInlineThinkingToggle,
@@ -256,6 +256,9 @@ export const AssistantTurnMessageRow: React.FC<{
     : hasThinkingOnly
       ? t("ccs.chat.thinkingLabel")
       : t("ccs.chat.generatingLabel");
+  const [replyCollapsed, setReplyCollapsed] = useState(false);
+  const canCollapseReply = !turnGroup.isActive && (hasFinalText || allTools.length > 0);
+  const isReplyCollapsed = canCollapseReply && replyCollapsed && !(highlightQuery.trim() && isActiveFindMatch);
   const foldState = useAssistantTurnFoldState({
     group: turnGroup,
     verbosity,
@@ -280,8 +283,10 @@ export const AssistantTurnMessageRow: React.FC<{
         isAborted={turnAborted}
         isActive={turnGroup.isActive}
         activeLabel={activeLabel}
+        collapsed={isReplyCollapsed}
+        onToggleCollapse={canCollapseReply ? () => setReplyCollapsed((v) => !v) : undefined}
         inlineFoldSlot={
-          foldState.showInlineToggle ? (
+          !isReplyCollapsed && foldState.showInlineToggle ? (
             <CompactInlineThinkingToggle
               group={turnGroup}
               locale={locale}
@@ -291,63 +296,71 @@ export const AssistantTurnMessageRow: React.FC<{
         }
       />
 
-      <AssistantTurnWorkFold
-        group={turnGroup}
-        locale={locale}
-        verbosity={verbosity}
-        defaultView={defaultView}
-        highlightQuery={highlightQuery}
-        activeHitMessageId={activeHitMessageId}
-        activeFindSection={activeFindSection}
-        expanded={foldState.expanded}
-        onToggleExpanded={foldState.toggleExpanded}
-        hideWhenCollapsed={foldState.canInlineInHeader}
-      />
-
-      <AskUserSummaryCard items={askUserItems} locale={locale} />
-
-      {finalDisplayText && (
-        <ChatMarkdownContent
-          text={finalDisplayText}
-          highlightQuery={highlightQuery}
-          isActiveFindMatch={
-            isActiveFindMatch &&
-            activeFindSection === "text" &&
-            (!activeHitMessageId || turnGroup.finalMessageIds.includes(activeHitMessageId))
-          }
-        />
-      )}
-
-      {allTools.some((tool) => isSwarmToolName(tool.name)) && (
-        <SwarmMessageActionBanner tools={allTools} locale={locale} />
-      )}
-
-      {headerMsg.planPending && !turnGroup.isActive && (
-        <PlanConfirmationCard
-          locale={locale}
-          onExecuteAuto={onExecuteAuto}
-          onExecuteStep={onExecuteStep}
-          onExecuteSwarm={onExecuteSwarm}
-          onRefinePlan={onRefinePlan}
-        />
-      )}
-
-      {!turnGroup.isActive && (onFork || onTogglePin || copyText.trim().length > 0) && (() => {
-        const turnUsage = sumTurnUsage(turnGroup.messages);
-        return (
-          <AssistantMessageActionBar
-            timestamp={headerMsg.timestamp}
-            copyText={copyText}
+      {isReplyCollapsed ? (
+        <AssistantCollapsedPreview text={finalDisplayText} onExpand={() => setReplyCollapsed(false)} />
+      ) : (
+        <>
+          <AssistantTurnWorkFold
+            group={turnGroup}
             locale={locale}
-            pinned={isPinned}
-            isLatest={isLatest}
-            usage={turnUsage}
-            disabledActions={isReadOnly || isSessionRunning || submittingEdit}
-            onFork={onFork ? () => onFork(headerMsg.entryId ?? headerMsg.id) : undefined}
-            onTogglePin={onTogglePin ? () => onTogglePin(turnGroup.id) : undefined}
+            verbosity={verbosity}
+            defaultView={defaultView}
+            highlightQuery={highlightQuery}
+            activeHitMessageId={activeHitMessageId}
+            activeFindSection={activeFindSection}
+            expanded={foldState.expanded}
+            onToggleExpanded={foldState.toggleExpanded}
+            hideWhenCollapsed={foldState.canInlineInHeader}
           />
-        );
-      })()}
+
+          <AskUserSummaryCard items={askUserItems} locale={locale} />
+
+          {finalDisplayText && (
+            <ChatMarkdownContent
+              text={finalDisplayText}
+              highlightQuery={highlightQuery}
+              isActiveFindMatch={
+                isActiveFindMatch &&
+                activeFindSection === "text" &&
+                (!activeHitMessageId || turnGroup.finalMessageIds.includes(activeHitMessageId))
+              }
+            />
+          )}
+
+          {allTools.some((tool) => isSwarmToolName(tool.name)) && (
+            <SwarmMessageActionBanner tools={allTools} locale={locale} />
+          )}
+
+          {headerMsg.planPending && !turnGroup.isActive && (
+            <PlanConfirmationCard
+              locale={locale}
+              onExecuteAuto={onExecuteAuto}
+              onExecuteStep={onExecuteStep}
+              onExecuteSwarm={onExecuteSwarm}
+              onRefinePlan={onRefinePlan}
+            />
+          )}
+
+          {!turnGroup.isActive && (onFork || onTogglePin || copyText.trim().length > 0) && (() => {
+            const turnUsage = sumTurnUsage(turnGroup.messages);
+            return (
+              <AssistantMessageActionBar
+                timestamp={headerMsg.timestamp}
+                copyText={copyText}
+                locale={locale}
+                modelLabel={displayModelLabel}
+                sameModelAsPrevious={sameModelAsPrevious}
+                pinned={isPinned}
+                isLatest={isLatest}
+                usage={turnUsage}
+                disabledActions={isReadOnly || isSessionRunning || submittingEdit}
+                onFork={onFork ? () => onFork(headerMsg.entryId ?? headerMsg.id) : undefined}
+                onTogglePin={onTogglePin ? () => onTogglePin(turnGroup.id) : undefined}
+              />
+            );
+          })()}
+        </>
+      )}
       <span className="hidden" aria-hidden="true" data-message-copy-value={copyText} />
     </div>
   );

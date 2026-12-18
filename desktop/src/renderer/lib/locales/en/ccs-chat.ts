@@ -15,6 +15,8 @@ export const enCcsChat = {
   "ccs.chat.collapseMcpApp": "Collapse inline MCP App",
   "ccs.chat.show": "Show",
   "ccs.chat.hide": "Hide",
+  "ccs.chat.collapseReply": "Collapse reply",
+  "ccs.chat.expandReply": "Expand reply",
   "ccs.chat.expandInPreview": "Expand in Preview",
   "ccs.chat.preview": "Preview",
   "ccs.chat.open": "Open",

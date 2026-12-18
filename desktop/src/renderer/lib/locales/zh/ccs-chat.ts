@@ -13,6 +13,8 @@ export const zhCcsChat = {
   "ccs.chat.collapseMcpApp": "收起内联 MCP App",
   "ccs.chat.show": "展开",
   "ccs.chat.hide": "收起",
+  "ccs.chat.collapseReply": "收起回复",
+  "ccs.chat.expandReply": "展开回复",
   "ccs.chat.expandInPreview": "在预览窗格中展开",
   "ccs.chat.preview": "预览",
   "ccs.chat.open": "打开",

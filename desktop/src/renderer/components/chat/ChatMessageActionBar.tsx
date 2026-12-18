@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, GitFork, Pencil, Pin, RotateCcw, Send, Square, Volume2, X } from "lucide-react";
 import { formatCompactMessageDate } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
+import { formatReadableModelLabel } from "../../lib/model-identity";
 import { desktopTtsPlayer, useTtsPlayerSnapshot } from "../../lib/tts-player";
 import { normalizeTtsSettings } from "../../lib/tts-text-splitter";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
@@ -223,6 +224,8 @@ export interface AssistantMessageActionBarProps {
   timestamp: number;
   copyText: string;
   locale: Locale;
+  modelLabel?: string | null;
+  sameModelAsPrevious?: boolean;
   pinned?: boolean;
   isLatest?: boolean;
   disabledActions?: boolean;
@@ -246,6 +249,8 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
   timestamp,
   copyText,
   locale,
+  modelLabel,
+  sameModelAsPrevious = false,
   pinned = false,
   isLatest = false,
   disabledActions = false,
@@ -254,6 +259,11 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
   onTogglePin
 }) => {
   const t = useT(locale);
+  const models = useDesktopStore((s) => s.models);
+  const readableModel = formatReadableModelLabel(modelLabel, models);
+  const rawModel = typeof modelLabel === "string" ? modelLabel.trim() : "";
+  const compactTime = formatCompactMessageDate(timestamp, locale);
+  const fullTime = Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp).toLocaleString() : "";
   const { copied, triggerCopy } = useCopyWithFeedback(copyText);
   const rawTts = useDesktopStore((s) => s.settings.tts);
   const ttsSettings = useMemo(() => normalizeTtsSettings(rawTts), [rawTts]);
@@ -380,6 +390,35 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           </span>
         );
       })()}
+      {(readableModel || compactTime) && (
+        <span className="ml-2 inline-flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+          {readableModel && (
+            <span
+              data-testid="assistant-msg-model-label"
+              title={rawModel || readableModel}
+              className={`max-w-[260px] truncate transition-[color,opacity] duration-150 group-hover:text-[var(--text-secondary)] ${
+                sameModelAsPrevious
+                  ? "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                  : "opacity-100"
+              }`}
+            >
+              {readableModel}
+            </span>
+          )}
+          {readableModel && compactTime && (
+            <span aria-hidden="true" className="opacity-45">·</span>
+          )}
+          {compactTime && (
+            <span
+              data-testid="assistant-msg-timestamp"
+              title={fullTime || undefined}
+              className="shrink-0 tabular-nums transition-colors duration-150 group-hover:text-[var(--text-secondary)]"
+            >
+              {compactTime}
+            </span>
+          )}
+        </span>
+      )}
     </div>
   );
 };

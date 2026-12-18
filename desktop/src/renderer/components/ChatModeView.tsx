@@ -56,7 +56,7 @@ const SideChatPane = React.lazy(() =>
 );
 import { UserAvatar } from "./UserAvatar";
 import { AskUserSummaryCard } from "./chat/AskUserSummaryCard";
-import { AssistantMessageHeader } from "./chat/AssistantMessageHeader";
+import { AssistantCollapsedPreview, AssistantMessageHeader } from "./chat/AssistantMessageHeader";
 import {
   AssistantTurnWorkFold,
   CompactInlineThinkingToggle,
@@ -132,6 +132,9 @@ const ChatModeAssistantTurnRow: React.FC<{
   const { finalDisplayText, copyText } = sanitizeAssistantTurnTexts(turnGroup);
   const askUserItems = extractCompletedAskUserItems(turnGroup.messages);
   const turnAborted = !turnGroup.isActive && Boolean(headerMsg.aborted);
+  const [replyCollapsed, setReplyCollapsed] = useState(false);
+  const canCollapseReply = !turnGroup.isActive && (Boolean(finalDisplayText.trim()) || turnGroup.hasProcess);
+  const isReplyCollapsed = canCollapseReply && replyCollapsed && !(highlightQuery.trim() && isActiveFindMatch);
   const foldState = useAssistantTurnFoldState({
     group: turnGroup,
     verbosity,
@@ -162,8 +165,10 @@ const ChatModeAssistantTurnRow: React.FC<{
             isAborted={turnAborted}
             isActive={turnGroup.isActive}
             activeLabel={t("ccs.chat.writing")}
+            collapsed={isReplyCollapsed}
+            onToggleCollapse={canCollapseReply ? () => setReplyCollapsed((v) => !v) : undefined}
             inlineFoldSlot={
-              foldState.showInlineToggle ? (
+              !isReplyCollapsed && foldState.showInlineToggle ? (
                 <CompactInlineThinkingToggle
                   group={turnGroup}
                   locale={locale}
@@ -173,61 +178,69 @@ const ChatModeAssistantTurnRow: React.FC<{
             }
           />
 
-          <AssistantTurnWorkFold
-            group={turnGroup}
-            locale={locale}
-            verbosity={verbosity}
-            defaultView={defaultView}
-            highlightQuery={highlightQuery}
-            activeHitMessageId={activeHitMessageId}
-            activeFindSection={activeFindSection}
-            expanded={foldState.expanded}
-            onToggleExpanded={foldState.toggleExpanded}
-            hideWhenCollapsed={foldState.canInlineInHeader}
-          />
-
-          <AskUserSummaryCard items={askUserItems} locale={locale} />
-
-          {finalDisplayText ? (
-            <ChatMarkdownContent
-              text={finalDisplayText}
-              highlightQuery={highlightQuery}
-              isActiveFindMatch={
-                isActiveFindMatch &&
-                activeFindSection === "text" &&
-                (!activeHitMessageId || turnGroup.finalMessageIds.includes(activeHitMessageId))
-              }
-            />
+          {isReplyCollapsed ? (
+            <AssistantCollapsedPreview text={finalDisplayText} onExpand={() => setReplyCollapsed(false)} />
           ) : (
-            turnGroup.isActive &&
-            !turnGroup.hasProcess && (
-              <div className="py-1 text-[13px] text-[var(--text-muted)]">
-                {t("ccs.chat.streamingThinking")}
-              </div>
-            )
-          )}
+            <>
+              <AssistantTurnWorkFold
+                group={turnGroup}
+                locale={locale}
+                verbosity={verbosity}
+                defaultView={defaultView}
+                highlightQuery={highlightQuery}
+                activeHitMessageId={activeHitMessageId}
+                activeFindSection={activeFindSection}
+                expanded={foldState.expanded}
+                onToggleExpanded={foldState.toggleExpanded}
+                hideWhenCollapsed={foldState.canInlineInHeader}
+              />
 
-          {headerMsg.planPending && !turnGroup.isActive && (
-            <PlanConfirmCard
-              locale={locale}
-              onExecuteAuto={onExecuteAuto}
-              onExecuteStep={onExecuteStep}
-              onRefinePlan={onRefinePlan}
-            />
-          )}
+              <AskUserSummaryCard items={askUserItems} locale={locale} />
 
-          {!turnGroup.isActive && (onFork || onTogglePin || copyText.trim().length > 0) && (
-            <AssistantMessageActionBar
-              usage={sumTurnUsage(turnGroup.messages)}
-              timestamp={headerMsg.timestamp}
-              copyText={copyText}
-              locale={locale}
-              pinned={isPinned}
-              isLatest={isLatest}
-              disabledActions={isSessionRunning || submittingEdit}
-              onFork={onFork ? () => onFork(headerMsg.entryId ?? headerMsg.id) : undefined}
-              onTogglePin={onTogglePin ? () => onTogglePin(turnGroup.id) : undefined}
-            />
+              {finalDisplayText ? (
+                <ChatMarkdownContent
+                  text={finalDisplayText}
+                  highlightQuery={highlightQuery}
+                  isActiveFindMatch={
+                    isActiveFindMatch &&
+                    activeFindSection === "text" &&
+                    (!activeHitMessageId || turnGroup.finalMessageIds.includes(activeHitMessageId))
+                  }
+                />
+              ) : (
+                turnGroup.isActive &&
+                !turnGroup.hasProcess && (
+                  <div className="py-1 text-[13px] text-[var(--text-muted)]">
+                    {t("ccs.chat.streamingThinking")}
+                  </div>
+                )
+              )}
+
+              {headerMsg.planPending && !turnGroup.isActive && (
+                <PlanConfirmCard
+                  locale={locale}
+                  onExecuteAuto={onExecuteAuto}
+                  onExecuteStep={onExecuteStep}
+                  onRefinePlan={onRefinePlan}
+                />
+              )}
+
+              {!turnGroup.isActive && (onFork || onTogglePin || copyText.trim().length > 0) && (
+                <AssistantMessageActionBar
+                  usage={sumTurnUsage(turnGroup.messages)}
+                  timestamp={headerMsg.timestamp}
+                  copyText={copyText}
+                  locale={locale}
+                  modelLabel={displayModelLabel}
+                  sameModelAsPrevious={sameModelAsPrevious}
+                  pinned={isPinned}
+                  isLatest={isLatest}
+                  disabledActions={isSessionRunning || submittingEdit}
+                  onFork={onFork ? () => onFork(headerMsg.entryId ?? headerMsg.id) : undefined}
+                  onTogglePin={onTogglePin ? () => onTogglePin(turnGroup.id) : undefined}
+                />
+              )}
+            </>
           )}
           <span className="hidden" aria-hidden="true" data-message-copy-value={copyText} />
         </div>
@@ -494,6 +507,8 @@ export const ChatMessageItem: React.FC<{
               timestamp={message.timestamp}
               copyText={displayText}
               locale={locale}
+              modelLabel={message.modelLabel}
+              sameModelAsPrevious={sameModelAsPrevious}
               pinned={isPinned}
               isLatest={isLatest}
               disabledActions={isSessionRunning}
