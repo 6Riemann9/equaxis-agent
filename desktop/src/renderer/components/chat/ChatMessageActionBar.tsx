@@ -1,6 +1,6 @@
 import { estimatedCost } from "../../lib/usage-format";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Pencil, Pin, RotateCcw, Send, Square, Volume2, X } from "lucide-react";
+import { X } from "lucide-react";
 import { EqIcon } from "../EquaxisIcons";
 import { formatCompactMessageDate } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
@@ -47,6 +47,12 @@ export interface UserMessageActionBarProps {
   onEdit?: () => void;
 }
 
+const ACTION_BTN_BASE =
+  "flex h-6 w-6 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-35";
+const ACTION_BTN_IDLE = `${ACTION_BTN_BASE} text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]`;
+const ACTION_BTN_ACTIVE = `${ACTION_BTN_BASE} bg-[var(--accent-soft)] text-[var(--accent-primary)] hover:bg-[var(--accent-soft)]`;
+const ACTION_BTN_SUCCESS = `${ACTION_BTN_BASE} text-[var(--status-ok)] hover:bg-[var(--bg-hover)]`;
+
 /**
  * 用户消息气泡下方操作条（日期/时间、分叉、退回重试、编辑重发、复制）。
  */
@@ -63,9 +69,6 @@ export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
   const { copied, triggerCopy } = useCopyWithFeedback(copyText);
   const compactTime = formatCompactMessageDate(timestamp, locale);
   const fullTime = timestamp > 0 ? new Date(timestamp).toLocaleString() : "";
-
-  const btnCls =
-    "flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-35";
 
   return (
     <div
@@ -93,7 +96,7 @@ export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
             onClick={onFork}
             aria-label={t("ccs.chat.forkFromHere")}
             title={t("ccs.chat.forkFromHere")}
-            className={btnCls}
+            className={ACTION_BTN_IDLE}
           >
             <EqIcon name="fork" size={14} className="h-3.5 w-3.5" />
           </button>
@@ -106,9 +109,9 @@ export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
             onClick={onRetry}
             aria-label={t("ccs.chat.rewindAndRetry")}
             title={t("ccs.chat.rewindAndRetry")}
-            className={btnCls}
+            className={ACTION_BTN_IDLE}
           >
-            <RotateCcw className="h-3.5 w-3.5" />
+            <EqIcon name="rotate-ccw" size={14} className="h-3.5 w-3.5" />
           </button>
         )}
         {onEdit && (
@@ -119,9 +122,9 @@ export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
             onClick={onEdit}
             aria-label={t("ccs.chat.editAndResend")}
             title={t("ccs.chat.editAndResend")}
-            className={btnCls}
+            className={ACTION_BTN_IDLE}
           >
-            <Pencil className="h-3.5 w-3.5" />
+            <EqIcon name="pencil" size={14} className="h-3.5 w-3.5" />
           </button>
         )}
         <button
@@ -130,10 +133,10 @@ export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
           onClick={triggerCopy}
           aria-label={copied ? t("ccs.chat.copied") : t("ccs.chat.copyUserMessage")}
           title={copied ? t("ccs.chat.copied") : t("ccs.chat.copyUserMessage")}
-          className={btnCls}
+          className={copied ? ACTION_BTN_SUCCESS : ACTION_BTN_IDLE}
         >
           {copied ? (
-            <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+            <EqIcon name="check" size={14} className="h-3.5 w-3.5" />
           ) : (
             <EqIcon name="copy" size={14} className="h-3.5 w-3.5" />
           )}
@@ -213,7 +216,7 @@ export const UserMessageInlineEditor: React.FC<UserMessageInlineEditorProps> = (
           onClick={() => onSubmit(draft.trim())}
           className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-40"
         >
-          <Send className="h-3 w-3" />
+          <EqIcon name="send" size={12} className="h-3 w-3" />
           <span>{t("ccs.chat.saveAndSend")}</span>
         </button>
       </div>
@@ -271,8 +274,6 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
   const speechId = `msg:${timestamp}:${copyText.slice(0, 32)}`;
   const isSpeakingThis = ttsSnap.status !== "idle" && ttsSnap.activeSpeechId === speechId;
 
-  const btnCls =
-    "flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-35";
   const visibilityCls =
     pinned || isSpeakingThis || copied
       ? "opacity-100"
@@ -292,10 +293,10 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           onClick={triggerCopy}
           aria-label={copied ? t("ccs.chat.copied") : t("ccs.chat.copyResponse")}
           title={copied ? t("ccs.chat.copied") : t("ccs.chat.copyResponse")}
-          className={btnCls}
+          className={copied ? ACTION_BTN_SUCCESS : ACTION_BTN_IDLE}
         >
           {copied ? (
-            <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+            <EqIcon name="check" size={14} className="h-3.5 w-3.5" />
           ) : (
             <EqIcon name="copy" size={14} className="h-3.5 w-3.5" />
           )}
@@ -318,12 +319,12 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           }}
           aria-label={isSpeakingThis ? t("ccs.chat.stopSpeaking") : t("ccs.chat.speakResponse")}
           title={isSpeakingThis ? t("ccs.chat.stopSpeaking") : t("ccs.chat.speakResponse")}
-          className={`${btnCls} ${isSpeakingThis ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]" : ""}`}
+          className={isSpeakingThis ? ACTION_BTN_ACTIVE : ACTION_BTN_IDLE}
         >
           {isSpeakingThis ? (
-            <Square className="h-3 w-3 fill-current" />
+            <EqIcon name="stop" size={12} className="h-3 w-3" />
           ) : (
-            <Volume2 className="h-3.5 w-3.5" />
+            <EqIcon name="volume" size={14} className="h-3.5 w-3.5" />
           )}
         </button>
       )}
@@ -335,7 +336,7 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           onClick={onFork}
           aria-label={t("ccs.chat.forkFromHere")}
           title={t("ccs.chat.forkFromHere")}
-          className={btnCls}
+          className={ACTION_BTN_IDLE}
         >
           <EqIcon name="fork" size={14} className="h-3.5 w-3.5" />
         </button>
@@ -348,9 +349,9 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           onClick={onTogglePin}
           aria-label={pinned ? t("ccs.chat.unpinMessage") : t("ccs.chat.pinMessage")}
           title={pinned ? t("ccs.chat.unpinMessage") : t("ccs.chat.pinMessage")}
-          className={`${btnCls} ${pinned ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]" : ""}`}
+          className={pinned ? ACTION_BTN_ACTIVE : ACTION_BTN_IDLE}
         >
-          <Pin className="h-3.5 w-3.5" />
+          <EqIcon name="pin" size={14} active={pinned} className="h-3.5 w-3.5" />
         </button>
       )}
       {(() => {

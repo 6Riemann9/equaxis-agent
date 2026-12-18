@@ -82,10 +82,10 @@ test("stroke metrics cover all 6 weights and compact clamps horizontal >= 1px wh
   assert.deepEqual(geometry.resolveIconPresentation(14, "bold", "standard"), { optical: "standard", weight: "bold" });
 });
 
-test("EquaxisIcons exports 28 unique icons, unified EqIcon, and 9 compact 16x16 glyphs", () => {
+test("EquaxisIcons exports 42 unique icons, unified EqIcon, and 12 compact 16x16 glyphs", () => {
   const list = icons.EQUAXIS_ICON_LIST;
-  assert.equal(list.length, 28);
-  assert.equal(new Set(list.map((m) => m.id)).size, 28);
+  assert.equal(list.length, 42);
+  assert.equal(new Set(list.map((m) => m.id)).size, 42);
 
   const legacyNames = [
     "EqChatIcon", "EqCodeIcon", "EqTasksIcon", "EqObservabilityIcon",
@@ -123,7 +123,7 @@ test("EquaxisIcons exports 28 unique icons, unified EqIcon, and 9 compact 16x16 
   }
   assert.deepEqual(
     compactIds.sort(),
-    ["cpu", "diff", "hard-drive", "history", "keyboard", "preview", "swarm", "tasks", "terminal"]
+    ["cpu", "diff", "hard-drive", "history", "keyboard", "preview", "rotate-ccw", "server", "swarm", "tasks", "terminal", "volume"]
   );
 
   // 统一 <EqIcon /> 按 size=14 自动启用 compact + medium，size=16 自动启用 compact + regular
@@ -153,6 +153,13 @@ test("EquaxisIcons exports 28 unique icons, unified EqIcon, and 9 compact 16x16 
   assert.doesNotMatch(codeWsSrc, /<PixelBeeAvatar|from\s+["'][^"']*PixelBeeAvatar["']/);
   const bucketSrc = fs.readFileSync(path.resolve(ICONS_DIR, "../sidebar/SidebarSwarmBucket.tsx"), "utf8");
   assert.match(bucketSrc, /<PixelBeeAvatar/);
+
+  // 消息操作栏激活态与默认态文字色必须互斥（禁止同时挂 text-[var(--text-muted)] 与 text-[var(--accent-primary)]）
+  const barSrc = fs.readFileSync(path.resolve(ICONS_DIR, "../chat/ChatMessageActionBar.tsx"), "utf8");
+  assert.match(barSrc, /ACTION_BTN_ACTIVE/);
+  assert.match(barSrc, /isSpeakingThis \? ACTION_BTN_ACTIVE : ACTION_BTN_IDLE/);
+  assert.match(barSrc, /pinned \? ACTION_BTN_ACTIVE : ACTION_BTN_IDLE/);
+  assert.match(barSrc, /copied \? ACTION_BTN_SUCCESS : ACTION_BTN_IDLE/);
 
   const src = fs.readFileSync(path.join(ICONS_DIR, "EquaxisIcons.tsx"), "utf8");
   assert.doesNotMatch(src, /#10B981/i);
