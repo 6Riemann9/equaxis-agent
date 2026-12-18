@@ -82,10 +82,10 @@ test("stroke metrics cover all 6 weights and compact clamps horizontal >= 1px wh
   assert.deepEqual(geometry.resolveIconPresentation(14, "bold", "standard"), { optical: "standard", weight: "bold" });
 });
 
-test("EquaxisIcons exports 52 unique icons, unified EqIcon, and 16 compact 16x16 glyphs", () => {
+test("EquaxisIcons exports 55 unique icons, unified EqIcon, and 19 compact 16x16 glyphs", () => {
   const list = icons.EQUAXIS_ICON_LIST;
-  assert.equal(list.length, 52);
-  assert.equal(new Set(list.map((m) => m.id)).size, 52);
+  assert.equal(list.length, 55);
+  assert.equal(new Set(list.map((m) => m.id)).size, 55);
 
   const legacyNames = [
     "EqChatIcon", "EqCodeIcon", "EqTasksIcon", "EqObservabilityIcon",
@@ -123,7 +123,7 @@ test("EquaxisIcons exports 52 unique icons, unified EqIcon, and 16 compact 16x16
   }
   assert.deepEqual(
     compactIds.sort(),
-    ["cpu", "diff", "hard-drive", "history", "keyboard", "mic-off", "preview", "puzzle", "rotate-ccw", "server", "swarm", "tasks", "terminal", "trash", "volume", "volume-x"]
+    ["cpu", "diff", "hard-drive", "history", "keyboard", "mic-off", "preview", "puzzle", "rotate-ccw", "server", "swarm", "tasks", "terminal", "trash", "volume", "volume-x", "zoom-in", "zoom-out", "zoom-reset"]
   );
 
   // 统一 <EqIcon /> 按 size=14 自动启用 compact + medium，size=16 自动启用 compact + regular
@@ -138,6 +138,30 @@ test("EquaxisIcons exports 52 unique icons, unified EqIcon, and 16 compact 16x16
   const miniSrc = fs.readFileSync(path.resolve(ICONS_DIR, "../mini-rail/MiniPaneBadge.tsx"), "utf8");
   assert.match(miniSrc, /WorkspacePaneIcon/);
   assert.doesNotMatch(miniSrc, /NerdCodeWorkspaceIcon/);
+
+  // v0.5.1：3 枚缩放图标复用 search 镜框并在 ≤18px 自动切换 16×16 compact，plus/chevron 保持光学补偿与对称
+  for (const id of ["zoom-in", "zoom-out", "zoom-reset"]) {
+    const zStd = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: id, size: 24 }));
+    const z14 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: id, size: 14 }));
+    const z16 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: id, size: 16 }));
+    assert.match(zStd, /cx="10\.5"[^>]*cy="10\.5"[^>]*r="6\.5"/, `${id} std lens`);
+    assert.match(z14, /viewBox="0 0 16 16"/, `${id} 14px compact`);
+    assert.match(z16, /viewBox="0 0 16 16"/, `${id} 16px compact`);
+    assert.match(z14, /cx="6\.5"[^>]*cy="6\.5"[^>]*r="5"/, `${id} compact lens`);
+    // compact 14px 与 16px 几何一致（compact14 特化仅保留给 diff）
+    const z14Med = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: id, size: 14, weight: "medium" }))
+      .replace(/\s(?:width|height)="14"/g, "");
+    const zCmpMed = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: id, optical: "compact", weight: "medium" }))
+      .replace(/\sclass="shrink-0 h-4 w-4"/, ' class="shrink-0"');
+    assert.equal(z14Med, zCmpMed, `${id} must not diverge as compact14`);
+  }
+  const plusReg = renderToStaticMarkup(React.createElement(icons.EqPlusIcon, { weight: "regular" }));
+  assert.match(plusReg, /x1="12"[^>]*y1="4"[^>]*x2="12"[^>]*y2="20"[^>]*stroke-width="1\.83"/);
+  assert.match(plusReg, /x1="4"[^>]*y1="12"[^>]*x2="20"[^>]*y2="12"[^>]*stroke-width="1\.684"/);
+  for (const id of ["chevron-down", "chevron-right", "chevron-up"]) {
+    const chReg = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: id, weight: "regular" }));
+    assert.match(chReg, /stroke-width="1\.86"/, `${id} 1.24x regular stroke`);
+  }
 
   // 14px Diff 减号锁定 y=12（12×14/16=10.5 半像素中心），16px 保持 y=11.5 不变
   const diff14 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: "diff", size: 14 }));

@@ -248,7 +248,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "zoom-in",
         label: translate(locale, "brandMenu.zoomIn"),
-        icon: "search",
+        icon: "zoom-in",
         shortcut: formatShortcutForDisplay("Mod+=")?.replace(/=$/, "+") || "Ctrl++",
         run: () => {
           zoomInApp();
@@ -257,7 +257,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "zoom-out",
         label: translate(locale, "brandMenu.zoomOut"),
-        icon: "search",
+        icon: "zoom-out",
         shortcut: formatShortcutForDisplay("Mod+-") || "Ctrl+-",
         run: () => {
           zoomOutApp();
@@ -266,7 +266,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "zoom-reset",
         label: translate(locale, "brandMenu.zoomReset"),
-        icon: "search",
+        icon: "zoom-reset",
         shortcut: formatShortcutForDisplay("Mod+0") || "Ctrl+0",
         run: () => {
           resetAppZoom();

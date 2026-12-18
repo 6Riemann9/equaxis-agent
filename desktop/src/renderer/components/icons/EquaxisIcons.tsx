@@ -1,8 +1,8 @@
 /**
- * Equaxis 原创精密图标体系（Batch 1 + 2A + 2B · 52 枚）：
+ * Equaxis 原创精密图标体系（Batch 1 + 2A + 2B · 55 枚）：
  * - 统一入口推荐使用 `<EqIcon name="terminal" size={14} active={selected} />`，组件内部按尺寸自动选择
  *   光学档位与字重（≤14px → compact/medium，15–18px → compact/regular，≥19px → standard/regular）。
- * - 标准画布 24×24（描边中心线约束在 20×20 活区，Bold 2.25 外沿 ≥ 0.875px）；16 枚细节密集或强语义图标
+ * - 标准画布 24×24（描边中心线约束在 20×20 活区，Bold 2.25 外沿 ≥ 0.875px）；19 枚细节密集或强语义图标
  *   内置 16×16 `compact` 半像素对齐简化路径。
  * - 矩形类与文档外框采用精确 G2 连续曲率（κ(0)=0, κ(1)=1/r, s=0.60），有机轮廓（书函/檐铃/玉圭/气泡/盘体）
  *   采用手调三次贝塞尔，花轮采用极坐标二次贝塞尔；端点统一平切（butt），转折 round。
@@ -444,13 +444,15 @@ export const EqDownloadIcon = std(() => (
 // 三、高频操作与信息（4 枚）
 // =============================================================================
 
-/** 全局搜索（Search · 光学偏移 (10.5, 10.5) + 45° 切交镜柄） */
-export const EqSearchIcon = std((m, w) => (
+const lensStd = (m: EquaxisStrokeMetrics, w: string) => (
   <>
     <circle cx="10.5" cy="10.5" r="6.5" fill={w} />
     <line x1="15.096" y1="15.096" x2="20.4" y2="20.4" strokeWidth={r3(m.v * 1.04)} />
   </>
-));
+);
+
+/** 全局搜索（Search · 光学偏移 (10.5, 10.5) + 45° 切交镜柄） */
+export const EqSearchIcon = std(lensStd);
 
 /** 复制内容（Copy · 叠压双笺） */
 export const EqCopyIcon = std((m, w) => (
@@ -650,16 +652,16 @@ export const EqStopIcon = std(() => (
 ));
 
 // =============================================================================
-// 六、Batch 2B：高频操作图标（10 枚）
+// 六、Batch 2B：高频操作图标（13 枚，含 v0.5.1 缩放 3 枚）
 // =============================================================================
 
-const chevron = (d: string) => std((m) => <path d={d} strokeWidth={r3(m.v * 1.12)} />);
+const chevron = (d: string) => std((m) => <path d={d} strokeWidth={r3(m.v * 1.24)} />);
 
-/** 新建 / 添加（Plus · 平切正十字，1.12× 光学补偿） */
+/** 新建 / 添加（Plus · 平切正十字，1.22× 光学补偿） */
 export const EqPlusIcon = std((m) => (
   <>
-    <line x1="12" y1="4" x2="12" y2="20" strokeWidth={r3(m.v * 1.12)} />
-    <line x1="4" y1="12" x2="20" y2="12" strokeWidth={r3(m.h * 1.12)} />
+    <line x1="12" y1="4" x2="12" y2="20" strokeWidth={r3(m.v * 1.22)} />
+    <line x1="4" y1="12" x2="20" y2="12" strokeWidth={r3(m.h * 1.22)} />
   </>
 ));
 
@@ -668,12 +670,12 @@ export const EqXIcon = std((m) => (
   <path d="M 6 6 L 18 18 M 18 6 L 6 18" strokeWidth={r3(m.d * 1.1)} />
 ));
 
-/** 展开 / 向下折角箭头（Chevron Down · 90° 平切，1.12× 补偿 + 0.2 光学居中） */
-export const EqChevronDownIcon = chevron("M 6 9.2 L 12 15.2 L 18 9.2");
+/** 展开 / 向下折角箭头（Chevron Down · 90° 平切，1.24× 补偿 + 0.25 光学居中） */
+export const EqChevronDownIcon = chevron("M 5.5 9 L 12 15.5 L 18.5 9");
 /** 前进 / 向右折角箭头（Chevron Right） */
-export const EqChevronRightIcon = chevron("M 9.2 6 L 15.2 12 L 9.2 18");
+export const EqChevronRightIcon = chevron("M 9 5.5 L 15.5 12 L 9 18.5");
 /** 收起 / 向上折角箭头（Chevron Up） */
-export const EqChevronUpIcon = chevron("M 6 14.8 L 12 8.8 L 18 14.8");
+export const EqChevronUpIcon = chevron("M 5.5 15 L 12 8.5 L 18.5 15");
 
 /** 运行 / 播放（Play · 线性微圆角空心三角，光学右移居中，避免与 stop 过重） */
 export const EqPlayIcon = std((m, w) => (
@@ -685,9 +687,8 @@ export const EqMicOffIcon = dual(
   (m, w, props) => (
     <>
       {props.active && <path d={EQ_PATHS.rectMicCapsule} fill={ACTIVE_WASH} stroke="none" />}
-      <path d="M 8.96 5.08 A 3.1 3.1 0 0 1 15.1 5.7 V 9.9 A 3.1 3.1 0 0 1 14.87 11.06" />
-      <path d="M 9.19 11.21 A 3.1 3.1 0 0 0 10.69 12.71" />
-      <path d="M 5.2 10 A 6.8 6.8 0 0 0 14.23 16.43 M 17.62 13.82 A 6.8 6.8 0 0 0 18.8 10" />
+      <path d="M 9.15 4.49 A 3.1 3.1 0 0 1 15.1 5.7 V 9.9" />
+      <path d="M 5.2 10 A 6.8 6.8 0 0 0 13.3 16.68 M 17.89 13.4 A 6.8 6.8 0 0 0 18.8 10" />
       <line x1="12" y1="16.8" x2="12" y2="20.8" />
       <line x1="8.2" y1="20.8" x2="15.8" y2="20.8" strokeWidth={m.h} />
       <line x1="3.2" y1="2.4" x2="21.2" y2="20.4" strokeWidth={r3(m.d * 1.04)} />
@@ -696,11 +697,11 @@ export const EqMicOffIcon = dual(
   (m, w, props) => (
     <>
       {props.active && <path d="M 6 3.5 A 2 2 0 0 1 10 3.5 V 6.5 A 2 2 0 0 1 6 6.5 Z" fill={ACTIVE_WASH} stroke="none" />}
-      <path d="M 6.09 2.9 A 2 2 0 0 1 10 3.5 V 6.5" />
-      <path d="M 3.5 6.5 A 4.5 4.5 0 0 0 8.94 10.9 M 11.9 8.75 A 4.5 4.5 0 0 0 12.5 6.5" />
-      <line x1="8" y1="11" x2="8" y2="13.5" />
-      <line x1="5.5" y1="13.5" x2="10.5" y2="13.5" strokeWidth={m.h} />
-      <line x1="2" y1="1.5" x2="14.5" y2="14" strokeWidth={r3(m.d * 1.04)} />
+      <path d="M 6.34 2.38 A 2 2 0 0 1 10 3.5 V 5.4" />
+      <path d="M 3 6.5 A 5 5 0 0 0 8.61 11.46 M 12.64 8.37 A 5 5 0 0 0 13 6.5" />
+      <line x1="8" y1="11.5" x2="8" y2="14.5" />
+      <line x1="5.5" y1="14.5" x2="10.5" y2="14.5" strokeWidth={m.h} />
+      <line x1="2.2" y1="1.5" x2="14.4" y2="13.7" strokeWidth={r3(m.d * 1.04)} />
     </>
   )
 );
@@ -752,6 +753,57 @@ export const EqTrashIcon = dual(
       <path d="M 6.5 7.2 V 11.8 M 9.5 7.2 V 11.8" strokeWidth={m.d} />
     </>
   )
+);
+
+const zoom = (
+  stdInner: (m: EquaxisStrokeMetrics) => React.ReactNode,
+  cmpInner: (m: EquaxisStrokeMetrics) => React.ReactNode
+) =>
+  dual(
+    (m, w) => <>{lensStd(m, w)}{stdInner(m)}</>,
+    (m, w) => (
+      <>
+        <circle cx="6.5" cy="6.5" r="5" fill={w} />
+        <line x1="10.036" y1="10.036" x2="14.2" y2="14.2" strokeWidth={r3(m.v * 1.04)} />
+        {cmpInner(m)}
+      </>
+    )
+  );
+
+/** 放大（Zoom In · 同源放大镜 + 平切加号，含 16×16 compact 版） */
+export const EqZoomInIcon = zoom(
+  (m) => (
+    <>
+      <line x1="10.5" y1="7.5" x2="10.5" y2="13.5" />
+      <line x1="7.5" y1="10.5" x2="13.5" y2="10.5" strokeWidth={m.h} />
+    </>
+  ),
+  (m) => (
+    <>
+      <line x1="6.5" y1="4" x2="6.5" y2="9" />
+      <line x1="4" y1="6.5" x2="9" y2="6.5" strokeWidth={m.h} />
+    </>
+  )
+);
+
+/** 缩小（Zoom Out · 同源放大镜 + 平切减号，含 16×16 compact 版） */
+export const EqZoomOutIcon = zoom(
+  (m) => <line x1="7.5" y1="10.5" x2="13.5" y2="10.5" strokeWidth={m.h} />,
+  (m) => <line x1="4" y1="6.5" x2="9" y2="6.5" strokeWidth={m.h} />
+);
+
+/** 重置缩放（Zoom Reset · 同源放大镜 + 平切微圆方点，含 16×16 compact 版） */
+export const EqZoomResetIcon = zoom(
+  (m) => {
+    const d = r2(2.1 + m.v * 0.6);
+    const p = r3(10.5 - d / 2);
+    return <rect x={p} y={p} width={d} height={d} rx={0.3} fill="currentColor" stroke="none" />;
+  },
+  (m) => {
+    const d = r2(1.5 + m.v * 0.72);
+    const p = r3(6.5 - d / 2);
+    return <rect x={p} y={p} width={d} height={d} rx={0.2} fill="currentColor" stroke="none" />;
+  }
 );
 
 // =============================================================================
@@ -810,7 +862,10 @@ export const EQUAXIS_ICON_MAP = {
   "mic-off": EqMicOffIcon,
   "volume-x": EqVolumeXIcon,
   "more-horizontal": EqMoreHorizontalIcon,
-  trash: EqTrashIcon
+  trash: EqTrashIcon,
+  "zoom-in": EqZoomInIcon,
+  "zoom-out": EqZoomOutIcon,
+  "zoom-reset": EqZoomResetIcon
 } as const;
 
 export type EquaxisIconName = keyof typeof EQUAXIS_ICON_MAP;
@@ -836,7 +891,7 @@ export interface EquaxisIconMeta {
   component: React.FC<EquaxisIconProps>;
 }
 
-/** 全部 52 枚图标单一事实源清单（Batch 1 28 枚 + Batch 2A 14 枚 + Batch 2B 10 枚，供印张自检、图鉴与资产打包复用） */
+/** 全部 55 枚图标单一事实源清单（Batch 1 28 枚 + Batch 2A 14 枚 + Batch 2B 13 枚，供印张自检、图鉴与资产打包复用） */
 export const EQUAXIS_ICON_LIST: readonly EquaxisIconMeta[] = [
   { id: "chat", name: "EqChatIcon", label: "对话", category: "workspace", keyline: "20×16", hasCompact: false, component: EqChatIcon },
   { id: "code", name: "EqCodeIcon", label: "代码", category: "workspace", keyline: "20×14", hasCompact: false, component: EqCodeIcon },
@@ -882,12 +937,15 @@ export const EQUAXIS_ICON_LIST: readonly EquaxisIconMeta[] = [
   { id: "stop", name: "EqStopIcon", label: "停止操作", category: "action", keyline: "14×14", hasCompact: false, component: EqStopIcon },
   { id: "plus", name: "EqPlusIcon", label: "新建添加", category: "action", keyline: "16×16", hasCompact: false, component: EqPlusIcon },
   { id: "x", name: "EqXIcon", label: "关闭取消", category: "action", keyline: "12×12", hasCompact: false, component: EqXIcon },
-  { id: "chevron-down", name: "EqChevronDownIcon", label: "向下展开", category: "action", keyline: "12×6", hasCompact: false, component: EqChevronDownIcon },
-  { id: "chevron-right", name: "EqChevronRightIcon", label: "向右展开", category: "action", keyline: "6×12", hasCompact: false, component: EqChevronRightIcon },
-  { id: "chevron-up", name: "EqChevronUpIcon", label: "向上收起", category: "action", keyline: "12×6", hasCompact: false, component: EqChevronUpIcon },
+  { id: "chevron-down", name: "EqChevronDownIcon", label: "向下展开", category: "action", keyline: "13×6.5", hasCompact: false, component: EqChevronDownIcon },
+  { id: "chevron-right", name: "EqChevronRightIcon", label: "向右展开", category: "action", keyline: "6.5×13", hasCompact: false, component: EqChevronRightIcon },
+  { id: "chevron-up", name: "EqChevronUpIcon", label: "向上收起", category: "action", keyline: "13×6.5", hasCompact: false, component: EqChevronUpIcon },
   { id: "play", name: "EqPlayIcon", label: "运行播放", category: "action", keyline: "13×15", hasCompact: false, component: EqPlayIcon },
   { id: "mic-off", name: "EqMicOffIcon", label: "关闭麦克风", category: "action", keyline: "16×20", hasCompact: true, component: EqMicOffIcon },
   { id: "volume-x", name: "EqVolumeXIcon", label: "静音关闭", category: "action", keyline: "18×14", hasCompact: true, component: EqVolumeXIcon },
   { id: "more-horizontal", name: "EqMoreHorizontalIcon", label: "更多操作", category: "action", keyline: "17×3", hasCompact: false, component: EqMoreHorizontalIcon },
-  { id: "trash", name: "EqTrashIcon", label: "删除", category: "action", keyline: "17×18", hasCompact: true, component: EqTrashIcon }
+  { id: "trash", name: "EqTrashIcon", label: "删除", category: "action", keyline: "17×18", hasCompact: true, component: EqTrashIcon },
+  { id: "zoom-in", name: "EqZoomInIcon", label: "放大", category: "action", keyline: "Ø20", hasCompact: true, component: EqZoomInIcon },
+  { id: "zoom-out", name: "EqZoomOutIcon", label: "缩小", category: "action", keyline: "Ø20", hasCompact: true, component: EqZoomOutIcon },
+  { id: "zoom-reset", name: "EqZoomResetIcon", label: "重置缩放", category: "action", keyline: "Ø20", hasCompact: true, component: EqZoomResetIcon }
 ] as const;
