@@ -563,10 +563,19 @@ test("CommandPalette：语义 EqIcon 映射且仅选中项高亮", async () => {
   assert.equal(resolvePaletteFileIconKind("src/App.tsx"), "file-code");
   assert.equal(resolvePaletteFileIconKind("crates/main.rs"), "file-code");
   assert.equal(resolvePaletteFileIconKind("cmd/server.go"), "file-code");
+  assert.equal(resolvePaletteFileIconKind("db/schema.sql"), "file-code");
+  assert.equal(resolvePaletteFileIconKind("src/README.ts"), "file-code");
+  assert.equal(resolvePaletteFileIconKind("src/license.js"), "file-code");
+  assert.equal(resolvePaletteFileIconKind("README"), "file-text");
+  assert.equal(resolvePaletteFileIconKind("LICENSE"), "file-text");
   assert.equal(resolvePaletteFileIconKind("README.md"), "file-text");
   assert.equal(resolvePaletteFileIconKind("notes.txt"), "file-text");
   assert.equal(resolvePaletteFileIconKind("assets/logo.png"), "image");
   assert.equal(resolvePaletteFileIconKind("icons/mark.svg"), "image");
+  assert.equal(resolvePaletteFileIconKind("state.sqlite"), "file");
+  assert.equal(resolvePaletteFileIconKind("data.db"), "file");
+  assert.equal(resolvePaletteFileIconKind("bun.lockb"), "file");
+  assert.equal(resolvePaletteFileIconKind("package-lock.json"), "file");
   assert.equal(resolvePaletteFileIconKind("dump/data.bin"), "file");
   assert.match(
     src,

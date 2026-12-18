@@ -14,19 +14,24 @@ import { useDesktopStore } from "../store/useDesktopStore";
 
 export type PaletteFileIconKind = "file-code" | "file-text" | "image" | "file";
 
+const CODE_FILE_KINDS = new Set([
+  "typescript", "react", "javascript", "rust", "python",
+  "html", "css", "json", "config", "shell", "git", "docker", "package"
+]);
 const EXTRA_IMAGE_EXT_RE = /\.(?:gif|bmp|avif)$/i;
 const TEXT_EXT_RE = /\.(?:txt|text|rst|adoc|log|csv|tsv|markdown)$/i;
-const DOC_BASENAME_RE = /^(?:readme|license|changelog|notice|authors)(?:\.[^.]+)?$/i;
-const EXTRA_CODE_EXT_RE = /\.(?:go|java|kt|kts|c|cc|cpp|cxx|h|hpp|cs|rb|php|swift|scala|lua|zig|vue|svelte|astro|graphql|gql|proto|xml)$/i;
+const DOC_BASENAME_RE = /^(?:readme|license|changelog|notice|authors)$/i;
+const EXTRA_CODE_EXT_RE = /\.(?:go|java|kt|kts|c|cc|cpp|cxx|h|hpp|cs|rb|php|swift|scala|lua|zig|vue|svelte|astro|graphql|gql|proto|xml|sql)$/i;
 
-/** 复用 resolveFileIconMeta 将命令面板文件结果归类为代码 / 文档 / 图片 / 通用文件四档图标 */
+/** 复用 resolveFileIconMeta 按显式白名单将命令面板文件结果归类为代码 / 文档 / 图片 / 通用文件四档图标 */
 export function resolvePaletteFileIconKind(relPath: string): PaletteFileIconKind {
   const clean = relPath.replace(/\\/g, "/").trim();
   const base = (clean.split("/").pop() ?? clean).toLowerCase();
   const { kind } = resolveFileIconMeta(clean);
   if (kind === "image" || EXTRA_IMAGE_EXT_RE.test(base)) return "image";
-  if (kind === "markdown" || TEXT_EXT_RE.test(base) || DOC_BASENAME_RE.test(base)) return "file-text";
-  if (kind !== "file" || EXTRA_CODE_EXT_RE.test(base)) return "file-code";
+  if (kind === "markdown" || TEXT_EXT_RE.test(base)) return "file-text";
+  if (CODE_FILE_KINDS.has(kind) || EXTRA_CODE_EXT_RE.test(base)) return "file-code";
+  if (DOC_BASENAME_RE.test(base)) return "file-text";
   return "file";
 }
 
