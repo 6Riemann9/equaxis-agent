@@ -2,11 +2,13 @@
  * Equaxis 图标几何引擎：
  * - 标准画布 24×24，描边中心线约束在 20×20 活区（Regular 1.50 外沿距画布边界 ≥ 1.25px，
  *   Bold 2.25 外沿 ≥ 0.875px，无裁切）；紧凑光学档（compact）使用 16×16 像素对齐网格（.5 中心线）。
- * - 矩形类外框（g2RectPath / g2OpenRectBRPath）通过精确微分几何解算 κ(0) = 0 且 κ(1) = 1/r
- *   的三次贝塞尔过渡段；书函、檐铃、玉圭护盾、对话气泡、盘体为手调三次贝塞尔，花轮为极坐标二次贝塞尔。
+ * - 矩形类外框（g2RectPath / g2OpenRectBRPath / g2FileDocPath）通过精确微分几何解算 κ(0) = 0
+ *   且 κ(1) = 1/r 的三次贝塞尔过渡段；书函、檐铃、玉圭护盾、对话气泡、盘体为手调三次贝塞尔，
+ *   花轮为极坐标二次贝塞尔。
  * - 四套 Keyline 辅助几何框（Ø20 圆、18×18 方、20×16 矩、16×20 矩）面积误差 ≤ ±1.5%
- *   （衡量几何模数，不等同于实际落墨像素面积）。
- * - 全套 6 档字重内置水平-垂直错觉补偿（sw_h = 0.92 × sw_v，次级斜笔 sw_d = 0.90 × sw_v）。
+ *   （衡量几何模数，不等同于实际落墨像素面积；极疏开放图形 code / observability 另施加光学加粗补偿）。
+ * - 紧凑档线宽经 1× DPI 标定：16px regular (1.08) 与 24×24 regular (1.00) 视觉粗细基本一致，
+ *   14px medium (1.09) 与 24×24 medium (1.02) 基本一致，消除同排轻重断层。
  */
 
 export type EquaxisIconWeight = "thin" | "light" | "regular" | "medium" | "semibold" | "bold";
@@ -32,13 +34,14 @@ export const EQUAXIS_WEIGHT_SCALE: Record<EquaxisIconWeight, number> = {
   bold: 2.25
 };
 
-const COMPACT_WEIGHT_SCALE: Record<EquaxisIconWeight, number> = {
-  thin: 0.85,
-  light: 1.0,
-  regular: 1.15,
-  medium: 1.35,
-  semibold: 1.55,
-  bold: 1.75
+/** 16×16 紧凑光学档线宽表（按 1× DPI 物理像素与 24×24 标准档对齐） */
+export const COMPACT_WEIGHT_SCALE: Record<EquaxisIconWeight, number> = {
+  thin: 0.8,
+  light: 0.95,
+  regular: 1.08,
+  medium: 1.25,
+  semibold: 1.45,
+  bold: 1.65
 };
 
 export function resolveStrokeMetrics(weight: EquaxisIconWeight = "regular"): EquaxisStrokeMetrics {
@@ -52,7 +55,7 @@ export function resolveStrokeMetrics(weight: EquaxisIconWeight = "regular"): Equ
 
 /**
  * 解析 16×16 紧凑光学档（compact）线宽：
- * 针对 12–16px 尤其是 1× DPI 屏幕，当主线宽 ≥ 1.0 时横笔下限锁在 1.0，避免被压成亚像素灰线。
+ * 当主线宽 ≥ 1.0 时横笔下限锁在 1.0，避免在 1× DPI 普通屏被压成亚像素灰线。
  */
 export function resolveCompactStrokeMetrics(
   weight: EquaxisIconWeight = "regular"
@@ -63,6 +66,28 @@ export function resolveCompactStrokeMetrics(
     v,
     h: v >= 1.0 ? Math.max(1.0, rawH) : rawH,
     d: Number((v * 0.92).toFixed(3))
+  };
+}
+
+/**
+ * 根据目标渲染像素尺寸统一推导推荐的光学档位与字重（调用方显式传参优先）：
+ * - ≤ 14px：compact + medium（1× DPI 下约 1.09px 实描边）
+ * - 15–18px：compact + regular（1× DPI 下约 1.08px 实描边，锐利且不过重）
+ * - ≥ 19px：standard + regular
+ */
+export function resolveIconPresentation(
+  size?: number,
+  weight?: EquaxisIconWeight,
+  optical?: EquaxisIconOptical
+): { weight: EquaxisIconWeight; optical: EquaxisIconOptical } {
+  if (typeof size !== "number" || !Number.isFinite(size)) {
+    return { weight: weight ?? "regular", optical: optical ?? "standard" };
+  }
+  const autoOptical: EquaxisIconOptical = size <= 18 ? "compact" : "standard";
+  const autoWeight: EquaxisIconWeight = size <= 14 ? "medium" : "regular";
+  return {
+    weight: weight ?? autoWeight,
+    optical: optical ?? autoOptical
   };
 }
 
@@ -155,7 +180,7 @@ export function g2RectPath(
   ].join(" ");
 }
 
-/** 生成右下角主动断开、其余三角保持精确 G2 连续曲率的开放矩形路径（用于预览窗破角让位） */
+/** 生成右下角主动断开、其余三角保持精确 G2 连续曲率的开放矩形路径 */
 export function g2OpenRectBRPath(
   x: number,
   y: number,
@@ -190,6 +215,40 @@ export function g2OpenRectBRPath(
   ].join(" ");
 }
 
+/** 生成右上 45° 折角、其余三角精确 G2 连续曲率的竖向文档路径（用于 FileDiff） */
+export function g2FileDocPath(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+  fold: number,
+  s = 0.6
+): string {
+  const k = solveExactG2Corner(r, s, Math.min(w - fold, h - fold) / 2);
+  const x1 = x + w;
+  const y1 = y + h;
+  const { p, a, b, c, d, r: rr } = k;
+  const ab = a + b;
+  const abc = ab + c;
+  return [
+    `M ${fmt(x1 - fold)} ${fmt(y)}`,
+    `L ${fmt(x1)} ${fmt(y + fold)}`,
+    `L ${fmt(x1)} ${fmt(y1 - p)}`,
+    `C ${fmt(x1)} ${fmt(y1 - (p - a))}, ${fmt(x1)} ${fmt(y1 - (p - ab))}, ${fmt(x1 - d)} ${fmt(y1 - (p - abc))}`,
+    `A ${fmt(rr)} ${fmt(rr)} 0 0 1 ${fmt(x1 - (p - abc))} ${fmt(y1 - d)}`,
+    `C ${fmt(x1 - (p - ab))} ${fmt(y1)}, ${fmt(x1 - (p - a))} ${fmt(y1)}, ${fmt(x1 - p)} ${fmt(y1)}`,
+    `L ${fmt(x + p)} ${fmt(y1)}`,
+    `C ${fmt(x + (p - a))} ${fmt(y1)}, ${fmt(x + (p - ab))} ${fmt(y1)}, ${fmt(x + (p - abc))} ${fmt(y1 - d)}`,
+    `A ${fmt(rr)} ${fmt(rr)} 0 0 1 ${fmt(x + d)} ${fmt(y1 - (p - abc))}`,
+    `C ${fmt(x)} ${fmt(y1 - (p - ab))}, ${fmt(x)} ${fmt(y1 - (p - a))}, ${fmt(x)} ${fmt(y1 - p)}`,
+    `L ${fmt(x)} ${fmt(y + p)}`,
+    `C ${fmt(x)} ${fmt(y + (p - a))}, ${fmt(x)} ${fmt(y + (p - ab))}, ${fmt(x + d)} ${fmt(y + (p - abc))}`,
+    `A ${fmt(rr)} ${fmt(rr)} 0 0 1 ${fmt(x + (p - abc))} ${fmt(y + d)}`,
+    `C ${fmt(x + (p - ab))} ${fmt(y)}, ${fmt(x + (p - a))} ${fmt(y)}, ${fmt(x + p)} ${fmt(y)} Z`
+  ].join(" ");
+}
+
 /** 极坐标生成严格 n 等分中心旋转对称的温润花轮路径（二次贝塞尔齿顶/齿谷） */
 export function radialGearPath(
   cx: number,
@@ -216,6 +275,16 @@ export function radialGearPath(
   return `${segs.join(" ")} Z`;
 }
 
+/** 生成精确尖顶正六边形闭合路径（用于蜂群三联蜂巢） */
+function hexCellPath(cx: number, cy: number, r: number): string {
+  const pts: string[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    const a = (i * Math.PI) / 3 - Math.PI / 2;
+    pts.push(`${fmt(cx + r * Math.cos(a))} ${fmt(cy + r * Math.sin(a))}`);
+  }
+  return `M ${pts[0]} L ${pts.slice(1).join(" L ")} Z`;
+}
+
 /** 极坐标生成精确四芒星（内凹三次贝塞尔，4 等分镜像对称） */
 function fourPointStarPath(cx: number, cy: number, r: number, pull = 0.095): string {
   const k = r * pull;
@@ -229,6 +298,11 @@ function fourPointStarPath(cx: number, cy: number, r: number, pull = 0.095): str
   ].join(" ");
 }
 
+const SWARM_R = 4.65;
+const SWARM_DX = SWARM_R * Math.sqrt(3) * 0.5;
+const SWARM_DY = SWARM_R * 1.5;
+const SWARM_TOP_Y = 8.45;
+
 /** 预计算的常用静态路径（避免每次渲染重复三角函数求解） */
 export const EQ_PATHS = {
   rectH20x16: g2RectPath(2.0, 4.0, 20.0, 16.0, 3.0, 0.6),
@@ -241,6 +315,13 @@ export const EQ_PATHS = {
   rectCopyFront: g2RectPath(8.6, 8.2, 11.8, 12.6, 2.4, 0.6),
   /** 应用预览右下破角 G2 视窗（与 terminal 剪影彻底拉开） */
   previewOpen: g2OpenRectBRPath(2.0, 4.0, 20.0, 16.0, 3.0, 11.8, 11.2, 0.6),
+  /** 代码变更竖向折角文档（16×20 竖矩，与 terminal 剪影与计算器 ± 彻底区分） */
+  fileDiff: g2FileDocPath(4.2, 2.4, 15.6, 19.2, 2.4, 5.0, 0.6),
+  fileDiffFold: "M 14.8 2.4 V 7.4 H 19.8",
+  /** 蜂群协作三联共边蜂巢（告别立方体与 fork 三圆点撞脸） */
+  swarmHexTop: hexCellPath(12, SWARM_TOP_Y, SWARM_R),
+  swarmHexBL: hexCellPath(12 - SWARM_DX, SWARM_TOP_Y + SWARM_DY, SWARM_R),
+  swarmHexBR: hexCellPath(12 + SWARM_DX, SWARM_TOP_Y + SWARM_DY, SWARM_R),
   gear6: radialGearPath(12, 12, 6, 8.8, 6.65, 0.175, 0.17, 0.38),
   /** 书函目录（手调三次贝塞尔，借鉴《营造法式》对称侧脚 Δx≈0.26/6.8 ≈ 2.18°） */
   folder:
@@ -264,13 +345,23 @@ export const EQ_PATHS = {
     "M 2.4 12.8 L 5.8 6.0 C 6.2 5.2, 6.9 4.8, 7.8 4.8 H 16.2 C 17.1 4.8, 17.8 5.2, 18.2 6.0 L 21.6 12.8 V 16.8 C 21.6 18.6, 20.6 19.6, 18.8 19.6 H 5.2 C 3.4 19.6, 2.4 18.6, 2.4 16.8 Z"
 } as const;
 
+const SWARM_CR = 3.15;
+const SWARM_CDX = SWARM_CR * Math.sqrt(3) * 0.5;
+const SWARM_CDY = SWARM_CR * 1.5;
+const SWARM_CTOP_Y = 5.65;
+
 /** 16×16 紧凑光学档专用路径（.5 半像素中心线对齐，针对 12–16px 1× DPI 屏简化） */
 export const EQ_COMPACT_PATHS = {
   rectS13: g2RectPath(1.5, 1.5, 13.0, 13.0, 2.2, 0.6),
   rectH13x9: g2RectPath(1.5, 3.5, 13.0, 9.0, 2.0, 0.6),
-  rectCpu9: g2RectPath(3.5, 3.5, 9.0, 9.0, 1.6, 0.6),
   rectH13x11: g2RectPath(1.5, 2.5, 13.0, 11.0, 2.0, 0.6),
+  rectCpu9: g2RectPath(3.5, 3.5, 9.0, 9.0, 1.6, 0.6),
   previewOpen: g2OpenRectBRPath(1.5, 2.5, 13.0, 11.0, 2.0, 7.6, 7.0, 0.6),
+  fileDiff: g2FileDocPath(2.5, 1.5, 11.0, 13.0, 1.6, 3.5, 0.6),
+  fileDiffFold: "M 10.0 1.5 V 5.0 H 13.5",
+  swarmHexTop: hexCellPath(8, SWARM_CTOP_Y, SWARM_CR),
+  swarmHexBL: hexCellPath(8 - SWARM_CDX, SWARM_CTOP_Y + SWARM_CDY, SWARM_CR),
+  swarmHexBR: hexCellPath(8 + SWARM_CDX, SWARM_CTOP_Y + SWARM_CDY, SWARM_CR),
   hardDrive:
     "M 1.5 8.5 L 3.8 4.0 C 4.1 3.4, 4.6 3.0, 5.4 3.0 H 10.6 C 11.4 3.0, 11.9 3.4, 12.2 4.0 L 14.5 8.5 V 11.4 C 14.5 12.6, 13.8 13.5, 12.5 13.5 H 3.5 C 2.2 13.5, 1.5 12.6, 1.5 11.4 Z"
 } as const;
