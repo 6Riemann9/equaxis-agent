@@ -468,8 +468,19 @@ test("notifications-service gates focus/events, sends local & remote channels, r
   // Semver & GitHub release checks
   assert.equal(isNewerSemver("0.7.0", "0.6.0"), true);
   assert.equal(isNewerSemver("v0.6.1", "0.6.0"), true);
+  assert.equal(isNewerSemver(" V1.5.1 ", "1.5.0"), true);
   assert.equal(isNewerSemver("0.6.0", "0.6.0"), false);
   assert.equal(isNewerSemver("0.5.9", "0.6.0"), false);
+  // Prerelease、build metadata 与非法后缀严格按 SemVer 2.0.0 判定
+  assert.equal(isNewerSemver("1.5.0", "1.5.0-beta.1"), true);
+  assert.equal(isNewerSemver("1.5.0-rc.2", "1.5.0-rc.1"), true);
+  assert.equal(isNewerSemver("1.5.0-rc.1", "1.5.0-beta.9"), true);
+  assert.equal(isNewerSemver("1.5.0-beta.1", "1.5.0"), false);
+  assert.equal(isNewerSemver("1.5.0+build.2", "1.5.0+build.1"), false);
+  assert.equal(isNewerSemver("1.5.0abc", "1.4.9"), false);
+  assert.equal(isNewerSemver("01.5.0", "1.4.9"), false);
+  assert.equal(isNewerSemver("1.5.0-01", "1.4.9"), false);
+  assert.equal(isNewerSemver("", "1.4.9"), false);
 
   const hasUpdateRes = await checkDesktopUpdates({
     currentVersion: "0.6.0",
