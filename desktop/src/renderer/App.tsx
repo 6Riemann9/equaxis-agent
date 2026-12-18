@@ -16,7 +16,9 @@ import {
 import { isSwarmWorkerSession } from "./lib/swarm-sessions";
 import { hasVisibleBlockingOverlay } from "./lib/useFocusTrap";
 import { resetAppZoom, restoreSavedAppZoom, zoomInApp, zoomOutApp } from "./lib/window-zoom";
+import { CommandPalette } from "./components/CommandPalette";
 import { TopNavBar } from "./components/TopNavBar";
+import { GlobalTooltipLayer } from "./components/ui/GlobalTooltipLayer";
 import { useWindowBootstrap } from "./hooks/useWindowBootstrap";
 import { useDesktopStore } from "./store/useDesktopStore";
 
@@ -54,14 +56,8 @@ const ShortcutCheatsheetModal = React.lazy(() =>
     default: m.ShortcutCheatsheetModal
   }))
 );
-const CommandPalette = React.lazy(() =>
-  loadAppOverlays().then((m) => ({ default: m.CommandPalette }))
-);
 const WorkspaceTrustModal = React.lazy(() =>
   loadAppOverlays().then((m) => ({ default: m.WorkspaceTrustModal }))
-);
-const GlobalTooltipLayer = React.lazy(() =>
-  loadAppOverlays().then((m) => ({ default: m.GlobalTooltipLayer }))
 );
 
 const ROUTE_ORDER = ["chat", "code", "cowork", "scheduled", "observability", "customize"] as const;
@@ -90,7 +86,6 @@ export const App: React.FC = () => {
   const applyProjectBoundLayoutPreset = useDesktopStore((s) => s.applyProjectBoundLayoutPreset);
 
   const [draggingSidebar, setDraggingSidebar] = useState(false);
-  const [tooltipLayerReady, setTooltipLayerReady] = useState(false);
   const [trustPromptStatus, setTrustPromptStatus] = useState<WorkspaceTrustStatus | null>(null);
   const [trustSubmitting, setTrustSubmitting] = useState(false);
   const [trustError, setTrustError] = useState<string | null>(null);
@@ -133,7 +128,7 @@ export const App: React.FC = () => {
     restoreSavedAppZoom();
   }, []);
 
-  // 首帧渲染就绪后延迟安排浏览器空闲期预取 SettingsModal 外壳与全局 Tooltip 层，避免在 FCP 前抢占冷启动请求
+  // 首帧渲染就绪后延迟安排浏览器空闲期预取 SettingsModal 外壳，避免在 FCP 前抢占冷启动请求
   useEffect(() => {
     if (typeof window === "undefined") return;
     const SETTINGS_PREFETCH_DELAY_MS = 2000;
@@ -146,7 +141,6 @@ export const App: React.FC = () => {
     };
     const prefetchSettingsModal = () => {
       if (cancelled) return;
-      setTooltipLayerReady(true);
       void import("./components/SettingsModal").catch(() => {
         // catch-ok: 空闲预取 SettingsModal 失败时忽略，实际打开时仍会按需重新加载
       });
@@ -193,34 +187,6 @@ export const App: React.FC = () => {
       }
     };
   }, []);
-
-  // 首次指针移动/悬停、按键或键盘聚焦到带 title 元素时立即激活 GlobalTooltipLayer，避免冷启动首帧提前拉取 AppOverlays
-  useEffect(() => {
-    if (tooltipLayerReady || typeof document === "undefined") return;
-    const activate = () => setTooltipLayerReady(true);
-    const onFocusIn = (e: FocusEvent) => {
-      const target = e.target as Element | null;
-      if (!target || typeof target.matches !== "function") return;
-      try {
-        if (target.matches(":focus-visible") && target.closest("[title]")) {
-          activate();
-        }
-      } catch {
-        // catch-ok: 忽略不支持 :focus-visible 的环境
-      }
-    };
-    const opts: AddEventListenerOptions = { capture: true, passive: true };
-    document.addEventListener("pointermove", activate, opts);
-    document.addEventListener("pointerover", activate, opts);
-    document.addEventListener("keydown", activate, opts);
-    document.addEventListener("focusin", onFocusIn, opts);
-    return () => {
-      document.removeEventListener("pointermove", activate, opts);
-      document.removeEventListener("pointerover", activate, opts);
-      document.removeEventListener("keydown", activate, opts);
-      document.removeEventListener("focusin", onFocusIn, opts);
-    };
-  }, [tooltipLayerReady]);
 
   useEffect(() => {
     const cleanCwd = typeof cwd === "string" ? cwd.trim() : "";
@@ -673,8 +639,11 @@ export const App: React.FC = () => {
         {draggingSidebar && <div className="fixed inset-0 z-40 cursor-col-resize" />}
       </div>
 
+      {/* 命令面板与全局提示层置于 Suspense 外并直接导入，确保 Ctrl+K 同步聚焦（不漏字到聊天草稿）且首帧首次悬停即响应 */}
+      {commandPaletteOpen ? <CommandPalette /> : null}
+      <GlobalTooltipLayer />
+
       <Suspense fallback={null}>
-        {commandPaletteOpen ? <CommandPalette /> : null}
         {shortcutCheatsheetOpen ? <ShortcutCheatsheetModal /> : null}
         {settingsOpen ? <SettingsModal /> : null}
         {trustPromptStatus ? (
@@ -707,9 +676,6 @@ export const App: React.FC = () => {
                 .finally(() => setTrustSubmitting(false));
             }}
           />
-        ) : null}
-        {tooltipLayerReady || commandPaletteOpen || shortcutCheatsheetOpen || Boolean(trustPromptStatus) ? (
-          <GlobalTooltipLayer />
         ) : null}
       </Suspense>
     </div>
