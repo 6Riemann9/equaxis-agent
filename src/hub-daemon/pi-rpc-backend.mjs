@@ -1,4 +1,5 @@
 import { createVerificationProjection } from "#protocol/verification";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { killProcessTree } from "#sandbox/process-tree";
@@ -267,7 +268,7 @@ export function createDefaultPiRpcSessionBackend({
 
       const isApproval = isApprovalDialogRequest(raw, staged);
       if (!isApproval) {
-        const approvalId = reqId || `ask-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const approvalId = reqId || `ask-${Date.now()}-${randomUUID()}`;
         const rawTimeout =
           typeof raw.timeout === "number" && Number.isFinite(raw.timeout) && raw.timeout > 0
             ? Math.trunc(raw.timeout)
@@ -496,7 +497,7 @@ export function createDefaultPiRpcSessionBackend({
       if (msg?.role === "user") {
         traceCtl.onUserMessageStart();
       } else if (msg?.role === "assistant") {
-        const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const messageId = `msg_${Date.now()}_${randomUUID().slice(0, 8)}`;
         currentMessageId = messageId;
         lastAssistantMessageId = messageId;
         currentModelLabel = msg.provider && msg.model ? `${msg.provider}/${msg.model}` : currentModelLabel;
@@ -506,7 +507,7 @@ export function createDefaultPiRpcSessionBackend({
     }
 
     if (type === "message_update") {
-      const messageId = currentMessageId ?? `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const messageId = currentMessageId ?? `msg_${Date.now()}_${randomUUID().slice(0, 8)}`;
       currentMessageId = messageId;
       lastAssistantMessageId = messageId;
       const ev = raw.assistantMessageEvent;
@@ -524,7 +525,7 @@ export function createDefaultPiRpcSessionBackend({
     if (type === "tool_execution_start") {
       turnHadTools = true;
       stallWatchdog?.noteProgress();
-      const messageId = currentMessageId ?? lastAssistantMessageId ?? `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const messageId = currentMessageId ?? lastAssistantMessageId ?? `msg_${Date.now()}_${randomUUID().slice(0, 8)}`;
       if (!currentMessageId && !lastAssistantMessageId) currentMessageId = messageId;
       lastAssistantMessageId = messageId;
       const toolName = String(raw.toolName ?? "tool");
