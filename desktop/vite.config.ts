@@ -1,4 +1,4 @@
-import { resolve, dirname } from "node:path";
+import { resolve, dirname, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { defineConfig, type Plugin } from "vite";
@@ -191,6 +191,216 @@ function pierreJsEngineOnly(opts: { isWorker?: boolean } = {}): Plugin {
   };
 }
 
+const LUCIDE_BARREL_SUFFIX = "/node_modules/lucide-react/dist/esm/lucide-react.js";
+const LUCIDE_ICONS_INDEX_SUFFIX = "/node_modules/lucide-react/dist/esm/icons/index.js";
+const LUCIDE_ICONS_DIR = "/node_modules/lucide-react/dist/esm/icons/";
+
+interface EstreeNameLike {
+  type?: string;
+  name?: string;
+  value?: unknown;
+}
+
+interface EstreeModuleStmt {
+  type?: string;
+  source?: { value?: unknown } | null;
+  specifiers?: Array<{
+    type?: string;
+    imported?: EstreeNameLike | null;
+    exported?: EstreeNameLike | null;
+    local?: EstreeNameLike | null;
+  }>;
+}
+
+function readAstName(node: EstreeNameLike | null | undefined): string | null {
+  if (!node) return null;
+  if (node.type === "Identifier" && typeof node.name === "string") return node.name;
+  if (node.type === "Literal" && typeof node.value === "string") return node.value;
+  return null;
+}
+
+function isLucideBarrelSpecifier(specifier: unknown): boolean {
+  return (
+    specifier === "lucide-react" ||
+    specifier === "lucide-react/dist/esm/lucide-react.js" ||
+    specifier === "lucide-react/dist/esm/lucide-react"
+  );
+}
+
+/**
+ * 基于 Rollup 解析后的模块 AST 追踪首屏入口静态可达的 lucide-react 图标子集：
+ * - 首屏必需的少量图标与轻量运行时（createLucideIcon 等）归入 vendor（不新增 chunk 计数、无循环依赖）；
+ * - 其余仅被懒加载视图/设置页使用的图标归入独立惰性 chunk `vendor-icons`，避免被首屏 modulepreload；
+ * - 若遇到命名空间导入、导出 `icons` 全表或无法识别的 barrel 导出，则保守回退为全部归入 `vendor-icons`。
+ */
+function createLucideIconSplitter() {
+  let barrelId: string | null = null;
+  const barrelExports = new Map<string, string>();
+  const moduleLucideImports = new Map<string, Set<string> | "ALL">();
+  const eagerLucideIds = new Set<string>();
+  let allEager = false;
+  let computed = false;
+
+  const plugin: Plugin = {
+    name: "equaxis-lucide-icon-split",
+    apply: (config, env) => env.command === "build" && !config.build?.watch,
+    buildStart() {
+      barrelId = null;
+      barrelExports.clear();
+      moduleLucideImports.clear();
+      eagerLucideIds.clear();
+      allEager = false;
+      computed = false;
+    },
+    moduleParsed(info) {
+      const normalized = info.id.split("?", 1)[0].replace(/\\/g, "/");
+      const body = (info.ast as { body?: EstreeModuleStmt[] } | null | undefined)?.body;
+      if (normalized.endsWith(LUCIDE_BARREL_SUFFIX)) {
+        barrelId = info.id;
+        barrelExports.clear();
+        if (!body) return;
+        for (const stmt of body) {
+          if (stmt.type === "ExportAllDeclaration") {
+            allEager = true;
+            return;
+          }
+          if (stmt.type === "ExportNamedDeclaration" && typeof stmt.source?.value === "string") {
+            for (const spec of stmt.specifiers ?? []) {
+              const exported = readAstName(spec.exported);
+              if (exported) barrelExports.set(exported, stmt.source.value);
+            }
+          }
+        }
+        return;
+      }
+
+      if (normalized.includes("/node_modules/lucide-react/")) return;
+      moduleLucideImports.delete(info.id);
+      if (!body) return;
+
+      for (const stmt of body) {
+        if (!isLucideBarrelSpecifier(stmt.source?.value)) continue;
+        if (stmt.type === "ImportDeclaration") {
+          for (const spec of stmt.specifiers ?? []) {
+            const imported = readAstName(spec.imported);
+            if (
+              spec.type === "ImportNamespaceSpecifier" ||
+              spec.type === "ImportDefaultSpecifier" ||
+              imported === "icons"
+            ) {
+              moduleLucideImports.set(info.id, "ALL");
+              return;
+            }
+            if (imported) {
+              let set = moduleLucideImports.get(info.id);
+              if (set === "ALL") return;
+              if (!set) {
+                set = new Set();
+                moduleLucideImports.set(info.id, set);
+              }
+              set.add(imported);
+            }
+          }
+        } else if (stmt.type === "ExportAllDeclaration") {
+          moduleLucideImports.set(info.id, "ALL");
+          return;
+        } else if (stmt.type === "ExportNamedDeclaration") {
+          for (const spec of stmt.specifiers ?? []) {
+            const local = readAstName(spec.local);
+            if (local === "icons") {
+              moduleLucideImports.set(info.id, "ALL");
+              return;
+            }
+            if (local) {
+              let set = moduleLucideImports.get(info.id);
+              if (set === "ALL") return;
+              if (!set) {
+                set = new Set();
+                moduleLucideImports.set(info.id, set);
+              }
+              set.add(local);
+            }
+          }
+        }
+      }
+    },
+    buildEnd() {
+      const visited = new Set<string>();
+      const queue: string[] = [];
+      for (const id of this.getModuleIds()) {
+        if (this.getModuleInfo(id)?.isEntry) queue.push(id);
+      }
+
+      const eagerNames = new Set<string>();
+      while (queue.length > 0 && !allEager) {
+        const current = queue.shift()!;
+        if (visited.has(current) || current === barrelId) continue;
+        visited.add(current);
+
+        const normalized = current.split("?", 1)[0].replace(/\\/g, "/");
+        if (normalized.endsWith(LUCIDE_ICONS_INDEX_SUFFIX)) {
+          allEager = true;
+          break;
+        }
+        if (normalized.includes(LUCIDE_ICONS_DIR)) {
+          eagerLucideIds.add(normalized);
+          continue;
+        }
+
+        const imports = moduleLucideImports.get(current);
+        if (imports === "ALL") {
+          allEager = true;
+          break;
+        }
+        if (imports) {
+          for (const name of imports) eagerNames.add(name);
+        }
+
+        const info = this.getModuleInfo(current);
+        if (!info) continue;
+        for (const next of info.importedIds) {
+          if (next !== barrelId && !visited.has(next)) queue.push(next);
+        }
+      }
+
+      if (!allEager && eagerNames.size > 0) {
+        if (!barrelId || barrelExports.size === 0) {
+          allEager = true;
+        } else {
+          const barrelDir = posix.dirname(barrelId.split("?", 1)[0].replace(/\\/g, "/"));
+          for (const name of eagerNames) {
+            const rel = barrelExports.get(name);
+            if (!rel) {
+              allEager = true;
+              break;
+            }
+            eagerLucideIds.add(posix.normalize(posix.join(barrelDir, rel)));
+          }
+        }
+      }
+      computed = true;
+    }
+  };
+
+  function classify(normalized: string): string | undefined {
+    if (allEager || !computed || eagerLucideIds.size === 0) {
+      return "vendor-icons";
+    }
+    const clean = normalized.split("?", 1)[0];
+    if (clean.endsWith(LUCIDE_BARREL_SUFFIX) || clean.endsWith(LUCIDE_ICONS_INDEX_SUFFIX)) {
+      return undefined;
+    }
+    if (!clean.includes(LUCIDE_ICONS_DIR) || eagerLucideIds.has(clean)) {
+      return "vendor";
+    }
+    return "vendor-icons";
+  }
+
+  return { plugin, classify };
+}
+
+const lucideIconSplitter = createLucideIconSplitter();
+
 /** 将第三方重型依赖与 Vite 运行时辅助模块稳定拆分至独立 chunk，压降首屏入口体积 */
 function resolveManualChunk(id: string): string | undefined {
   const normalized = id.replace(/\\/g, "/");
@@ -293,9 +503,9 @@ function resolveManualChunk(id: string): string | undefined {
     return "vendor-cm6";
   }
 
-  // 图标库单独分包
+  // 图标库按首屏静态可达性分包：仅首屏必需的 lucide-react 图标与运行时归入 vendor，其余保留为惰性 vendor-icons
   if (normalized.includes("/node_modules/lucide-react/")) {
-    return "vendor-icons";
+    return lucideIconSplitter.classify(normalized);
   }
 
   // Markdown 与 GFM 解析栈单独分包
@@ -307,9 +517,9 @@ function resolveManualChunk(id: string): string | undefined {
     return "vendor-markdown";
   }
 
-  // 核心运行时依赖（react / react-dom / zustand / @tanstack/react-virtual）
+  // 核心运行时依赖（react / react-dom / zustand）；@tanstack/react-virtual 仅由惰性聊天视图使用，不强制打入首屏 vendor
   if (
-    /\/node_modules\/(react|react-dom|scheduler|zustand|use-sync-external-store|@tanstack\/react-virtual|@tanstack\/virtual-core)\//.test(
+    /\/node_modules\/(react|react-dom|scheduler|zustand|use-sync-external-store)\//.test(
       normalized
     )
   ) {
@@ -321,7 +531,14 @@ function resolveManualChunk(id: string): string | undefined {
 
 export default defineConfig({
   base: "./",
-  plugins: [react(), tailwindcss(), pierreJsEngineOnly(), compactTranslations(), compressCppGrammars()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    pierreJsEngineOnly(),
+    compactTranslations(),
+    compressCppGrammars(),
+    lucideIconSplitter.plugin
+  ],
   worker: {
     format: "es",
     plugins: () => [pierreJsEngineOnly({ isWorker: true })],
