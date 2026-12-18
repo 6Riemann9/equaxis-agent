@@ -26,6 +26,7 @@ import {
 } from "../lib/diff-limits";
 import { getDesktopClient } from "../lib/client";
 import { ExternalIdeOpenButton } from "./ui/ExternalIdeOpenButton";
+import { usePaneHeaderSlot } from "./workspace/PaneHeaderSlotContext";
 import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import {
@@ -70,6 +71,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
 
   const t = useT(locale);
+  const headerSlot = usePaneHeaderSlot();
   const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>(initialLayoutMode);
   const [filesOverride, setFilesOverride] = useState<boolean | null>(null);
   const [fileListPos, setFileListPos] = useState<FileListPosition>("auto");
@@ -474,11 +476,8 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
     </aside>
   ) : null;
 
-  return (
-    <PierreDiffPoolProvider brandTheme={brandTheme}>
-    <div ref={rootRef} className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      {/* Compact Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5 py-1.5">
+  const toolbarInner = (
+    <>
         <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
@@ -771,7 +770,19 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
             return typeof document !== "undefined" ? createPortal(menuNode, document.body) : menuNode;
           })()}
         </div>
-      </div>
+    </>
+  );
+
+  return (
+    <PierreDiffPoolProvider brandTheme={brandTheme}>
+    <div ref={rootRef} className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {headerSlot ? (
+        createPortal(toolbarInner, headerSlot)
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5 py-1.5">
+          {toolbarInner}
+        </div>
+      )}
 
       {/* 影子快照回滚时间线 */}
       <CheckpointTimelineBar

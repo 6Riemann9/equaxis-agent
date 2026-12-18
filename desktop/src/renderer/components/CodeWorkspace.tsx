@@ -5,9 +5,9 @@ import {
   ArrowLeftRight,
   Columns2,
   GripVertical,
+  LayoutGrid,
   Maximize2,
   Minimize2,
-  MoreHorizontal,
   PictureInPicture2,
   RotateCcw,
   ShieldAlert,
@@ -44,6 +44,7 @@ import { resolveSessionActiveSwarm } from "../lib/swarm-sessions";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
 import { ChatThreadPane } from "./ChatThreadPane";
 import { summarizeTrackedDiff } from "./changes/ChangesDiffHelpers";
+import { PaneHeaderSlotContext } from "./workspace/PaneHeaderSlotContext";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
 import {
   NerdChatStreamIcon,
@@ -214,6 +215,18 @@ export const CodeWorkspace: React.FC = () => {
 
   const [dockMenuPane, setDockMenuPane] = useState<WorkspacePaneId | null>(null);
   const [dockDialogPos, setDockDialogPos] = useState<{ top: number; left: number } | null>(null);
+  const [paneHeaderSlots, setPaneHeaderSlots] = useState<
+    Partial<Record<WorkspacePaneId, HTMLDivElement | null>>
+  >({});
+  const paneHeaderSlotRefs = useRef<Partial<Record<WorkspacePaneId, HTMLDivElement | null>>>({});
+  const registerPaneHeaderSlot = useCallback(
+    (paneId: WorkspacePaneId) => (el: HTMLDivElement | null) => {
+      if (paneHeaderSlotRefs.current[paneId] === el) return;
+      paneHeaderSlotRefs.current[paneId] = el;
+      setPaneHeaderSlots((prev) => (prev[paneId] === el ? prev : { ...prev, [paneId]: el }));
+    },
+    []
+  );
   const [resizeDrag, setResizeDrag] = useState<ResizeDragState | null>(null);
   const [paneDrag, setPaneDrag] = useState<PaneDragState | null>(null);
   const [workspaceSize, setWorkspaceSize] = useState<{ width: number; height: number }>({
@@ -692,7 +705,7 @@ export const CodeWorkspace: React.FC = () => {
                 : "border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]"
             } ${isMax ? "" : "cursor-grab active:cursor-grabbing"}`}
           >
-            <div className="flex min-w-0 items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1.5">
               {!isMax && <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />}
               {meta.icon}
               <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
@@ -700,7 +713,12 @@ export const CodeWorkspace: React.FC = () => {
               </span>
             </div>
 
-            <div className="relative flex shrink-0 items-center gap-0.5">
+            <div
+              ref={registerPaneHeaderSlot(paneId)}
+              className="flex min-w-0 flex-1 items-center justify-between gap-1.5 pl-1"
+            />
+
+            <div className="relative flex shrink-0 items-center gap-0.5 border-l border-[var(--border-subtle)]/70 pl-1">
               {(isMultiPane || isMax) && (
                 <div className="relative">
                   <button
@@ -726,7 +744,7 @@ export const CodeWorkspace: React.FC = () => {
                         : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    <MoreHorizontal className="h-3.5 w-3.5" />
+                    <LayoutGrid className="h-3.5 w-3.5" />
                   </button>
 
                   {isDockMenuOpen && (() => {
@@ -971,27 +989,31 @@ export const CodeWorkspace: React.FC = () => {
                     </PaneErrorBoundary>
                   </div>
                   {!isTerminalActive && (
-                    <PaneErrorBoundary
-                      paneId={paneId}
-                      paneTitle={meta.title}
-                      locale={locale}
-                      resetKey={`${paneId}:${activeSessionId ?? ""}`}
-                    >
-                      <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
-                    </PaneErrorBoundary>
+                    <PaneHeaderSlotContext.Provider value={paneHeaderSlots[paneId] ?? null}>
+                      <PaneErrorBoundary
+                        paneId={paneId}
+                        paneTitle={meta.title}
+                        locale={locale}
+                        resetKey={`${paneId}:${activeSessionId ?? ""}`}
+                      >
+                        <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
+                      </PaneErrorBoundary>
+                    </PaneHeaderSlotContext.Provider>
                   )}
                 </>
               );
             }
             return (
-              <PaneErrorBoundary
-                paneId={paneId}
-                paneTitle={meta.title}
-                locale={locale}
-                resetKey={`${paneId}:${activeSessionId ?? ""}`}
-              >
-                <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
-              </PaneErrorBoundary>
+              <PaneHeaderSlotContext.Provider value={paneHeaderSlots[paneId] ?? null}>
+                <PaneErrorBoundary
+                  paneId={paneId}
+                  paneTitle={meta.title}
+                  locale={locale}
+                  resetKey={`${paneId}:${activeSessionId ?? ""}`}
+                >
+                  <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
+                </PaneErrorBoundary>
+              </PaneHeaderSlotContext.Provider>
             );
           })()}
         </div>

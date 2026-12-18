@@ -26,6 +26,7 @@ import {
   useExternalIdes
 } from "../lib/external-ide";
 import { ExternalIdeOpenButton } from "./ui/ExternalIdeOpenButton";
+import { usePaneHeaderSlot } from "./workspace/PaneHeaderSlotContext";
 import { appendMentionAttachment, appendQuoteAttachment } from "../lib/composer-attachments";
 import { useT } from "../lib/i18n";
 import {
@@ -127,6 +128,7 @@ export const FilesEditorPane: React.FC = () => {
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
   const t = useT(locale);
+  const headerSlot = usePaneHeaderSlot();
   const externalIdeSupported = canOpenInExternalIde();
   const { activeIde } = useExternalIdes(externalIdeSupported);
   const initialPrefs = useMemo(() => readFilesEditorPrefs(), []);
@@ -572,10 +574,8 @@ export const FilesEditorPane: React.FC = () => {
     />
   ) : null;
 
-  return (
-    <div ref={filesRoot} className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      {/* Slim Top Toolbar with Collapse, Tree Toggle & ... Options */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5 py-1.5">
+  const toolbarInner = (
+    <>
         <div className="flex min-w-0 items-center gap-2">
           {currentRelPath ? (
             <>
@@ -594,11 +594,11 @@ export const FilesEditorPane: React.FC = () => {
                 {t("fileLines")} · {draftSizeKb} KB
               </span>
             </>
-          ) : (
+          ) : !headerSlot ? (
             <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
               {t("ccs.files.workspaceFiles")}
             </span>
-          )}
+          ) : null}
         </div>
 
         <div ref={menuRef} className="relative flex shrink-0 items-center gap-1">
@@ -921,7 +921,18 @@ export const FilesEditorPane: React.FC = () => {
             return typeof document !== "undefined" ? createPortal(menuNode, document.body) : menuNode;
           })()}
         </div>
-      </div>
+    </>
+  );
+
+  return (
+    <div ref={filesRoot} className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {headerSlot ? (
+        createPortal(toolbarInner, headerSlot)
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5 py-1.5">
+          {toolbarInner}
+        </div>
+      )}
 
       {/* Main Split Body */}
       <div

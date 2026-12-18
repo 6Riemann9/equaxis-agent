@@ -18,7 +18,6 @@ import { createSidebarWorkspaceFilter } from "../lib/sidebar-projects";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { BrandAppMenu } from "./BrandAppMenu";
 import { AppReloadButton } from "./AppReloadButton";
-import { ExternalIdeOpenButton } from "./ui/ExternalIdeOpenButton";
 import { NetworkProfileBadge } from "./NetworkProfileBadge";
 import { SandboxTrustBadge } from "./SandboxTrustBadge";
 import { NerdChevronIcon, NerdPlainFolderIcon, NerdGitPrIcon } from "./NerdChromeIcons";
@@ -629,15 +628,6 @@ export const TopNavBar: React.FC = () => {
               </div>
             )}
           </div>
-        )}
-
-        {cwd && (
-          <ExternalIdeOpenButton
-            locale={locale}
-            targetPath={cwd}
-            size="md"
-            testId="topnav-open-external-btn"
-          />
         )}
 
         <AppReloadButton />
