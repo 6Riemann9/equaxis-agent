@@ -68,6 +68,7 @@ async function loadBundle() {
             'export { AssistantMessageActionBar, UserMessageActionBar } from "./src/renderer/components/chat/ChatMessageActionBar.tsx";',
             'export { MessageRow } from "./src/renderer/components/ChatThreadPane.tsx";',
             'export { ChatMessageItem } from "./src/renderer/components/ChatModeView.tsx";',
+            'export { CommandPalette } from "./src/renderer/components/CommandPalette.tsx";',
             'export { GlobalTooltipLayer, computeTooltipPosition, parseTooltipContent } from "./src/renderer/components/ui/GlobalTooltipLayer.tsx";',
             'export { getXtermTheme } from "./src/renderer/lib/terminal-helpers.ts";',
             'export { BRAND_THEME_META } from "./src/renderer/lib/spring.ts";'
@@ -282,10 +283,16 @@ test("MessageRow 与 ChatMessageItem：头部去重、可读短名、轻思考�
     );
 
     for (const html of [threadHtml, chatHtml]) {
-      // 模型名、路由、token、缓存、费用与时间统一收拢到底栏信息图标提示中，头部仅保留折叠开关
+      // 模型名、路由、token、缓存、费用与时间统一收拢到底栏信息图标提示中，使用原生按钮支持 Tab 聚焦与 GlobalTooltipLayer 浮层
       const infoHtml =
-        html.match(/<span[^>]*data-testid="assistant-msg-meta-info"[^>]*>[\s\S]*?<\/span>/)?.[0] ??
-        "";
+        html.match(
+          /<button[^>]*data-testid="assistant-msg-meta-info"[^>]*>[\s\S]*?<\/button>/
+        )?.[0] ?? "";
+      assert.ok(infoHtml.includes('type="button"'));
+      assert.ok(infoHtml.includes("title="));
+      assert.ok(infoHtml.includes("aria-label="));
+      assert.ok(infoHtml.includes("focus-visible:ring-1"));
+      assert.ok(infoHtml.includes("focus-visible:ring-[var(--border-focus)]"));
       assert.ok(infoHtml.includes("DeepSeek V4.1 Flash"));
       assert.ok(infoHtml.includes("magpie/auto/deepseek-v4.1-flash"));
       assert.ok(infoHtml.includes("5.9k tok"));
@@ -378,8 +385,10 @@ test("MessageRow 与 ChatMessageItem：头部去重、可读短名、轻思考�
     );
     for (const html of [singleThreadHtml, singleChatHtml]) {
       const infoHtml =
-        html.match(/<span[^>]*data-testid="assistant-msg-meta-info"[^>]*>[\s\S]*?<\/span>/)?.[0] ??
-        "";
+        html.match(
+          /<button[^>]*data-testid="assistant-msg-meta-info"[^>]*>[\s\S]*?<\/button>/
+        )?.[0] ?? "";
+      assert.ok(infoHtml.includes('type="button"'));
       assert.ok(infoHtml.includes("DeepSeek V4.1 Flash"));
       assert.equal(html.includes(">复制<"), false);
     }
@@ -479,4 +488,66 @@ test("三主题双标色板在 globals.css / xterm / BRAND_THEME_META 间保持�
   // 三套主题均声明独立的用户消息气泡背景与描边令牌
   assert.equal((css.match(/--bg-user-bubble:/g) ?? []).length, 3);
   assert.equal((css.match(/--border-user-bubble:/g) ?? []).length, 3);
+});
+
+test("CommandPalette：语义 EqIcon 映射且仅选中项高亮", async () => {
+  const { CommandPalette, useDesktopStore } = await loadBundle();
+  const prevState = useDesktopStore.getState();
+  useDesktopStore.setState({ commandPaletteOpen: true, locale: "zh", cwd: "" });
+
+  try {
+    const html = renderToStaticMarkup(React.createElement(CommandPalette));
+    const cmdButtons = [
+      ...html.matchAll(
+        /<button type="button" class="flex w-full items-center justify-between[^>]*>([\s\S]*?)<\/button>/g
+      )
+    ].map((m) => m[0]);
+    assert.equal(cmdButtons.length, 6, "默认空查询应展示前 6 条快捷命令");
+
+    const svgs = cmdButtons.map((btn) => btn.match(/<svg[\s\S]*?<\/svg>/)?.[0] ?? "");
+    for (const [idx, svg] of svgs.entries()) {
+      assert.ok(svg.length > 0, `第 ${idx + 1} 条命令应渲染 SVG 图标`);
+      if (idx === 0) {
+        assert.ok(svg.includes("color:var(--accent-primary)"), "默认首条选中命令应使用强调色");
+        assert.equal(svg.includes("text-[var(--text-muted)]"), false, "选中项不应保留 muted 类");
+      } else {
+        assert.equal(
+          svg.includes("color:var(--accent-primary)"),
+          false,
+          `第 ${idx + 1} 条未选中命令不应高亮`
+        );
+        assert.ok(svg.includes("text-[var(--text-muted)]"), `第 ${idx + 1} 条未选中命令应为中性 muted`);
+      }
+    }
+
+    // 前 6 条命令图标（chat/history/code/sandbox/diff/files）的几何内容各不相同
+    const bodies = new Set(svgs.map((s) => s.replace(/^<svg[^>]*>|<\/svg>$/g, "")));
+    assert.equal(bodies.size, 6, "前 6 条快捷命令应使用 6 个互异的语义图标");
+    assert.equal(html.includes("lucide-command"), false, "不应再渲染统一 lucide Command 图标");
+  } finally {
+    useDesktopStore.setState({
+      commandPaletteOpen: prevState.commandPaletteOpen,
+      locale: prevState.locale,
+      cwd: prevState.cwd
+    });
+  }
+
+  const src = fs.readFileSync(
+    path.join(desktopRoot, "src/renderer/components/CommandPalette.tsx"),
+    "utf8"
+  );
+  assert.equal(/\bCommand\b/.test(src.split("\n")[1] ?? ""), false, "应移除未使用的 Command import");
+  assert.ok(src.includes("icon: EquaxisIconName;"));
+  assert.match(
+    src,
+    /<FileCode2[\s\S]*?selected \? "text-\[var\(--accent-primary\)\]" : "text-\[var\(--text-muted\)\]"/
+  );
+  assert.match(
+    src,
+    /data-testid="palette-session-hit"[\s\S]*?<EqIcon[\s\S]*?name="chat"[\s\S]*?active=\{selected\}[\s\S]*?selected \? "h-3\.5 w-3\.5 shrink-0" : "h-3\.5 w-3\.5 shrink-0 text-\[var\(--text-muted\)\]"/
+  );
+  const idCount = (src.match(/\bid:\s*"[a-z-]+",/g) ?? []).length;
+  const iconCount = (src.match(/\bicon:\s*"[a-z-]+"(?:\s+as const)?,/g) ?? []).length;
+  assert.equal(iconCount, idCount, "每条 PaletteCommand 都应声明语义 icon");
+  assert.ok(src.split("\n").length < 800, "CommandPalette.tsx 应远低于 800 行");
 });

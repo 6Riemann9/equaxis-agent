@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Command, FileCode2, Zap } from "lucide-react";
-import { EqIcon } from "./EquaxisIcons";
+import { FileCode2, Zap } from "lucide-react";
+import { EqIcon, type EquaxisIconName } from "./EquaxisIcons";
 import { COWORK_ENABLED, type FileSearchMatch, type SessionSearchHit } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { redactSessionPreview, resolveSessionDisplayTitle } from "@shared/session-naming";
@@ -14,8 +14,9 @@ import { useDesktopStore } from "../store/useDesktopStore";
 interface PaletteCommand {
   id: string;
   label: string;
+  icon: EquaxisIconName;
   shortcut?: string;
-  run: () => void | Promise<void>;
+  run: () => void | Promise<unknown>;
 }
 
 export const CommandPalette: React.FC = () => {
@@ -59,12 +60,14 @@ export const CommandPalette: React.FC = () => {
       {
         id: "new-session",
         label: translate(locale, "cmdNewSession"),
+        icon: "chat",
         shortcut: formatShortcutForDisplay(shortcuts.newSession) || undefined,
         run: () => createSession().then(() => undefined)
       },
       {
         id: "search-sessions",
         label: locale === "zh" ? "搜索历史会话正文 (FTS5 全文检索)" : "Search session history (FTS5 full-text)",
+        icon: "history",
         run: () => {
           setPaletteMode("sessions");
           setQuery("");
@@ -75,6 +78,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "code-review",
         label: translate(locale, "cmdCodeReview"),
+        icon: "code",
         run: () => {
           setSidebarView("sessions");
           setTopMode("code");
@@ -88,12 +92,14 @@ export const CommandPalette: React.FC = () => {
       {
         id: "cycle-perm",
         label: translate(locale, "cmdCyclePermission"),
+        icon: "sandbox",
         shortcut: formatShortcutForDisplay(shortcuts.cyclePermissionMode) || undefined,
         run: () => cyclePermissionMode()
       },
       {
         id: "open-diff",
         label: translate(locale, "cmdOpenDiff"),
+        icon: "diff",
         run: () => {
           setSidebarView("sessions");
           setTopMode("code");
@@ -103,6 +109,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "open-files",
         label: translate(locale, "cmdOpenFiles"),
+        icon: "files",
         run: () => {
           setSidebarView("sessions");
           setTopMode("code");
@@ -112,6 +119,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "toggle-terminal",
         label: translate(locale, "cmdToggleTerminal"),
+        icon: "terminal",
         shortcut: formatShortcutForDisplay(shortcuts.toggleTerminal) || undefined,
         run: () => {
           setSidebarView("sessions");
@@ -122,6 +130,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "open-preview",
         label: translate(locale, "cmdOpenPreview"),
+        icon: "preview",
         run: () => {
           setSidebarView("sessions");
           setTopMode("code");
@@ -131,6 +140,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "open-sidechat",
         label: translate(locale, "cmdOpenSideChat"),
+        icon: "chat",
         shortcut: formatShortcutForDisplay(shortcuts.toggleSideChat) || undefined,
         run: () => {
           setSidebarView("sessions");
@@ -141,12 +151,14 @@ export const CommandPalette: React.FC = () => {
       {
         id: "cycle-verbosity",
         label: translate(locale, "cmdToggleVerbosity"),
+        icon: "info",
         shortcut: formatShortcutForDisplay(shortcuts.cycleVerbosity) || undefined,
         run: () => cycleVerbosity()
       },
       {
         id: "mode-code",
         label: translate(locale, "cmdModeCode"),
+        icon: "code",
         run: () => setTopMode("code")
       },
       ...(COWORK_ENABLED
@@ -154,6 +166,7 @@ export const CommandPalette: React.FC = () => {
             {
               id: "mode-cowork",
               label: translate(locale, "cmdModeCowork"),
+              icon: "swarm" as const,
               run: () => setSidebarView("cowork")
             }
           ]
@@ -161,68 +174,81 @@ export const CommandPalette: React.FC = () => {
       {
         id: "mode-chat",
         label: translate(locale, "cmdModeChat"),
+        icon: "chat",
         run: () => setTopMode("chat")
       },
       {
         id: "open-scheduled",
         label: translate(locale, "cmdOpenScheduled"),
+        icon: "tasks",
         run: () => setSidebarView("scheduled")
       },
       {
         id: "open-observability",
         label: translate(locale, "cmdOpenObservability"),
+        icon: "observability",
         run: () => setSidebarView("observability")
       },
       {
         id: "open-customize",
         label: translate(locale, "cmdOpenCustomize"),
+        icon: "customize",
         run: () => setSidebarView("customize")
       },
       {
         id: "toggle-sidebar",
         label: translate(locale, "cmdToggleSidebar"),
+        icon: "monitor",
         shortcut: formatShortcutForDisplay(shortcuts.toggleSidebar) || undefined,
         run: () => setSidebarOpen(!sidebarOpen)
       },
       {
         id: "compact",
         label: translate(locale, "cmdCompact"),
+        icon: "sparkles",
         run: () => compactSession()
       },
       {
         id: "open-settings",
         label: translate(locale, "cmdOpenSettings"),
+        icon: "settings",
         shortcut: formatShortcutForDisplay(shortcuts.openSettings) || undefined,
         run: () => setSettingsOpen(true)
       },
       {
         id: "switch-theme",
         label: translate(locale, "cmdSwitchTheme"),
+        icon: "sun",
         run: () => toggleTheme()
       },
       {
         id: "theme-obsidian",
         label: locale === "zh" ? "切换主题：01 暮墨温玉 (Twilight Ink)" : "Theme: 01 Twilight Ink (Dark)",
+        icon: "sun",
         run: () => setBrandTheme("obsidian")
       },
       {
         id: "theme-celadon",
         label: locale === "zh" ? "切换主题：02 汝窑瓷青 (Ru Celadon)" : "Theme: 02 Ru Celadon (Light)",
+        icon: "sun",
         run: () => setBrandTheme("celadon")
       },
       {
         id: "theme-atelier",
         label: locale === "zh" ? "切换主题：03 宣纸墨石 (Atelier Stone)" : "Theme: 03 Atelier Stone (Paper)",
+        icon: "sun",
         run: () => setBrandTheme("atelier")
       },
       {
         id: "switch-locale",
         label: translate(locale, "cmdSwitchLocale"),
+        icon: "globe",
         run: () => toggleLocale()
       },
       {
         id: "zoom-in",
         label: translate(locale, "brandMenu.zoomIn"),
+        icon: "search",
         shortcut: formatShortcutForDisplay("Mod+=")?.replace(/=$/, "+") || "Ctrl++",
         run: () => {
           zoomInApp();
@@ -231,6 +257,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "zoom-out",
         label: translate(locale, "brandMenu.zoomOut"),
+        icon: "search",
         shortcut: formatShortcutForDisplay("Mod+-") || "Ctrl+-",
         run: () => {
           zoomOutApp();
@@ -239,6 +266,7 @@ export const CommandPalette: React.FC = () => {
       {
         id: "zoom-reset",
         label: translate(locale, "brandMenu.zoomReset"),
+        icon: "search",
         shortcut: formatShortcutForDisplay("Mod+0") || "Ctrl+0",
         run: () => {
           resetAppZoom();
@@ -529,7 +557,12 @@ export const CommandPalette: React.FC = () => {
                   >
                     <div className="flex items-center justify-between gap-2 text-[12px]">
                       <span className="flex min-w-0 items-center gap-2 font-medium text-[var(--text-primary)]">
-                        <EqIcon name="chat" size={14} active={selected} className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                        <EqIcon
+                          name="chat"
+                          size={14}
+                          active={selected}
+                          className={selected ? "h-3.5 w-3.5 shrink-0" : "h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"}
+                        />
                         <span className="truncate">{resolveSessionDisplayTitle(s, s.customName)}</span>
                       </span>
                       <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
@@ -570,7 +603,11 @@ export const CommandPalette: React.FC = () => {
                     }`}
                   >
                     <span className="flex items-center gap-2 truncate">
-                      <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                      <FileCode2
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          selected ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"
+                        }`}
+                      />
                       <span className="truncate">{m.relPath}</span>
                     </span>
                     <span className="tabular-nums shrink-0 text-[10px] text-[var(--text-muted)]">
@@ -606,7 +643,12 @@ export const CommandPalette: React.FC = () => {
                     }`}
                   >
                     <span className="flex items-center gap-2">
-                      <Command className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                      <EqIcon
+                        name={cmd.icon}
+                        size={14}
+                        active={selected}
+                        className={selected ? "h-3.5 w-3.5 shrink-0" : "h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"}
+                      />
                       <span>{cmd.label}</span>
                     </span>
                     {cmd.shortcut && (

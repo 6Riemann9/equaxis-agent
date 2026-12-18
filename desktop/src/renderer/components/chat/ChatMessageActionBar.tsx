@@ -1,6 +1,5 @@
 import { estimatedCost } from "../../lib/usage-format";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { X } from "lucide-react";
 import { EqIcon } from "../EquaxisIcons";
 import { formatCompactMessageDate } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
@@ -207,7 +206,7 @@ export const UserMessageInlineEditor: React.FC<UserMessageInlineEditorProps> = (
           onClick={onCancel}
           className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
-          <X className="h-3 w-3" />
+          <EqIcon name="x" size={12} className="h-3 w-3" />
           <span>{t("ccs.chat.cancelEdit")}</span>
         </button>
         <button
@@ -396,14 +395,15 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
         const metaTooltip = infoParts.join("\n");
         if (!metaTooltip) return null;
         return (
-          <span
+          <button
+            type="button"
             data-testid="assistant-msg-meta-info"
             title={metaTooltip}
             aria-label={metaTooltip}
-            className="inline-flex h-6 w-6 cursor-default items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="inline-flex h-6 w-6 cursor-default items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-focus)] focus-visible:text-[var(--text-primary)]"
           >
             <EqIcon name="info" size={14} className="h-3.5 w-3.5" />
-          </span>
+          </button>
         );
       })()}
     </div>
