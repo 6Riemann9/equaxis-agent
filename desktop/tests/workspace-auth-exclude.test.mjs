@@ -102,3 +102,62 @@ test("desktop WorkspaceAuthManager 激活外部 Git 仓时自动写 .git/info/ex
   assert.equal(fs.existsSync(path.join(plainDir, ".pi")), false);
   assert.equal(fs.existsSync(path.join(plainDir, ".gitignore")), false);
 });
+
+test("normalizePathForCompare 线性裁切尾部斜杠、保留根路径并与 WorkspaceAuthManager 复用一致", async (t) => {
+  const pathsOut = path.join(tmpBuildDir, "paths-and-env.mjs");
+  await build(
+    withProtocolEsbuildOptions(
+      {
+        entryPoints: [
+          path.join(desktopRoot, "src", "main", "projects-service", "paths-and-env.ts")
+        ],
+        outfile: pathsOut,
+        bundle: true,
+        platform: "node",
+        format: "esm",
+        target: "node22",
+        external: ["electron"],
+        logLevel: "silent"
+      },
+      repoRoot
+    )
+  );
+  const { normalizePathForCompare } = await import(pathToFileURL(pathsOut).href);
+
+  const base = makeTmp(t, "equaxis-norm-");
+  const expected = process.platform === "win32" ? path.resolve(base).toLowerCase() : path.resolve(base);
+  assert.equal(normalizePathForCompare(base), expected);
+  assert.equal(normalizePathForCompare(`${base}/`), expected);
+  assert.equal(normalizePathForCompare(`${base}///`), expected);
+  if (process.platform === "win32") {
+    assert.equal(normalizePathForCompare(`${base}\\\\\\`), expected);
+    assert.equal(normalizePathForCompare(`${base}/\\/`), expected);
+    assert.equal(normalizePathForCompare(base.toUpperCase()), expected);
+  }
+
+  // 根路径本身不得被裁切为空串
+  const fsRoot = path.parse(path.resolve(base)).root;
+  const expectedRoot = process.platform === "win32" ? fsRoot.toLowerCase() : fsRoot;
+  assert.equal(normalizePathForCompare(fsRoot), expectedRoot);
+  assert.equal(normalizePathForCompare(`${fsRoot}${"/".repeat(8)}`), expectedRoot);
+
+  // 超长连续尾部斜杠应在线性时间内返回且无回溯
+  const hugeTrailing = `${base}${"/".repeat(50_000)}`;
+  assert.equal(normalizePathForCompare(hugeTrailing), expected);
+
+  // WorkspaceAuthManager 应与 normalizePathForCompare 保持一致的尾部斜杠归一化
+  withIsolatedHome(t, "equaxis-norm-home-");
+  const mgr = new WorkspaceAuthManager({
+    defaultCwd: base,
+    projectsFile: path.join(base, "projects.json"),
+    scratchSessionsDir: path.join(base, "scratch"),
+    repoRoot
+  });
+  mgr.authorizeWorkspace(`${base}/`, { initialWorkspace: true });
+  assert.equal(mgr.isAuthorizedPath(base), true);
+  assert.equal(mgr.isAuthorizedPath(`${base}///`), true);
+  if (process.platform === "win32") {
+    assert.equal(mgr.isAuthorizedPath(base.toUpperCase()), true);
+  }
+  assert.equal(mgr.isScratchWorkspace(`${path.join(base, "scratch")}///`), true);
+});

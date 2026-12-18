@@ -95,8 +95,14 @@ export function defaultScratchSessionsDir(): string {
 export function normalizePathForCompare(targetPath: string): string {
   const resolved = path.resolve(targetPath);
   const root = path.parse(resolved).root;
-  const trimmed =
-    resolved.length > root.length ? resolved.replace(/[\\/]+$/, "") : resolved;
+  let end = resolved.length;
+  while (
+    end > root.length &&
+    (resolved.charCodeAt(end - 1) === 47 || resolved.charCodeAt(end - 1) === 92)
+  ) {
+    end -= 1;
+  }
+  const trimmed = end === resolved.length ? resolved : resolved.slice(0, end);
   return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
 }
 
