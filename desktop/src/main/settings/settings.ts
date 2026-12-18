@@ -97,6 +97,9 @@ const VALID_EXTERNAL_IDE_PREFS = new Set<ExternalIdePreference>([
   "zed",
   "trae",
   "webstorm",
+  "terminal",
+  "git-bash",
+  "wsl",
   "custom"
 ]);
 const VALID_PERMISSION_MODES = new Set<PermissionMode>([

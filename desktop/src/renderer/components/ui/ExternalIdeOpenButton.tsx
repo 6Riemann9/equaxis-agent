@@ -1,32 +1,38 @@
 /**
- * 外部 IDE 快捷打开按钮（支持左键一键直开 + 鼠标悬停即出已安装 IDE 列表直接点选）。
- * 选中任意 IDE 打开后自动记住作为下次左键直开的默认项，无需额外配置“首选 IDE”。
+ * Codex 风格分体式「打开 ▾」按钮（左键一键直开 + 悬停/点击右侧箭头即出带品牌图标的应用列表）：
+ * - 上半区：本机探测到的外部 IDE（VS Code / Cursor / Zed / Antigravity / Windsurf / Trae / WebStorm 等）；
+ * - 中间区：系统默认应用（Default app）与外部终端（Terminal / Git Bash / WSL）；
+ * - 分割线下方：打开所在文件夹（Reveal in Folder）。
  */
 
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Code2, ExternalLink } from "lucide-react";
+import { Check, ChevronDown, ExternalLink } from "lucide-react";
 import type { ExternalIdeId } from "@shared/protocol";
 import { clampFloatingPosition } from "../../lib/chat-interactions";
+import { getDesktopClient } from "../../lib/client";
 import {
   canOpenInExternalIde,
   openTargetInExternalIde,
   useExternalIdes
 } from "../../lib/external-ide";
 import { useT, type Locale } from "../../lib/i18n";
+import { ExternalAppIcon } from "./ExternalAppIcons";
 
 export interface ExternalIdeOpenButtonProps {
   locale: Locale;
   targetPath: string;
   getLine?: () => number | undefined;
   getColumn?: () => number | undefined;
-  variant?: "pill" | "icon";
+  variant?: "split" | "icon";
+  size?: "sm" | "md";
   testId?: string;
   ariaLabel?: string;
   className?: string;
   onOpened?: () => void;
 }
 
+const TERMINAL_IDS = new Set<ExternalIdeId>(["terminal", "git-bash", "wsl"]);
 const HOVER_OPEN_DELAY_MS = 100;
 const HOVER_CLOSE_DELAY_MS = 170;
 
@@ -35,7 +41,8 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
   targetPath,
   getLine,
   getColumn,
-  variant = "pill",
+  variant = "split",
+  size = "sm",
   testId,
   ariaLabel,
   className,
@@ -47,7 +54,8 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
 
   const [open, setOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
-  const btnRef = useRef<HTMLButtonElement>(null);
+  const anchorRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const openTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
 
@@ -69,23 +77,49 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
     };
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !anchorRef.current?.contains(target) &&
+        !menuRef.current?.contains(target)
+      ) {
+        setOpen(false);
+      }
+    };
     document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onPointerDown);
+    };
   }, [open]);
 
   if (!supported || !targetPath) return null;
 
+  const ideApps = availableIdes.filter((item) => !TERMINAL_IDS.has(item.id));
+  const terminalApps = availableIdes.filter((item) => TERMINAL_IDS.has(item.id));
+  const canRevealOrSystemOpen = typeof getDesktopClient().openPath === "function";
+
   const computePos = () => {
-    const rect = btnRef.current?.getBoundingClientRect();
+    const rect = anchorRef.current?.getBoundingClientRect();
     if (!rect || typeof window === "undefined") return;
-    const width = 188;
-    const estHeight = Math.max(68, Math.min(280, availableIdes.length * 30 + 36));
+    const width = 208;
+    const itemCount = ideApps.length + terminalApps.length + (canRevealOrSystemOpen ? 2 : 0);
+    const estHeight = Math.max(88, Math.min(360, itemCount * 32 + 28));
     const pos = clampFloatingPosition(
-      { x: rect.left, y: rect.bottom + 4 },
+      { x: rect.left, y: rect.bottom + 5 },
       { width, height: estHeight },
       { width: window.innerWidth, height: window.innerHeight }
     );
     setMenuPos(pos);
+  };
+
+  const openMenuNow = () => {
+    clearTimers();
+    void refresh(false);
+    computePos();
+    setOpen(true);
   };
 
   const scheduleOpen = () => {
@@ -116,7 +150,7 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
     }, HOVER_CLOSE_DELAY_MS);
   };
 
-  const launchWith = (ideId?: ExternalIdeId) => {
+  const launchIde = (ideId?: ExternalIdeId) => {
     clearTimers();
     setOpen(false);
     if (ideId) {
@@ -131,16 +165,33 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
     onOpened?.();
   };
 
-  const label = activeIde ? activeIde.label : t("ccs.files.openInIde");
+  const openSystemDefault = () => {
+    clearTimers();
+    setOpen(false);
+    void getDesktopClient().openPath?.(targetPath, { mode: "open" })?.catch(() => undefined);
+    onOpened?.();
+  };
+
+  const revealInFolder = () => {
+    clearTimers();
+    setOpen(false);
+    void getDesktopClient().openPath?.(targetPath, { mode: "reveal" })?.catch(() => undefined);
+    onOpened?.();
+  };
+
   const resolvedAriaLabel =
     ariaLabel ||
     (activeIde
       ? t("ccs.files.openInIdeNamed", { ide: activeIde.label })
       : t("a11y.openInExternalIde"));
 
+  const rowCls =
+    "flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]";
+
   const popoverNode =
     open && menuPos ? (
       <div
+        ref={menuRef}
         role="menu"
         tabIndex={-1}
         data-testid={testId ? `${testId}-menu` : "external-ide-hover-menu"}
@@ -153,57 +204,112 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
           top: `${menuPos.top}px`,
           boxShadow: "var(--shadow-popover)"
         }}
-        className="z-[70] w-[188px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1 text-[var(--text-primary)]"
+        className="z-[70] w-[208px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-primary)]"
       >
-        <div className="px-2 pt-1 pb-1 text-[10px] font-medium text-[var(--text-muted)]">
-          {t("ccs.files.externalIdeChoose")}
-        </div>
-        {availableIdes.length > 0 ? (
-          availableIdes.map((ide) => {
-            const isCurrent = activeIde?.id === ide.id;
-            return (
-              <button
-                key={ide.id}
-                type="button"
-                role="menuitem"
-                data-testid={`external-ide-option-${ide.id}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  launchWith(ide.id);
-                }}
-                className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-              >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <Code2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                  <span className="truncate">{ide.label}</span>
-                </span>
-                {isCurrent && <Check className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />}
-              </button>
-            );
-          })
-        ) : (
-          <div className="px-2 py-1.5 text-[11px] text-[var(--text-muted)]">
-            {t("ccs.files.externalIdeNone")}
-          </div>
+        {ideApps.map((ide) => {
+          const isCurrent = activeIde?.id === ide.id;
+          return (
+            <button
+              key={ide.id}
+              type="button"
+              role="menuitem"
+              data-testid={`external-ide-option-${ide.id}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                launchIde(ide.id);
+              }}
+              className={rowCls}
+            >
+              <span className="flex min-w-0 items-center gap-2.5">
+                <ExternalAppIcon id={ide.id} className="h-4 w-4 shrink-0" />
+                <span className="truncate">{ide.label}</span>
+              </span>
+              {isCurrent && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />}
+            </button>
+          );
+        })}
+
+        {canRevealOrSystemOpen && (
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="external-ide-option-default-app"
+            onClick={(e) => {
+              e.stopPropagation();
+              openSystemDefault();
+            }}
+            className={rowCls}
+          >
+            <span className="flex min-w-0 items-center gap-2.5">
+              <ExternalAppIcon id="default-app" className="h-4 w-4 shrink-0" />
+              <span className="truncate">{t("ccs.files.openDefaultApp")}</span>
+            </span>
+          </button>
+        )}
+
+        {terminalApps.map((term) => {
+          const isCurrent = activeIde?.id === term.id;
+          return (
+            <button
+              key={term.id}
+              type="button"
+              role="menuitem"
+              data-testid={`external-ide-option-${term.id}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                launchIde(term.id);
+              }}
+              className={rowCls}
+            >
+              <span className="flex min-w-0 items-center gap-2.5">
+                <ExternalAppIcon id={term.id} className="h-4 w-4 shrink-0" />
+                <span className="truncate">{term.label}</span>
+              </span>
+              {isCurrent && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />}
+            </button>
+          );
+        })}
+
+        {canRevealOrSystemOpen && (
+          <>
+            <div className="my-1.5 border-t border-[var(--border-subtle)]" />
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="external-ide-option-reveal"
+              onClick={(e) => {
+                e.stopPropagation();
+                revealInFolder();
+              }}
+              className={rowCls}
+            >
+              <span className="truncate">{t("ccs.files.revealInFolder")}</span>
+            </button>
+          </>
         )}
       </div>
     ) : null;
 
+  const heightCls = size === "md" ? "h-7 text-[12px]" : "h-6 text-[10.5px]";
+  const iconCls = size === "md" ? "h-3.5 w-3.5 shrink-0" : "h-3 w-3 shrink-0";
+
   return (
-    <>
+    <div
+      ref={anchorRef}
+      onMouseEnter={scheduleOpen}
+      onMouseLeave={scheduleClose}
+      className="app-no-drag inline-flex shrink-0 items-center"
+    >
       {variant === "icon" ? (
         <button
-          ref={btnRef}
           type="button"
           data-testid={testId}
           aria-label={resolvedAriaLabel}
           aria-haspopup="menu"
           aria-expanded={open}
-          onMouseEnter={scheduleOpen}
-          onMouseLeave={scheduleClose}
           onClick={(e) => {
             e.stopPropagation();
-            launchWith(activeIde?.id);
+            launchIde(activeIde?.id);
           }}
           className={
             className ||
@@ -213,30 +319,43 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
           <ExternalLink className="h-3 w-3" />
         </button>
       ) : (
-        <button
-          ref={btnRef}
-          type="button"
-          data-testid={testId}
-          aria-label={resolvedAriaLabel}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          onMouseEnter={scheduleOpen}
-          onMouseLeave={scheduleClose}
-          onClick={() => launchWith(activeIde?.id)}
+        <div
           className={
             className ||
-            "inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            `inline-flex ${heightCls} items-stretch overflow-hidden rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]`
           }
         >
-          <ExternalLink className="h-3 w-3 text-[var(--accent-primary)]" />
-          <span>{label}</span>
-          <ChevronDown className="h-2.5 w-2.5 text-[var(--text-muted)]" />
-        </button>
+          <button
+            type="button"
+            data-testid={testId}
+            aria-label={resolvedAriaLabel}
+            onClick={() => (activeIde ? launchIde(activeIde.id) : openSystemDefault())}
+            className="inline-flex items-center gap-1.5 pl-2 pr-1.5 transition-colors hover:bg-[var(--bg-hover)]"
+          >
+            <ExternalAppIcon id={activeIde?.id ?? "default-app"} className={iconCls} />
+            <span>{t("ccs.files.openBtn")}</span>
+          </button>
+          <span className="my-1 w-px bg-[var(--border-subtle)]" />
+          <button
+            type="button"
+            aria-label={t("ccs.files.externalIdeChoose")}
+            aria-haspopup="menu"
+            aria-expanded={open}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (open) setOpen(false);
+              else openMenuNow();
+            }}
+            className="inline-flex items-center justify-center px-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <ChevronDown className="h-3 w-3" />
+          </button>
+        </div>
       )}
       {popoverNode &&
         (typeof document !== "undefined" && document.body
           ? createPortal(popoverNode, document.body)
           : popoverNode)}
-    </>
+    </div>
   );
 };

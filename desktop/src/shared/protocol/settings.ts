@@ -147,6 +147,9 @@ export type ExternalIdeId =
   | "zed"
   | "trae"
   | "webstorm"
+  | "terminal"
+  | "git-bash"
+  | "wsl"
   | "custom";
 export type ExternalIdePreference = "auto" | ExternalIdeId;
 

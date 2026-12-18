@@ -199,6 +199,49 @@ const IDE_SPECS: readonly ExternalIdeSpec[] = [
       "/snap/bin/webstorm",
       path.posix.join(homeDir, ".local", "share", "JetBrains", "Toolbox", "scripts", "webstorm")
     ]
+  },
+  {
+    id: "terminal",
+    label: "Terminal",
+    cliNames: ["wt", "x-terminal-emulator", "gnome-terminal", "konsole"],
+    winPaths: (env, homeDir) => {
+      const localAppData = env.LOCALAPPDATA || path.win32.join(homeDir, "AppData", "Local");
+      const systemRoot = env.SystemRoot || "C:\\Windows";
+      return [
+        path.win32.join(localAppData, "Microsoft", "WindowsApps", "wt.exe"),
+        path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+      ];
+    },
+    darwinPaths: () => ["/usr/bin/open"],
+    linuxPaths: () => ["/usr/bin/x-terminal-emulator", "/usr/bin/gnome-terminal", "/usr/bin/konsole"]
+  },
+  {
+    id: "git-bash",
+    label: "Git Bash",
+    cliNames: ["git-bash"],
+    winPaths: (env, homeDir) => {
+      const programFiles = env.ProgramFiles || "C:\\Program Files";
+      const programFilesX86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+      const localAppData = env.LOCALAPPDATA || path.win32.join(homeDir, "AppData", "Local");
+      return [
+        path.win32.join(programFiles, "Git", "git-bash.exe"),
+        path.win32.join(programFilesX86, "Git", "git-bash.exe"),
+        path.win32.join(localAppData, "Programs", "Git", "git-bash.exe")
+      ];
+    },
+    darwinPaths: () => [],
+    linuxPaths: () => []
+  },
+  {
+    id: "wsl",
+    label: "WSL",
+    cliNames: ["wsl"],
+    winPaths: (env) => {
+      const systemRoot = env.SystemRoot || "C:\\Windows";
+      return [path.win32.join(systemRoot, "System32", "wsl.exe")];
+    },
+    darwinPaths: () => [],
+    linuxPaths: () => []
   }
 ];
 
@@ -338,7 +381,7 @@ export function detectExternalIdes(options: DetectExternalIdesOptions = {}): Det
       label: spec.label,
       command: resolved ?? spec.cliNames[0],
       available: Boolean(resolved),
-      supportsLineJump: true
+      supportsLineJump: spec.id !== "terminal" && spec.id !== "git-bash" && spec.id !== "wsl"
     });
   }
 
@@ -372,12 +415,37 @@ export function normalizePositivePosition(raw: unknown): number | undefined {
   return n >= 1 ? n : undefined;
 }
 
-/** 根据目标 IDE 构造精准打开参数（支持文件行/列跳转与目录打开）。 */
+/** 根据目标 IDE / 外部终端构造精准打开参数（支持文件行/列跳转与目录打开）。 */
 export function buildExternalIdeArgs(
   ideId: ExternalIdeId,
   targetPath: string,
-  opts: { isDirectory: boolean; line?: number; column?: number }
+  opts: { isDirectory: boolean; line?: number; column?: number; command?: string }
 ): string[] {
+  const targetDir = opts.isDirectory ? targetPath : path.dirname(targetPath);
+
+  if (ideId === "terminal") {
+    const cmdBase = path.basename(opts.command || "").toLowerCase();
+    if (cmdBase === "wt.exe" || cmdBase === "wt") {
+      return ["-d", targetDir];
+    }
+    if (cmdBase === "open") {
+      return ["-a", "Terminal", targetDir];
+    }
+    if (cmdBase === "powershell.exe" || cmdBase === "pwsh.exe") {
+      return ["-NoExit", "-Command", `Set-Location -LiteralPath '${targetDir.replace(/'/g, "''")}'`];
+    }
+    if (cmdBase === "gnome-terminal" || cmdBase === "konsole") {
+      return ["--working-directory", targetDir];
+    }
+    return [targetDir];
+  }
+  if (ideId === "git-bash") {
+    return [`--cd=${targetDir}`];
+  }
+  if (ideId === "wsl") {
+    return ["--cd", targetDir];
+  }
+
   const line = opts.isDirectory ? undefined : normalizePositivePosition(opts.line);
   const column = line ? normalizePositivePosition(opts.column) : undefined;
 
@@ -457,12 +525,15 @@ export async function launchExternalIde(
     }
   }
 
-  const line = params.isDirectory ? undefined : normalizePositivePosition(params.line);
+  const isTerminalTarget =
+    selected.id === "terminal" || selected.id === "git-bash" || selected.id === "wsl";
+  const line = params.isDirectory || isTerminalTarget ? undefined : normalizePositivePosition(params.line);
   const column = line ? normalizePositivePosition(params.column) : undefined;
   const args = buildExternalIdeArgs(selected.id, params.targetPath, {
     isDirectory: params.isDirectory,
     line,
-    column
+    column,
+    command: selected.command
   });
   const launchCwd = params.isDirectory ? params.targetPath : path.dirname(params.targetPath);
   const spawnFn = params.spawnManagedImpl ?? (spawnManaged as unknown as LaunchExternalIdeParams["spawnManagedImpl"])!;
@@ -483,7 +554,7 @@ export async function launchExternalIde(
         cwd: launchCwd,
         detached: true,
         stdio: "ignore",
-        windowsHide: true
+        windowsHide: !isTerminalTarget
       });
     } catch (err) {
       finish(err instanceof Error ? err : new Error(String(err)));

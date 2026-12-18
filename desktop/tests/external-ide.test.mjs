@@ -136,6 +136,22 @@ test("buildExternalIdeArgs 按各 IDE 约定生成精准 file:line[:col] 参数�
       mod.buildExternalIdeArgs("vscode", "/repo/a.ts", { isDirectory: false, line: 0 }),
       ["/repo/a.ts"]
     );
+    // Terminal / Git Bash / WSL 打开文件时自动取父目录并生成各自目录参数
+    assert.deepEqual(
+      mod.buildExternalIdeArgs("terminal", "C:\\repo\\src\\a.ts", {
+        isDirectory: false,
+        command: "C:\\Users\\Dev\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe"
+      }),
+      ["-d", path.dirname("C:\\repo\\src\\a.ts")]
+    );
+    assert.deepEqual(
+      mod.buildExternalIdeArgs("git-bash", "C:\\repo", { isDirectory: true }),
+      ["--cd=C:\\repo"]
+    );
+    assert.deepEqual(
+      mod.buildExternalIdeArgs("wsl", "C:\\repo", { isDirectory: true }),
+      ["--cd", "C:\\repo"]
+    );
   } finally {
     cleanup();
   }

@@ -240,6 +240,8 @@ export const zhCcsChat = {
   "ccs.files.treeBackWorkspace": "返回工作区",
   "ccs.files.treeZenFullTip": "Zen 模式：可浏览任意目录与全部文件",
   "ccs.files.openInIde": "外部 IDE",
+  "ccs.files.openBtn": "打开",
+  "ccs.files.openDefaultApp": "默认应用",
   "ccs.files.openInIdeNamed": "在 {ide} 中打开",
   "ccs.files.openInIdeTitle": "在外部 IDE 中打开当前文件（自动定位行号）",
   "ccs.files.externalIdeChoose": "选择外部 IDE 打开",

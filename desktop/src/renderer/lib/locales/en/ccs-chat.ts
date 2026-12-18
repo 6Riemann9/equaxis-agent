@@ -242,6 +242,8 @@ export const enCcsChat = {
   "ccs.files.treeBackWorkspace": "Workspace",
   "ccs.files.treeZenFullTip": "Zen Mode: browse any folder & all files",
   "ccs.files.openInIde": "External IDE",
+  "ccs.files.openBtn": "Open",
+  "ccs.files.openDefaultApp": "Default app",
   "ccs.files.openInIdeNamed": "Open in {ide}",
   "ccs.files.openInIdeTitle": "Open current file in external IDE at cursor line",
   "ccs.files.externalIdeChoose": "Open with External IDE",
