@@ -8,8 +8,8 @@ import { MESSAGES } from "./src/renderer/lib/locales";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-/** Each translation key occurs in both dictionaries. Emit it once, keeping the
- * synchronous API but skipping the per-category object spreads on startup. */
+/** Each translation key occurs in both dictionaries. Emit it once with shared
+ * namespace prefix deduplication, keeping the synchronous API and exact key order. */
 function compactTranslations(): Plugin {
   return {
     name: "equaxis-translations",
@@ -21,6 +21,58 @@ function compactTranslations(): Plugin {
       const enKeys = Object.keys(MESSAGES.en);
       // Preserve enumeration order if a future locale uses a different order.
       if (keys.length !== enKeys.length || keys.some((key, i) => enKeys[i] !== key)) return null;
+      const SEP = "\u001f";
+      const canUsePackedString = keys.every(
+        (key) => !key.includes(SEP) && !MESSAGES.zh[key].includes(SEP) && !MESSAGES.en[key].includes(SEP)
+      );
+      if (canUsePackedString) {
+        const prefixCounts = new Map<string, number>();
+        for (const key of keys) {
+          const dot = key.lastIndexOf(".");
+          if (dot > 0) {
+            const prefix = key.slice(0, dot + 1);
+            prefixCounts.set(prefix, (prefixCounts.get(prefix) ?? 0) + 1);
+          }
+        }
+        const prefixes: string[] = [];
+        const prefixIndex = new Map<string, number>();
+        for (const [prefix, count] of prefixCounts) {
+          if (count >= 2 && prefix.length >= 4) {
+            prefixIndex.set(prefix, prefixes.length);
+            prefixes.push(prefix);
+          }
+        }
+        const cells: string[] = [];
+        for (const key of keys) {
+          const dot = key.lastIndexOf(".");
+          const prefix = dot > 0 ? key.slice(0, dot + 1) : "";
+          const idx = prefix ? prefixIndex.get(prefix) : undefined;
+          const packedKey = idx !== undefined ? `${idx.toString(36)}:${key.slice(dot + 1)}` : `:${key}`;
+          cells.push(packedKey, MESSAGES.zh[key], MESSAGES.en[key]);
+        }
+        return {
+          code: `
+            function createMessages() {
+              const p = ${JSON.stringify(prefixes.join(SEP))}.split(${JSON.stringify(SEP)});
+              const r = ${JSON.stringify(cells.join(SEP))}.split(${JSON.stringify(SEP)});
+              const zh = {}, en = {};
+              for (let i = 0; i < r.length; i += 3) {
+                const k = r[i];
+                const c = k.indexOf(":");
+                const key = c > 0 ? p[parseInt(k.slice(0, c), 36)] + k.slice(c + 1) : k.slice(1);
+                zh[key] = r[i + 1];
+                en[key] = r[i + 2];
+              }
+              return { zh, en };
+            }
+            export const MESSAGES = createMessages();
+            export const { zh: zhMessages, en: enMessages } = MESSAGES;
+            export * from "./zh";
+            export * from "./en";
+          `,
+          map: null
+        };
+      }
       const rows = keys.flatMap((key) => [key, MESSAGES.zh[key], MESSAGES.en[key]]);
       return {
         code: `

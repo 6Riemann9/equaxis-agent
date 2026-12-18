@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#15181D" />
+    <meta name="theme-color" content="#151818" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <title>Equaxis PA</title>
@@ -27,7 +27,7 @@
           root.dataset.brand = brand;
           var mc = document.querySelector('meta[name="theme-color"]');
           if (mc) {
-            mc.setAttribute("content", brand === "atelier" ? "#EFECE4" : brand === "celadon" ? "#F5F6F8" : "#15181D");
+            mc.setAttribute("content", brand === "atelier" ? "#F0EEE6" : brand === "celadon" ? "#EBF1F4" : "#151818");
           }
         } catch (e) {
           /* catch-ok: 隐私浏览模式下 localStorage 不可用时使用默认暗色主题 */
@@ -43,21 +43,21 @@
         width: 100%;
         height: 100%;
         height: 100dvh;
-        background-color: #191b20;
-        color: #f1f3f6;
+        background-color: #181c1c;
+        color: #e3e7e7;
         overflow: hidden;
       }
       html[data-brand="celadon"],
       html[data-brand="celadon"] body,
       html[data-brand="celadon"] #root {
-        background-color: #fbfcfd;
-        color: #151a21;
+        background-color: #f2f7f9;
+        color: #192026;
       }
       html[data-brand="atelier"],
       html[data-brand="atelier"] body,
       html[data-brand="atelier"] #root {
         background-color: #f7f5ef;
-        color: #1b1916;
+        color: #1f1d19;
       }
     </style>
   </head>

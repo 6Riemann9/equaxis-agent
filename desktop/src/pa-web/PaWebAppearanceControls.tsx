@@ -16,24 +16,24 @@ export const PA_WEB_THEME_PRESETS: readonly BrandThemePreset[] = [
   {
     id: "obsidian",
     theme: "dark",
-    dotColor: "#7DCFB6",
-    metaThemeColor: "#15181D",
+    dotColor: "#7BD1BE",
+    metaThemeColor: "#151818",
     labelZh: "暮墨",
     labelEn: "Obsidian"
   },
   {
     id: "celadon",
     theme: "light",
-    dotColor: "#2A6756",
-    metaThemeColor: "#F5F6F8",
+    dotColor: "#286383",
+    metaThemeColor: "#EBF1F4",
     labelZh: "瓷青",
     labelEn: "Celadon"
   },
   {
     id: "atelier",
     theme: "light",
-    dotColor: "#A8411D",
-    metaThemeColor: "#EFECE4",
+    dotColor: "#9D4219",
+    metaThemeColor: "#F0EEE6",
     labelZh: "宣纸",
     labelEn: "Atelier"
   }

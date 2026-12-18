@@ -17,6 +17,7 @@ import { isSwarmWorkerSession } from "./lib/swarm-sessions";
 import { hasVisibleBlockingOverlay } from "./lib/useFocusTrap";
 import { resetAppZoom, restoreSavedAppZoom, zoomInApp, zoomOutApp } from "./lib/window-zoom";
 import { TopNavBar } from "./components/TopNavBar";
+import { GlobalTooltipLayer } from "./components/ui/GlobalTooltipLayer";
 import { useWindowBootstrap } from "./hooks/useWindowBootstrap";
 import { useDesktopStore } from "./store/useDesktopStore";
 
@@ -671,6 +672,7 @@ export const App: React.FC = () => {
           />
         ) : null}
       </Suspense>
+      <GlobalTooltipLayer />
     </div>
   );
 };

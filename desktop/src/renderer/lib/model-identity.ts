@@ -81,6 +81,29 @@ export function modelDisplayName(model: ModelRef & { name?: string }): string {
     : name;
 }
 
+/**
+ * 将原始 `modelLabel`（如 `magpie/auto/deepseek-v4.1-flash`）转换为适合消息头展示的可读短名：
+ * 优先复用模型目录中的显示名；未命中时仅剥离路由前缀，完整原始值保留给调用方 `title` 提示。
+ */
+export function formatReadableModelLabel(
+  label?: string | null,
+  models?: readonly (ModelRef & { name?: string })[]
+): string {
+  if (typeof label !== "string") return "";
+  const trimmed = label.trim();
+  if (!trimmed) return "";
+  const parsed = parseModelLabel(trimmed);
+  if (!parsed) return trimmed;
+  const matched = models?.find(
+    (m) => m.provider === parsed.provider && m.id === parsed.id
+  );
+  if (matched) return modelDisplayName(matched);
+  if (parsed.provider.toLowerCase() === "magpie" && parsed.id.startsWith("auto/")) {
+    return parsed.id.slice("auto/".length) || parsed.id;
+  }
+  return parsed.id;
+}
+
 /** Filter only the models the caller already allowed for this network profile. */
 export function listPickerModels<T extends ModelRef & { name?: string }>(
   models: readonly T[], pins: readonly string[], query: string

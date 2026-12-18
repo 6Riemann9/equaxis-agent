@@ -80,7 +80,7 @@ async function loadRendererBundle() {
             'export { wrapPromptInstruction, stripPromptInstruction, serializeQuotePromptBlock, parsePersistedUserMessage, extractLeadingMarkdownQuote } from "./src/shared/prompt-instruction.ts";',
             'export { createQuoteAttachment, appendQuoteAttachment, createCommandAttachment, appendCommandAttachment, removeLastCommandAttachment, createMentionAttachment, appendMentionAttachment, removeLastInlineTokenAttachment } from "./src/renderer/lib/composer-attachments.ts";',
             'export { ComposerAttachmentStrip } from "./src/renderer/components/composer/ComposerAttachments.tsx";',
-            'export { UserMessageContent, getCleanUserMessageText } from "./src/renderer/components/chat/UserMessageContent.tsx";'
+            'export { UserMessageContent, CollapsibleUserMessageBody, getCleanUserMessageText, estimateUserMessageVisualLines, shouldCollapseUserMessageText } from "./src/renderer/components/chat/UserMessageContent.tsx";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -1527,4 +1527,157 @@ test("14. ask-user 扩展在 Effect 中断退出时通过 Cause.isInterruptedOnl
   );
   assert.equal(res.details.cancelled, true);
   assert.equal(res.details.answer, null);
+});
+
+test("15. 长用户消息默认折叠（覆盖无换行中文长段与多行文本）、支持点击展开收起与搜索命中自动展开", async () => {
+  const m = await loadRendererBundle();
+
+  // 1) 等效视觉行数与阈值边界
+  assert.equal(m.shouldCollapseUserMessageText(""), false);
+  assert.equal(m.shouldCollapseUserMessageText(null), false);
+  assert.equal(m.shouldCollapseUserMessageText("帮我修一下登录 bug"), false);
+  assert.equal(m.shouldCollapseUserMessageText("中文短段测试".repeat(30)), false); // 180 汉字 ≈ 5 视觉行
+  assert.equal(m.shouldCollapseUserMessageText(Array.from({ length: 8 }, (_, i) => `line-${i}`).join("\n")), false);
+  assert.equal(m.shouldCollapseUserMessageText(Array.from({ length: 9 }, (_, i) => `line-${i}`).join("\n")), true);
+
+  // 复现单段无换行超长中文小作文（无任何 \n）
+  const longSingleLineZh = "疯狂星期四请我吃炸鸡原味鸡汉堡薯条可乐套餐".repeat(40); // 800 汉字无换行
+  assert.equal(longSingleLineZh.includes("\n"), false);
+  assert.ok(m.estimateUserMessageVisualLines(longSingleLineZh) >= 9);
+  assert.equal(m.shouldCollapseUserMessageText(longSingleLineZh), true);
+
+  // 超长英文无换行文本同样触发折叠
+  const longSingleLineEn = "abcdefghij ".repeat(75); // 825 ASCII 字符无换行
+  assert.equal(m.shouldCollapseUserMessageText(longSingleLineEn), true);
+
+  // 2) SSR 渲染校验：短消息不折叠，长消息默认折叠并输出展开按钮，搜索命中自动展开
+  const shortHtml = renderToStaticMarkup(
+    React.createElement(m.UserMessageContent, {
+      text: "简短提问，不需要折叠",
+      locale: "zh"
+    })
+  );
+  assert.ok(shortHtml.includes('data-testid="user-message-body"'));
+  assert.ok(shortHtml.includes('data-collapsed="false"'));
+  assert.equal(shortHtml.includes('data-testid="user-message-toggle-btn"'), false);
+
+  const collapsedZhHtml = renderToStaticMarkup(
+    React.createElement(m.UserMessageContent, {
+      text: longSingleLineZh,
+      locale: "zh"
+    })
+  );
+  assert.ok(collapsedZhHtml.includes('data-collapsed="true"'));
+  assert.ok(collapsedZhHtml.includes("max-h-[10.2em]"));
+  assert.ok(collapsedZhHtml.includes('data-testid="user-message-toggle-btn"'));
+  assert.ok(collapsedZhHtml.includes('aria-expanded="false"'));
+  assert.ok(collapsedZhHtml.includes("展开全文"));
+
+  const collapsedEnHtml = renderToStaticMarkup(
+    React.createElement(m.UserMessageContent, {
+      text: longSingleLineEn,
+      locale: "en"
+    })
+  );
+  assert.ok(collapsedEnHtml.includes('data-collapsed="true"'));
+  assert.ok(collapsedEnHtml.includes("Show more"));
+
+  // 搜索命中长消息正文时自动展开，避免高亮被裁剪
+  const findHitHtml = renderToStaticMarkup(
+    React.createElement(m.UserMessageContent, {
+      text: longSingleLineZh,
+      locale: "zh",
+      highlightQuery: "原味鸡",
+      isActiveFindMatch: false
+    })
+  );
+  assert.ok(findHitHtml.includes('data-collapsed="false"'));
+  assert.equal(findHitHtml.includes('data-testid="user-message-toggle-btn"'), false);
+
+  // 搜索未命中且非当前焦点时保持折叠
+  const findMissHtml = renderToStaticMarkup(
+    React.createElement(m.UserMessageContent, {
+      text: longSingleLineZh,
+      locale: "zh",
+      highlightQuery: "不存在的词",
+      isActiveFindMatch: false
+    })
+  );
+  assert.ok(findMissHtml.includes('data-collapsed="true"'));
+
+  // 3) 真实 React 19 Hooks 状态切换：点击「展开全文」-> 展开态「收起」-> 再点击恢复折叠态
+  const internals = React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  assert.ok(internals && "H" in internals);
+  const hooks = [];
+  let hookIdx = 0;
+  const dispatcher = {
+    useState(init) {
+      const i = hookIdx++;
+      if (!(i in hooks)) hooks[i] = typeof init === "function" ? init() : init;
+      return [
+        hooks[i],
+        (updater) => {
+          hooks[i] = typeof updater === "function" ? updater(hooks[i]) : updater;
+        }
+      ];
+    },
+    useMemo(fn) {
+      return fn();
+    },
+    useCallback(fn) {
+      return fn;
+    },
+    useSyncExternalStore(_subscribe, getSnapshot) {
+      return getSnapshot();
+    },
+    useDebugValue() {}
+  };
+  const findNode = (node, pred) => {
+    if (!node || typeof node !== "object") return null;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const hit = findNode(item, pred);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (pred(node)) return node;
+    if (node.props && "children" in node.props) return findNode(node.props.children, pred);
+    return null;
+  };
+  const renderBody = () => {
+    const prev = internals.H;
+    hookIdx = 0;
+    internals.H = dispatcher;
+    try {
+      return m.CollapsibleUserMessageBody({
+        plainText: longSingleLineZh,
+        locale: "zh",
+        children: longSingleLineZh
+      });
+    } finally {
+      internals.H = prev;
+    }
+  };
+
+  // 初始折叠态
+  const treeCollapsed = renderBody();
+  const bodyNode1 = findNode(treeCollapsed, (n) => n.props?.["data-testid"] === "user-message-body");
+  const toggleBtn1 = findNode(treeCollapsed, (n) => n.props?.["data-testid"] === "user-message-toggle-btn");
+  assert.equal(bodyNode1?.props?.["data-collapsed"], "true");
+  assert.equal(toggleBtn1?.props?.["aria-expanded"], false);
+
+  // 点击展开
+  toggleBtn1.props.onClick();
+  const treeExpanded = renderBody();
+  const bodyNode2 = findNode(treeExpanded, (n) => n.props?.["data-testid"] === "user-message-body");
+  const toggleBtn2 = findNode(treeExpanded, (n) => n.props?.["data-testid"] === "user-message-toggle-btn");
+  assert.equal(bodyNode2?.props?.["data-collapsed"], "false");
+  assert.equal(toggleBtn2?.props?.["aria-expanded"], true);
+
+  // 再次点击收起
+  toggleBtn2.props.onClick();
+  const treeReCollapsed = renderBody();
+  const bodyNode3 = findNode(treeReCollapsed, (n) => n.props?.["data-testid"] === "user-message-body");
+  assert.equal(bodyNode3?.props?.["data-collapsed"], "true");
 });

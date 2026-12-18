@@ -88,9 +88,9 @@ const BRAND_WINDOW_CHROME: Record<
   BrandThemeId,
   { bg: string; topbar: string; symbol: string }
 > = {
-  obsidian: { bg: "#191B20", topbar: "#15181D", symbol: "#B1B8C7" },
-  celadon: { bg: "#FBFCFD", topbar: "#F5F6F8", symbol: "#35404E" },
-  atelier: { bg: "#F7F5EF", topbar: "#EFECE4", symbol: "#645D53" }
+  obsidian: { bg: "#181C1C", topbar: "#151818", symbol: "#B4B9BA" },
+  celadon: { bg: "#F2F7F9", topbar: "#EBF1F4", symbol: "#4A5358" },
+  atelier: { bg: "#F7F5EF", topbar: "#F0EEE6", symbol: "#524E48" }
 };
 
 function resolveWindowChrome(settings: DesktopSettings) {

@@ -8,6 +8,7 @@ import type { DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { findMatchesInMessages, type ChatFindSection } from "../../lib/chat-find";
 import {
   formatWorkedDurationLabel,
+  isCompactInlineThinkingTurn,
   isShortCompactThinking,
   summarizeTurnWorkStats,
   type AssistantTurnGroup
@@ -18,24 +19,14 @@ import { ChatMarkdownContent } from "../ChatMarkdownContent";
 import { NerdChevronIcon } from "../NerdIcons";
 import { SharedThinkingFold, SharedToolCard } from "./ChatMessageShared";
 
-export const AssistantTurnWorkFold: React.FC<{
+/** 共享助手过程折叠状态：供头部内联轻思考按钮与下方完整 AssistantTurnWorkFold 同步展开态 */
+export function useAssistantTurnFoldState(params: {
   group: AssistantTurnGroup;
-  locale: Locale;
   verbosity: VerbosityMode;
   defaultView: DefaultTranscriptView;
   highlightQuery?: string;
-  activeHitMessageId?: string | null;
-  activeFindSection?: ChatFindSection | null;
-}> = ({
-  group,
-  locale,
-  verbosity,
-  defaultView,
-  highlightQuery = "",
-  activeHitMessageId = null,
-  activeFindSection = null
-}) => {
-  const t = useT(locale);
+}) {
+  const { group, verbosity, defaultView, highlightQuery = "" } = params;
   const trimmedQuery = highlightQuery.trim();
   const hasProcessFindHit = Boolean(
     trimmedQuery && findMatchesInMessages(group.processSteps, trimmedQuery).length > 0
@@ -48,6 +39,96 @@ export const AssistantTurnWorkFold: React.FC<{
     defaultView === "verbose";
 
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const wasActiveRef = useRef(group.isActive);
+
+  useEffect(() => {
+    if (wasActiveRef.current && !group.isActive && group.finalMessage) {
+      // 尊重用户在运行期间手动点开/固定的展开态，仅在未手动操作时回归默认折叠
+      setUserOpen((prev) => (prev === true ? true : null));
+    }
+    wasActiveRef.current = group.isActive;
+  }, [group.isActive, group.finalMessage]);
+
+  const expanded =
+    group.hasPendingApproval || hasProcessFindHit || (userOpen !== null ? userOpen : defaultOpen);
+  const canInlineInHeader = isCompactInlineThinkingTurn(group, {
+    verbosity,
+    defaultView,
+    hasProcessFindHit
+  });
+
+  return {
+    expanded,
+    hasProcessFindHit,
+    canInlineInHeader,
+    showInlineToggle: canInlineInHeader && !expanded,
+    setExpanded: (next: boolean) => setUserOpen(next),
+    toggleExpanded: () => setUserOpen(!expanded)
+  };
+}
+
+/** 内联在消息头中的轻量纯思考展开开关（仅用于已完成、无工具调用且折叠态的回合） */
+export const CompactInlineThinkingToggle: React.FC<{
+  group: AssistantTurnGroup;
+  locale: Locale;
+  onExpand: () => void;
+}> = ({ group, locale, onExpand }) => {
+  const t = useT(locale);
+  const summaryTooltip = t("chatTools.workedStepSummary", { steps: group.stepCount });
+  const label =
+    group.elapsedMs >= 1000
+      ? formatWorkedDurationLabel(group.elapsedMs, t)
+      : t("ccs.chat.thinkingProcess");
+
+  return (
+    <button
+      type="button"
+      data-testid="assistant-work-fold-toggle"
+      aria-expanded={false}
+      aria-label={t("chatTools.toggleWorkLog")}
+      title={summaryTooltip}
+      onClick={onExpand}
+      className="ml-0.5 inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-normal text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)]/65 hover:text-[var(--text-secondary)] focus-visible:text-[var(--text-secondary)]"
+    >
+      <span>{label}</span>
+      <NerdChevronIcon
+        direction="right"
+        className="h-2.5 w-2.5 shrink-0 opacity-75 transition-transform duration-150"
+      />
+    </button>
+  );
+};
+
+export const AssistantTurnWorkFold: React.FC<{
+  group: AssistantTurnGroup;
+  locale: Locale;
+  verbosity: VerbosityMode;
+  defaultView: DefaultTranscriptView;
+  highlightQuery?: string;
+  activeHitMessageId?: string | null;
+  activeFindSection?: ChatFindSection | null;
+  expanded?: boolean;
+  onToggleExpanded?: () => void;
+  hideWhenCollapsed?: boolean;
+}> = ({
+  group,
+  locale,
+  verbosity,
+  defaultView,
+  highlightQuery = "",
+  activeHitMessageId = null,
+  activeFindSection = null,
+  expanded: controlledExpanded,
+  onToggleExpanded,
+  hideWhenCollapsed = false
+}) => {
+  const t = useT(locale);
+  const internalFold = useAssistantTurnFoldState({
+    group,
+    verbosity,
+    defaultView,
+    highlightQuery
+  });
   const [bulkThinking, setBulkThinking] = useState<{ expanded: boolean; version: number } | null>(
     null
   );
@@ -55,8 +136,6 @@ export const AssistantTurnWorkFold: React.FC<{
 
   useEffect(() => {
     if (wasActiveRef.current && !group.isActive && group.finalMessage) {
-      // 尊重用户在运行期间手动点开/固定的展开态，仅在未手动操作时回归默认折叠
-      setUserOpen((prev) => (prev === true ? true : null));
       setBulkThinking(null);
     }
     wasActiveRef.current = group.isActive;
@@ -64,8 +143,8 @@ export const AssistantTurnWorkFold: React.FC<{
 
   if (!group.hasProcess) return null;
 
-  const expanded =
-    group.hasPendingApproval || hasProcessFindHit || (userOpen !== null ? userOpen : defaultOpen);
+  const expanded = controlledExpanded ?? internalFold.expanded;
+  if (hideWhenCollapsed && !expanded) return null;
   const collapsibleThinkingCount = group.processSteps.filter(
     (step) => Boolean(step.thinking) && !isShortCompactThinking(step.thinking)
   ).length;
@@ -137,13 +216,13 @@ export const AssistantTurnWorkFold: React.FC<{
           aria-expanded={expanded}
           aria-label={t("chatTools.toggleWorkLog")}
           title={summaryTooltip}
-          onClick={() => setUserOpen(!expanded)}
-          className={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border px-2 py-1 text-left text-[12px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-secondary)] focus-visible:border-[var(--accent-primary)]/70 ${
+          onClick={() => (onToggleExpanded ? onToggleExpanded() : internalFold.setExpanded(!expanded))}
+          className={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border px-2 py-0.5 text-left text-[11.5px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-secondary)] focus-visible:border-[var(--accent-primary)]/70 ${
             workStats.failedCount > 0
               ? "border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)]/35"
               : expanded
                 ? "border-[var(--border-subtle)] bg-[var(--bg-surface)]/45"
-                : "border-transparent"
+                : "-ml-2 border-transparent"
           }`}
         >
           {group.isActive ? (

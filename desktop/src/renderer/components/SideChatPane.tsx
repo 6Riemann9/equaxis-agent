@@ -16,6 +16,7 @@ import type {
 } from "../store/slices/session/side-chat-actions";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { ChatMarkdownLink, ChatMarkdownTable } from "./ChatMarkdownContent";
+import { CollapsibleUserMessageBody } from "./chat/UserMessageContent";
 import { CodeBlock } from "./CodeBlock";
 
 const SIDE_CHAT_REMARK_PLUGINS = [remarkGfm];
@@ -212,7 +213,7 @@ export const SideChatPane: React.FC = () => {
             msg.role === "user" ? (
               <div key={msg.id} className="flex justify-end">
                 <div
-                  className="max-w-[88%] rounded-2xl bg-[var(--bg-surface)]/92 px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)]"
+                  className="max-w-[88%] rounded-2xl border border-[var(--border-user-bubble)] bg-[var(--bg-user-bubble)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)]"
                   style={{ fontFamily: "var(--font-response)" }}
                 >
                   {msg.quotedText && (
@@ -245,7 +246,11 @@ export const SideChatPane: React.FC = () => {
                       ))}
                     </div>
                   )}
-                  {msg.text && <div className="whitespace-pre-wrap break-words">{msg.text}</div>}
+                  {msg.text && (
+                    <CollapsibleUserMessageBody plainText={msg.text} locale={locale}>
+                      {msg.text}
+                    </CollapsibleUserMessageBody>
+                  )}
                 </div>
               </div>
             ) : (

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Menu, PanelLeftOpen, RefreshCw, ServerOff } from "lucide-react";
 import { EquaxisMark } from "@/components/EquaxisMark";
+import { GlobalTooltipLayer } from "@/components/ui/GlobalTooltipLayer";
 import { RemoteNodeWorkspace } from "@/components/pa/RemoteNodeWorkspace";
 import { setDesktopClient } from "@/lib/client";
 import { selectByLocale } from "@/lib/i18n";
@@ -309,6 +310,7 @@ export const PaWebApp: React.FC = () => {
           </div>
         )}
       </main>
+      <GlobalTooltipLayer />
     </div>
   );
 };
