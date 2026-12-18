@@ -33,6 +33,7 @@ export const zhA11y = {
   "a11y.revoke": "撤销",
   "a11y.abort": "中止执行",
   "a11y.collapseAllFolders": "折叠全部文件夹",
+  "a11y.findInFile": "在当前文件中搜索与替换",
   "a11y.showFileTree": "显隐文件树",
   "a11y.moreEditorOptions": "更多文件与编辑器选项",
   "a11y.dismiss": "关闭提示",

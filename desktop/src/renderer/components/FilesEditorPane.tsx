@@ -13,7 +13,8 @@ import {
   MoreHorizontal,
   Quote,
   RefreshCw,
-  Save
+  Save,
+  Search
 } from "lucide-react";
 import type { FileTreeNode } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
@@ -28,7 +29,6 @@ import {
 import { appendMentionAttachment, appendQuoteAttachment } from "../lib/composer-attachments";
 import { useT } from "../lib/i18n";
 import {
-  buildEditorSelectionQuote,
   buildRichPreviewSelectionQuote,
   EditorContextMenu,
   type EditorSelectionQuote,
@@ -36,14 +36,11 @@ import {
   getParentDirectoryPath,
   mergeTreeChildren
 } from "./files/EditorSelectionActions";
+import { EquaxisCodeEditor, type EquaxisCodeEditorHandle } from "./files/EquaxisCodeEditor";
 import { FilesTreeSidebar } from "./files/FilesTreeSidebar";
 import { contextMenuTrigger } from "../lib/useMenuNavigation";
 import { detectDualModePreviewKind, FileRichPreview } from "./files/FileRichPreview";
-import {
-  ensureHighlighterReady,
-  highlightCodeToHtmlSync,
-  inferLanguageFromPath
-} from "../lib/shiki";
+import { inferLanguageFromPath } from "../lib/shiki";
 import { useDesktopStore } from "../store/useDesktopStore";
 import {
   NerdChevronIcon,
@@ -52,7 +49,6 @@ import {
   NerdPreviewGlobeIcon
 } from "./NerdIcons";
 
-const MAX_HIGHLIGHT_CHARS = 150_000;
 const FILES_EDITOR_PREFS_STORAGE_KEY = "equaxis.desktop.filesEditorPrefs.v1";
 
 type FileTreePosition = "auto" | "left" | "right";
@@ -101,9 +97,7 @@ function writeFilesEditorPrefs(prefs: FilesEditorPrefs): void {
 
 export const FilesEditorPane: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
-  const theme = useDesktopStore((s) => s.theme);
-  const darkCodeTheme = useDesktopStore((s) => s.settings.code.darkCodeTheme);
-  const lightCodeTheme = useDesktopStore((s) => s.settings.code.lightCodeTheme);
+  const brandTheme = useDesktopStore((s) => s.brandTheme);
   const shortcuts = useDesktopStore((s) => s.settings?.shortcuts);
   const cwd = useDesktopStore((s) => s.cwd);
   const permissionMode = useDesktopStore((s) => s.permissionMode);
@@ -163,8 +157,8 @@ export const FilesEditorPane: React.FC = () => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [justSaved, setJustSaved] = useState(false);
-  const [highlighterEpoch, setHighlighterEpoch] = useState(0);
-  const [wrappedLineHeights, setWrappedLineHeights] = useState<number[] | null>(null);
+  const [localDirtyPath, setLocalDirtyPath] = useState<string | null>(null);
+  const [liveDocMetrics, setLiveDocMetrics] = useState<{ lineCount: number; charCount: number } | null>(null);
   const [viewModeByPath, setViewModeByPath] = useState<Record<string, "preview" | "source">>({});
   const [browseRoot, setBrowseRoot] = useState<string | null>(null);
   const [showAllOverride, setShowAllOverride] = useState<boolean | null>(null);
@@ -177,11 +171,8 @@ export const FilesEditorPane: React.FC = () => {
   const menuRef = useRef<HTMLDivElement>(null);
   const menuPopoverRef = useRef<HTMLDivElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
-  const gutterRef = useRef<HTMLDivElement>(null);
-  const highlightRef = useRef<HTMLDivElement>(null);
-  const editorRef = useRef<HTMLTextAreaElement>(null);
+  const cmEditorRef = useRef<EquaxisCodeEditorHandle>(null);
   const previewRef = useRef<HTMLDivElement>(null);
-  const wrapMeasureHostRef = useRef<HTMLDivElement | null>(null);
   const justSavedTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -191,10 +182,6 @@ export const FilesEditorPane: React.FC = () => {
   useEffect(() => () => {
     if (justSavedTimerRef.current !== null) {
       window.clearTimeout(justSavedTimerRef.current);
-    }
-    if (wrapMeasureHostRef.current && wrapMeasureHostRef.current.parentNode) {
-      wrapMeasureHostRef.current.parentNode.removeChild(wrapMeasureHostRef.current);
-      wrapMeasureHostRef.current = null;
     }
   }, []);
 
@@ -260,7 +247,9 @@ export const FilesEditorPane: React.FC = () => {
       ? previewFile.content
       : "";
 
-  const isDirty = Boolean(currentRelPath && editorDirty[currentRelPath]);
+  const isDirty = Boolean(
+    currentRelPath && (editorDirty[currentRelPath] || localDirtyPath === currentRelPath)
+  );
   const hasConflict = Boolean(currentRelPath && editorConflicts?.[currentRelPath]);
   const isBinary = Boolean(previewFile && previewFile.relPath === currentRelPath && previewFile.binary);
   const isTruncated = Boolean(
@@ -288,120 +277,20 @@ export const FilesEditorPane: React.FC = () => {
     activeEditorAbsPath ||
     (cwd && currentRelPath ? joinWorkspaceAbsPath(cwd, currentRelPath) : null);
   const mentionTarget = isReadOnlyExternal && currentAbsPath ? currentAbsPath : currentRelPath;
-  const lineCount = useMemo(
+  const fallbackLineCount = useMemo(
     () => (currentDraft ? currentDraft.split("\n").length : 1),
     [currentDraft]
   );
+  const lineCount = liveDocMetrics?.lineCount ?? fallbackLineCount;
   const draftSizeKb = useMemo(
     () => (new TextEncoder().encode(currentDraft).length / 1024).toFixed(1),
     [currentDraft]
   );
 
-  const selectedCodeTheme = theme === "dark" ? darkCodeTheme : lightCodeTheme;
   const currentLang = currentRelPath ? inferLanguageFromPath(currentRelPath) : undefined;
   const isCurrentHtml = Boolean(currentRelPath && isHtmlFilePath(currentRelPath));
   const canPreviewHtml = Boolean(isCurrentHtml && !isReadOnlyExternal);
-
-  useEffect(() => {
-    if (!currentLang || isBinary || hasRichMedia) return;
-    let cancelled = false;
-    void ensureHighlighterReady(currentLang, theme, selectedCodeTheme).then((ready) => {
-      if (!cancelled && ready) {
-        setHighlighterEpoch((n) => n + 1);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [currentLang, hasRichMedia, isBinary, theme, selectedCodeTheme]);
-
-  useEffect(() => {
-    if (previewFileLoading) return;
-    let targetTop = 0;
-    if (
-      typeof activeEditorTargetLine === "number" &&
-      activeEditorTargetLine > 1 &&
-      editorRef.current &&
-      typeof window !== "undefined"
-    ) {
-      const lhRaw = Number.parseFloat(window.getComputedStyle(editorRef.current).lineHeight || "");
-      const lh = Number.isFinite(lhRaw) && lhRaw > 0 ? lhRaw : 20;
-      targetTop = Math.max(0, (activeEditorTargetLine - 4) * lh);
-    }
-    if (editorRef.current) {
-      editorRef.current.scrollTop = targetTop;
-      editorRef.current.scrollLeft = 0;
-    }
-    if (gutterRef.current) gutterRef.current.scrollTop = targetTop;
-    if (highlightRef.current) {
-      highlightRef.current.scrollTop = targetTop;
-      highlightRef.current.scrollLeft = 0;
-    }
-  }, [currentRelPath, previewFileLoading, activeEditorTargetLine, activeEditorJumpEpoch]);
-
-  const highlightedHtml = useMemo(() => {
-    void highlighterEpoch;
-    if (!currentRelPath || isBinary || !currentDraft || currentDraft.length > MAX_HIGHLIGHT_CHARS) {
-      return null;
-    }
-    const renderCode = currentDraft.endsWith("\n") ? `${currentDraft} ` : currentDraft;
-    return highlightCodeToHtmlSync(renderCode, currentLang, theme, selectedCodeTheme);
-  }, [currentRelPath, isBinary, currentDraft, currentLang, theme, selectedCodeTheme, highlighterEpoch]);
-
-  useEffect(() => {
-    if (!wordWrap || !editorRef.current || typeof document === "undefined" || hasLoadFailure) {
-      setWrappedLineHeights(null);
-      return;
-    }
-    const editorEl = editorRef.current;
-    const measure = () => {
-      const width = editorEl.clientWidth;
-      if (width <= 0) return;
-      const cs = window.getComputedStyle(editorEl);
-      let host = wrapMeasureHostRef.current;
-      if (!host) {
-        host = document.createElement("div");
-        host.setAttribute("aria-hidden", "true");
-        host.style.cssText =
-          "position:fixed;left:-99999px;top:0;visibility:hidden;pointer-events:none;box-sizing:border-box;white-space:pre-wrap;overflow-wrap:break-word;word-break:normal;";
-        document.body.appendChild(host);
-        wrapMeasureHostRef.current = host;
-      }
-      host.style.width = `${width}px`;
-      host.style.paddingLeft = cs.paddingLeft;
-      host.style.paddingRight = cs.paddingRight;
-      host.style.fontFamily = cs.fontFamily;
-      host.style.fontSize = cs.fontSize;
-      host.style.lineHeight = cs.lineHeight;
-      host.style.letterSpacing = cs.letterSpacing;
-      host.style.wordSpacing = cs.wordSpacing;
-      host.style.fontVariantLigatures = cs.fontVariantLigatures;
-      host.style.tabSize = cs.tabSize;
-      const lines = currentDraft ? currentDraft.split("\n") : [""];
-      if (lines.length > 3000) {
-        setWrappedLineHeights(null);
-        return;
-      }
-      const frag = document.createDocumentFragment();
-      const rows: HTMLDivElement[] = [];
-      for (const line of lines) {
-        const row = document.createElement("div");
-        row.textContent = line.length > 0 ? line : "\u00a0";
-        frag.appendChild(row);
-        rows.push(row);
-      }
-      host.textContent = "";
-      host.appendChild(frag);
-      setWrappedLineHeights(rows.map((r) => r.getBoundingClientRect().height));
-    };
-    const raf = window.requestAnimationFrame(measure);
-    const ro = new ResizeObserver(measure);
-    ro.observe(editorEl);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      ro.disconnect();
-    };
-  }, [wordWrap, currentDraft, tabSize, currentRelPath, hasLoadFailure]);
+  const editorDocKey = `${cwd ?? ""}::${currentAbsPath ?? currentRelPath ?? ""}`;
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -456,8 +345,10 @@ export const FilesEditorPane: React.FC = () => {
 
   const handleSave = async () => {
     if (!currentRelPath || isReadOnlyFile || editorSaving) return;
+    cmEditorRef.current?.flushDraft();
     const ok = await saveFileEditor(currentRelPath);
     if (ok) {
+      setLocalDirtyPath(null);
       setJustSaved(true);
       if (justSavedTimerRef.current !== null) {
         window.clearTimeout(justSavedTimerRef.current);
@@ -468,6 +359,7 @@ export const FilesEditorPane: React.FC = () => {
 
   const handlePreviewHtml = async () => {
     if (!currentRelPath || !canPreviewHtml) return;
+    cmEditorRef.current?.flushDraft();
     if (isDirty && !isReadOnlyFile && !editorSaving) {
       await saveFileEditor(currentRelPath);
     }
@@ -489,14 +381,16 @@ export const FilesEditorPane: React.FC = () => {
   const handleOpenInExternalIde = (explicitLine?: number) => {
     const target = currentAbsPath || currentRelPath;
     if (!target) return;
-    let line = explicitLine ?? editorSelection?.startLine ?? activeEditorTargetLine ?? undefined;
-    if (!line && editorRef.current) {
-      const start = editorRef.current.selectionStart ?? 0;
-      if (start > 0) {
-        line = currentDraft.slice(0, start).split("\n").length;
-      }
-    }
-    void openTargetInExternalIde({ path: target, line });
+    const cursor = cmEditorRef.current?.getCursorPosition();
+    const line =
+      explicitLine ??
+      editorSelection?.startLine ??
+      (cursor && cursor.line > 1 ? cursor.line : activeEditorTargetLine ?? cursor?.line ?? undefined);
+    const column =
+      explicitLine === undefined && !editorSelection && cursor && cursor.column > 1
+        ? cursor.column
+        : undefined;
+    void openTargetInExternalIde({ path: target, line, column });
   };
 
   const handleOneClickAuthorizeAndOpen = async () => {
@@ -540,6 +434,8 @@ export const FilesEditorPane: React.FC = () => {
     setEditorSelection(null);
     setSelectionPopoverPos(null);
     setEditorCtxMenu(null);
+    setLocalDirtyPath(null);
+    setLiveDocMetrics(null);
   }, [currentRelPath]);
 
   const copyToClipboard = (text: string) => {
@@ -557,37 +453,6 @@ export const FilesEditorPane: React.FC = () => {
   const sideAskSelection = (sel: EditorSelectionQuote) => {
     openSideChatWithQuote?.(sel.quoteText);
     setSelectionPopoverPos(null);
-  };
-
-  const syncTextareaSelection = (clientX?: number, clientY?: number) => {
-    const el = editorRef.current;
-    if (!el || !currentRelPath) return;
-    const start = el.selectionStart ?? 0;
-    const end = el.selectionEnd ?? 0;
-    if (start === end) {
-      setEditorSelection(null);
-      setSelectionPopoverPos(null);
-      return;
-    }
-    const next = buildEditorSelectionQuote({
-      fullText: currentDraft,
-      selectionStart: start,
-      selectionEnd: end,
-      filePath: mentionTarget || currentRelPath,
-      lang: currentLang
-    });
-    if (!next) {
-      setEditorSelection(null);
-      setSelectionPopoverPos(null);
-      return;
-    }
-    setEditorSelection(next);
-    if (typeof clientX === "number" && typeof clientY === "number") {
-      setSelectionPopoverPos({ left: clientX - 80, top: clientY + 14 });
-    } else {
-      const rect = el.getBoundingClientRect();
-      setSelectionPopoverPos({ left: rect.left + 24, top: rect.top + 12 });
-    }
   };
 
   const syncDomPreviewSelection = (clientX?: number, clientY?: number) => {
@@ -658,49 +523,6 @@ export const FilesEditorPane: React.FC = () => {
     const parts = clean.split(/[/\\]+/).filter(Boolean);
     return parts[parts.length - 1] || clean;
   }, [externalTreeTargetRoot]);
-
-  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
-      const lowerKey = e.key.toLowerCase();
-      if (lowerKey === "s") {
-        e.preventDefault();
-        void handleSave();
-        return;
-      }
-      if ((lowerKey === "l" || lowerKey === "e") && currentRelPath) {
-        const target = e.currentTarget;
-        const liveSel = buildEditorSelectionQuote({
-          fullText: currentDraft,
-          selectionStart: target.selectionStart ?? 0,
-          selectionEnd: target.selectionEnd ?? 0,
-          filePath: mentionTarget || currentRelPath,
-          lang: currentLang
-        });
-        if (liveSel) {
-          e.preventDefault();
-          if (lowerKey === "l") quoteSelectionToChat(liveSel);
-          else sideAskSelection(liveSel);
-          return;
-        }
-      }
-    }
-
-    if (e.key === "Tab" && currentRelPath && !isReadOnlyFile) {
-      e.preventDefault();
-      const target = e.currentTarget;
-      const start = target.selectionStart;
-      const end = target.selectionEnd;
-      const indent = " ".repeat(tabSize);
-      const next = `${currentDraft.slice(0, start)}${indent}${currentDraft.slice(end)}`;
-      setEditorDraft(currentRelPath, next);
-      window.requestAnimationFrame(() => {
-        if (editorRef.current) {
-          editorRef.current.selectionStart = start + tabSize;
-          editorRef.current.selectionEnd = start + tabSize;
-        }
-      });
-    }
-  };
 
   const cycleTreePos = () => {
     setFileTreePos((prev) => (prev === "auto" ? "left" : prev === "left" ? "right" : "auto"));
@@ -823,9 +645,10 @@ export const FilesEditorPane: React.FC = () => {
                 >
                   <button
                     type="button"
-                    onClick={() =>
-                      setViewModeByPath((prev) => ({ ...prev, [currentRelPath]: "preview" }))
-                    }
+                    onClick={() => {
+                      cmEditorRef.current?.flushDraft();
+                      setViewModeByPath((prev) => ({ ...prev, [currentRelPath]: "preview" }));
+                    }}
                     className={`inline-flex h-5 items-center gap-1 rounded px-1.5 font-medium transition-colors ${
                       viewMode === "preview"
                         ? "bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-xs"
@@ -862,6 +685,19 @@ export const FilesEditorPane: React.FC = () => {
                 >
                   <NerdPreviewGlobeIcon className="h-3 w-3" />
                   <span>{t("ccs.files.previewBtn")}</span>
+                </button>
+              )}
+
+              {!hasRichMedia && !isBinary && !hasLoadFailure && viewMode === "source" && (
+                <button
+                  type="button"
+                  data-testid="files-search-btn"
+                  onClick={() => cmEditorRef.current?.openSearch()}
+                  aria-label={t("a11y.findInFile")}
+                  title={`${t("a11y.findInFile")} (${formatShortcutForDisplay("Mod+F")})`}
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Search className="h-3.5 w-3.5" />
                 </button>
               )}
 
@@ -1333,90 +1169,44 @@ export const FilesEditorPane: React.FC = () => {
                   )}
 
                   <div className="flex min-h-0 flex-1 overflow-hidden bg-[var(--bg-input)]">
-                {/* Line Numbers Gutter */}
-                <div
-                  ref={gutterRef}
-                  aria-hidden="true"
-                  className="equaxis-editor-code tabular-nums w-12 shrink-0 select-none overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-chrome)]/40 py-3 pr-2 text-right text-[var(--text-muted)]"
-                >
-                  {Array.from({ length: lineCount }, (_, idx) => (
-                    <div
-                      key={idx}
-                      style={
-                        wordWrap && wrappedLineHeights && wrappedLineHeights[idx]
-                          ? { height: wrappedLineHeights[idx] }
-                          : undefined
-                      }
-                    >
-                      {idx + 1}
-                    </div>
-                  ))}
-                </div>
-
-                {/* Synchronized Shiki Highlight Layer + Transparent Editable Textarea */}
-                <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
-                  {highlightedHtml && (
-                    <div
-                      ref={highlightRef}
-                      aria-hidden="true"
-                      style={{ tabSize }}
-                      className={`equaxis-editor-code equaxis-editor-highlight pointer-events-none absolute inset-0 ${
-                        wordWrap
-                          ? "equaxis-editor-wrap overflow-y-scroll overflow-x-hidden whitespace-pre-wrap break-words"
-                          : "overflow-hidden whitespace-pre"
-                      }`}
-                      dangerouslySetInnerHTML={{ __html: highlightedHtml }}
-                    />
-                  )}
-
-                  <textarea
-                    ref={editorRef}
-                    value={currentDraft}
-                    readOnly={isTruncated || isReadOnlyExternal}
-                    spellCheck={false}
-                    wrap={wordWrap ? "soft" : "off"}
-                    onChange={(e) => {
-                      if (!isTruncated && !isReadOnlyExternal) {
-                        setEditorDraft(currentRelPath, e.target.value);
-                      }
-                    }}
-                    onScroll={(e) => {
-                      const target = e.currentTarget;
-                      if (gutterRef.current) {
-                        gutterRef.current.scrollTop = target.scrollTop;
-                      }
-                      if (highlightRef.current) {
-                        highlightRef.current.scrollTop = target.scrollTop;
-                        highlightRef.current.scrollLeft = target.scrollLeft;
-                      }
-                    }}
-                    onKeyDown={handleEditorKeyDown}
-                    onMouseUp={(e) => syncTextareaSelection(e.clientX, e.clientY)}
-                    onKeyUp={() => syncTextareaSelection()}
-                    onSelect={() => {
-                      if (editorRef.current && editorRef.current.selectionStart === editorRef.current.selectionEnd) {
-                        setEditorSelection(null);
+                    <EquaxisCodeEditor
+                      ref={cmEditorRef}
+                      docKey={editorDocKey}
+                      filePath={currentRelPath}
+                      displayPath={mentionTarget || currentRelPath}
+                      lang={currentLang}
+                      value={currentDraft}
+                      brandTheme={brandTheme}
+                      wordWrap={wordWrap}
+                      tabSize={tabSize}
+                      readOnly={isTruncated || isReadOnlyExternal}
+                      targetLine={activeEditorTargetLine}
+                      jumpEpoch={activeEditorJumpEpoch}
+                      onDraftChange={(boundPath, nextValue) => {
+                        if (!isTruncated && !isReadOnlyExternal) {
+                          setEditorDraft(boundPath, nextValue);
+                        }
+                      }}
+                      onDirtyTransition={() => {
+                        if (currentRelPath && !isTruncated && !isReadOnlyExternal) {
+                          setLocalDirtyPath(currentRelPath);
+                        }
+                      }}
+                      onDocMetricsChange={setLiveDocMetrics}
+                      onSaveRequest={() => void handleSave()}
+                      onSelectionChange={(quote, coords) => {
+                        setEditorSelection(quote);
+                        setSelectionPopoverPos(quote && coords ? coords : null);
+                      }}
+                      onQuoteSelection={quoteSelectionToChat}
+                      onSideAskSelection={sideAskSelection}
+                      onContextMenuOpen={(pos, quote) => {
+                        setEditorSelection(quote);
                         setSelectionPopoverPos(null);
-                      }
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      syncTextareaSelection(e.clientX, e.clientY);
-                      setSelectionPopoverPos(null);
-                      setEditorCtxMenu({ left: e.clientX, top: e.clientY });
-                    }}
-                    style={{ tabSize }}
-                    className={`equaxis-editor-code relative z-10 h-full w-full resize-none bg-transparent px-3.5 py-3 outline-none ${
-                      highlightedHtml ? "equaxis-editor-textarea-hl" : "text-[var(--text-primary)]"
-                    } ${
-                      wordWrap
-                        ? "overflow-y-scroll overflow-x-hidden whitespace-pre-wrap break-words"
-                        : "overflow-auto whitespace-pre"
-                    }`}
-                  />
-                </div>
-              </div>
+                        setEditorCtxMenu(pos);
+                      }}
+                    />
+                  </div>
                 </>
               )}
             </div>

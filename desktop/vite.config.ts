@@ -152,8 +152,14 @@ function resolveManualChunk(id: string): string | undefined {
   ) {
     return "shiki-themes";
   }
-  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:json|toml|yaml|diff|rust|sql|bash|powershell|java|go|css)\.mjs$/.test(normalized)) {
+  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:json|toml|yaml|diff|rust|sql|bash|powershell|java|go|css|html|markdown|python)\.mjs$/.test(normalized)) {
     return "shiki-langs-extra";
+  }
+  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:javascript|typescript)\.mjs$/.test(normalized)) {
+    return "shiki-langs-js";
+  }
+  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:jsx|tsx)\.mjs$/.test(normalized)) {
+    return "shiki-langs-jsx";
   }
   if (
     normalized.includes("/node_modules/@shikijs/langs/") ||
@@ -172,6 +178,31 @@ function resolveManualChunk(id: string): string | undefined {
   // 终端仿真库（随 TerminalPane 按需加载）
   if (normalized.includes("/node_modules/@xterm/")) {
     return "vendor-xterm";
+  }
+
+  // CodeMirror 6 源码编辑器（随 FilesEditorPane 按需加载：核心与两档语言解析器拆包，单包均 < 500 KB）
+  if (
+    /\/node_modules\/(?:@codemirror\/lang-(?:javascript|json|css|html|markdown|xml)|@lezer\/(?:javascript|json|css|html|markdown|xml))\//.test(
+      normalized
+    )
+  ) {
+    return "cm6-langs-web";
+  }
+  if (
+    /\/node_modules\/(?:@codemirror\/lang-(?:python|rust|cpp|java|go|sql|yaml)|@lezer\/(?:python|rust|cpp|java|go|yaml))\//.test(
+      normalized
+    )
+  ) {
+    return "cm6-langs-sys";
+  }
+  if (
+    normalized.includes("/node_modules/@codemirror/") ||
+    normalized.includes("/node_modules/@lezer/") ||
+    normalized.includes("/node_modules/style-mod/") ||
+    normalized.includes("/node_modules/w3c-keyname/") ||
+    normalized.includes("/node_modules/crelt/")
+  ) {
+    return "vendor-cm6";
   }
 
   // 图标库单独分包

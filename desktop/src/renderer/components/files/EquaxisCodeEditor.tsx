@@ -1,0 +1,502 @@
+/**
+ * Equaxis 嵌入式 CodeMirror 6 源码编辑器组件。
+ *
+ * 架构原则：
+ * - 以 CM6 自身的不可变 `EditorState` 为编辑期实时唯一真相源（非受控模式），避免每次击键触发整棵 React / Zustand 重渲染；
+ * - 通过防抖同步 + 暴露命令式 `flushDraft()` / `getCursorLine()` / `openSearch()` / `jumpToLine()`，
+ *   确保保存、自动保存、外部 IDE 行号跳转与切换工作区时零丢字；
+ * - 通过 `Compartment` 热切换三品牌主题、折行、Tab 缩进宽度、只读模式与异步语言包，不销毁视图与撤销栈；
+ * - SSR 阶段安全渲染静态只读占位，不访问 DOM 也不渲染裸 `<textarea>`。
+ */
+
+import React, { useEffect, useImperativeHandle, useRef } from "react";
+import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
+import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { bracketMatching, foldGutter, foldKeymap, indentUnit } from "@codemirror/language";
+import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from "@codemirror/search";
+import { Compartment, EditorState, StateEffect, StateField, type Extension } from "@codemirror/state";
+import {
+  Decoration,
+  type DecorationSet,
+  drawSelection,
+  dropCursor,
+  EditorView,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers
+} from "@codemirror/view";
+import type { BrandThemeId } from "@shared/protocol";
+import { buildEditorSelectionQuote, type EditorSelectionQuote } from "./EditorSelectionActions";
+import { loadCm6LanguageExtension } from "./cm6-languages";
+import { getCm6BrandThemeExtension } from "./cm6-theme";
+
+const DRAFT_SYNC_DEBOUNCE_MS = 180;
+
+const setJumpHighlightLine = StateEffect.define<number | null>();
+
+const jumpHighlightField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(decos, tr) {
+    let next = decos.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (effect.is(setJumpHighlightLine)) {
+        if (effect.value === null) {
+          next = Decoration.none;
+        } else {
+          const clamped = Math.max(1, Math.min(effect.value, tr.state.doc.lines));
+          const line = tr.state.doc.line(clamped);
+          next = Decoration.set([
+            Decoration.line({ class: "cm-equaxis-jump-line" }).range(line.from)
+          ]);
+        }
+      }
+    }
+    return next;
+  },
+  provide: (field) => EditorView.decorations.from(field)
+});
+
+export interface EquaxisCodeEditorHandle {
+  /** 立即把未防抖落盘的文档文本刷入外部 Draft 存储，返回最新文档全文。 */
+  flushDraft: () => string;
+  /** 获取当前编辑器文档全文。 */
+  getDocText: () => string;
+  /** 获取当前主光标所在 1-based 行号与列号。 */
+  getCursorPosition: () => { line: number; column: number };
+  /** 展开 CM6 原生搜索/替换面板。 */
+  openSearch: () => void;
+  /** 居中滚动并短暂高亮指定 1-based 行号。 */
+  jumpToLine: (line: number) => void;
+  /** 聚焦编辑器。 */
+  focus: () => void;
+}
+
+export interface EquaxisCodeEditorProps {
+  /** 当前文档唯一键（切换文件或重载时变化，用于隔离不同文件的 Undo 历史） */
+  docKey: string;
+  /** 文件相对路径（用于语言探测与回写草稿键） */
+  filePath: string;
+  /** 引用到对话时展示的路径（跨工作区文件优先使用绝对路径） */
+  displayPath?: string;
+  /** 语言提示（用于引用代码块围栏） */
+  lang?: string;
+  /** 初始/外部同步文档内容 */
+  value: string;
+  brandTheme: BrandThemeId;
+  wordWrap: boolean;
+  tabSize: 2 | 4;
+  readOnly: boolean;
+  targetLine?: number | null;
+  jumpEpoch?: number;
+  onDraftChange: (filePath: string, nextValue: string) => void;
+  onDirtyTransition?: () => void;
+  onDocMetricsChange?: (metrics: { lineCount: number; charCount: number }) => void;
+  onSaveRequest: () => void;
+  onSelectionChange?: (
+    quote: EditorSelectionQuote | null,
+    anchorCoords?: { left: number; top: number } | null
+  ) => void;
+  onQuoteSelection?: (quote: EditorSelectionQuote) => void;
+  onSideAskSelection?: (quote: EditorSelectionQuote) => void;
+  onContextMenuOpen?: (pos: { left: number; top: number }, quote: EditorSelectionQuote | null) => void;
+}
+
+export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, EquaxisCodeEditorProps>(
+  function EquaxisCodeEditor(props, ref) {
+    const {
+      docKey,
+      filePath,
+      displayPath,
+      lang,
+      value,
+      brandTheme,
+      wordWrap,
+      tabSize,
+      readOnly,
+      targetLine,
+      jumpEpoch,
+      onDraftChange,
+      onDirtyTransition,
+      onDocMetricsChange,
+      onSaveRequest,
+      onSelectionChange,
+      onQuoteSelection,
+      onSideAskSelection,
+      onContextMenuOpen
+    } = props;
+
+    const hostRef = useRef<HTMLDivElement>(null);
+    const viewRef = useRef<EditorView | null>(null);
+    const lastSyncedDocRef = useRef<string>(value);
+    const lastDocKeyRef = useRef<string>(docKey);
+    const activeFilePathRef = useRef<string>(filePath);
+    const activeReadOnlyRef = useRef<boolean>(readOnly);
+    const pendingSyncTimerRef = useRef<number | null>(null);
+    const jumpClearTimerRef = useRef<number | null>(null);
+
+    const themeCompartmentRef = useRef(new Compartment());
+    const wrapCompartmentRef = useRef(new Compartment());
+    const tabCompartmentRef = useRef(new Compartment());
+    const readOnlyCompartmentRef = useRef(new Compartment());
+    const langCompartmentRef = useRef(new Compartment());
+
+    // 用 ref 保存最新回调，避免回调变更导致重建 EditorView
+    const callbacksRef = useRef({
+      filePath,
+      displayPath,
+      lang,
+      readOnly,
+      onDraftChange,
+      onDirtyTransition,
+      onDocMetricsChange,
+      onSaveRequest,
+      onSelectionChange,
+      onQuoteSelection,
+      onSideAskSelection,
+      onContextMenuOpen
+    });
+    callbacksRef.current = {
+      filePath,
+      displayPath,
+      lang,
+      readOnly,
+      onDraftChange,
+      onDirtyTransition,
+      onDocMetricsChange,
+      onSaveRequest,
+      onSelectionChange,
+      onQuoteSelection,
+      onSideAskSelection,
+      onContextMenuOpen
+    };
+
+    const flushPendingDraft = (): string => {
+      if (pendingSyncTimerRef.current !== null) {
+        window.clearTimeout(pendingSyncTimerRef.current);
+        pendingSyncTimerRef.current = null;
+      }
+      const view = viewRef.current;
+      if (!view) return lastSyncedDocRef.current;
+      const text = view.state.doc.toString();
+      const boundPath = activeFilePathRef.current;
+      if (!activeReadOnlyRef.current && boundPath && text !== lastSyncedDocRef.current) {
+        lastSyncedDocRef.current = text;
+        callbacksRef.current.onDraftChange(boundPath, text);
+      }
+      return text;
+    };
+
+    const computeSelectionQuote = (view: EditorView): EditorSelectionQuote | null => {
+      const main = view.state.selection.main;
+      if (main.empty) return null;
+      return buildEditorSelectionQuote({
+        fullText: view.state.doc.toString(),
+        selectionStart: main.from,
+        selectionEnd: main.to,
+        filePath: callbacksRef.current.displayPath || callbacksRef.current.filePath,
+        lang: callbacksRef.current.lang
+      });
+    };
+
+    const jumpToLineInternal = (view: EditorView, lineNo: number) => {
+      if (!Number.isFinite(lineNo) || lineNo < 1) return;
+      const clamped = Math.max(1, Math.min(Math.floor(lineNo), view.state.doc.lines));
+      const lineObj = view.state.doc.line(clamped);
+      view.dispatch({
+        selection: { anchor: lineObj.from },
+        effects: [
+          EditorView.scrollIntoView(lineObj.from, { y: "center" }),
+          setJumpHighlightLine.of(clamped)
+        ]
+      });
+      if (jumpClearTimerRef.current !== null) {
+        window.clearTimeout(jumpClearTimerRef.current);
+      }
+      jumpClearTimerRef.current = window.setTimeout(() => {
+        if (viewRef.current === view) {
+          view.dispatch({ effects: setJumpHighlightLine.of(null) });
+        }
+      }, 1500);
+    };
+
+    useImperativeHandle(ref, () => ({
+      flushDraft: flushPendingDraft,
+      getDocText: () => viewRef.current?.state.doc.toString() ?? lastSyncedDocRef.current,
+      getCursorPosition: () => {
+        const view = viewRef.current;
+        if (!view) return { line: 1, column: 1 };
+        const head = view.state.selection.main.head;
+        const lineObj = view.state.doc.lineAt(head);
+        return { line: lineObj.number, column: head - lineObj.from + 1 };
+      },
+      openSearch: () => {
+        const view = viewRef.current;
+        if (view) {
+          openSearchPanel(view);
+          view.focus();
+        }
+      },
+      jumpToLine: (line: number) => {
+        const view = viewRef.current;
+        if (view) jumpToLineInternal(view, line);
+      },
+      focus: () => {
+        viewRef.current?.focus();
+      }
+    }));
+
+    const buildExtensions = (): Extension[] => [
+      lineNumbers(),
+      highlightActiveLineGutter(),
+      foldGutter(),
+      history(),
+      drawSelection(),
+      dropCursor(),
+      EditorState.allowMultipleSelections.of(true),
+      bracketMatching(),
+      closeBrackets(),
+      highlightActiveLine(),
+      highlightSelectionMatches(),
+      search({ top: true }),
+      jumpHighlightField,
+      keymap.of([
+        {
+          key: "Mod-s",
+          preventDefault: true,
+          run: () => {
+            if (!callbacksRef.current.readOnly) {
+              flushPendingDraft();
+              callbacksRef.current.onSaveRequest();
+            }
+            return true;
+          }
+        },
+        {
+          key: "Mod-l",
+          run: (view) => {
+            const quote = computeSelectionQuote(view);
+            if (!quote || !callbacksRef.current.onQuoteSelection) return false;
+            callbacksRef.current.onQuoteSelection(quote);
+            return true;
+          }
+        },
+        {
+          key: "Mod-e",
+          run: (view) => {
+            const quote = computeSelectionQuote(view);
+            if (!quote || !callbacksRef.current.onSideAskSelection) return false;
+            callbacksRef.current.onSideAskSelection(quote);
+            return true;
+          }
+        },
+        ...closeBracketsKeymap,
+        ...defaultKeymap,
+        ...searchKeymap,
+        ...historyKeymap,
+        ...foldKeymap,
+        indentWithTab
+      ]),
+      themeCompartmentRef.current.of(getCm6BrandThemeExtension(brandTheme)),
+      wrapCompartmentRef.current.of(wordWrap ? EditorView.lineWrapping : []),
+      tabCompartmentRef.current.of([
+        EditorState.tabSize.of(tabSize),
+        indentUnit.of(" ".repeat(tabSize))
+      ]),
+      readOnlyCompartmentRef.current.of([
+        EditorState.readOnly.of(readOnly),
+        EditorView.editable.of(!readOnly)
+      ]),
+      langCompartmentRef.current.of([]),
+      EditorView.updateListener.of((update) => {
+        if (update.docChanged && !callbacksRef.current.readOnly) {
+          callbacksRef.current.onDirtyTransition?.();
+          callbacksRef.current.onDocMetricsChange?.({
+            lineCount: update.state.doc.lines,
+            charCount: update.state.doc.length
+          });
+          if (pendingSyncTimerRef.current !== null) {
+            window.clearTimeout(pendingSyncTimerRef.current);
+          }
+          pendingSyncTimerRef.current = window.setTimeout(() => {
+            pendingSyncTimerRef.current = null;
+            if (viewRef.current === update.view) {
+              const nextText = update.view.state.doc.toString();
+              const boundPath = activeFilePathRef.current;
+              if (boundPath && nextText !== lastSyncedDocRef.current) {
+                lastSyncedDocRef.current = nextText;
+                callbacksRef.current.onDraftChange(boundPath, nextText);
+              }
+            }
+          }, DRAFT_SYNC_DEBOUNCE_MS);
+        }
+        if (update.selectionSet || update.docChanged) {
+          const quote = computeSelectionQuote(update.view);
+          if (!quote) {
+            callbacksRef.current.onSelectionChange?.(null, null);
+          } else {
+            const main = update.state.selection.main;
+            const coords = update.view.coordsAtPos(main.to) ?? update.view.coordsAtPos(main.from);
+            callbacksRef.current.onSelectionChange?.(
+              quote,
+              coords ? { left: coords.left, top: coords.top - 42 } : null
+            );
+          }
+        }
+      }),
+      EditorView.domEventHandlers({
+        contextmenu: (event, view) => {
+          if (event.shiftKey) return false;
+          if (!callbacksRef.current.onContextMenuOpen) return false;
+          event.preventDefault();
+          const quote = computeSelectionQuote(view);
+          callbacksRef.current.onContextMenuOpen(
+            { left: event.clientX, top: event.clientY },
+            quote
+          );
+          return true;
+        }
+      })
+    ];
+
+    // 挂载并生命周期托管 EditorView
+    useEffect(() => {
+      const host = hostRef.current;
+      if (!host) return;
+      const state = EditorState.create({
+        doc: value,
+        extensions: buildExtensions()
+      });
+      const view = new EditorView({ state, parent: host });
+      viewRef.current = view;
+      lastSyncedDocRef.current = value;
+      lastDocKeyRef.current = docKey;
+      activeFilePathRef.current = filePath;
+      activeReadOnlyRef.current = readOnly;
+      callbacksRef.current.onDocMetricsChange?.({
+        lineCount: state.doc.lines,
+        charCount: state.doc.length
+      });
+
+      if (typeof targetLine === "number" && targetLine > 1) {
+        jumpToLineInternal(view, targetLine);
+      }
+
+      return () => {
+        flushPendingDraft();
+        if (jumpClearTimerRef.current !== null) {
+          window.clearTimeout(jumpClearTimerRef.current);
+          jumpClearTimerRef.current = null;
+        }
+        view.destroy();
+        viewRef.current = null;
+      };
+      // 仅在宿主挂载时创建一次，文件切换通过下方 docKey effect 替换 EditorState（保留 Compartment 热切换）
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
+    // 切换文件（docKey 变更）时创建干净 EditorState 隔离 Undo 历史；同文件外部重置（重载/放弃修改）时同步文档
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      if (docKey !== lastDocKeyRef.current) {
+        flushPendingDraft();
+        lastDocKeyRef.current = docKey;
+        activeFilePathRef.current = filePath;
+        activeReadOnlyRef.current = readOnly;
+        lastSyncedDocRef.current = value;
+        const nextState = EditorState.create({
+          doc: value,
+          extensions: buildExtensions()
+        });
+        view.setState(nextState);
+        callbacksRef.current.onDocMetricsChange?.({
+          lineCount: nextState.doc.lines,
+          charCount: nextState.doc.length
+        });
+        return;
+      }
+      const currentDoc = view.state.doc.toString();
+      if (value !== lastSyncedDocRef.current && value !== currentDoc) {
+        if (pendingSyncTimerRef.current !== null) {
+          window.clearTimeout(pendingSyncTimerRef.current);
+          pendingSyncTimerRef.current = null;
+        }
+        lastSyncedDocRef.current = value;
+        view.dispatch({
+          changes: { from: 0, to: currentDoc.length, insert: value }
+        });
+        callbacksRef.current.onDocMetricsChange?.({
+          lineCount: view.state.doc.lines,
+          charCount: view.state.doc.length
+        });
+      }
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [docKey, value]);
+
+    // 异步懒加载当前文件对应语言包并热注入 Compartment
+    useEffect(() => {
+      let cancelled = false;
+      void loadCm6LanguageExtension(filePath).then((langExt) => {
+        if (cancelled) return;
+        const view = viewRef.current;
+        if (!view) return;
+        view.dispatch({
+          effects: langCompartmentRef.current.reconfigure(langExt)
+        });
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [filePath, docKey]);
+
+    // Compartment 热切换主题 / 折行 / Tab 宽度 / 只读态
+    useEffect(() => {
+      viewRef.current?.dispatch({
+        effects: themeCompartmentRef.current.reconfigure(getCm6BrandThemeExtension(brandTheme))
+      });
+    }, [brandTheme]);
+
+    useEffect(() => {
+      viewRef.current?.dispatch({
+        effects: wrapCompartmentRef.current.reconfigure(wordWrap ? EditorView.lineWrapping : [])
+      });
+    }, [wordWrap]);
+
+    useEffect(() => {
+      viewRef.current?.dispatch({
+        effects: tabCompartmentRef.current.reconfigure([
+          EditorState.tabSize.of(tabSize),
+          indentUnit.of(" ".repeat(tabSize))
+        ])
+      });
+    }, [tabSize]);
+
+    useEffect(() => {
+      activeReadOnlyRef.current = readOnly;
+      viewRef.current?.dispatch({
+        effects: readOnlyCompartmentRef.current.reconfigure([
+          EditorState.readOnly.of(readOnly),
+          EditorView.editable.of(!readOnly)
+        ])
+      });
+    }, [readOnly]);
+
+    // 外部点击文件行号链接时居中跳转并闪烁高亮
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view || typeof targetLine !== "number" || targetLine < 1) return;
+      jumpToLineInternal(view, targetLine);
+    }, [targetLine, jumpEpoch, docKey]);
+
+    return (
+      <div
+        ref={hostRef}
+        data-testid="files-cm6-editor"
+        data-readonly={readOnly ? "true" : "false"}
+        data-file-path={filePath}
+        className="h-full w-full min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--bg-input)]"
+      />
+    );
+  }
+);

@@ -35,6 +35,7 @@ export const enA11y = {
   "a11y.revoke": "Revoke",
   "a11y.abort": "Abort",
   "a11y.collapseAllFolders": "Collapse all folders",
+  "a11y.findInFile": "Find and replace in file",
   "a11y.showFileTree": "Show file tree",
   "a11y.moreEditorOptions": "More editor options",
   "a11y.dismiss": "Dismiss",
