@@ -83,16 +83,9 @@ export class WorkspaceAuthManager {
     }
   }
 
-  private normalizeForCompare(targetPath: string): string {
-    const resolved = path.resolve(targetPath);
-    const root = path.parse(resolved).root;
-    const trimmed = resolved.length > root.length ? resolved.replace(/[\\/]+$/, "") : resolved;
-    return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
-  }
-
   private isInsideAuthorizedRoot(authRoot: string, target: string): boolean {
-    const normRoot = this.normalizeForCompare(authRoot);
-    const normTarget = this.normalizeForCompare(target);
+    const normRoot = normalizePathForCompare(authRoot);
+    const normTarget = normalizePathForCompare(target);
     const rel = path.relative(normRoot, normTarget);
     if (rel === "") return true;
     return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
@@ -304,12 +297,12 @@ export class WorkspaceAuthManager {
   }
 
   private isSensitiveExternalPath(canonicalPath: string): boolean {
-    const norm = this.normalizeForCompare(canonicalPath);
+    const norm = normalizePathForCompare(canonicalPath);
     if (isRootFilesystemPath(canonicalPath) || path.dirname(canonicalPath) === canonicalPath) {
       return true;
     }
-    const homeNorm = this.normalizeForCompare(this.resolveCanonicalOrAbs(os.homedir()));
-    const homeParentNorm = this.normalizeForCompare(path.dirname(this.resolveCanonicalOrAbs(os.homedir())));
+    const homeNorm = normalizePathForCompare(this.resolveCanonicalOrAbs(os.homedir()));
+    const homeParentNorm = normalizePathForCompare(path.dirname(this.resolveCanonicalOrAbs(os.homedir())));
     if (norm === homeNorm || norm === homeParentNorm) {
       return true;
     }
@@ -353,9 +346,9 @@ export class WorkspaceAuthManager {
     if (this.isSensitiveExternalPath(dirCanonical)) {
       return false;
     }
-    const norm = this.normalizeForCompare(dirCanonical);
-    const homeNorm = this.normalizeForCompare(this.resolveCanonicalOrAbs(os.homedir()));
-    const homeParentNorm = this.normalizeForCompare(path.dirname(this.resolveCanonicalOrAbs(os.homedir())));
+    const norm = normalizePathForCompare(dirCanonical);
+    const homeNorm = normalizePathForCompare(this.resolveCanonicalOrAbs(os.homedir()));
+    const homeParentNorm = normalizePathForCompare(path.dirname(this.resolveCanonicalOrAbs(os.homedir())));
     return norm !== homeNorm && norm !== homeParentNorm;
   }
 
@@ -370,7 +363,7 @@ export class WorkspaceAuthManager {
       if (!fs.existsSync(canonical)) return null;
       const st = fs.statSync(canonical);
       if (st.isFile()) {
-        this.readOnlyPreviewFiles.add(this.normalizeForCompare(canonical));
+        this.readOnlyPreviewFiles.add(normalizePathForCompare(canonical));
         const fileDir = path.dirname(canonical);
         if (this.isSafeReadOnlyPreviewDir(fileDir)) {
           this.readOnlyPreviewDirs.add(fileDir);
@@ -455,7 +448,7 @@ export class WorkspaceAuthManager {
     if (!raw || raw.includes("\0")) return false;
     const canonical = this.resolveCanonicalOrAbs(path.resolve(raw));
     if (this.isSensitiveExternalPath(canonical)) return false;
-    if (this.readOnlyPreviewFiles.has(this.normalizeForCompare(canonical))) return true;
+    if (this.readOnlyPreviewFiles.has(normalizePathForCompare(canonical))) return true;
     for (const dir of this.readOnlyPreviewDirs) {
       if (this.isInsideAuthorizedRoot(dir, canonical)) return true;
     }
