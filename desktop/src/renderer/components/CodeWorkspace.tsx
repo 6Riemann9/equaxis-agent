@@ -648,7 +648,7 @@ export const CodeWorkspace: React.FC = () => {
                 active: false
               });
             }}
-            className={`relative flex h-[34px] shrink-0 items-center justify-between gap-2 px-2.5 select-none ${
+            className={`@container relative flex h-[34px] shrink-0 items-center justify-between gap-1.5 overflow-hidden px-2 select-none ${
               isCardShell
                 ? "bg-transparent"
                 : "border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]"
@@ -657,14 +657,14 @@ export const CodeWorkspace: React.FC = () => {
             <div className="flex shrink-0 items-center gap-1.5">
               {!isMax && <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />}
               {meta.icon}
-              <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+              <span className="hidden truncate text-[12px] font-medium text-[var(--text-primary)] @[440px]:inline">
                 {meta.title}
               </span>
             </div>
 
             <div
               ref={registerPaneHeaderSlot(paneId)}
-              className="flex min-w-0 flex-1 items-center justify-between gap-1.5 pl-1"
+              className="flex min-w-0 flex-1 items-center justify-between gap-1.5 overflow-hidden"
             />
 
             <div className="relative flex shrink-0 items-center gap-0.5 border-l border-[var(--border-subtle)]/70 pl-1">

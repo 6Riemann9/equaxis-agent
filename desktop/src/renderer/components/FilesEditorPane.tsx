@@ -574,20 +574,20 @@ export const FilesEditorPane: React.FC = () => {
 
   const toolbarInner = (
     <>
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
           {currentRelPath ? (
             <>
-              <NerdFileIcon fileName={currentRelPath} className="h-3.5 w-3.5" />
+              <NerdFileIcon fileName={currentRelPath} className="hidden h-3.5 w-3.5 shrink-0 @[460px]:inline-block" />
               <span className="truncate font-mono text-[11.5px] font-medium text-[var(--text-primary)]">
                 {currentRelPath}
               </span>
               {isDirty && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
+                <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
                   <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]" />
                   {autoSave ? t("ccs.files.autoSaving") : t("ccs.files.unsaved")}
                 </span>
               )}
-              <span className="hidden tabular-nums font-mono text-[10px] text-[var(--text-muted)] md:inline">
+              <span className="hidden shrink-0 whitespace-nowrap tabular-nums font-mono text-[10px] text-[var(--text-muted)] @[760px]:inline">
                 {inferLanguageFromPath(currentRelPath)} · {lineCount}{" "}
                 {t("fileLines")} · {draftSizeKb} KB
               </span>
@@ -599,20 +599,22 @@ export const FilesEditorPane: React.FC = () => {
           ) : null}
         </div>
 
-        <div ref={menuRef} className="relative flex shrink-0 items-center gap-1">
+        <div ref={menuRef} className="relative flex shrink-0 items-center gap-0.5 @[560px]:gap-1">
           {currentRelPath && (
             <>
               <button
                 type="button"
+                aria-label={t("fileInsertRef")}
+                title={t("fileInsertRef")}
                 onClick={() => {
                   if (mentionTarget) {
                     setComposerAttachments((prev) => appendMentionAttachment(prev, mentionTarget));
                   }
                 }}
-                className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50"
+                className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50 @[640px]:px-2"
               >
                 <AtSign className="h-3 w-3 text-[var(--accent-primary)]" />
-                <span>{t("fileInsertRef")}</span>
+                <span className="hidden @[640px]:inline">{t("fileInsertRef")}</span>
               </button>
 
               {editorSelection && (
@@ -638,32 +640,36 @@ export const FilesEditorPane: React.FC = () => {
                 >
                   <button
                     type="button"
+                    aria-label={t("ccs.files.modePreview")}
+                    title={t("ccs.files.modePreview")}
                     onClick={() => {
                       cmEditorRef.current?.flushDraft();
                       setViewModeByPath((prev) => ({ ...prev, [currentRelPath]: "preview" }));
                     }}
-                    className={`inline-flex h-5 items-center gap-1 rounded px-1.5 font-medium transition-colors ${
+                    className={`inline-flex h-5 items-center gap-1 whitespace-nowrap rounded px-1.5 font-medium transition-colors ${
                       viewMode === "preview"
                         ? "bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-xs"
                         : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     }`}
                   >
                     <Eye className="h-3 w-3" />
-                    <span>{t("ccs.files.modePreview")}</span>
+                    <span className="hidden @[520px]:inline">{t("ccs.files.modePreview")}</span>
                   </button>
                   <button
                     type="button"
+                    aria-label={t("ccs.files.modeSource")}
+                    title={t("ccs.files.modeSource")}
                     onClick={() =>
                       setViewModeByPath((prev) => ({ ...prev, [currentRelPath]: "source" }))
                     }
-                    className={`inline-flex h-5 items-center gap-1 rounded px-1.5 font-medium transition-colors ${
+                    className={`inline-flex h-5 items-center gap-1 whitespace-nowrap rounded px-1.5 font-medium transition-colors ${
                       viewMode === "source"
                         ? "bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-xs"
                         : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     }`}
                   >
                     <Code2 className="h-3 w-3" />
-                    <span>{t("ccs.files.modeSource")}</span>
+                    <span className="hidden @[520px]:inline">{t("ccs.files.modeSource")}</span>
                   </button>
                 </div>
               )}
@@ -698,6 +704,12 @@ export const FilesEditorPane: React.FC = () => {
                 <ExternalIdeOpenButton
                   locale={locale}
                   targetPath={currentAbsPath || currentRelPath}
+                  variant={narrow ? "icon" : "split"}
+                  className={
+                    narrow
+                      ? "flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      : undefined
+                  }
                   testId="files-open-external-ide-btn"
                   getLine={() => {
                     const cursor = cmEditorRef.current?.getCursorPosition();
@@ -718,7 +730,7 @@ export const FilesEditorPane: React.FC = () => {
                 onClick={() => void handleSave()}
                 disabled={!isDirty || editorSaving || isReadOnlyFile || hasLoadFailure}
                 title={formatShortcutForDisplay("Mod+S")}
-                className="inline-flex h-6 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[10.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+                className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md bg-[var(--accent-primary)] px-2 text-[10.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {justSaved ? (
                   <>
@@ -735,15 +747,17 @@ export const FilesEditorPane: React.FC = () => {
             </>
           )}
 
-          <button
-            type="button"
-            onClick={() => setCollapseEpoch((c) => c + 1)}
-            aria-label={t("a11y.collapseAllFolders")}
-            title={t("a11y.collapseAllFolders")}
-            className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <ChevronsDownUp className="h-3.5 w-3.5" />
-          </button>
+          {treeVisible && (
+            <button
+              type="button"
+              onClick={() => setCollapseEpoch((c) => c + 1)}
+              aria-label={t("a11y.collapseAllFolders")}
+              title={t("a11y.collapseAllFolders")}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <ChevronsDownUp className="h-3.5 w-3.5" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -927,7 +941,7 @@ export const FilesEditorPane: React.FC = () => {
       {headerSlot ? (
         createPortal(toolbarInner, headerSlot)
       ) : (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5 py-1.5">
+        <div className="@container flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5 py-1.5">
           {toolbarInner}
         </div>
       )}
