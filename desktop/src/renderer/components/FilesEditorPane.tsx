@@ -6,13 +6,10 @@ import {
   Check,
   ChevronsDownUp,
   Code2,
-  ExternalLink,
   Eye,
-  FolderOpen,
   ListTree,
   MoreHorizontal,
   Quote,
-  RefreshCw,
   Save,
   Search
 } from "lucide-react";
@@ -20,6 +17,7 @@ import type { FileTreeNode } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { isHtmlFilePath, joinWorkspaceAbsPath } from "../lib/chat-file-links";
 import { getDesktopClient } from "../lib/client";
+import { EqIcon } from "./EquaxisIcons";
 import {
   canOpenInExternalIde,
   openTargetInExternalIde,
@@ -985,7 +983,7 @@ export const FilesEditorPane: React.FC = () => {
                   }
                   className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                 >
-                  <RefreshCw className="h-3.5 w-3.5" />
+                  <EqIcon name="refresh-cw" size={14} className="h-3.5 w-3.5" />
                   <span>{t("ccs.files.retry")}</span>
                 </button>
                 {editorLoadErrorKind === "unauthorized" && (
@@ -997,7 +995,7 @@ export const FilesEditorPane: React.FC = () => {
                         onClick={() => void handleOneClickAuthorizeAndOpen()}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20"
                       >
-                        <FolderOpen className="h-3.5 w-3.5" />
+                        <EqIcon name="folder-open" size={14} className="h-3.5 w-3.5" />
                         <span>{t("ccs.files.authorizeFolderBtn")}</span>
                       </button>
                     )}
@@ -1007,7 +1005,7 @@ export const FilesEditorPane: React.FC = () => {
                       onClick={() => void handlePickFolderAndOpen()}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     >
-                      <FolderOpen className="h-3.5 w-3.5" />
+                      <EqIcon name="folder-open" size={14} className="h-3.5 w-3.5" />
                       <span>{t("ccs.files.pickFolderBtn")}</span>
                     </button>
                   </>
@@ -1038,7 +1036,7 @@ export const FilesEditorPane: React.FC = () => {
                       }
                       className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     >
-                      <RefreshCw className="h-3 w-3" />
+                      <EqIcon name="refresh-cw" size={12} className="h-3 w-3" />
                       <span>{t("ccs.files.conflictReload")}</span>
                     </button>
                     <button
@@ -1079,7 +1077,7 @@ export const FilesEditorPane: React.FC = () => {
                       onClick={handleRevealInFolder}
                       className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     >
-                      <FolderOpen className="h-3 w-3" />
+                      <EqIcon name="folder-open" size={12} className="h-3 w-3" />
                       <span>{t("ccs.files.revealInFolder")}</span>
                     </button>
                     {externalIdeSupported && (currentAbsPath || currentRelPath) && (
@@ -1095,7 +1093,7 @@ export const FilesEditorPane: React.FC = () => {
                       onClick={handleOpenSystemDefault}
                       className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     >
-                      <ExternalLink className="h-3 w-3" />
+                      <EqIcon name="external-link" size={12} className="h-3 w-3" />
                       <span>{t("ccs.files.openSystemDefault")}</span>
                     </button>
                   </div>
@@ -1133,7 +1131,7 @@ export const FilesEditorPane: React.FC = () => {
                     onClick={handleOpenSystemDefault}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                   >
-                    <ExternalLink className="h-3.5 w-3.5" />
+                    <EqIcon name="external-link" size={14} className="h-3.5 w-3.5" />
                     <span>{t("ccs.files.openSystemDefault")}</span>
                   </button>
                 </div>

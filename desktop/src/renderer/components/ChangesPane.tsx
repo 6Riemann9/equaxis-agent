@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { EqIcon } from "./EquaxisIcons";
 import {
   Check,
   CheckCircle2,
@@ -9,7 +10,6 @@ import {
   FilePenLine,
   ListTree,
   MoreHorizontal,
-  RefreshCw,
   RotateCcw,
   Search,
   Send,
@@ -370,7 +370,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
     const isNonRepo = gitStatus !== null && !gitStatus.isRepo;
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2.5 bg-[var(--bg-canvas)] p-6 text-center">
-        <RefreshCw className={`h-6 w-6 text-[var(--accent-primary)]/85 ${refreshing ? "animate-spin" : ""}`} />
+        <EqIcon name="refresh-cw" size={24} className={`h-6 w-6 text-[var(--accent-primary)]/85 ${refreshing ? "animate-spin" : ""}`} />
         <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
           {isNonRepo
             ? t("ccs.changes.notGitRepo")
@@ -761,7 +761,9 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <span>{t("ccs.changes.refreshDiff")}</span>
-                <RefreshCw
+                <EqIcon
+                  name="refresh-cw"
+                  size={14}
                   className={`h-3.5 w-3.5 text-[var(--text-muted)] ${refreshing ? "animate-spin" : ""}`}
                 />
               </button>
@@ -870,7 +872,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
                 onClick={() => void handleRefresh()}
                 className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
               >
-                <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
+                <EqIcon name="refresh-cw" size={12} className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
                 <span>{t("ccs.changes.refreshChanges")}</span>
               </button>
             </div>

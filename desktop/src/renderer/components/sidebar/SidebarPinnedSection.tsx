@@ -1,8 +1,9 @@
 import React from "react";
-import { ChevronDown, ChevronRight, Folder, GitBranch, Laptop, Pin } from "lucide-react";
+import { ChevronDown, ChevronRight, Folder, Laptop, Pin } from "lucide-react";
 import type { DesktopSessionInfo } from "@shared/protocol";
 import { type Locale, useT } from "../../lib/i18n";
 import type { SidebarProjectGroup } from "../../lib/sidebar-projects";
+import { EqIcon } from "../EquaxisIcons";
 
 export interface SidebarPinnedSectionProps {
   pinnedSessions: readonly DesktopSessionInfo[];
@@ -138,11 +139,11 @@ export const SidebarGroupLeadingIcon: React.FC<SidebarGroupLeadingIconProps> = (
     );
   }
   if (group.kind === "repo") {
-    return <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />;
+    return <EqIcon name="git-branch" size={14} className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />;
   }
   if (group.kind === "environment") {
     if (group.key === "env:worktree") {
-      return <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />;
+      return <EqIcon name="git-branch" size={14} className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />;
     }
     if (group.key === "env:scratch") {
       return <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />;
