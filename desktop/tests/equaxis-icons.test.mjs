@@ -82,10 +82,10 @@ test("stroke metrics cover all 6 weights and compact clamps horizontal >= 1px wh
   assert.deepEqual(geometry.resolveIconPresentation(14, "bold", "standard"), { optical: "standard", weight: "bold" });
 });
 
-test("EquaxisIcons exports 56 unique icons, unified EqIcon, and 19 compact 16x16 glyphs", () => {
+test("EquaxisIcons exports 64 unique icons, unified EqIcon, and 27 compact 16x16 glyphs", () => {
   const list = icons.EQUAXIS_ICON_LIST;
-  assert.equal(list.length, 56);
-  assert.equal(new Set(list.map((m) => m.id)).size, 56);
+  assert.equal(list.length, 64);
+  assert.equal(new Set(list.map((m) => m.id)).size, 64);
 
   const legacyNames = [
     "EqChatIcon", "EqCodeIcon", "EqTasksIcon", "EqObservabilityIcon",
@@ -123,7 +123,7 @@ test("EquaxisIcons exports 56 unique icons, unified EqIcon, and 19 compact 16x16
   }
   assert.deepEqual(
     compactIds.sort(),
-    ["cpu", "diff", "hard-drive", "history", "keyboard", "mic-off", "preview", "puzzle", "rotate-ccw", "server", "swarm", "tasks", "terminal", "trash", "volume", "volume-x", "zoom-in", "zoom-out", "zoom-reset"]
+    ["archive", "cpu", "diff", "external-link", "file-code", "folder-open", "git-branch", "hard-drive", "history", "keyboard", "mic-off", "pin-off", "preview", "puzzle", "refresh-cw", "rotate-ccw", "server", "split-horizontal", "swarm", "tasks", "terminal", "trash", "volume", "volume-x", "zoom-in", "zoom-out", "zoom-reset"]
   );
 
   // 统一 <EqIcon /> 按 size=14 自动启用 compact + medium，size=16 自动启用 compact + regular
@@ -177,6 +177,44 @@ test("EquaxisIcons exports 56 unique icons, unified EqIcon, and 19 compact 16x16
   assert.doesNotMatch(codeWsSrc, /<PixelBeeAvatar|from\s+["'][^"']*PixelBeeAvatar["']/);
   const bucketSrc = fs.readFileSync(path.resolve(ICONS_DIR, "../sidebar/SidebarSwarmBucket.tsx"), "utf8");
   assert.match(bucketSrc, /<PixelBeeAvatar/);
+
+  // Batch 3A：refresh-cw 严格 C2 中心对称（标准 (12,12)、紧凑 (8,8)），且 8 枚均不发散为 compact14
+  for (const [optical, center] of [["standard", 24], ["compact", 16]]) {
+    const svg = renderToStaticMarkup(React.createElement(icons.EqRefreshCwIcon, { optical, weight: "regular" }));
+    const nums = [...svg.matchAll(/[MLHV]\s*(-?\d+(?:\.\d+)?)(?:\s+(-?\d+(?:\.\d+)?))?/g)];
+    assert.ok(nums.length >= 6, `refresh-cw ${optical} should have symmetric dual arcs + arrows`);
+    // 验证每个路径端点 (x, y) 均存在精确反演点 (center - x, center - y)
+    const paths = [...svg.matchAll(/d="([^"]+)"/g)].map((m) => m[1]);
+    assert.equal(paths.length, 4, `refresh-cw ${optical} should emit 4 path primitives`);
+    const pts = (d) => {
+      const out = [];
+      for (const m of d.matchAll(/([MA])\s*(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+[\d.]+\s+\d+\s+\d+\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?))?/g)) {
+        if (m[1] === "M") out.push([Number(m[2]), Number(m[3])]);
+        else out.push([Number(m[4]), Number(m[5])]);
+      }
+      return out;
+    };
+    const [topArc, botArc] = [pts(paths[0]), pts(paths[2])];
+    assert.equal(topArc.length, 2);
+    assert.equal(botArc.length, 2);
+    for (let i = 0; i < 2; i += 1) {
+      assert.ok(Math.abs(topArc[i][0] + botArc[i][0] - center) < 1e-6, `${optical} arc x sum`);
+      assert.ok(Math.abs(topArc[i][1] + botArc[i][1] - center) < 1e-6, `${optical} arc y sum`);
+    }
+    const [topV] = [...paths[1].matchAll(/V\s*(-?\d+(?:\.\d+)?)/g)].map((m) => Number(m[1]));
+    const [botV] = [...paths[3].matchAll(/V\s*(-?\d+(?:\.\d+)?)/g)].map((m) => Number(m[1]));
+    const [topH] = [...paths[1].matchAll(/H\s*(-?\d+(?:\.\d+)?)/g)].map((m) => Number(m[1]));
+    const [botH] = [...paths[3].matchAll(/H\s*(-?\d+(?:\.\d+)?)/g)].map((m) => Number(m[1]));
+    assert.ok(Math.abs(topV + botV - center) < 1e-6, `${optical} arrow V sum`);
+    assert.ok(Math.abs(topH + botH - center) < 1e-6, `${optical} arrow H sum`);
+  }
+  for (const id of ["refresh-cw", "folder-open", "external-link", "git-branch", "file-code", "archive", "pin-off", "split-horizontal"]) {
+    const c14 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: id, size: 14, weight: "medium" }))
+      .replace(/\s(?:width|height)="14"/g, "");
+    const c16 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: id, optical: "compact", weight: "medium" }))
+      .replace(/\sclass="shrink-0 h-4 w-4"/, ' class="shrink-0"');
+    assert.equal(c14, c16, `${id} must not diverge as compact14`);
+  }
 
   // 消息操作栏激活态与默认态文字色必须互斥（禁止同时挂 text-[var(--text-muted)] 与 text-[var(--accent-primary)]）
   const barSrc = fs.readFileSync(path.resolve(ICONS_DIR, "../chat/ChatMessageActionBar.tsx"), "utf8");

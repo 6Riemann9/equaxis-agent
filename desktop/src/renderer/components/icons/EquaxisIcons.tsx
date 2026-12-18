@@ -1,8 +1,8 @@
 /**
- * Equaxis 原创精密图标体系（Batch 1 + 2A + 2B · 55 枚）：
+ * Equaxis 原创精密图标体系（Batch 1 + 2A + 2B + 3A · 64 枚）：
  * - 统一入口推荐使用 `<EqIcon name="terminal" size={14} active={selected} />`，组件内部按尺寸自动选择
  *   光学档位与字重（≤14px → compact/medium，15–18px → compact/regular，≥19px → standard/regular）。
- * - 标准画布 24×24（描边中心线约束在 20×20 活区，Bold 2.25 外沿 ≥ 0.875px）；19 枚细节密集或强语义图标
+ * - 标准画布 24×24（描边中心线约束在 20×20 活区，Bold 2.25 外沿 ≥ 0.875px）；27 枚细节密集或强语义图标
  *   内置 16×16 `compact` 半像素对齐简化路径。
  * - 矩形类与文档外框采用精确 G2 连续曲率（κ(0)=0, κ(1)=1/r, s=0.60），有机轮廓（书函/檐铃/玉圭/气泡/盘体）
  *   采用手调三次贝塞尔，花轮采用极坐标二次贝塞尔；端点统一平切（butt），转折 round。
@@ -15,6 +15,7 @@ import {
   type EquaxisIconOptical,
   type EquaxisIconWeight,
   type EquaxisStrokeMetrics,
+  g2RectPath,
   resolveCompactStrokeMetrics,
   resolveIconPresentation,
   resolveStrokeMetrics
@@ -816,7 +817,188 @@ export const EqZoomResetIcon = zoom(
 );
 
 // =============================================================================
-// 四、单一事实源清单与统一 <EqIcon /> 调用入口
+// 七、Batch 3A：高频入口与菜单（8 枚，全部提供 16×16 compact 专版）
+// =============================================================================
+
+const B3A_ARCHIVE_LID = g2RectPath(2.4, 3.8, 19.2, 4.8, 1.4, 0.6);
+const B3A_ARCHIVE_LID_C = g2RectPath(1.5, 2.5, 13.0, 3.0, 0.9, 0.6);
+const B3A_EXT_WASH = g2RectPath(3.4, 5.6, 15.0, 15.0, 2.6, 0.6);
+const B3A_EXT_WASH_C = g2RectPath(2.5, 3.5, 10.0, 10.0, 1.8, 0.6);
+
+/** 刷新（Refresh CW · 严格 C2 中心对称双弧顺时针循环，旋转中心锁定 (12,12)/(8,8) 零抖动） */
+export const EqRefreshCwIcon = dual(
+  (m) => {
+    const sw = r3(m.v * 1.02);
+    return (
+      <>
+        <path d="M 4.392 9.528 A 8 8 0 0 1 18.784 7.761" strokeWidth={sw} />
+        <path d="M 18.784 3.561 V 7.761 H 14.584" strokeWidth={sw} />
+        <path d="M 19.608 14.472 A 8 8 0 0 1 5.216 16.239" strokeWidth={sw} />
+        <path d="M 5.216 20.439 V 16.239 H 9.416" strokeWidth={sw} />
+      </>
+    );
+  },
+  (m) => {
+    const sw = r3(m.v * 1.02);
+    return (
+      <>
+        <path d="M 2.856 6.329 A 5.408 5.408 0 0 1 12.5 5" strokeWidth={sw} />
+        <path d="M 12.5 2 V 5 H 9.5" strokeWidth={sw} />
+        <path d="M 13.144 9.671 A 5.408 5.408 0 0 1 3.5 11" strokeWidth={sw} />
+        <path d="M 3.5 14 V 11 H 6.5" strokeWidth={sw} />
+      </>
+    );
+  }
+);
+
+/** 打开目录（Folder Open · 承袭书函侧脚肩线 + 前倾翻盖，含 16×16 compact 版） */
+export const EqFolderOpenIcon = dual(
+  (m, w) => (
+    <>
+      <path d="M 2.6 17.6 V 6.6 C 2.6 5.0, 3.6 4.2, 5.4 4.2 H 8.8 C 9.45 4.2, 10.0 4.45, 10.45 4.9 L 12.15 6.6 H 17.6 C 19.1 6.6, 20.0 7.4, 20.0 8.9 V 10.0" />
+      <path
+        d="M 4.1 19.8 C 2.9 19.8, 2.2 18.9, 2.5 17.7 L 4.3 11.4 C 4.6 10.4, 5.3 10.0, 6.4 10.0 H 20.0 C 21.2 10.0, 21.9 10.8, 21.6 12.0 L 19.9 18.3 C 19.6 19.3, 18.9 19.8, 17.8 19.8 Z"
+        fill={w}
+      />
+    </>
+  ),
+  (m, w) => (
+    <>
+      <path d="M 1.5 12.0 V 4.0 C 1.5 3.1, 2.1 2.5, 3.1 2.5 H 5.6 C 6.1 2.5, 6.5 2.7, 6.8 3.0 L 8.0 4.5 H 11.9 C 12.9 4.5, 13.5 5.1, 13.5 6.0 V 6.5" />
+      <path
+        d="M 2.7 13.5 C 1.8 13.5, 1.3 12.9, 1.6 12.0 L 2.8 7.6 C 3.0 6.9, 3.5 6.5, 4.3 6.5 H 13.3 C 14.2 6.5, 14.7 7.1, 14.4 8.0 L 13.2 12.4 C 13.0 13.1, 12.5 13.5, 11.7 13.5 Z"
+        fill={w}
+      />
+    </>
+  )
+);
+
+/** 外部打开（External Link · 右上破角温润方框 + 45° 平切出射箭头，含 16×16 compact 版） */
+export const EqExternalLinkIcon = dual(
+  (m, _w, props) => (
+    <>
+      {props.active && <path d={B3A_EXT_WASH} fill={ACTIVE_WASH} stroke="none" />}
+      <path d="M 18.4 12.0 V 17.8 C 18.4 19.6, 17.4 20.6, 15.6 20.6 H 6.2 C 4.4 20.6, 3.4 19.6, 3.4 17.8 V 8.4 C 3.4 6.6, 4.4 5.6, 6.2 5.6 H 12.0" />
+      <path d="M 14.2 3.4 H 20.6 V 9.8" />
+      <line x1="20.6" y1="3.4" x2="11.4" y2="12.6" strokeWidth={r3(m.d * 1.04)} />
+    </>
+  ),
+  (m, _w, props) => (
+    <>
+      {props.active && <path d={B3A_EXT_WASH_C} fill={ACTIVE_WASH} stroke="none" />}
+      <path d="M 12.5 7.8 V 11.7 C 12.5 12.9, 11.9 13.5, 10.7 13.5 H 4.3 C 3.1 13.5, 2.5 12.9, 2.5 11.7 V 5.3 C 2.5 4.1, 3.1 3.5, 4.3 3.5 H 8.2" />
+      <path d="M 9.5 2.5 H 13.5 V 6.5" />
+      <line x1="13.5" y1="2.5" x2="7.8" y2="8.2" strokeWidth={r3(m.d * 1.04)} />
+    </>
+  )
+);
+
+/** Git 分支（Git Branch · 左侧主干双节点 + 右上分叉汇入，与对称三岔 fork 拉开区分） */
+export const EqGitBranchIcon = dual(
+  (m, w) => (
+    <>
+      <circle cx="6.6" cy="6.0" r="2.3" fill={w} />
+      <circle cx="6.6" cy="18.0" r="2.3" fill={w} />
+      <circle cx="17.4" cy="6.0" r="2.3" fill={w} />
+      <line x1="6.6" y1="8.3" x2="6.6" y2="15.7" />
+      <path d="M 17.4 8.3 V 9.2 C 17.4 11.8, 15.6 12.8, 12.2 12.8 C 8.6 12.8, 6.6 13.7, 6.6 15.7" />
+    </>
+  ),
+  (m, w) => (
+    <>
+      <circle cx="4.5" cy="3.8" r="1.75" fill={w} />
+      <circle cx="4.5" cy="12.2" r="1.75" fill={w} />
+      <circle cx="11.5" cy="3.8" r="1.75" fill={w} />
+      <line x1="4.5" y1="5.55" x2="4.5" y2="10.45" />
+      <path d="M 11.5 5.55 V 6.2 C 11.5 8.1, 10.1 8.8, 7.8 8.8 C 5.6 8.8, 4.5 9.5, 4.5 10.45" />
+    </>
+  )
+);
+
+/** 代码文件（File Code · 复用 diff 折角文档外廓 + 居中平切 <> 尖括号，含 16×16 compact 版） */
+export const EqFileCodeIcon = dual(
+  (m, w) => (
+    <>
+      <path d={EQ_PATHS.fileDiff} fill={w} />
+      <path d={EQ_PATHS.fileDiffFold} strokeWidth={m.h} />
+      <path d="M 9.8 11.6 L 7.4 14.0 L 9.8 16.4" strokeWidth={m.d} />
+      <path d="M 14.2 11.6 L 16.6 14.0 L 14.2 16.4" strokeWidth={m.d} />
+    </>
+  ),
+  (m, w) => (
+    <>
+      <path d={EQ_COMPACT_PATHS.fileDiff} fill={w} />
+      <path d={EQ_COMPACT_PATHS.fileDiffFold} strokeWidth={m.h} />
+      <path d="M 6.5 7.5 L 4.5 9.5 L 6.5 11.5" />
+      <path d="M 9.5 7.5 L 11.5 9.5 L 9.5 11.5" />
+    </>
+  )
+);
+
+/** 归档（Archive · G2 平切盒盖 + 温润箱体 + 居中拉槽，含 16×16 compact 版） */
+export const EqArchiveIcon = dual(
+  (m, w) => (
+    <>
+      <path d={B3A_ARCHIVE_LID} />
+      <path d="M 4.2 8.6 V 17.6 C 4.2 19.2, 5.2 20.2, 6.8 20.2 H 17.2 C 18.8 20.2, 19.8 19.2, 19.8 17.6 V 8.6" fill={w} />
+      <line x1="9.6" y1="13.4" x2="14.4" y2="13.4" strokeWidth={m.h} />
+    </>
+  ),
+  (m, w) => (
+    <>
+      <path d={B3A_ARCHIVE_LID_C} />
+      <path d="M 2.5 5.5 V 11.9 C 2.5 12.9, 3.1 13.5, 4.1 13.5 H 11.9 C 12.9 13.5, 13.5 12.9, 13.5 11.9 V 5.5" fill={w} />
+      <line x1="6.0" y1="9.5" x2="10.0" y2="9.5" strokeWidth={m.h} />
+    </>
+  )
+);
+
+/** 取消置顶（Pin Off · 复用 pin 轮廓 + 与 mic-off 同源的 45° 平切斜杠断线防粘连，含 16×16 compact 版） */
+export const EqPinOffIcon = dual(
+  (m, _w, props) => (
+    <>
+      {props.active && <path d={EQ_PATHS.pinBody} fill={ACTIVE_WASH} stroke="none" />}
+      <line x1="7.4" y1="3.2" x2="16.6" y2="3.2" strokeWidth={m.h} />
+      <path d="M 9.2 5.6 V 3.2 H 14.8 V 9.4 C 14.8 10.9, 15.9 12.1, 17.2 13.0" />
+      <path d="M 8.4 10.9 C 7.7 12.0, 6.8 12.9, 5.8 13.6 H 12.0" />
+      <line x1="12" y1="13.6" x2="12" y2="21.4" />
+      <line x1="3.2" y1="2.4" x2="21.2" y2="20.4" strokeWidth={r3(m.d * 1.04)} />
+    </>
+  ),
+  (m, _w, props) => (
+    <>
+      {props.active && (
+        <path d="M 6.0 2.5 V 6.2 C 6.0 7.4, 4.9 8.5, 3.6 9.5 H 12.4 C 11.1 8.5, 10.0 7.4, 10.0 6.2 V 2.5 Z" fill={ACTIVE_WASH} stroke="none" />
+      )}
+      <line x1="4.8" y1="2.5" x2="11.2" y2="2.5" strokeWidth={m.h} />
+      <path d="M 6.0 3.8 V 2.5 H 10.0 V 6.2 C 10.0 7.2, 10.8 8.0, 11.8 8.6" />
+      <path d="M 5.4 7.3 C 4.8 8.0, 4.2 8.6, 3.6 9.5 H 8.0" />
+      <line x1="8.0" y1="9.5" x2="8.0" y2="14.2" />
+      <line x1="2.2" y1="1.5" x2="14.4" y2="13.7" strokeWidth={r3(m.d * 1.04)} />
+    </>
+  )
+);
+
+/** 左右分屏（Split Horizontal · 双侧开放中口括框 + 居中贯通平切隔线，含 16×16 compact 版） */
+export const EqSplitHorizontalIcon = dual(
+  (m, w) => (
+    <>
+      <path d="M 8.6 5.0 H 5.2 C 3.5 5.0, 2.6 5.9, 2.6 7.6 V 16.4 C 2.6 18.1, 3.5 19.0, 5.2 19.0 H 8.6" fill={w} />
+      <path d="M 15.4 5.0 H 18.8 C 20.5 5.0, 21.4 5.9, 21.4 7.6 V 16.4 C 21.4 18.1, 20.5 19.0, 18.8 19.0 H 15.4" fill={w} />
+      <line x1="12" y1="3.0" x2="12" y2="21.0" strokeWidth={m.v} />
+    </>
+  ),
+  (m, w) => (
+    <>
+      <path d="M 5.5 3.5 H 3.1 C 2.1 3.5, 1.5 4.1, 1.5 5.1 V 10.9 C 1.5 11.9, 2.1 12.5, 3.1 12.5 H 5.5" fill={w} />
+      <path d="M 10.5 3.5 H 12.9 C 13.9 3.5, 14.5 4.1, 14.5 5.1 V 10.9 C 14.5 11.9, 13.9 12.5, 12.9 12.5 H 10.5" fill={w} />
+      <line x1="8" y1="1.5" x2="8" y2="14.5" strokeWidth={m.v} />
+    </>
+  )
+);
+
+// =============================================================================
+// 八、单一事实源清单与统一 <EqIcon /> 调用入口
 // =============================================================================
 
 export const EQUAXIS_ICON_MAP = {
@@ -875,7 +1057,15 @@ export const EQUAXIS_ICON_MAP = {
   trash: EqTrashIcon,
   "zoom-in": EqZoomInIcon,
   "zoom-out": EqZoomOutIcon,
-  "zoom-reset": EqZoomResetIcon
+  "zoom-reset": EqZoomResetIcon,
+  "refresh-cw": EqRefreshCwIcon,
+  "folder-open": EqFolderOpenIcon,
+  "external-link": EqExternalLinkIcon,
+  "git-branch": EqGitBranchIcon,
+  "file-code": EqFileCodeIcon,
+  archive: EqArchiveIcon,
+  "pin-off": EqPinOffIcon,
+  "split-horizontal": EqSplitHorizontalIcon
 } as const;
 
 export type EquaxisIconName = keyof typeof EQUAXIS_ICON_MAP;
@@ -901,7 +1091,7 @@ export interface EquaxisIconMeta {
   component: React.FC<EquaxisIconProps>;
 }
 
-/** 全部 56 枚图标单一事实源清单（Batch 1 28 枚 + Batch 2A 14 枚 + Batch 2B 14 枚，供印张自检、图鉴与资产打包复用） */
+/** 全部 64 枚图标单一事实源清单（Batch 1 28 枚 + Batch 2A 14 枚 + Batch 2B 14 枚 + Batch 3A 8 枚，供印张自检、图鉴与资产打包复用） */
 export const EQUAXIS_ICON_LIST: readonly EquaxisIconMeta[] = [
   { id: "chat", name: "EqChatIcon", label: "对话", category: "workspace", keyline: "20×16", hasCompact: false, component: EqChatIcon },
   { id: "code", name: "EqCodeIcon", label: "代码", category: "workspace", keyline: "20×14", hasCompact: false, component: EqCodeIcon },
@@ -958,5 +1148,13 @@ export const EQUAXIS_ICON_LIST: readonly EquaxisIconMeta[] = [
   { id: "trash", name: "EqTrashIcon", label: "删除", category: "action", keyline: "17×18", hasCompact: true, component: EqTrashIcon },
   { id: "zoom-in", name: "EqZoomInIcon", label: "放大", category: "action", keyline: "Ø20", hasCompact: true, component: EqZoomInIcon },
   { id: "zoom-out", name: "EqZoomOutIcon", label: "缩小", category: "action", keyline: "Ø20", hasCompact: true, component: EqZoomOutIcon },
-  { id: "zoom-reset", name: "EqZoomResetIcon", label: "重置缩放", category: "action", keyline: "Ø20", hasCompact: true, component: EqZoomResetIcon }
+  { id: "zoom-reset", name: "EqZoomResetIcon", label: "重置缩放", category: "action", keyline: "Ø20", hasCompact: true, component: EqZoomResetIcon },
+  { id: "refresh-cw", name: "EqRefreshCwIcon", label: "刷新同步", category: "action", keyline: "Ø20", hasCompact: true, component: EqRefreshCwIcon },
+  { id: "folder-open", name: "EqFolderOpenIcon", label: "打开目录", category: "workspace", keyline: "20×16", hasCompact: true, component: EqFolderOpenIcon },
+  { id: "external-link", name: "EqExternalLinkIcon", label: "外部打开", category: "action", keyline: "18×18", hasCompact: true, component: EqExternalLinkIcon },
+  { id: "git-branch", name: "EqGitBranchIcon", label: "代码分支", category: "workspace", keyline: "16×18", hasCompact: true, component: EqGitBranchIcon },
+  { id: "file-code", name: "EqFileCodeIcon", label: "代码文件", category: "workspace", keyline: "16×20", hasCompact: true, component: EqFileCodeIcon },
+  { id: "archive", name: "EqArchiveIcon", label: "归档", category: "action", keyline: "20×16", hasCompact: true, component: EqArchiveIcon },
+  { id: "pin-off", name: "EqPinOffIcon", label: "取消置顶", category: "action", keyline: "14×18", hasCompact: true, component: EqPinOffIcon },
+  { id: "split-horizontal", name: "EqSplitHorizontalIcon", label: "左右分屏", category: "workspace", keyline: "18×18", hasCompact: true, component: EqSplitHorizontalIcon }
 ] as const;
