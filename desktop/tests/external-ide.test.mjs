@@ -145,6 +145,20 @@ test("buildExternalIdeArgs 按各 IDE 约定生成精准 file:line[:col] 参数�
       ["-d", path.dirname("C:\\repo\\src\\a.ts")]
     );
     assert.deepEqual(
+      mod.buildExternalIdeArgs("terminal", "/repo/src/a.ts", {
+        isDirectory: false,
+        command: "/usr/bin/gnome-terminal"
+      }),
+      ["--working-directory", path.dirname("/repo/src/a.ts")]
+    );
+    assert.deepEqual(
+      mod.buildExternalIdeArgs("terminal", "/repo", {
+        isDirectory: true,
+        command: "/usr/bin/open"
+      }),
+      ["-a", "Terminal", "/repo"]
+    );
+    assert.deepEqual(
       mod.buildExternalIdeArgs("git-bash", "C:\\repo", { isDirectory: true }),
       ["--cd=C:\\repo"]
     );

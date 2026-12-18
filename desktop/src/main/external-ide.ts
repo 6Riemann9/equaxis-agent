@@ -424,7 +424,8 @@ export function buildExternalIdeArgs(
   const targetDir = opts.isDirectory ? targetPath : path.dirname(targetPath);
 
   if (ideId === "terminal") {
-    const cmdBase = path.basename(opts.command || "").toLowerCase();
+    // 使用 path.win32.basename 同时兼容 "/" 与 "\" 分隔符，避免 POSIX 下解析 Windows 路径失败
+    const cmdBase = path.win32.basename(opts.command || "").toLowerCase();
     if (cmdBase === "wt.exe" || cmdBase === "wt") {
       return ["-d", targetDir];
     }
