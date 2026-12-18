@@ -182,9 +182,9 @@ export const EqDiffIcon: React.FC<EquaxisIconProps> = (props) => {
       <EqSvg className={props.className} size={props.size} active={props.active} strokeWidth={mc.v} viewBox="0 0 16 16">
         <path d={EQ_COMPACT_PATHS.fileDiff} fill={wash(props.active)} />
         <path d={EQ_COMPACT_PATHS.fileDiffFold} strokeWidth={mc.h} />
-        <line x1="8.0" y1="6.0" x2="8.0" y2="9.8" />
-        <line x1="6.1" y1="7.9" x2="9.9" y2="7.9" strokeWidth={mc.h} />
-        <line x1="6.1" y1="12.0" x2="9.9" y2="12.0" strokeWidth={mc.h} />
+        <line x1="7.5" y1="5.0" x2="7.5" y2="10.0" />
+        <line x1="5.0" y1="7.5" x2="10.0" y2="7.5" strokeWidth={mc.h} />
+        <line x1="5.0" y1="11.5" x2="10.0" y2="11.5" strokeWidth={mc.h} />
       </EqSvg>
     );
   }
