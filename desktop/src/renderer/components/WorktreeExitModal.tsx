@@ -4,12 +4,8 @@ import { EqIcon } from "./EquaxisIcons";
 import { resolveSessionDisplayTitle } from "@shared/session-naming";
 import {
   AlertTriangle,
-  Archive,
   FolderGit2,
-  GitBranch,
-  Loader2,
-  Trash2,
-  X
+  Loader2
 } from "lucide-react";
 import type { DesktopSessionInfo, GitWorktreeInfo } from "@shared/protocol";
 import {
@@ -196,7 +192,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
             aria-label={t("vm.worktreeExit.closeAria")}
             className="rounded-lg p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
           >
-            <X className="h-4 w-4" />
+            <EqIcon name="x" size={16} className="h-4 w-4" />
           </button>
         </div>
 
@@ -204,7 +200,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
         <div className="space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-5 py-3.5 text-[12px]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-1.5">
-              <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+              <EqIcon name="git-branch" size={14} className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
               <span
                 data-testid="worktree-exit-branch"
                 className="truncate font-mono text-[12px] font-semibold text-[var(--text-primary)]"
@@ -311,7 +307,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
               ) : isDelete ? (
                 <FolderGit2 className="h-3.5 w-3.5" />
               ) : (
-                <Archive className="h-3.5 w-3.5" />
+                <EqIcon name="archive" size={14} className="h-3.5 w-3.5" />
               )}
             </span>
             <div className="min-w-0 flex-1">
@@ -362,7 +358,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
                   {busyAction === "discard" ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <EqIcon name="trash" size={14} className="h-3.5 w-3.5" />
                   )}
                   <span>
                     {isDelete
@@ -381,7 +377,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
               className="flex w-full items-start gap-3 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)]/50 p-3 text-left transition-colors hover:border-[var(--status-danger)]/65 hover:bg-[var(--status-danger-soft)] disabled:opacity-50"
             >
               <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--status-danger)]/15 text-[var(--status-danger)]">
-                <Trash2 className="h-3.5 w-3.5" />
+                <EqIcon name="trash" size={14} className="h-3.5 w-3.5" />
               </span>
               <div className="min-w-0 flex-1">
                 <div className="text-[12.5px] font-semibold text-[var(--status-danger)]">

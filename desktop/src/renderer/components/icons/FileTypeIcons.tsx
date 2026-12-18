@@ -265,8 +265,8 @@ export const NerdFileIcon: React.FC<{
   );
 };
 
-export const NerdGitBranchIcon: React.FC<IconSvgProps> = ({ className }) => (
-  <SvgFrame className={className}>{renderFileGlyph("git")}</SvgFrame>
+export const NerdGitBranchIcon: React.FC<IconSvgProps> = ({ className, size }) => (
+  <EqIcon name="git-branch" size={size ?? inferLegacyIconSize(className)} className={className} />
 );
 
 export const NerdGitWorktreeIcon: React.FC<IconSvgProps> = ({ className }) => (

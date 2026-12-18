@@ -241,6 +241,27 @@ test("EquaxisIcons exports 72 unique icons, unified EqIcon, and 35 compact 16x16
   assert.match(barSrc, /pinned \? ACTION_BTN_ACTIVE : ACTION_BTN_IDLE/);
   assert.match(barSrc, /copied \? ACTION_BTN_SUCCESS : ACTION_BTN_IDLE/);
 
-  const src = fs.readFileSync(path.join(ICONS_DIR, "EquaxisIcons.tsx"), "utf8");
-  assert.doesNotMatch(src, /#10B981/i);
+  // v0.7.1：eye-off 紧凑档省略瞳孔残弧并扩大外廓间距至 1.85，标准档保留 90° 瞳孔残弧
+  const eyeOffStd = renderToStaticMarkup(React.createElement(icons.EqEyeOffIcon, { size: 24 }));
+  const eyeOffCmp = renderToStaticMarkup(React.createElement(icons.EqEyeOffIcon, { size: 14 }));
+  assert.ok(eyeOffStd.includes("M 12 9 A 3 3 0 0 1 15 12"), "eye-off std should keep pupil arcs");
+  assert.ok(!eyeOffCmp.includes("A 2.1"), "eye-off compact should omit tiny pupil arcs for small-size clarity");
+  assert.ok(eyeOffCmp.includes("M 6.3 3.68"), "eye-off compact should use widened outer contour gap");
+
+  // v0.7.1：NerdGitBranchIcon 与 NerdGitPrIcon 桥接至自研 EqIcon；WorktreeExitModal 不再混用已有自研图标
+  const fileTypeSrc = fs.readFileSync(path.join(ICONS_DIR, "FileTypeIcons.tsx"), "utf8");
+  assert.match(fileTypeSrc, /NerdGitBranchIcon[\s\S]*?<EqIcon name="git-branch"/);
+  assert.match(fileTypeSrc, /NerdGitPrIcon[\s\S]*?<EqIcon name="git-pull-request"/);
+  const wtSrc = fs.readFileSync(path.resolve(ICONS_DIR, "../WorktreeExitModal.tsx"), "utf8");
+  const wtLucide = wtSrc.match(/import\s*\{([^}]+)\}\s*from\s*["']lucide-react["']/)?.[1] ?? "";
+  assert.doesNotMatch(wtLucide, /\b(X|GitBranch|Archive|Trash2)\b/);
+
+  // 扫描拆分后的全部图标子模块，确认无硬编码翡翠绿
+  for (const modFile of [
+    "geometry.ts", "IconBase.tsx", "navigation.tsx", "settings.tsx", "workspace.tsx",
+    "files.tsx", "git.tsx", "visibility.tsx", "actions.tsx", "registry.tsx", "EquaxisIcons.tsx"
+  ]) {
+    const src = fs.readFileSync(path.join(ICONS_DIR, modFile), "utf8");
+    assert.doesNotMatch(src, /#10B981/i, `${modFile} must not hardcode emerald`);
+  }
 });
