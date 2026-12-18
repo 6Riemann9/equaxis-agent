@@ -17,7 +17,6 @@ import {
   RefreshCw,
   Smartphone,
   SplitSquareHorizontal,
-  Trash2,
   Unlock,
   X
 } from "lucide-react";
@@ -32,6 +31,7 @@ import { getDesktopClient } from "../../lib/client";
 import { useT, type Locale } from "../../lib/i18n";
 import type { SessionSortBy } from "../../lib/session-order";
 import { normalizeProjectPathKey, type SessionGroupBy } from "../../lib/sidebar-projects";
+import { EqIcon } from "../EquaxisIcons";
 import { NerdTerminalIcon } from "../NerdIcons";
 import { SessionExportItem, SessionNewWindowItem } from "./SessionExportItem";
 
@@ -593,7 +593,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
           }}
           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)]"
         >
-          <Trash2 className="h-3.5 w-3.5" />
+          <EqIcon name="trash" size={14} className="h-3.5 w-3.5" />
           <span>{t("deleteSession")}</span>
         </button>
       )}

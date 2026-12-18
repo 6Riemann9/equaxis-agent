@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown,
-  ListFilter, MoreHorizontal, Pin, Plus,
+  ListFilter, Pin, Plus,
   SplitSquareHorizontal, X
 } from "lucide-react";
 import { COWORK_ENABLED, type DesktopSessionInfo, type GitWorktreeInfo } from "@shared/protocol";
@@ -477,7 +477,7 @@ export const SessionSidebar: React.FC = () => {
                 type="button" data-session-more-trigger="true" aria-haspopup="menu" aria-expanded={isRowMenuOpen} data-testid={`session-more-btn-${session.id}`} aria-label={t("a11y.moreActions")} title={t("a11y.moreActions")}
                 onClick={(e) => { e.stopPropagation(); setActiveMenu(isRowMenuOpen ? null : { kind: "row", session, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 196, 300, true) }); }}
                 className={`flex h-5.5 w-5.5 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${isRowMenuOpen ? "bg-[var(--bg-surface)] text-[var(--text-primary)]" : "text-[var(--text-muted)]"}`}
-              ><MoreHorizontal className="h-3.5 w-3.5" /></button>
+              ><EqIcon name="more-horizontal" size={14} className="h-3.5 w-3.5" /></button>
             </div>
           </div>
         )}
@@ -716,7 +716,7 @@ export const SessionSidebar: React.FC = () => {
                             {isProject ? (
                               <div className={`flex items-center gap-0.5 transition-opacity ${group.isActiveProject || isProjMenuOpen ? "opacity-100" : "opacity-60 group-hover/proj:opacity-100 group-focus-within/proj:opacity-100"}`}>
                                 <button type="button" data-testid={`project-new-session-btn-${group.key}`} disabled={creating} aria-label={t("a11y.newSessionInProject")} title={t("a11y.newSessionInProject")} onClick={(e) => { e.stopPropagation(); void handleNewSession(group.path); }} className={`${SMALL_ICON_BTN_CLS} disabled:opacity-45`}><Plus className="h-3 w-3" /></button>
-                                <button type="button" data-project-more-trigger="true" aria-haspopup="menu" aria-expanded={isProjMenuOpen} data-testid={`project-more-btn-${group.key}`} aria-label={t("a11y.projectActions")} title={t("a11y.projectActions")} onClick={(e) => { e.stopPropagation(); setActiveMenu(isProjMenuOpen ? null : { kind: "project", group, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 212, 260, true) }); }} className={SMALL_ICON_BTN_CLS}><MoreHorizontal className="h-3 w-3" /></button>
+                                <button type="button" data-project-more-trigger="true" aria-haspopup="menu" aria-expanded={isProjMenuOpen} data-testid={`project-more-btn-${group.key}`} aria-label={t("a11y.projectActions")} title={t("a11y.projectActions")} onClick={(e) => { e.stopPropagation(); setActiveMenu(isProjMenuOpen ? null : { kind: "project", group, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 212, 260, true) }); }} className={SMALL_ICON_BTN_CLS}><EqIcon name="more-horizontal" size={12} className="h-3 w-3" /></button>
                               </div>
                             ) : isUnassigned ? (
                               <button type="button" data-testid="unassigned-new-session-btn" disabled={creating} aria-label={t("a11y.newScratchSession")} title={t("a11y.newScratchSession")} onClick={(e) => { e.stopPropagation(); void handleCreateUnassignedSession(); }} className={`${SMALL_ICON_BTN_CLS} opacity-65 transition-opacity group-hover/proj:opacity-100 disabled:opacity-45`}><Plus className="h-3 w-3" /></button>

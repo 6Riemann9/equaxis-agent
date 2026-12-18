@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronUp, CornerUpLeft, ListOrdered, Pause, Pencil, Play, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, CornerUpLeft, ListOrdered, Pause, Pencil, Play, X } from "lucide-react";
 import { useT, type Locale, type TranslatorFn } from "../../lib/i18n";
 import { hasQueuedPromptExtras, type QueuedPromptItem, type QueueHold } from "../../lib/prompt-queue";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import { EqIcon } from "../EquaxisIcons";
 
 function resolveQueueLocale(locale?: Locale, legacyIsZh?: boolean): Locale | undefined {
   if (locale) return locale;
@@ -310,7 +311,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                       title={t("queue.cancelTitle")}
                       className="inline-flex h-7 items-center gap-1 rounded-md disabled:opacity-45 border border-[var(--border-subtle)]/80 bg-[var(--bg-elevated)]/70 px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger)]/40 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                     >
-                      <Trash2 className="h-3 w-3" />
+                      <EqIcon name="trash" size={12} className="h-3 w-3" />
                       <span>{t("queue.cancel")}</span>
                     </button>
                     <button

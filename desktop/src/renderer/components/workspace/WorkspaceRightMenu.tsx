@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Bookmark, Check, LayoutTemplate, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { Bookmark, Check, LayoutTemplate, Pencil, Plus, RotateCcw } from "lucide-react";
 import type { WorkspacePaneId } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { BUILTIN_LAYOUT_PRESETS, getPresetPaneSummary, normalizeProjectPathKey } from "../../lib/layout-presets";
 import { createTranslator, selectByLocale, useT, type Locale } from "../../lib/i18n";
 import { useDesktopStore, type SecondaryPaneId } from "../../store/useDesktopStore";
+import { EqIcon } from "../EquaxisIcons";
 import { RightPanesToggleIcon } from "../icons/ChromeMotionIcons";
 import { WorkspacePaneIcon } from "../icons/WorkspacePaneIcon";
 
@@ -400,7 +401,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                                 title={t("a11y.delete")}
                                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                               >
-                                <Trash2 className="h-3 w-3" />
+                                <EqIcon name="trash" size={12} className="h-3 w-3" />
                               </button>
                             </>
                           )}
