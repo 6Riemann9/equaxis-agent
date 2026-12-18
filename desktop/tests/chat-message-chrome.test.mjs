@@ -492,6 +492,23 @@ test("三主题双标色板在 globals.css / xterm / BRAND_THEME_META 间保持�
   // 三套主题均声明独立的用户消息气泡背景与描边令牌
   assert.equal((css.match(/--bg-user-bubble:/g) ?? []).length, 3);
   assert.equal((css.match(/--border-user-bubble:/g) ?? []).length, 3);
+  // 三套主题均声明 --status-danger-ink，且渲染层禁止实心危险色底混用固定 text-white
+  assert.equal((css.match(/--status-danger-ink:/g) ?? []).length, 3);
+  const dangerWhiteHits = [];
+  const walkRenderer = (dir) => {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walkRenderer(full);
+      else if (/\.(tsx|ts|css)$/.test(ent.name)) {
+        const text = fs.readFileSync(full, "utf8");
+        if (/(?:status|accent)-danger\)\][^\n]*text-white|text-white[^\n]*(?:status|accent)-danger\)\]/.test(text)) {
+          dangerWhiteHits.push(path.relative(desktopRoot, full));
+        }
+      }
+    }
+  };
+  walkRenderer(path.join(desktopRoot, "src/renderer"));
+  assert.deepEqual(dangerWhiteHits, [], "实心危险色背景应使用 --status-danger-ink 以保证暗色主题对比度");
 });
 
 test("CommandPalette：语义 EqIcon 映射且仅选中项高亮", async () => {
@@ -544,7 +561,7 @@ test("CommandPalette：语义 EqIcon 映射且仅选中项高亮", async () => {
   assert.ok(src.includes("icon: EquaxisIconName;"));
   assert.match(
     src,
-    /<FileCode2[\s\S]*?selected \? "text-\[var\(--accent-primary\)\]" : "text-\[var\(--text-muted\)\]"/
+    /<EqIcon[\s\S]*?name="file-code"[\s\S]*?selected \? "text-\[var\(--accent-primary\)\]" : "text-\[var\(--text-muted\)\]"/
   );
   assert.match(
     src,

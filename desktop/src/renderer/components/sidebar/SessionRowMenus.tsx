@@ -1,18 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  Archive,
   ArchiveRestore,
   ArrowLeftRight,
   Bot,
   ChevronRight,
   FolderInput,
-  FolderOpen,
   Lock,
   Monitor,
-  RefreshCw,
   Smartphone,
-  SplitSquareHorizontal,
   Unlock
 } from "lucide-react";
 import {
@@ -451,7 +447,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
         }}
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
       >
-        <EqIcon name="pin" size={14} className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+        <EqIcon name={isPinned ? "pin-off" : "pin"} size={14} className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
         <span>
           {isPinned
             ? t("unpinSession")
@@ -467,7 +463,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
         }}
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
       >
-        <SplitSquareHorizontal className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+        <EqIcon name="split-horizontal" size={14} className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
         <span>{t("sx.sidebar.rowCompareSplit")}</span>
       </button>
 
@@ -528,7 +524,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
                 }}
                 className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <FolderOpen className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+                <EqIcon name="folder-open" size={12} className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
                 <span className="min-w-0 flex-1 truncate">{proj.name}</span>
               </button>
             ))
@@ -550,7 +546,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
           </>
         ) : (
           <>
-            <Archive className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+            <EqIcon name="archive" size={14} className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
             <span>{t("archiveSession")}</span>
           </>
         )}
@@ -566,7 +562,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
               onDelete(session);
               onClose?.();
             }}
-            className="flex-1 rounded-md bg-[var(--status-danger)] px-2 py-1 text-[11px] font-semibold text-white hover:opacity-90"
+            className="flex-1 rounded-md bg-[var(--status-danger)] px-2 py-1 text-[11px] font-semibold text-[var(--status-danger-ink)] hover:opacity-90"
           >
             {t("confirmDeleteSession")}
           </button>
@@ -871,7 +867,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
             title={t("a11y.refreshLockStatus")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
-            <RefreshCw className={`h-3 w-3 ${teleportLoading ? "animate-spin" : ""}`} />
+            <EqIcon name="refresh-cw" size={12} className={`h-3 w-3 ${teleportLoading ? "animate-spin" : ""}`} />
           </button>
           <button
             type="button"

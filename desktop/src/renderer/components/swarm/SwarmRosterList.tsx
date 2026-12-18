@@ -355,7 +355,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                   <button
                     type="button"
                     onClick={() => onKillWorker(worker.name, true)}
-                    className="inline-flex items-center gap-1 rounded bg-[var(--status-danger)] px-1.5 py-0.5 text-[10.5px] font-medium text-white hover:opacity-90"
+                    className="inline-flex items-center gap-1 rounded bg-[var(--status-danger)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-danger-ink)] hover:opacity-90"
                   >
                     <Skull className="h-3 w-3" />
                     <span>{t("swarmRoster.forceKill")}</span>

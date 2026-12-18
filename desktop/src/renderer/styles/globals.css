@@ -69,6 +69,7 @@ html[data-brand="obsidian"] {
   --status-warn: #EDC277;
   --status-warn-soft: rgba(237, 194, 119, 0.13);
   --status-danger: #F99CA1;
+  --status-danger-ink: #191E1E;
   --status-danger-soft: rgba(249, 156, 161, 0.13);
 
   --diff-add-bg: rgba(122, 203, 145, 0.12);
@@ -149,6 +150,7 @@ html.light[data-brand="celadon"] {
   --status-warn: #8E5A14;
   --status-warn-soft: rgba(142, 90, 20, 0.095);
   --status-danger: #9A2C32;
+  --status-danger-ink: #FFFFFF;
   --status-danger-soft: rgba(154, 44, 50, 0.095);
 
   --diff-add-bg: rgba(25, 97, 68, 0.09);
@@ -214,6 +216,7 @@ html.light[data-brand="atelier"] {
   --status-warn: #8D5B11;
   --status-warn-soft: rgba(141, 91, 17, 0.095);
   --status-danger: #942337;
+  --status-danger-ink: #FFFFFF;
   --status-danger-soft: rgba(148, 35, 55, 0.095);
 
   --diff-add-bg: rgba(28, 97, 66, 0.09);

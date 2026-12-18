@@ -90,7 +90,7 @@ export const ZenModeConfirmModal: React.FC<ZenModeConfirmModalProps> = ({
             type="button"
             data-testid="zen-mode-confirm-accept"
             onClick={onConfirm}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--status-danger)] px-3.5 py-1.5 text-[12px] font-semibold text-white hover:opacity-90"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--status-danger)] px-3.5 py-1.5 text-[12px] font-semibold text-[var(--status-danger-ink)] hover:opacity-90"
           >
             <Flame className="h-3.5 w-3.5" />
             <span>{t("ccs.composer.zenModalConfirm")}</span>

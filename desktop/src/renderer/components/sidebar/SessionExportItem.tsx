@@ -1,8 +1,8 @@
 import React, { useState } from "react";
-import { Download, ExternalLink } from "lucide-react";
 import type { DesktopSessionInfo } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import { translate, type Locale } from "../../lib/i18n";
+import { EqIcon } from "../EquaxisIcons";
 
 /** 触发单文件浏览器下载 */
 export function triggerTextFileDownload(
@@ -76,7 +76,7 @@ export const SessionExportItem: React.FC<SessionExportItemProps> = ({
       onClick={() => void handleClick()}
       className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
     >
-      <Download className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+      <EqIcon name="download" size={14} className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
       <span className="truncate">{translate(locale, "chatTools.exportHtml")}</span>
     </button>
   );
@@ -129,7 +129,7 @@ export const SessionNewWindowItem: React.FC<SessionNewWindowItemProps> = ({
       onClick={() => void handleClick()}
       className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
     >
-      <ExternalLink className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+      <EqIcon name="external-link" size={14} className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
       <span className="truncate">{translate(locale, "diag.openInNewWindow")}</span>
     </button>
   );

@@ -17,8 +17,6 @@ import {
   Layers,
   Loader2,
   MessageSquarePlus,
-  Pin,
-  PinOff,
   Plus,
   RefreshCw,
   Search,
@@ -38,6 +36,7 @@ import { getDesktopClient } from "../../lib/client";
 import { redactSessionPreview, resolveSessionDisplayTitle } from "@shared/session-naming";
 import { selectByLocale, useT, type TranslatorFn } from "../../lib/i18n";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
+import { EqIcon } from "../EquaxisIcons";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import {
@@ -442,7 +441,7 @@ export const ProjectDetailTab: React.FC = () => {
             data-testid="project-prune-missing-btn"
             disabled={removing || pruningMissing}
             onClick={() => void handlePruneMissingProjects()}
-            className="inline-flex shrink-0 items-center justify-center gap-1.5 self-start rounded-lg bg-[var(--status-danger)] px-3 py-1.5 text-[12px] font-semibold text-white shadow-xs transition-colors hover:opacity-90 disabled:cursor-wait disabled:opacity-50 sm:self-center"
+            className="inline-flex shrink-0 items-center justify-center gap-1.5 self-start rounded-lg bg-[var(--status-danger)] px-3 py-1.5 text-[12px] font-semibold text-[var(--status-danger-ink)] shadow-xs transition-colors hover:opacity-90 disabled:cursor-wait disabled:opacity-50 sm:self-center"
           >
             {pruningMissing ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -471,14 +470,14 @@ export const ProjectDetailTab: React.FC = () => {
               <span>{t("projects.enterPath")}</span>
             </button>
             <button type="button" onClick={() => void updateProject(selectedProject.path, { pinned: !selectedProject.pinned })} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)]">
-              {selectedProject.pinned ? <><PinOff className="h-3.5 w-3.5" /><span>{t("projects.unpin")}</span></> : <><Pin className="h-3.5 w-3.5" /><span>{t("projects.pin")}</span></>}
+              {selectedProject.pinned ? <><EqIcon name="pin-off" size={14} className="h-3.5 w-3.5" /><span>{t("projects.unpin")}</span></> : <><EqIcon name="pin" size={14} className="h-3.5 w-3.5" /><span>{t("projects.pin")}</span></>}
             </button>
             <button type="button" disabled={!selectedProject.exists} onClick={() => { void switchWorkspace(selectedProject.path); setOpen(false); }} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-45">
               <FolderOpen className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
               <span>{isSameWorkspacePath(activeCwd, selectedProject.path) ? t("projects.activeWorkspace") : t("projects.openWorkspace")}</span>
             </button>
-            <button type="button" data-testid="project-remove-btn" disabled={removing || pruningMissing} onClick={() => void handleRemoveProject()} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)] hover:border-[var(--status-danger)]/40 hover:text-[var(--status-danger)] disabled:cursor-wait disabled:opacity-50">
-              {removing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+            <button type="button" data-testid="project-remove-btn" disabled={removing || pruningMissing} onClick={() => void handleRemoveProject()} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:cursor-wait disabled:opacity-50">
+              {removing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <EqIcon name="folder-minus" size={14} className="h-3.5 w-3.5" />}
               <span>{removing ? t("projects.removing") : t("projects.removeFromList")}</span>
             </button>
           </div>
@@ -1195,7 +1194,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                   type="button"
                   disabled={busyId === "__batch__"}
                   onClick={() => void handleBatchDelete()}
-                  className="rounded-md bg-[var(--status-danger)] px-2.5 py-1 text-[11.5px] font-semibold text-white"
+                  className="rounded-md bg-[var(--status-danger)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--status-danger-ink)]"
                 >
                   {t("sessionsGov.confirmBatchDelete")}
                 </button>
@@ -1368,7 +1367,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                     {confirmDeleteId === entry.id ? (
                       <div className="flex items-center gap-1">
                         <button type="button" disabled={busyId === entry.id} onClick={() => void handleDeleteOne(entry.id)}
-                          className="h-7 rounded-md bg-[var(--status-danger)] px-2 text-[11px] font-semibold text-white">
+                          className="h-7 rounded-md bg-[var(--status-danger)] px-2 text-[11px] font-semibold text-[var(--status-danger-ink)]">
                           {t("sessionsGov.confirmDeleteOne")}
                         </button>
                         <button type="button" onClick={() => setConfirmDeleteId(null)}

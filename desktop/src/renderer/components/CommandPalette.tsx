@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { FileCode2, Zap } from "lucide-react";
+import { Zap } from "lucide-react";
 import { EqIcon, type EquaxisIconName } from "./EquaxisIcons";
 import { COWORK_ENABLED, type FileSearchMatch, type SessionSearchHit } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
@@ -603,7 +603,9 @@ export const CommandPalette: React.FC = () => {
                     }`}
                   >
                     <span className="flex items-center gap-2 truncate">
-                      <FileCode2
+                      <EqIcon
+                        name="file-code"
+                        size={14}
                         className={`h-3.5 w-3.5 shrink-0 ${
                           selected ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"
                         }`}

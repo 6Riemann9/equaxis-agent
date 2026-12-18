@@ -358,7 +358,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
                   data-testid="worktree-exit-confirm-discard-btn"
                   disabled={isBusy}
                   onClick={() => void handleConfirmDiscard()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--status-danger)] px-3 py-1.5 text-[11.5px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--status-danger)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--status-danger-ink)] transition-opacity hover:opacity-90 disabled:opacity-50"
                 >
                   {busyAction === "discard" ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
