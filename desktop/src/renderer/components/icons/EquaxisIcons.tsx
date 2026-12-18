@@ -1,8 +1,8 @@
 /**
- * Equaxis 原创精密图标体系（Batch 1 + 2A + 2B + 3A · 64 枚）：
+ * Equaxis 原创精密图标体系（Batch 1 + 2 + 3A + 3B · 72 枚）：
  * - 统一入口推荐使用 `<EqIcon name="terminal" size={14} active={selected} />`，组件内部按尺寸自动选择
  *   光学档位与字重（≤14px → compact/medium，15–18px → compact/regular，≥19px → standard/regular）。
- * - 标准画布 24×24（描边中心线约束在 20×20 活区，Bold 2.25 外沿 ≥ 0.875px）；27 枚细节密集或强语义图标
+ * - 标准画布 24×24（描边中心线约束在 20×20 活区，Bold 2.25 外沿 ≥ 0.875px）；35 枚细节密集或强语义图标
  *   内置 16×16 `compact` 半像素对齐简化路径。
  * - 矩形类与文档外框采用精确 G2 连续曲率（κ(0)=0, κ(1)=1/r, s=0.60），有机轮廓（书函/檐铃/玉圭/气泡/盘体）
  *   采用手调三次贝塞尔，花轮采用极坐标二次贝塞尔；端点统一平切（butt），转折 round。
@@ -998,7 +998,171 @@ export const EqSplitHorizontalIcon = dual(
 );
 
 // =============================================================================
-// 八、单一事实源清单与统一 <EqIcon /> 调用入口
+// 八、Batch 3B：文件、Git 与窗口控制（8 枚，全部提供 16×16 compact 专版）
+// =============================================================================
+
+const B3B_LOCK_BODY = g2RectPath(4.2, 10.8, 15.6, 10.4, 2.4, 0.6);
+const B3B_LOCK_BODY_C = g2RectPath(2.5, 7.5, 11.0, 7.0, 1.6, 0.6);
+const B3B_EYE = "M 2.2 12 C 4.8 6.8, 8.2 4.8, 12 4.8 C 15.8 4.8, 19.2 6.8, 21.8 12 C 19.2 17.2, 15.8 19.2, 12 19.2 C 8.2 19.2, 4.8 17.2, 2.2 12 Z";
+const B3B_EYE_C = "M 1.5 8 C 3.3 4.5, 5.5 3.5, 8 3.5 C 10.5 3.5, 12.7 4.5, 14.5 8 C 12.7 11.5, 10.5 12.5, 8 12.5 C 5.5 12.5, 3.3 11.5, 1.5 8 Z";
+
+/** 文本文档（File Text · 复用 diff/file-code 折角文档外廓，compact 档精简为两行 .5 对齐不等长横线） */
+export const EqFileTextIcon = dual(
+  (m, w) => (
+    <>
+      <path d={EQ_PATHS.fileDiff} fill={w} />
+      <path d={EQ_PATHS.fileDiffFold} strokeWidth={m.h} />
+      <line x1="7.8" y1="9.8" x2="12.4" y2="9.8" strokeWidth={m.h} />
+      <line x1="7.8" y1="13.4" x2="16.2" y2="13.4" strokeWidth={m.h} />
+      <line x1="7.8" y1="17.0" x2="14.4" y2="17.0" strokeWidth={m.h} />
+    </>
+  ),
+  (m, w) => (
+    <>
+      <path d={EQ_COMPACT_PATHS.fileDiff} fill={w} />
+      <path d={EQ_COMPACT_PATHS.fileDiffFold} strokeWidth={m.h} />
+      <line x1="5.0" y1="7.5" x2="11.0" y2="7.5" strokeWidth={m.h} />
+      <line x1="5.0" y1="10.5" x2="9.0" y2="10.5" strokeWidth={m.h} />
+    </>
+  )
+);
+
+const diagPair = (stdHeads: string, cmpHeads: string) =>
+  dual(
+    (m) => {
+      const sw = r3(m.v * 1.04);
+      return (
+        <>
+          <path d={stdHeads} strokeWidth={sw} />
+          <path d="M 20 4 L 14 10 M 4 20 L 10 14" strokeWidth={sw} />
+        </>
+      );
+    },
+    (m) => {
+      const sw = r3(m.v * 1.04);
+      return (
+        <>
+          <path d={cmpHeads} strokeWidth={sw} />
+          <path d="M 13.5 2.5 L 9.5 6.5 M 2.5 13.5 L 6.5 9.5" strokeWidth={sw} />
+        </>
+      );
+    }
+  );
+
+/** 最大化（Maximize 2 · 与 minimize-2 共享 45° 对角线与 C2 中心，向外平切箭头） */
+export const EqMaximize2Icon = diagPair(
+  "M 14 4 H 20 V 10 M 10 20 H 4 V 14",
+  "M 9.5 2.5 H 13.5 V 6.5 M 6.5 13.5 H 2.5 V 9.5"
+);
+
+/** 还原 / 最小化（Minimize 2 · 与 maximize-2 共享 45° 对角线与 C2 中心，向内平切箭头） */
+export const EqMinimize2Icon = diagPair(
+  "M 14 4 V 10 H 20 M 10 20 V 14 H 4",
+  "M 9.5 2.5 V 6.5 H 13.5 M 6.5 13.5 V 9.5 H 2.5"
+);
+
+/** 显示 / 查看（Eye · 温润对称杏眼外廓 + 居中圆瞳，含 16×16 compact 版） */
+export const EqEyeIcon = dual(
+  (m, w) => (
+    <>
+      <path d={B3B_EYE} fill={w} />
+      <circle cx="12" cy="12" r="3.0" />
+    </>
+  ),
+  (m, w) => (
+    <>
+      <path d={B3B_EYE_C} fill={w} />
+      <circle cx="8" cy="8" r="2.1" />
+    </>
+  )
+);
+
+/** 隐藏（Eye Off · 复用 eye 精确 Bézier 断线轮廓 + 45° 平切对角斜杠，双侧法向净距 ≥ 2.1 / 1.5px） */
+export const EqEyeOffIcon = dual(
+  (m, _w, props) => (
+    <>
+      {props.active && <path d={B3B_EYE} fill={ACTIVE_WASH} stroke="none" />}
+      <path d="M 8.44 5.47 C 9.58 5.01, 10.77 4.8, 12 4.8 C 15.8 4.8, 19.2 6.8, 21.8 12 C 20.96 13.68, 20.04 15.02, 19.05 16.08" />
+      <path d="M 15.56 18.53 C 14.42 18.99, 13.23 19.2, 12 19.2 C 8.2 19.2, 4.8 17.2, 2.2 12 C 3.04 10.32, 3.96 8.98, 4.95 7.92" />
+      <path d="M 12 9 A 3 3 0 0 1 15 12 M 12 15 A 3 3 0 0 1 9 12" />
+      <line x1="3.2" y1="3.2" x2="20.8" y2="20.8" strokeWidth={r3(m.d * 1.04)} />
+    </>
+  ),
+  (m, _w, props) => (
+    <>
+      {props.active && <path d={B3B_EYE_C} fill={ACTIVE_WASH} stroke="none" />}
+      <path d="M 5.91 3.79 C 6.58 3.58, 7.28 3.5, 8 3.5 C 10.5 3.5, 12.7 4.5, 14.5 8 C 13.94 9.09, 13.34 9.94, 12.71 10.59" />
+      <path d="M 10.09 12.21 C 9.42 12.42, 8.72 12.5, 8 12.5 C 5.5 12.5, 3.3 11.5, 1.5 8 C 2.06 6.91, 2.66 6.06, 3.29 5.41" />
+      <path d="M 8 5.9 A 2.1 2.1 0 0 1 10.1 8 M 8 10.1 A 2.1 2.1 0 0 1 5.9 8" />
+      <line x1="2.0" y1="2.0" x2="14.0" y2="14.0" strokeWidth={r3(m.d * 1.04)} />
+    </>
+  )
+);
+
+/** 锁定 / 只读（Lock · G2 锁体 + 充裕负空间圆拱锁梁 + 平切锁孔竖槽，含 16×16 compact 版） */
+export const EqLockIcon = dual(
+  (m, w) => (
+    <>
+      <path d="M 7.8 10.8 V 7.2 A 4.2 4.2 0 0 1 16.2 7.2 V 10.8" />
+      <path d={B3B_LOCK_BODY} fill={w} />
+      <line x1="12" y1="14.4" x2="12" y2="17.4" />
+    </>
+  ),
+  (m, w) => (
+    <>
+      <path d="M 5.0 7.5 V 4.8 A 3.0 3.0 0 0 1 11.0 4.8 V 7.5" />
+      <path d={B3B_LOCK_BODY_C} fill={w} />
+      <line x1="8" y1="9.8" x2="8" y2="12.2" />
+    </>
+  )
+);
+
+/** 拉取请求（Git Pull Request · 与 git-branch 共用 r=2.3/1.75 节点与左主干，右上折入箭镞） */
+export const EqGitPullRequestIcon = dual(
+  (m, w) => (
+    <>
+      <circle cx="6.6" cy="6.0" r="2.3" fill={w} />
+      <circle cx="6.6" cy="18.0" r="2.3" fill={w} />
+      <circle cx="17.4" cy="18.0" r="2.3" fill={w} />
+      <line x1="6.6" y1="8.3" x2="6.6" y2="15.7" />
+      <path d="M 17.4 15.7 V 8.8 C 17.4 7.0, 16.4 6.0, 14.6 6.0 H 12.0" />
+      <path d="M 14.2 3.8 L 12.0 6.0 L 14.2 8.2" />
+    </>
+  ),
+  (m, w) => (
+    <>
+      <circle cx="4.5" cy="3.8" r="1.75" fill={w} />
+      <circle cx="4.5" cy="12.2" r="1.75" fill={w} />
+      <circle cx="11.5" cy="12.2" r="1.75" fill={w} />
+      <line x1="4.5" y1="5.55" x2="4.5" y2="10.45" />
+      <path d="M 11.5 10.45 V 5.6 C 11.5 4.4, 10.9 3.8, 9.7 3.8 H 8.2" />
+      <path d="M 9.8 2.2 L 8.2 3.8 L 9.8 5.4" />
+    </>
+  )
+);
+
+/** 合并分支（Git Merge · 与 git-branch 共用节点直径，双节点 + 贯通主干 + 平滑弯弧汇入右下） */
+export const EqGitMergeIcon = dual(
+  (m, w) => (
+    <>
+      <circle cx="6.6" cy="6.0" r="2.3" fill={w} />
+      <circle cx="17.4" cy="18.0" r="2.3" fill={w} />
+      <line x1="6.6" y1="8.3" x2="6.6" y2="20.4" />
+      <path d="M 6.6 8.3 C 6.6 14.6, 9.8 18.0, 15.1 18.0" />
+    </>
+  ),
+  (m, w) => (
+    <>
+      <circle cx="4.5" cy="3.8" r="1.75" fill={w} />
+      <circle cx="11.5" cy="12.2" r="1.75" fill={w} />
+      <line x1="4.5" y1="5.55" x2="4.5" y2="14.0" />
+      <path d="M 4.5 5.55 C 4.5 10.0, 6.5 12.2, 9.75 12.2" />
+    </>
+  )
+);
+
+// =============================================================================
+// 九、单一事实源清单与统一 <EqIcon /> 调用入口
 // =============================================================================
 
 export const EQUAXIS_ICON_MAP = {
@@ -1065,7 +1229,15 @@ export const EQUAXIS_ICON_MAP = {
   "file-code": EqFileCodeIcon,
   archive: EqArchiveIcon,
   "pin-off": EqPinOffIcon,
-  "split-horizontal": EqSplitHorizontalIcon
+  "split-horizontal": EqSplitHorizontalIcon,
+  "file-text": EqFileTextIcon,
+  "maximize-2": EqMaximize2Icon,
+  "minimize-2": EqMinimize2Icon,
+  eye: EqEyeIcon,
+  "eye-off": EqEyeOffIcon,
+  lock: EqLockIcon,
+  "git-pull-request": EqGitPullRequestIcon,
+  "git-merge": EqGitMergeIcon
 } as const;
 
 export type EquaxisIconName = keyof typeof EQUAXIS_ICON_MAP;
@@ -1091,7 +1263,7 @@ export interface EquaxisIconMeta {
   component: React.FC<EquaxisIconProps>;
 }
 
-/** 全部 64 枚图标单一事实源清单（Batch 1 28 枚 + Batch 2A 14 枚 + Batch 2B 14 枚 + Batch 3A 8 枚，供印张自检、图鉴与资产打包复用） */
+/** 全部 72 枚图标单一事实源清单（Batch 1 28 + 2A 14 + 2B 14 + 3A 8 + 3B 8，供印张自检、图鉴与资产打包复用） */
 export const EQUAXIS_ICON_LIST: readonly EquaxisIconMeta[] = [
   { id: "chat", name: "EqChatIcon", label: "对话", category: "workspace", keyline: "20×16", hasCompact: false, component: EqChatIcon },
   { id: "code", name: "EqCodeIcon", label: "代码", category: "workspace", keyline: "20×14", hasCompact: false, component: EqCodeIcon },
@@ -1156,5 +1328,13 @@ export const EQUAXIS_ICON_LIST: readonly EquaxisIconMeta[] = [
   { id: "file-code", name: "EqFileCodeIcon", label: "代码文件", category: "workspace", keyline: "16×20", hasCompact: true, component: EqFileCodeIcon },
   { id: "archive", name: "EqArchiveIcon", label: "归档", category: "action", keyline: "20×16", hasCompact: true, component: EqArchiveIcon },
   { id: "pin-off", name: "EqPinOffIcon", label: "取消置顶", category: "action", keyline: "14×18", hasCompact: true, component: EqPinOffIcon },
-  { id: "split-horizontal", name: "EqSplitHorizontalIcon", label: "左右分屏", category: "workspace", keyline: "18×18", hasCompact: true, component: EqSplitHorizontalIcon }
+  { id: "split-horizontal", name: "EqSplitHorizontalIcon", label: "左右分屏", category: "workspace", keyline: "18×18", hasCompact: true, component: EqSplitHorizontalIcon },
+  { id: "file-text", name: "EqFileTextIcon", label: "文本文档", category: "workspace", keyline: "16×20", hasCompact: true, component: EqFileTextIcon },
+  { id: "maximize-2", name: "EqMaximize2Icon", label: "最大化", category: "action", keyline: "16×16", hasCompact: true, component: EqMaximize2Icon },
+  { id: "minimize-2", name: "EqMinimize2Icon", label: "还原窗口", category: "action", keyline: "16×16", hasCompact: true, component: EqMinimize2Icon },
+  { id: "eye", name: "EqEyeIcon", label: "显示查看", category: "action", keyline: "20×14", hasCompact: true, component: EqEyeIcon },
+  { id: "eye-off", name: "EqEyeOffIcon", label: "隐藏内容", category: "action", keyline: "20×18", hasCompact: true, component: EqEyeOffIcon },
+  { id: "lock", name: "EqLockIcon", label: "锁定只读", category: "action", keyline: "16×18", hasCompact: true, component: EqLockIcon },
+  { id: "git-pull-request", name: "EqGitPullRequestIcon", label: "拉取请求", category: "workspace", keyline: "16×18", hasCompact: true, component: EqGitPullRequestIcon },
+  { id: "git-merge", name: "EqGitMergeIcon", label: "合并分支", category: "workspace", keyline: "16×18", hasCompact: true, component: EqGitMergeIcon }
 ] as const;

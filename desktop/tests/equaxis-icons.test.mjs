@@ -82,10 +82,10 @@ test("stroke metrics cover all 6 weights and compact clamps horizontal >= 1px wh
   assert.deepEqual(geometry.resolveIconPresentation(14, "bold", "standard"), { optical: "standard", weight: "bold" });
 });
 
-test("EquaxisIcons exports 64 unique icons, unified EqIcon, and 27 compact 16x16 glyphs", () => {
+test("EquaxisIcons exports 72 unique icons, unified EqIcon, and 35 compact 16x16 glyphs", () => {
   const list = icons.EQUAXIS_ICON_LIST;
-  assert.equal(list.length, 64);
-  assert.equal(new Set(list.map((m) => m.id)).size, 64);
+  assert.equal(list.length, 72);
+  assert.equal(new Set(list.map((m) => m.id)).size, 72);
 
   const legacyNames = [
     "EqChatIcon", "EqCodeIcon", "EqTasksIcon", "EqObservabilityIcon",
@@ -123,7 +123,7 @@ test("EquaxisIcons exports 64 unique icons, unified EqIcon, and 27 compact 16x16
   }
   assert.deepEqual(
     compactIds.sort(),
-    ["archive", "cpu", "diff", "external-link", "file-code", "folder-open", "git-branch", "hard-drive", "history", "keyboard", "mic-off", "pin-off", "preview", "puzzle", "refresh-cw", "rotate-ccw", "server", "split-horizontal", "swarm", "tasks", "terminal", "trash", "volume", "volume-x", "zoom-in", "zoom-out", "zoom-reset"]
+    ["archive", "cpu", "diff", "external-link", "eye", "eye-off", "file-code", "file-text", "folder-open", "git-branch", "git-merge", "git-pull-request", "hard-drive", "history", "keyboard", "lock", "maximize-2", "mic-off", "minimize-2", "pin-off", "preview", "puzzle", "refresh-cw", "rotate-ccw", "server", "split-horizontal", "swarm", "tasks", "terminal", "trash", "volume", "volume-x", "zoom-in", "zoom-out", "zoom-reset"]
   );
 
   // 统一 <EqIcon /> 按 size=14 自动启用 compact + medium，size=16 自动启用 compact + regular
@@ -209,6 +209,24 @@ test("EquaxisIcons exports 64 unique icons, unified EqIcon, and 27 compact 16x16
     assert.ok(Math.abs(topH + botH - center) < 1e-6, `${optical} arrow H sum`);
   }
   for (const id of ["refresh-cw", "folder-open", "external-link", "git-branch", "file-code", "archive", "pin-off", "split-horizontal"]) {
+    const c14 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: id, size: 14, weight: "medium" }))
+      .replace(/\s(?:width|height)="14"/g, "");
+    const c16 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: id, optical: "compact", weight: "medium" }))
+      .replace(/\sclass="shrink-0 h-4 w-4"/, ' class="shrink-0"');
+    assert.equal(c14, c16, `${id} must not diverge as compact14`);
+  }
+
+  // Batch 3B：maximize-2 / minimize-2 共享完全一致的 45° 对角线箭杆，且 8 枚均不发散为 compact14
+  for (const [optical, shaft] of [
+    ["standard", "M 20 4 L 14 10 M 4 20 L 10 14"],
+    ["compact", "M 13.5 2.5 L 9.5 6.5 M 2.5 13.5 L 6.5 9.5"]
+  ]) {
+    const maxSvg = renderToStaticMarkup(React.createElement(icons.EqMaximize2Icon, { optical }));
+    const minSvg = renderToStaticMarkup(React.createElement(icons.EqMinimize2Icon, { optical }));
+    assert.ok(maxSvg.includes(shaft), `maximize-2 ${optical} diagonal shaft`);
+    assert.ok(minSvg.includes(shaft), `minimize-2 ${optical} diagonal shaft`);
+  }
+  for (const id of ["file-text", "maximize-2", "minimize-2", "eye", "eye-off", "lock", "git-pull-request", "git-merge"]) {
     const c14 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: id, size: 14, weight: "medium" }))
       .replace(/\s(?:width|height)="14"/g, "");
     const c16 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: id, optical: "compact", weight: "medium" }))
