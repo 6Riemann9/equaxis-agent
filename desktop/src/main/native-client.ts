@@ -660,15 +660,12 @@ export class NativeClient {
     return await this.request<{ ok: boolean }>("git.discard", params);
   }
 
-  async gitDiscardHunk(params: {
-    cwd: string;
-    filePath: string;
-    hunkIndex: number;
-    oldStart?: number;
-    newStart?: number;
-    staged?: boolean;
-  }): Promise<{ ok: boolean }> {
+  async gitDiscardHunk(params: { cwd: string; filePath: string; hunkIndex: number; oldStart?: number; newStart?: number; staged?: boolean }): Promise<{ ok: boolean }> {
     return await this.request<{ ok: boolean }>("git.discardHunk", params);
+  }
+
+  async gitStageHunk(params: { cwd: string; filePath: string; hunkIndex: number; oldStart?: number; newStart?: number; staged?: boolean }): Promise<{ ok: boolean }> {
+    return await this.request<{ ok: boolean }>("git.stageHunk", params);
   }
 
   /** 创建整仓影子快照（含 untracked 与 Bash 命令副作用） */

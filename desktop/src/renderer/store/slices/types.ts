@@ -329,6 +329,13 @@ export interface WorkspaceSlice {
     newStart?: number;
     staged?: boolean;
   }) => Promise<void>;
+  stageGitHunk: (params: {
+    filePath: string;
+    hunkIndex: number;
+    oldStart?: number;
+    newStart?: number;
+    staged?: boolean;
+  }) => Promise<void>;
   createWorktree: (branch: string, includeSync?: boolean) => Promise<void>;
   removeWorktree: (worktreePath: string, force?: boolean) => Promise<void>;
 

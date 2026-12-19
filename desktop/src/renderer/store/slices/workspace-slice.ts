@@ -45,6 +45,9 @@ function stripAnsi(input: string): string {
 // 记录 PTY 尚未返回前就已被用户关闭的终端 Tab ID，避免异步 spawn 完成后泄露孤儿 PTY 进程
 const pendingClosedTerminalIds = new Set<string>();
 
+// 按规范化 cwd 互斥串行化 Hunk 级 Git 写入（stage/unstage/discard），防止双击竞态触发 .git/index.lock 或过期索引错位
+const activeGitHunkOpsByCwd = new Set<string>();
+
 /** 创建工作区、文件树/编辑器、Git、Worktree、终端与 Preview 状态 Slice */
 export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, get) => {
   // 按规范化工作区路径保存未落盘草稿，切换工作区再切回时不静默丢失编辑状态
@@ -792,17 +795,28 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   discardGitHunk: async (params) => {
     const cwd = get().cwd;
     if (!cwd) return;
+    const normCwd = normalizeClientPath(cwd);
+    if (activeGitHunkOpsByCwd.has(normCwd)) {
+      throw new Error("Another Git hunk operation is already in progress");
+    }
+    const wEpoch = storeEpochs.workspace;
     const api = getDesktopClient();
-    await api.gitDiscardHunk({
-      cwd,
-      filePath: params.filePath,
-      hunkIndex: params.hunkIndex,
-      oldStart: params.oldStart,
-      newStart: params.newStart,
-      staged: params.staged
-    });
-    if (get().cwd !== cwd) return;
+    activeGitHunkOpsByCwd.add(normCwd);
+    try {
+      await api.gitDiscardHunk({
+        cwd,
+        filePath: params.filePath,
+        hunkIndex: params.hunkIndex,
+        oldStart: params.oldStart,
+        newStart: params.newStart,
+        staged: params.staged
+      });
+    } finally {
+      activeGitHunkOpsByCwd.delete(normCwd);
+    }
+    if (storeEpochs.workspace !== wEpoch || normalizeClientPath(get().cwd) !== normCwd) return;
     await get().refreshGit(cwd);
+    if (storeEpochs.workspace !== wEpoch || normalizeClientPath(get().cwd) !== normCwd) return;
 
     // 若当前编辑器正打开该文件且无未保存草稿，同步刷新编辑器预览内容
     const normTarget = params.filePath.replace(/\\/g, "/");
@@ -814,7 +828,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     ) {
       try {
         const refreshed = await api.fsRead({ root: cwd, relPath: activePath, maxBytes: 512 * 1024 });
-        if (get().cwd === cwd) {
+        if (storeEpochs.workspace === wEpoch && normalizeClientPath(get().cwd) === normCwd) {
           set((state) => {
             if (state.editorDirty[refreshed.relPath]) {
               return { previewFile: refreshed };
@@ -839,6 +853,39 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
         // catch-ok: 编辑器磁盘保存已成功，后台预览刷新失败不回滚主操作
       }
     }
+  },
+
+  stageGitHunk: async (params) => {
+    const cwd = get().cwd;
+    if (!cwd) {
+      throw new Error("No active workspace for Git hunk operation");
+    }
+    const normCwd = normalizeClientPath(cwd);
+    if (activeGitHunkOpsByCwd.has(normCwd)) {
+      throw new Error("Another Git hunk operation is already in progress");
+    }
+    const wEpoch = storeEpochs.workspace;
+    const api = getDesktopClient();
+    if (typeof api.gitStageHunk !== "function") {
+      throw new Error("gitStageHunk RPC is unavailable");
+    }
+    activeGitHunkOpsByCwd.add(normCwd);
+    try {
+      await api.gitStageHunk({
+        cwd,
+        filePath: params.filePath,
+        hunkIndex: params.hunkIndex,
+        oldStart: params.oldStart,
+        newStart: params.newStart,
+        staged: Boolean(params.staged)
+      });
+    } catch (err) {
+      throw err instanceof Error ? err : new Error(String(err));
+    } finally {
+      activeGitHunkOpsByCwd.delete(normCwd);
+    }
+    if (storeEpochs.workspace !== wEpoch || normalizeClientPath(get().cwd) !== normCwd) return;
+    await get().refreshGit(cwd);
   },
 
   createWorktree: async (branch, includeSync = true) => {

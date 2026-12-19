@@ -27,11 +27,42 @@ import {
   lineNumbers
 } from "@codemirror/view";
 import type { BrandThemeId } from "@shared/protocol";
-import { buildEditorSelectionQuote, type EditorSelectionQuote } from "./EditorSelectionActions";
+import {
+  buildCursorLineQuote,
+  buildEditorSelectionQuote,
+  type EditorSelectionQuote
+} from "./EditorSelectionActions";
 import { loadCm6LanguageExtension } from "./cm6-languages";
 import { getCm6BrandThemeExtension } from "./cm6-theme";
 
 const DRAFT_SYNC_DEBOUNCE_MS = 180;
+
+/** 从 CM6 EditorState 解析待引用代码片段：优先使用当前非空选区，无选区时回退捕获光标所在行 `path:L<n>` */
+export function resolveEditorQuoteFromState(
+  state: EditorState,
+  filePath: string,
+  lang?: string
+): EditorSelectionQuote | null {
+  const fullText = state.doc.toString();
+  const main = state.selection.main;
+  if (!main.empty) {
+    const selQuote = buildEditorSelectionQuote({
+      fullText,
+      selectionStart: main.from,
+      selectionEnd: main.to,
+      filePath,
+      lang
+    });
+    if (selQuote) return selQuote;
+  }
+  const lineObj = state.doc.lineAt(main.head);
+  return buildCursorLineQuote({
+    fullText,
+    line: lineObj.number,
+    filePath,
+    lang
+  });
+}
 
 const setJumpHighlightLine = StateEffect.define<number | null>();
 
@@ -281,7 +312,11 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
         {
           key: "Mod-l",
           run: (view) => {
-            const quote = computeSelectionQuote(view);
+            const quote = resolveEditorQuoteFromState(
+              view.state,
+              callbacksRef.current.displayPath || callbacksRef.current.filePath,
+              callbacksRef.current.lang
+            );
             if (!quote || !callbacksRef.current.onQuoteSelection) return false;
             callbacksRef.current.onQuoteSelection(quote);
             return true;

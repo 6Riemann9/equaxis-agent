@@ -204,6 +204,7 @@ fn dispatch_request_with_cancel(
         "git.worktree.remove" => to_json(git_engine::git_worktree_remove(decode_params(params)?)?),
         "git.discard" => to_json(git_engine::git_discard(decode_params(params)?)?),
         "git.discardHunk" => to_json(git_engine::git_discard_hunk(decode_params(params)?)?),
+        "git.stageHunk" => to_json(git_engine::git_stage_hunk(decode_params(params)?)?),
         "checkpoint.snapshot" => to_json(checkpoint_engine::checkpoint_snapshot(decode_params(
             params,
         )?)?),
@@ -1155,5 +1156,13 @@ mod tests {
         assert_eq!(one_lines[0]["id"], Value::from(1));
         assert_eq!(one_lines[1]["id"], Value::from(2));
         assert_eq!(one_lines[1]["ok"], Value::Bool(true));
+    }
+
+    #[test]
+    fn git_stage_hunk_rpc_validates_params() {
+        let pty = test_pty();
+        let sbx = test_sandbox();
+        let err = dispatch_request("git.stageHunk", serde_json::json!({}), &pty, &sbx).unwrap_err();
+        assert!(err.contains("Invalid params"));
     }
 }
