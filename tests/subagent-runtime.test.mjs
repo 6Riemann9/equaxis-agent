@@ -350,23 +350,87 @@ test("completion claims are evidence-checked without gating the run", async () =
   assert.equal(plainResult.evidence, null);
 });
 
+function createTaskGates(ids) {
+  return Object.fromEntries(
+    ids.map((id) => [id, { entered: Promise.withResolvers(), release: Promise.withResolvers() }])
+  );
+}
+
+function waitForReleaseOrAbort(releasePromise, signal) {
+  if (signal.aborted) return Promise.reject(new Error("aborted"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    releasePromise.then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+// Deadlock guard only (not a concurrency timing threshold): ensures a scheduling regression
+// that marks a task "running" without invoking executor fails deterministically instead of hanging.
+async function withDeadlockGuard(promise, label, timeoutMs = 5_000) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`deadlock guard timed out waiting for: ${label}`)), timeoutMs);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function cleanupGatedTasks(runtime, gates, ids) {
+  for (const gate of Object.values(gates)) {
+    gate.release.resolve();
+  }
+  for (const id of ids) {
+    try {
+      const snap = runtime.status(id);
+      if (snap && snap.status !== "completed" && snap.status !== "failed" && snap.status !== "cancelled") {
+        runtime.cancel(id, "test cleanup");
+      }
+    } catch {
+      // catch-ok: task may already be settled or never registered during failure cleanup
+    }
+  }
+  try {
+    await withDeadlockGuard(runtime.waitAll(ids), `cleanup settle (${ids.join(", ")})`, 2_000);
+  } catch {
+    // catch-ok: best-effort settle after an assertion already failed
+  }
+}
+
 test("per-model concurrency buckets let other models run while one is saturated", async () => {
+  const ids = ["a1", "a2", "a3", "b1"];
+  const gates = createTaskGates(ids);
   let activeTotal = 0;
-  let maxActiveTotal = 0;
+  let peakTotal = 0;
   let activeA = 0;
-  let maxActiveA = 0;
+  let peakA = 0;
   const runtime = new SubagentRuntime({
     maxConcurrent: 4,
     modelConcurrency: { "model-a": 1, "model-b": 1 },
-    executor: async (task) => {
+    executor: async (task, { signal }) => {
       activeTotal += 1;
-      maxActiveTotal = Math.max(maxActiveTotal, activeTotal);
+      peakTotal = Math.max(peakTotal, activeTotal);
       if (task.id.startsWith("a")) {
         activeA += 1;
-        maxActiveA = Math.max(maxActiveA, activeA);
+        peakA = Math.max(peakA, activeA);
       }
+      gates[task.id].entered.resolve();
       try {
-        await sleep(60);
+        await waitForReleaseOrAbort(gates[task.id].release.promise, signal);
         return { ok: true, model: task.modelKey };
       } finally {
         if (task.id.startsWith("a")) activeA -= 1;
@@ -374,30 +438,101 @@ test("per-model concurrency buckets let other models run while one is saturated"
       }
     }
   });
-  // 桶 a 限 1:三个 a 任务应串行;桶 b 限 1:一个 b 任务应与 a 并行
-  const t0 = Date.now();
-  runtime.spawn({ id: "a1", prompt: "a1", model: "model-a" });
-  runtime.spawn({ id: "a2", prompt: "a2", model: "model-a" });
-  runtime.spawn({ id: "a3", prompt: "a3", model: "model-a" });
-  runtime.spawn({ id: "b1", prompt: "b1", model: "model-b" });
-  const all = await runtime.waitAll(["a1", "a2", "a3", "b1"]);
-  const elapsed = Date.now() - t0;
-  // 直接验证并发行为（a 串行上限为 1，跨桶并行总并发 >= 2）并留合理调度余量
-  assert.equal(maxActiveA, 1, "model-a bucket must stay strictly serialized");
-  assert.ok(maxActiveTotal >= 2, `expected cross-bucket concurrency >= 2, got ${maxActiveTotal}`);
-  assert.ok(elapsed < 350, `expected near-parallel execution without 4-way serialization, took ${elapsed}ms`);
-  assert.ok(elapsed >= 160, `expected 3 serial a-runs to dominate, took ${elapsed}ms`);
-  assert.ok(all.every((s) => s.status === "completed"));
-  assert.equal(all.find((s) => s.id === "a1").modelKey, "model-a");
+  // Reverse-mutation check:
+  // - Degrading to serial across buckets leaves b1 queued (immediate assertion failure).
+  // - Ignoring model-a bucket limit lets a2/a3 run concurrently (status & peakA fail immediately).
+  // - Failing to drain a2/a3 after completion hits withDeadlockGuard instead of hanging.
+  try {
+    const sa1 = runtime.spawn({ id: "a1", prompt: "a1", model: "model-a" });
+    const sa2 = runtime.spawn({ id: "a2", prompt: "a2", model: "model-a" });
+    const sa3 = runtime.spawn({ id: "a3", prompt: "a3", model: "model-a" });
+    const sb1 = runtime.spawn({ id: "b1", prompt: "b1", model: "model-b" });
+    assert.equal(sa1.status, "running", "a1 should start immediately in model-a bucket");
+    assert.equal(sb1.status, "running", "b1 should start in model-b bucket while model-a is saturated");
+    assert.equal(sa2.status, "queued", "a2 must stay queued behind a1");
+    assert.equal(sa3.status, "queued", "a3 must stay queued behind a1");
+
+    await withDeadlockGuard(
+      Promise.all([gates.a1.entered.promise, gates.b1.entered.promise]),
+      "a1 and b1 entering concurrently"
+    );
+    await Promise.resolve();
+    assert.equal(activeTotal, 2, "exactly a1 and b1 should be in-flight");
+    assert.equal(peakTotal, 2, `expected cross-bucket peak concurrency === 2, got ${peakTotal}`);
+    assert.equal(peakA, 1, "model-a bucket must stay strictly serialized");
+    assert.equal(runtime.status("a2").status, "queued", "a2 must remain queued while a1 is held");
+    assert.equal(runtime.status("a3").status, "queued", "a3 must remain queued while a1 is held");
+
+    gates.a1.release.resolve();
+    await withDeadlockGuard(gates.a2.entered.promise, "a2 entering after a1 completes");
+    assert.equal(peakA, 1, "model-a bucket must stay strictly serialized during a1 -> a2 handoff");
+    assert.equal(runtime.status("a3").status, "queued", "a3 must remain queued while a2 is held");
+
+    gates.a2.release.resolve();
+    await withDeadlockGuard(gates.a3.entered.promise, "a3 entering after a2 completes");
+    assert.equal(peakA, 1, "model-a bucket must stay strictly serialized during a2 -> a3 handoff");
+    assert.equal(peakTotal, 2, `expected peakTotal === 2 across model-a and model-b, got ${peakTotal}`);
+
+    gates.a3.release.resolve();
+    gates.b1.release.resolve();
+    const all = await runtime.waitAll(ids);
+    assert.ok(all.every((s) => s.status === "completed"));
+    assert.equal(all.find((s) => s.id === "a1").modelKey, "model-a");
+    assert.equal(all.find((s) => s.id === "b1").modelKey, "model-b");
+  } finally {
+    await cleanupGatedTasks(runtime, gates, ids);
+  }
 });
 
 test("no modelConcurrency config keeps legacy behavior (single unbounded bucket)", async () => {
-  const runtime = new SubagentRuntime({ maxConcurrent: 2, executor: async () => { await sleep(40); return { ok: true }; } });
-  const t0 = Date.now();
-  runtime.spawn({ id: "x1", prompt: "x1" });
-  runtime.spawn({ id: "x2", prompt: "x2" });
-  await runtime.waitAll(["x1", "x2"]);
-  assert.ok(Date.now() - t0 < 70, "legacy: both run concurrently");
+  const ids = ["x1", "x2", "x3"];
+  const gates = createTaskGates(ids);
+  let active = 0;
+  let peak = 0;
+  const runtime = new SubagentRuntime({
+    maxConcurrent: 2,
+    executor: async (task, { signal }) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      gates[task.id].entered.resolve();
+      try {
+        await waitForReleaseOrAbort(gates[task.id].release.promise, signal);
+        return { ok: true };
+      } finally {
+        active -= 1;
+      }
+    }
+  });
+  // Reverse-mutation check:
+  // - Degrading to serial leaves x2 queued and peak === 1 (immediate failure).
+  // - Exceeding maxConcurrent=2 lets x3 start immediately (s3.status & peak fail immediately).
+  try {
+    const s1 = runtime.spawn({ id: "x1", prompt: "x1" });
+    const s2 = runtime.spawn({ id: "x2", prompt: "x2" });
+    const s3 = runtime.spawn({ id: "x3", prompt: "x3" });
+    assert.equal(s1.status, "running", "legacy: x1 should start immediately");
+    assert.equal(s2.status, "running", "legacy: x2 should run concurrently with x1");
+    assert.equal(s3.status, "queued", "legacy: x3 should queue once maxConcurrent=2 is reached");
+
+    await withDeadlockGuard(
+      Promise.all([gates.x1.entered.promise, gates.x2.entered.promise]),
+      "x1 and x2 entering concurrently"
+    );
+    await Promise.resolve();
+    assert.equal(peak, 2, `legacy: both x1 and x2 must run concurrently, got peak=${peak}`);
+    assert.equal(runtime.status("x3").status, "queued", "legacy: x3 must stay queued while x1 and x2 are held");
+
+    gates.x1.release.resolve();
+    await withDeadlockGuard(gates.x3.entered.promise, "x3 entering after x1 completes");
+    assert.equal(peak, 2, `legacy: maxConcurrent=2 must not be exceeded, got peak=${peak}`);
+
+    gates.x2.release.resolve();
+    gates.x3.release.resolve();
+    const all = await runtime.waitAll(ids);
+    assert.ok(all.every((s) => s.status === "completed"));
+  } finally {
+    await cleanupGatedTasks(runtime, gates, ids);
+  }
 });
 
 test("category routing maps work categories to model keys", async () => {
