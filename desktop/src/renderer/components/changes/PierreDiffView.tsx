@@ -25,6 +25,7 @@ import {
 import {
   buildPierreHunkMetadata,
   collectHunkAnnotations,
+  computeHunkContentHash,
   findHunkLineContent,
   resolvePierreWorkerPoolSize,
   type PierreCommentAnnotationMeta
@@ -45,11 +46,8 @@ function computeHunkContentSignature(
   fileStatus: GitDiffFile["status"],
   hunk: ProcessedDiffHunk
 ): string {
-  const len = hunk.lines.length;
-  const first = len > 0 ? hunk.lines[0].content.slice(0, 48) : "";
-  const last = len > 1 ? hunk.lines[len - 1].content.slice(0, 48) : "";
-  const mid = len > 2 ? hunk.lines[len >> 1].content.slice(0, 48) : "";
-  return `${filePath}|${fileStatus}|${hunk.rawHunkIndex}|${hunk.oldStart}:${hunk.newStart}|${len}|${first}|${mid}|${last}`;
+  const hash = computeHunkContentHash(hunk);
+  return `${filePath}|${fileStatus}|${hunk.rawHunkIndex}|${hunk.oldStart}:${hunk.newStart}|${hunk.lines.length}|${hash}`;
 }
 
 function getCachedPierreMetadata(
@@ -383,7 +381,8 @@ export const PierreHunkDiffView = React.memo(PierreHunkDiffViewImpl, (prev, next
     prev.fileStatus !== next.fileStatus ||
     prev.layoutMode !== next.layoutMode ||
     prev.wordWrap !== next.wordWrap ||
-    prev.brandTheme !== next.brandTheme
+    prev.brandTheme !== next.brandTheme ||
+    prev.addCommentLabel !== next.addCommentLabel
   ) {
     return false;
   }

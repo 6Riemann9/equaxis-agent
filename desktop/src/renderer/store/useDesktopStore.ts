@@ -292,7 +292,12 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
           normalizeClientPath(initialCwd) !== normalizeClientPath(rawDefaultCwd) &&
           typeof api.switchWorkspace === "function"
         ) {
-          await api.switchWorkspace({ cwd: initialCwd }).catch(() => undefined);
+          await api.switchWorkspace({ cwd: initialCwd }).catch((err) => {
+            console.warn(
+              `[workspace] initial switchWorkspace failed for ${initialCwd}:`,
+              err instanceof Error ? err.message : String(err ?? "")
+            );
+          });
         }
 
         const effectiveSettings = serverSettings ?? get().settings;

@@ -23,7 +23,9 @@ export function canOpenInExternalIde(): boolean {
   return Boolean(api.isElectron && typeof api.systemOpenInIde === "function");
 }
 
-/** 根据用户偏好与已探测列表解析当前默认外部 IDE。 */
+const TERMINAL_IDE_IDS = new Set<ExternalIdeId>(["terminal", "git-bash", "wsl"]);
+
+/** 根据用户偏好与已探测列表解析当前默认外部 IDE（auto 模式优先图形 IDE，不把终端当默认编辑器）。 */
 export function resolvePreferredExternalIde(
   ides: readonly DetectedExternalIde[],
   preferredIde: ExternalIdePreference = "auto"
@@ -32,7 +34,7 @@ export function resolvePreferredExternalIde(
     const matched = ides.find((item) => item.id === preferredIde && item.available);
     if (matched) return matched;
   }
-  return ides.find((item) => item.available) ?? null;
+  return ides.find((item) => item.available && !TERMINAL_IDE_IDS.has(item.id)) ?? null;
 }
 
 /** 统一拉起外部 IDE 打开指定文件或目录（可选精准行/列跳转），失败时写入顶栏提示。 */

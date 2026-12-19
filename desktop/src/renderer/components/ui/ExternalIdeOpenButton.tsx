@@ -17,6 +17,8 @@ import {
   useExternalIdes
 } from "../../lib/external-ide";
 import { useT, type Locale } from "../../lib/i18n";
+import { sanitizeUserFacingError } from "../../lib/sanitize-notice";
+import { useDesktopStore } from "../../store/useDesktopStore";
 import { ExternalAppIcon } from "./ExternalAppIcons";
 
 export interface ExternalIdeOpenButtonProps {
@@ -153,7 +155,8 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
   const launchIde = (ideId?: ExternalIdeId) => {
     clearTimers();
     setOpen(false);
-    if (ideId) {
+    // 仅当用户选择图形 IDE 时更新默认首选，临时点击 Terminal/Git Bash/WSL 不劫持编辑器偏好
+    if (ideId && !TERMINAL_IDS.has(ideId)) {
       void setPreferredIde(ideId);
     }
     void openTargetInExternalIde({
@@ -168,14 +171,22 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
   const openSystemDefault = () => {
     clearTimers();
     setOpen(false);
-    void getDesktopClient().openPath?.(targetPath, { mode: "open" })?.catch(() => undefined);
+    void getDesktopClient()
+      .openPath?.(targetPath, { mode: "open" })
+      ?.catch((err) => {
+        useDesktopStore.setState({ permissionNotice: sanitizeUserFacingError(err) });
+      });
     onOpened?.();
   };
 
   const revealInFolder = () => {
     clearTimers();
     setOpen(false);
-    void getDesktopClient().openPath?.(targetPath, { mode: "reveal" })?.catch(() => undefined);
+    void getDesktopClient()
+      .openPath?.(targetPath, { mode: "reveal" })
+      ?.catch((err) => {
+        useDesktopStore.setState({ permissionNotice: sanitizeUserFacingError(err) });
+      });
     onOpened?.();
   };
 

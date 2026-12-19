@@ -398,3 +398,39 @@ export class EquaxisAutoUpdater {
     }
   }
 }
+
+/** 解析自动更新器默认签名校验策略：生产打包态默认要求 OS 代码签名校验，可通过环境变量配置证书指纹/Team ID 或显式降级。 */
+export function resolveDefaultUpdaterSignaturePolicy(options: {
+  isPackaged: boolean;
+  env?: NodeJS.ProcessEnv;
+}): {
+  requireCodeSignature: boolean;
+  expectedWindowsThumbprints?: string[];
+  expectedWindowsSubjectContains?: string[];
+  expectedMacTeamIds?: string[];
+} {
+  const env = options.env ?? process.env;
+  const allowUnsigned = env.EQUAXIS_UPDATE_ALLOW_UNSIGNED === "1";
+  const forceRequire = env.EQUAXIS_UPDATE_REQUIRE_SIGNATURE === "1";
+  const parseCsv = (raw: string | undefined): string[] | undefined => {
+    const items = String(raw ?? "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+    return items.length > 0 ? items : undefined;
+  };
+  const expectedWindowsThumbprints = parseCsv(env.EQUAXIS_UPDATE_WIN_THUMBPRINTS);
+  const expectedWindowsSubjectContains = parseCsv(env.EQUAXIS_UPDATE_WIN_SUBJECTS);
+  const expectedMacTeamIds = parseCsv(env.EQUAXIS_UPDATE_MAC_TEAM_IDS);
+  const requireCodeSignature =
+    !allowUnsigned &&
+    (options.isPackaged ||
+      forceRequire ||
+      Boolean(expectedWindowsThumbprints || expectedWindowsSubjectContains || expectedMacTeamIds));
+  return {
+    requireCodeSignature,
+    ...(expectedWindowsThumbprints ? { expectedWindowsThumbprints } : {}),
+    ...(expectedWindowsSubjectContains ? { expectedWindowsSubjectContains } : {}),
+    ...(expectedMacTeamIds ? { expectedMacTeamIds } : {})
+  };
+}

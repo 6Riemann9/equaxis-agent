@@ -1175,9 +1175,8 @@ export const FilesEditorPane: React.FC = () => {
                       targetLine={activeEditorTargetLine}
                       jumpEpoch={activeEditorJumpEpoch}
                       onDraftChange={(boundPath, nextValue) => {
-                        if (!isTruncated && !isReadOnlyExternal) {
-                          setEditorDraft(boundPath, nextValue);
-                        }
+                        // 只读校验已由 EquaxisCodeEditor 按文档世代锁定在 activeReadOnlyRef，此处避免用切换后新文件状态误拦截旧文件 flush
+                        setEditorDraft(boundPath, nextValue);
                       }}
                       onDirtyTransition={() => {
                         if (currentRelPath && !isTruncated && !isReadOnlyExternal) {

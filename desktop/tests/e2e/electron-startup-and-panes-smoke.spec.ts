@@ -57,11 +57,8 @@ const CHAT_ONLY_LAYOUT = {
   pane: "chat"
 } as const;
 
-const KNOWN_HARMLESS_CONSOLE_ERRORS: readonly RegExp[] = [
-  // Pre-existing Chromium CSP parser warning for IPv6 loopback wildcard `http://[::1]:*`
-  // emitted from desktop/src/main/index.ts:144 (outside this E2E spec's scope; Chromium ignores it).
-  /The source list for the Content Security Policy directive 'connect-src' contains an invalid source: 'http:\/\/\[::1\]:\*'/
-];
+// desktop/src/main/index.ts 已移除非法的 IPv6 CSP 通配符，不再豁免任何控制台错误
+const KNOWN_HARMLESS_CONSOLE_ERRORS: readonly RegExp[] = [];
 
 function isKnownHarmlessConsoleError(text: string): boolean {
   return KNOWN_HARMLESS_CONSOLE_ERRORS.some((pattern) => pattern.test(text));

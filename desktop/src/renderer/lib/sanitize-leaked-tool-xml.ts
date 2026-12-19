@@ -45,8 +45,26 @@ const KNOWN_PARAM_TAGS = new Set(
   )
 );
 
-const FENCE_OPEN_RE = /^((?:[ \t]*>[ \t]?)*)[ \t]*(`{3,}|~{3,})([^\r\n]*)/;
-const QUOTE_PREFIX_RE = /^(?:[ \t]*>[ \t]?)+/;
+/** 线性解析行首 Markdown blockquote 前缀（避免嵌套量词导致的 ReDoS） */
+function parseQuotePrefix(line: string): { quoteDepth: number; offset: number } {
+  let pos = 0;
+  let depth = 0;
+  const n = line.length;
+  while (pos < n) {
+    let cursor = pos;
+    while (cursor < n && (line[cursor] === " " || line[cursor] === "\t")) {
+      cursor += 1;
+    }
+    if (cursor >= n || line[cursor] !== ">") break;
+    depth += 1;
+    cursor += 1;
+    if (cursor < n && (line[cursor] === " " || line[cursor] === "\t")) {
+      cursor += 1;
+    }
+    pos = cursor;
+  }
+  return { quoteDepth: depth, offset: pos };
+}
 const OPEN_TAG_RE =
   /^<([a-zA-Z][a-zA-Z0-9_.:-]{0,63})(?:(["'])\s*(\/?)>|((?:\s+[a-zA-Z_][a-zA-Z0-9_-]*\s*=\s*(?:"[^"\r\n]*"|'[^'\r\n]*'))*)\s*>)/;
 const WRAPPER_NAME_ATTR_RE = /\bname\s*=\s*(?:"[^"\r\n]+"|'[^'\r\n]+')/i;
@@ -64,12 +82,6 @@ function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function countQuotes(s: string): number {
-  let n = 0;
-  for (let i = 0; i < s.length; i += 1) if (s[i] === ">") n += 1;
-  return n;
-}
-
 function lineEndAt(text: string, from: number): number {
   const nl = text.indexOf("\n", from);
   if (nl === -1) return text.length;
@@ -83,16 +95,28 @@ function nextLineAfter(text: string, end: number): number {
 
 function matchFenceOpen(text: string, lineStart: number) {
   const lineEnd = lineEndAt(text, lineStart);
-  const m = FENCE_OPEN_RE.exec(text.slice(lineStart, lineEnd));
-  if (!m) return null;
-  const fenceChar = m[2][0];
-  if (fenceChar === "`" && (m[3] ?? "").includes("`")) return null;
-  return { quoteDepth: countQuotes(m[1] ?? ""), fenceChar, fenceLen: m[2].length, lineEnd };
+  const line = text.slice(lineStart, lineEnd);
+  const { quoteDepth, offset } = parseQuotePrefix(line);
+  let pos = offset;
+  while (pos < line.length && (line[pos] === " " || line[pos] === "\t")) {
+    pos += 1;
+  }
+  const fenceChar = line[pos];
+  if (fenceChar !== "`" && fenceChar !== "~") return null;
+  let fenceEnd = pos;
+  while (fenceEnd < line.length && line[fenceEnd] === fenceChar) {
+    fenceEnd += 1;
+  }
+  const fenceLen = fenceEnd - pos;
+  if (fenceLen < 3) return null;
+  const info = line.slice(fenceEnd);
+  if (fenceChar === "`" && info.includes("`")) return null;
+  return { quoteDepth, fenceChar, fenceLen, lineEnd };
 }
 
 function isClosingFence(line: string, ch: string, len: number, maxQuotes: number): boolean {
-  const q = QUOTE_PREFIX_RE.exec(line);
-  const body = q && countQuotes(q[0]) <= maxQuotes ? line.slice(q[0].length) : line;
+  const q = parseQuotePrefix(line);
+  const body = q.quoteDepth > 0 && q.quoteDepth <= maxQuotes ? line.slice(q.offset) : line;
   const trimmed = body.trim();
   if (trimmed.length < len) return false;
   for (let i = 0; i < trimmed.length; i += 1) if (trimmed[i] !== ch) return false;
@@ -116,8 +140,7 @@ function findProtectedCodeRanges(text: string, streaming: boolean): ProtectedRan
           const le = lineEndAt(text, cur);
           const line = text.slice(cur, le);
           if (open.quoteDepth > 0) {
-            const qm = QUOTE_PREFIX_RE.exec(line);
-            if ((qm ? countQuotes(qm[0]) : 0) < open.quoteDepth) {
+            if (parseQuotePrefix(line).quoteDepth < open.quoteDepth) {
               end = cur > start && text[cur - 1] === "\n" ? cur - (cur >= 2 && text[cur - 2] === "\r" ? 2 : 1) : cur;
               next = cur;
               break;

@@ -230,7 +230,7 @@ test("ModelProviderEditor SSR 渲染极端长模型目录、长默认模型徽�
   assert.ok(html.includes('data-testid="catalog-show-more"'));
   assert.ok(!html.includes('data-testid="catalog-model-row-' + catalogModels[49].id + '"'));
   assert.ok(html.includes("X-Very-Long-Enterprise-Tenant-Routing-Header"));
-  assert.ok(html.includes("gateway.internal.example.com"));
+  assert.ok(html.includes(longEndpoint.replace(/&/g, "&amp;")));
   assert.ok(html.includes('data-icon-key="qwen"'));
   assert.ok(html.includes('data-icon-key="deepseek"'));
   assert.ok(html.includes("data:image/svg+xml;charset=utf-8,"));

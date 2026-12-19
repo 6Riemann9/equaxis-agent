@@ -1,6 +1,12 @@
 import React, { useMemo } from "react";
 import { ArrowDown, ArrowUp, Plus, Save, Terminal, Trash2 } from "lucide-react";
-import type { WorkflowDefinition, WorkflowInputField, WorkflowStep, WorkflowStepKind } from "../../lib/workflow-engine";
+import {
+  generateWorkflowRandomSuffix,
+  type WorkflowDefinition,
+  type WorkflowInputField,
+  type WorkflowStep,
+  type WorkflowStepKind
+} from "../../lib/workflow-engine";
 import type { WorkflowUiCopy } from "../../lib/workflow-presets";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 
@@ -66,7 +72,7 @@ export const WorkflowStageBuilder: React.FC<WorkflowStageBuilderProps> = ({
   };
 
   const addStep = () => {
-    const uid = `step-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    const uid = `step-${Date.now().toString(36)}-${generateWorkflowRandomSuffix(4)}`;
     onChange({
       ...workflow,
       steps: [

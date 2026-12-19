@@ -182,3 +182,42 @@ test("@pierre/diffs 行内批注映射、去重、代码摘录、有界 Worker �
     cleanup();
   }
 });
+
+test("computeHunkContentHash 与 cacheKey 覆盖全量行内容，头尾相同但中间行同长改写不发生缓存碰撞", async () => {
+  const { mod, cleanup } = await loadPierreModules();
+  try {
+    const baseLines = [
+      { type: "context", oldLine: 1, newLine: 1, content: "const header1 = 'same-prefix-line-1';" },
+      { type: "context", oldLine: 2, newLine: 2, content: "const header2 = 'same-prefix-line-2';" },
+      { type: "context", oldLine: 3, newLine: 3, content: "const header3 = 'same-prefix-line-3';" },
+      { type: "del", oldLine: 4, newLine: null, content: "const midOld = 1000;" },
+      { type: "add", oldLine: null, newLine: 4, content: "const midVal = 1001;" },
+      { type: "context", oldLine: 5, newLine: 5, content: "const tail1 = 'same-suffix-line-1';" }
+    ];
+    const mutatedLines = baseLines.map((line, idx) =>
+      idx === 4 ? { ...line, content: "const midVal = 1002;" } : line
+    );
+
+    const hunkA = {
+      rawHunkIndex: 0,
+      header: "@@ -1,5 +1,5 @@",
+      oldStart: 1,
+      oldLines: 5,
+      newStart: 1,
+      newLines: 5,
+      lines: baseLines
+    };
+    const hunkB = { ...hunkA, lines: mutatedLines };
+
+    const hashA = mod.computeHunkContentHash(hunkA);
+    const hashB = mod.computeHunkContentHash(hunkB);
+    assert.notEqual(hashA, hashB, "中间行同长改动 1 字符必须产生不同内容哈希");
+
+    const metaA = mod.buildPierreHunkMetadata("src/service.ts", hunkA, "modified");
+    const metaB = mod.buildPierreHunkMetadata("src/service.ts", hunkB, "modified");
+    assert.ok(metaA && metaB);
+    assert.notEqual(metaA.cacheKey, metaB.cacheKey, "cacheKey 必须区分仅中间行变化的同长 hunk");
+  } finally {
+    cleanup();
+  }
+});

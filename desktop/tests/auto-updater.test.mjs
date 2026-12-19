@@ -84,6 +84,7 @@ const {
   parseStrictSemVer,
   parseUpdateManifestYaml,
   planDifferentialBlocks,
+  resolveDefaultUpdaterSignaturePolicy,
   resolveMetadataFilename,
   selectUpdateArtifact,
   validateTrustedUpdateUrl,
@@ -1698,4 +1699,37 @@ test("B-P2-2: 差分 200 OK 整包单次缓存复用且非安全差分失败自�
       ),
     (err) => err?.code === "ERR_UNTRUSTED_ORIGIN"
   );
+});
+
+test("resolveDefaultUpdaterSignaturePolicy 在生产打包态默认强制 OS 签名校验并支持 env 约束与显式降级", () => {
+  // 生产打包态默认要求签名校验
+  const prodDefault = resolveDefaultUpdaterSignaturePolicy({ isPackaged: true, env: {} });
+  assert.equal(prodDefault.requireCodeSignature, true);
+  assert.equal(prodDefault.expectedWindowsThumbprints, undefined);
+  assert.equal(prodDefault.expectedMacTeamIds, undefined);
+
+  // 开发态默认不阻断本地调试，但配置了证书指纹/Team ID/显式要求时必须自动启用
+  assert.equal(
+    resolveDefaultUpdaterSignaturePolicy({ isPackaged: false, env: {} }).requireCodeSignature,
+    false
+  );
+  const pinnedDev = resolveDefaultUpdaterSignaturePolicy({
+    isPackaged: false,
+    env: {
+      EQUAXIS_UPDATE_WIN_THUMBPRINTS: " AABBCC , DDEEFF ",
+      EQUAXIS_UPDATE_WIN_SUBJECTS: "CN=Equaxis",
+      EQUAXIS_UPDATE_MAC_TEAM_IDS: "TEAM123456"
+    }
+  });
+  assert.equal(pinnedDev.requireCodeSignature, true);
+  assert.deepEqual(pinnedDev.expectedWindowsThumbprints, ["AABBCC", "DDEEFF"]);
+  assert.deepEqual(pinnedDev.expectedWindowsSubjectContains, ["CN=Equaxis"]);
+  assert.deepEqual(pinnedDev.expectedMacTeamIds, ["TEAM123456"]);
+
+  // 仅当显式设置 EQUAXIS_UPDATE_ALLOW_UNSIGNED=1 时允许跳过签名校验
+  const explicitOverride = resolveDefaultUpdaterSignaturePolicy({
+    isPackaged: true,
+    env: { EQUAXIS_UPDATE_ALLOW_UNSIGNED: "1" }
+  });
+  assert.equal(explicitOverride.requireCodeSignature, false);
 });

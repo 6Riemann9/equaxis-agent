@@ -171,6 +171,12 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
       onContextMenuOpen
     };
 
+    // 绑定到当前文档世代的草稿回写回调：在切文件 flush 完成之前绝不被新文件的回调覆盖（防 180ms 防抖丢稿）
+    const activeDraftCallbackRef = useRef(onDraftChange);
+    if (docKey === lastDocKeyRef.current) {
+      activeDraftCallbackRef.current = onDraftChange;
+    }
+
     const flushPendingDraft = (): string => {
       if (pendingSyncTimerRef.current !== null) {
         window.clearTimeout(pendingSyncTimerRef.current);
@@ -182,7 +188,7 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
       const boundPath = activeFilePathRef.current;
       if (!activeReadOnlyRef.current && boundPath && text !== lastSyncedDocRef.current) {
         lastSyncedDocRef.current = text;
-        callbacksRef.current.onDraftChange(boundPath, text);
+        activeDraftCallbackRef.current(boundPath, text);
       }
       return text;
     };
@@ -404,6 +410,7 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
         lastDocKeyRef.current = docKey;
         activeFilePathRef.current = filePath;
         activeReadOnlyRef.current = readOnly;
+        activeDraftCallbackRef.current = onDraftChange;
         lastSyncedDocRef.current = value;
         const nextState = EditorState.create({
           doc: value,
