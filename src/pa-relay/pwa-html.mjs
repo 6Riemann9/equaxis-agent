@@ -1,3 +1,7 @@
+/**
+ * @deprecated 旧零构建内嵌 PA PWA 壳层，仅作为无前端静态产物时的 legacy 回退与 `/legacy` 兼容入口保留；
+ * 正式 Web PA 界面已收敛至 `desktop/src/pa-web/`（由 Vite 构建输出至 `relay/public`）。
+ */
 import { buildPaPwaScript } from "./pwa-app-script.mjs";
 import { buildPaPwaStyles } from "./pwa-styles.mjs";
 import { PA_PWA_ASSET_VERSION, buildPaServiceWorkerJs } from "./pwa-sw.mjs";

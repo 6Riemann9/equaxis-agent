@@ -332,6 +332,7 @@ class DefaultPaTransportClient implements PaTransportClient {
     String method,
     String path, {
     String? token,
+    Map<String, String>? extraHeaders,
     Map<String, dynamic>? body,
   }) async {
     final base = normalizeRelayBase(relayUrl);
@@ -340,6 +341,7 @@ class DefaultPaTransportClient implements PaTransportClient {
     final headers = <String, String>{
       'Content-Type': 'application/json',
       if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
+      ...?extraHeaders,
     };
     final res = method == 'POST'
         ? await _http.post(uri, headers: headers, body: jsonEncode(body ?? const {}))
@@ -353,6 +355,8 @@ class DefaultPaTransportClient implements PaTransportClient {
     }
     return map;
   }
+
+  final Map<String, String> _claimSecrets = {};
 
   @override
   Future<({String pairId, String verifyCode, String expiresAt})> claimPair({
@@ -375,8 +379,13 @@ class DefaultPaTransportClient implements PaTransportClient {
         'platform': 'android',
       },
     );
+    final claimedPairId = data['pairId']?.toString() ?? '';
+    final secret = data['claimSecret']?.toString() ?? '';
+    if (claimedPairId.isNotEmpty && secret.isNotEmpty) {
+      _claimSecrets[claimedPairId] = secret;
+    }
     return (
-      pairId: data['pairId']?.toString() ?? '',
+      pairId: claimedPairId,
       verifyCode: data['verifyCode']?.toString() ?? '',
       expiresAt: data['expiresAt']?.toString() ?? '',
     );
@@ -389,9 +398,21 @@ class DefaultPaTransportClient implements PaTransportClient {
     required String deviceId,
   }) async {
     final q = 'pairId=${Uri.encodeQueryComponent(pairId)}&deviceId=${Uri.encodeQueryComponent(deviceId)}';
-    final data = await _requestJson(relayUrl, 'GET', '/api/pair/status?$q');
+    final secret = _claimSecrets[pairId];
+    final data = await _requestJson(
+      relayUrl,
+      'GET',
+      '/api/pair/status?$q',
+      extraHeaders: secret != null && secret.isNotEmpty
+          ? {'X-Equaxis-Claim-Secret': secret}
+          : null,
+    );
+    final status = data['status']?.toString() ?? 'pending';
+    if (status == 'approved' || status == 'consumed' || status == 'rejected' || status == 'expired') {
+      _claimSecrets.remove(pairId);
+    }
     return (
-      status: data['status']?.toString() ?? 'pending',
+      status: status,
       deviceToken: data['deviceToken']?.toString(),
       deviceId: data['deviceId']?.toString(),
     );

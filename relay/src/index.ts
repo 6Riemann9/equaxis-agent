@@ -96,12 +96,33 @@ function extractRequestToken(url: URL, headers: Headers): string {
   return xTok || "";
 }
 
+const SECURITY_HEADERS: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer"
+};
+
+/** 仅向客户端返回安全可控的短错误提示，绝不透出堆栈或内部路径（消除 CodeQL stack-trace-exposure）。 */
+function toPublicRelayError(err: unknown, fallback = "Invalid request"): string {
+  if (err instanceof SyntaxError) return "Invalid JSON body";
+  const msg = err instanceof Error ? err.message : "";
+  if (msg === "Invalid JSON body" || msg === "Payload too large") return msg;
+  return fallback;
+}
+
+function canManageFleetDevices(auth: { kind?: string; device?: { role?: string } | null }): boolean {
+  if (auth.kind === "master") return true;
+  if (auth.kind === "device" && auth.device?.role === "client") return true;
+  return false;
+}
+
 function jsonNoStore(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store"
+      "Cache-Control": "no-store",
+      ...SECURITY_HEADERS
     }
   });
 }
@@ -409,7 +430,16 @@ export class FleetRelayDO extends DurableObject<Env> {
       );
     };
 
+    const tags = this.ctx.getTags(ws);
+    const canManage = tags.includes("auth:master") || tags.includes("auth:client");
+    const requireManager = (): boolean => {
+      if (canManage) return true;
+      replyCtl(false, undefined, "forbidden_node_role");
+      return false;
+    };
+
     if (frame.type === "pair_create") {
+      if (!requireManager()) return true;
       const ticket = createCloudPairTicket(this.ctx.storage.sql, {
         ttlMs: frame.ttlMs,
         createdByDeviceId: senderDeviceId
@@ -419,6 +449,7 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
 
     if (frame.type === "pair_approve") {
+      if (!requireManager()) return true;
       const res = await approveCloudPairTicket(this.ctx.storage.sql, String(frame.pairId ?? ""));
       if (res.ok && res.device?.role === "node") {
         this.ensureNodePlaceholder(res.device);
@@ -429,6 +460,7 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
 
     if (frame.type === "pair_reject") {
+      if (!requireManager()) return true;
       const res = rejectCloudPairTicket(this.ctx.storage.sql, String(frame.pairId ?? ""));
       this.broadcastClients(this.buildFleetState());
       replyCtl(res.ok, res.ok ? res : undefined, res.error);
@@ -436,6 +468,7 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
 
     if (frame.type === "device_revoke") {
+      if (!requireManager()) return true;
       const res = revokeCloudDevice(this.ctx.storage.sql, String(frame.deviceId ?? ""));
       if (res.ok && res.deviceId) {
         this.closeRevokedSockets(res.deviceId);
@@ -467,14 +500,11 @@ export class FleetRelayDO extends DurableObject<Env> {
     const reqToken = extractRequestToken(url, request.headers);
 
     if (url.pathname === "/healthz") {
-      const fleet = this.buildFleetState();
+      // 未鉴权健康探针严禁暴露在线节点数、离线队列数等内部舰队拓扑
       return jsonNoStore({
         ok: true,
         service: "equaxis-pa-relay",
-        relayCapabilities: [...PA_RELAY_CAPABILITIES],
-        nodesOnline: fleet.nodes.filter((n) => n.online).length,
-        nodesTotal: fleet.nodes.length,
-        offlineQueued: fleet.offlineQueue.length
+        relayCapabilities: [...PA_RELAY_CAPABILITIES]
       });
     }
 
@@ -494,28 +524,37 @@ export class FleetRelayDO extends DurableObject<Env> {
           pairId: claimed.pairId,
           status: claimed.status,
           verifyCode: claimed.verifyCode,
+          claimSecret: claimed.claimSecret,
           expiresAt: claimed.expiresAt
         });
       } catch (err) {
-        return jsonNoStore({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+        return jsonNoStore({ ok: false, error: toPublicRelayError(err) }, 400);
       }
     }
 
     if (url.pathname === "/api/pair/status" && request.method === "GET") {
-      const st = readAndConsumeCloudPairStatus(
+      const claimSecret =
+        request.headers.get("X-Equaxis-Claim-Secret") ??
+        url.searchParams.get("claimSecret") ??
+        "";
+      const st = await readAndConsumeCloudPairStatus(
         this.ctx.storage.sql,
         url.searchParams.get("pairId") ?? "",
-        url.searchParams.get("deviceId") ?? ""
+        url.searchParams.get("deviceId") ?? "",
+        claimSecret
       );
       return jsonNoStore(st, st.ok ? 200 : st.statusCode || 400);
     }
 
     const auth = await authorizeCloudCredential(this.ctx.storage.sql, masterToken, reqToken);
     if (!auth.ok) {
-      return new Response("Unauthorized", { status: 401 });
+      return new Response("Unauthorized", { status: 401, headers: SECURITY_HEADERS });
     }
 
     if (url.pathname === "/api/pair/create" && request.method === "POST") {
+      if (!canManageFleetDevices(auth)) {
+        return jsonNoStore({ ok: false, error: "forbidden_node_role" }, 403);
+      }
       try {
         const body = await readJsonRequest(request);
         const ticket = createCloudPairTicket(this.ctx.storage.sql, {
@@ -524,11 +563,14 @@ export class FleetRelayDO extends DurableObject<Env> {
         });
         return jsonNoStore({ ok: true, ...ticket });
       } catch (err) {
-        return jsonNoStore({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+        return jsonNoStore({ ok: false, error: toPublicRelayError(err) }, 400);
       }
     }
 
     if (url.pathname === "/api/pair/approve" && request.method === "POST") {
+      if (!canManageFleetDevices(auth)) {
+        return jsonNoStore({ ok: false, error: "forbidden_node_role" }, 403);
+      }
       try {
         const body = await readJsonRequest(request);
         const approved = await approveCloudPairTicket(this.ctx.storage.sql, String(body.pairId ?? ""));
@@ -541,18 +583,21 @@ export class FleetRelayDO extends DurableObject<Env> {
         this.broadcastClients(this.buildFleetState());
         return jsonNoStore(approved);
       } catch (err) {
-        return jsonNoStore({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+        return jsonNoStore({ ok: false, error: toPublicRelayError(err) }, 400);
       }
     }
 
     if (url.pathname === "/api/pair/reject" && request.method === "POST") {
+      if (!canManageFleetDevices(auth)) {
+        return jsonNoStore({ ok: false, error: "forbidden_node_role" }, 403);
+      }
       try {
         const body = await readJsonRequest(request);
         const rejected = rejectCloudPairTicket(this.ctx.storage.sql, String(body.pairId ?? ""));
         this.broadcastClients(this.buildFleetState());
         return jsonNoStore(rejected, rejected.ok ? 200 : rejected.statusCode || 400);
       } catch (err) {
-        return jsonNoStore({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+        return jsonNoStore({ ok: false, error: toPublicRelayError(err) }, 400);
       }
     }
 
@@ -565,6 +610,9 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
 
     if (url.pathname === "/api/devices/revoke" && request.method === "POST") {
+      if (!canManageFleetDevices(auth)) {
+        return jsonNoStore({ ok: false, error: "forbidden_node_role" }, 403);
+      }
       try {
         const body = await readJsonRequest(request);
         const revoked = revokeCloudDevice(this.ctx.storage.sql, String(body.deviceId ?? ""));
@@ -575,21 +623,32 @@ export class FleetRelayDO extends DurableObject<Env> {
         this.broadcastClients(this.buildFleetState());
         return jsonNoStore(revoked);
       } catch (err) {
-        return jsonNoStore({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+        return jsonNoStore({ ok: false, error: toPublicRelayError(err) }, 400);
       }
     }
 
     if (request.headers.get("Upgrade") !== "websocket") {
-      return new Response("Expected WebSocket", { status: 426 });
+      return new Response("Expected WebSocket", { status: 426, headers: SECURITY_HEADERS });
     }
+
+    const authTag =
+      auth.kind === "master"
+        ? "auth:master"
+        : auth.device?.role === "client"
+          ? "auth:client"
+          : "auth:node";
 
     if (url.pathname === "/ws/node") {
       const nodeId = (url.searchParams.get("nodeId") ?? "").trim();
       if (!SAFE_NODE_ID_RE.test(nodeId)) {
-        return new Response("Invalid nodeId", { status: 400 });
+        return new Response("Invalid nodeId", { status: 400, headers: SECURITY_HEADERS });
       }
       if (auth.kind === "device" && auth.device?.role === "client") {
-        return new Response("Forbidden", { status: 403 });
+        return new Response("Forbidden", { status: 403, headers: SECURITY_HEADERS });
+      }
+      // 严禁已签发单设备节点凭据冒充/顶号其他 nodeId
+      if (auth.kind === "device" && auth.deviceId && auth.deviceId !== nodeId) {
+        return new Response("Node identity mismatch", { status: 403, headers: SECURITY_HEADERS });
       }
 
       const pair = new WebSocketPair();
@@ -604,7 +663,7 @@ export class FleetRelayDO extends DurableObject<Env> {
       }
 
       const deviceId = auth.deviceId || (url.searchParams.get("deviceId") ?? "").trim() || nodeId;
-      this.ctx.acceptWebSocket(server, [`node:${nodeId}`, "role:node", `device:${deviceId}`]);
+      this.ctx.acceptWebSocket(server, [`node:${nodeId}`, "role:node", `device:${deviceId}`, authTag]);
       const now = new Date().toISOString();
       this.ctx.storage.sql.exec(
         `INSERT INTO nodes (node_id, name, platform, device_id, connected_at, last_seen_at)
@@ -629,7 +688,7 @@ export class FleetRelayDO extends DurableObject<Env> {
       const [client, server] = Object.values(pair);
       const clientId = crypto.randomUUID();
       const deviceId = auth.deviceId || (url.searchParams.get("deviceId") ?? "").trim() || clientId;
-      this.ctx.acceptWebSocket(server, ["client", "role:client", `client:${clientId}`, `device:${deviceId}`]);
+      this.ctx.acceptWebSocket(server, ["client", "role:client", `client:${clientId}`, `device:${deviceId}`, authTag]);
       server.send(JSON.stringify(this.buildFleetState()));
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -674,8 +733,10 @@ export class FleetRelayDO extends DurableObject<Env> {
         const capabilitiesJson = JSON.stringify(
           Array.isArray(frame.capabilities) ? frame.capabilities.slice(0, 32).map(String) : []
         );
-        const deviceId =
-          typeof frame.deviceId === "string" && frame.deviceId.trim()
+        // 已鉴权单设备节点锁定其真实 deviceId，禁止通过 node_hello 伪造其他设备身份
+        const deviceId = tags.includes("auth:node")
+          ? senderDeviceId || nodeId
+          : typeof frame.deviceId === "string" && frame.deviceId.trim()
             ? frame.deviceId.trim()
             : senderDeviceId || nodeId;
         this.ctx.storage.sql.exec(
@@ -972,7 +1033,12 @@ export default {
     }
     if (url.pathname === "/legacy") {
       return new Response(buildPaPwaHtml(), {
-        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Equaxis-Pwa": "legacy-deprecated",
+          ...SECURITY_HEADERS
+        }
       });
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {
@@ -980,7 +1046,12 @@ export default {
         return env.ASSETS.fetch(request);
       }
       return new Response(buildPaPwaHtml(), {
-        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Equaxis-Pwa": "legacy-deprecated",
+          ...SECURITY_HEADERS
+        }
       });
     }
 

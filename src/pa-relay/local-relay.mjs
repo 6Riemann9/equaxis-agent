@@ -24,6 +24,24 @@ import {
 import { upgradeToWebSocket } from "./ws-server.mjs";
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer"
+};
+
+/** 仅向客户端返回安全可控的短错误提示，绝不透出堆栈或内部路径（消除 CodeQL stack-trace-exposure）。 */
+function toPublicRelayError(err, fallback = "Invalid request") {
+  const msg = err instanceof Error ? err.message : "";
+  if (msg === "Invalid JSON body" || msg === "Payload too large") return msg;
+  return fallback;
+}
+
+function canManageFleetDevices(auth) {
+  if (auth?.kind === "master") return true;
+  if (auth?.kind === "device" && auth?.device?.role === "client") return true;
+  return false;
+}
 
 function extractCredential(parsedUrl, headers = {}) {
   const queryTok = parsedUrl.searchParams.get("token");
@@ -41,7 +59,8 @@ function extractCredential(parsedUrl, headers = {}) {
 function sendJson(res, statusCode, data) {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store"
+    "Cache-Control": "no-store",
+    ...SECURITY_HEADERS
   });
   res.end(JSON.stringify(data));
 }
@@ -78,7 +97,7 @@ function readJsonBody(req) {
  * 单设备独立凭证与吊销、HMAC 审批签发、离线节点确认删除与定向 WebRTC 信令。
  */
 export async function startLocalPaRelay({
-  host = "0.0.0.0",
+  host = "127.0.0.1",
   port = 30148,
   token = generateRelayToken(),
   stateFile = "",
@@ -109,8 +128,14 @@ export async function startLocalPaRelay({
       if (Array.isArray(parsed?.devices)) {
         initialDevices = parsed.devices;
       }
-    } catch {
-      // catch-ok: 首次运行状态文件不存在时按空状态启动
+    } catch (err) {
+      if (/** @type {{ code?: string } | null} */ (err)?.code !== "ENOENT") {
+        console.error(
+          "[pa-relay] Failed to load persisted relay state:",
+          stateFile,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     }
   };
 
@@ -118,19 +143,25 @@ export async function startLocalPaRelay({
 
   let pairingStore;
   const persist = () => {
-    if (!stateFile) return;
+    if (!stateFile) return true;
     try {
-      fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+      fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
       const data = {
         nodes: [...nodes.values()],
         offlineQueue: offlineQueue.slice(0, 100),
         devices: pairingStore ? pairingStore.exportDevices() : initialDevices
       };
       const tmp = `${stateFile}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+      fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
       fs.renameSync(tmp, stateFile);
-    } catch {
-      // catch-ok: 磁盘状态保存失败不中断内存热转发
+      return true;
+    } catch (err) {
+      console.error(
+        "[pa-relay] Failed to persist relay state:",
+        stateFile,
+        err instanceof Error ? err.message : String(err)
+      );
+      return false;
     }
   };
 
@@ -315,7 +346,15 @@ export async function startLocalPaRelay({
       );
     };
 
+    const canManage = meta.authKind === "master" || meta.authRole === "client";
+    const requireManager = () => {
+      if (canManage) return true;
+      replyCtl(false, undefined, "forbidden_node_role");
+      return false;
+    };
+
     if (frame.type === "pair_create") {
+      if (!requireManager()) return true;
       const ticket = pairingStore.createTicket({
         ttlMs: frame.ttlMs,
         createdByDeviceId: senderDeviceId
@@ -325,6 +364,7 @@ export async function startLocalPaRelay({
     }
 
     if (frame.type === "pair_approve") {
+      if (!requireManager()) return true;
       const res = pairingStore.approveTicket({ pairId: frame.pairId });
       if (res.ok && res.device?.role === "node") {
         const existing = nodes.get(res.device.deviceId);
@@ -348,6 +388,7 @@ export async function startLocalPaRelay({
     }
 
     if (frame.type === "pair_reject") {
+      if (!requireManager()) return true;
       const res = pairingStore.rejectTicket({ pairId: frame.pairId });
       broadcastFleet();
       replyCtl(res.ok, res.ok ? res : undefined, res.error);
@@ -355,8 +396,13 @@ export async function startLocalPaRelay({
     }
 
     if (frame.type === "device_revoke") {
+      if (!requireManager()) return true;
       const res = pairingStore.revokeDevice({ deviceId: frame.deviceId });
       if (res.ok) {
+        if (!persist()) {
+          replyCtl(false, undefined, "persist_failed");
+          return true;
+        }
         const devSet = deviceSockets.get(res.deviceId);
         if (devSet) {
           for (const targetWs of [...devSet]) {
@@ -413,7 +459,10 @@ export async function startLocalPaRelay({
       record.projects = hello.projects;
       record.connectedAt = hello.connectedAt;
       if (Array.isArray(hello.capabilities)) record.capabilities = hello.capabilities;
-      if (typeof frame.deviceId === "string" && frame.deviceId.trim()) {
+      const meta = socketMeta.get(ws);
+      if (meta?.authKind === "device" && meta.deviceId) {
+        record.deviceId = meta.deviceId;
+      } else if (typeof frame.deviceId === "string" && frame.deviceId.trim()) {
         record.deviceId = frame.deviceId.trim();
       }
       persist();
@@ -629,26 +678,24 @@ export async function startLocalPaRelay({
   const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
     if (parsedUrl.pathname === "/healthz") {
-      const nodesOnline = [...nodes.values()].filter((n) => n.online).length;
+      // 未鉴权健康探针严禁暴露在线节点数、离线队列数等内部舰队拓扑
       sendJson(res, 200, {
         ok: true,
         service: "equaxis-pa-relay",
-        relayCapabilities: [...PA_RELAY_CAPABILITIES],
-        nodesOnline,
-        nodesTotal: nodes.size,
-        offlineQueued: offlineQueue.length
+        relayCapabilities: [...PA_RELAY_CAPABILITIES]
       });
       return;
     }
     if (parsedUrl.pathname === "/manifest.webmanifest") {
-      res.writeHead(200, { "Content-Type": "application/manifest+json; charset=utf-8" });
+      res.writeHead(200, { "Content-Type": "application/manifest+json; charset=utf-8", ...SECURITY_HEADERS });
       res.end(buildPaManifestJson());
       return;
     }
     if (parsedUrl.pathname === "/sw.js") {
       res.writeHead(200, {
         "Content-Type": "application/javascript; charset=utf-8",
-        "Cache-Control": "no-cache"
+        "Cache-Control": "no-cache",
+        ...SECURITY_HEADERS
       });
       res.end(buildPaServiceWorkerJs());
       return;
@@ -657,7 +704,8 @@ export async function startLocalPaRelay({
       const immutable = parsedUrl.searchParams.get("v") === PA_PWA_ASSET_VERSION;
       res.writeHead(200, {
         "Content-Type": "text/css; charset=utf-8",
-        "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "public, max-age=300"
+        "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "public, max-age=300",
+        ...SECURITY_HEADERS
       });
       res.end(buildPaPwaCss());
       return;
@@ -666,13 +714,19 @@ export async function startLocalPaRelay({
       const immutable = parsedUrl.searchParams.get("v") === PA_PWA_ASSET_VERSION;
       res.writeHead(200, {
         "Content-Type": "application/javascript; charset=utf-8",
-        "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "public, max-age=300"
+        "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "public, max-age=300",
+        ...SECURITY_HEADERS
       });
       res.end(buildPaPwaJs({ defaultRelayUrl: publicRelayUrl }));
       return;
     }
     if (parsedUrl.pathname === "/" || parsedUrl.pathname === "/index.html") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Equaxis-Pwa": "legacy-deprecated",
+        ...SECURITY_HEADERS
+      });
       res.end(buildPaPwaHtml({ defaultRelayUrl: publicRelayUrl }));
       return;
     }
@@ -694,10 +748,11 @@ export async function startLocalPaRelay({
           pairId: claimed.pairId,
           status: claimed.status,
           verifyCode: claimed.verifyCode,
+          claimSecret: claimed.claimSecret,
           expiresAt: claimed.expiresAt
         });
       } catch (err) {
-        sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        sendJson(res, 400, { ok: false, error: toPublicRelayError(err) });
       }
       return;
     }
@@ -705,7 +760,12 @@ export async function startLocalPaRelay({
     if (parsedUrl.pathname === "/api/pair/status" && req.method === "GET") {
       const pairId = parsedUrl.searchParams.get("pairId") ?? "";
       const deviceId = parsedUrl.searchParams.get("deviceId") ?? "";
-      const st = pairingStore.readStatusAndConsumeToken({ pairId, deviceId });
+      const claimSecret = String(
+        req.headers["x-equaxis-claim-secret"] ??
+          parsedUrl.searchParams.get("claimSecret") ??
+          ""
+      );
+      const st = pairingStore.readStatusAndConsumeToken({ pairId, deviceId, claimSecret });
       sendJson(res, st.ok ? 200 : st.statusCode || 400, {
         ...st,
         ...(st.status === "approved" ? { relayCapabilities: [...PA_RELAY_CAPABILITIES] } : {})
@@ -722,6 +782,10 @@ export async function startLocalPaRelay({
       }
 
       if (parsedUrl.pathname === "/api/pair/create" && req.method === "POST") {
+        if (!canManageFleetDevices(auth)) {
+          sendJson(res, 403, { ok: false, error: "forbidden_node_role" });
+          return;
+        }
         try {
           const body = await readJsonBody(req);
           const ticket = pairingStore.createTicket({
@@ -730,12 +794,16 @@ export async function startLocalPaRelay({
           });
           sendJson(res, 200, { ok: true, ...ticket });
         } catch (err) {
-          sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+          sendJson(res, 400, { ok: false, error: toPublicRelayError(err) });
         }
         return;
       }
 
       if (parsedUrl.pathname === "/api/pair/approve" && req.method === "POST") {
+        if (!canManageFleetDevices(auth)) {
+          sendJson(res, 403, { ok: false, error: "forbidden_node_role" });
+          return;
+        }
         try {
           const body = await readJsonBody(req);
           const approved = pairingStore.approveTicket({ pairId: body.pairId });
@@ -759,19 +827,23 @@ export async function startLocalPaRelay({
           broadcastFleet();
           sendJson(res, 200, approved);
         } catch (err) {
-          sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+          sendJson(res, 400, { ok: false, error: toPublicRelayError(err) });
         }
         return;
       }
 
       if (parsedUrl.pathname === "/api/pair/reject" && req.method === "POST") {
+        if (!canManageFleetDevices(auth)) {
+          sendJson(res, 403, { ok: false, error: "forbidden_node_role" });
+          return;
+        }
         try {
           const body = await readJsonBody(req);
           const rejected = pairingStore.rejectTicket({ pairId: body.pairId });
           broadcastFleet();
           sendJson(res, rejected.ok ? 200 : rejected.statusCode || 400, rejected);
         } catch (err) {
-          sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+          sendJson(res, 400, { ok: false, error: toPublicRelayError(err) });
         }
         return;
       }
@@ -786,11 +858,19 @@ export async function startLocalPaRelay({
       }
 
       if (parsedUrl.pathname === "/api/devices/revoke" && req.method === "POST") {
+        if (!canManageFleetDevices(auth)) {
+          sendJson(res, 403, { ok: false, error: "forbidden_node_role" });
+          return;
+        }
         try {
           const body = await readJsonBody(req);
           const revoked = pairingStore.revokeDevice({ deviceId: body.deviceId });
           if (!revoked.ok) {
             sendJson(res, revoked.statusCode || 404, revoked);
+            return;
+          }
+          if (!persist()) {
+            sendJson(res, 500, { ok: false, error: "persist_failed" });
             return;
           }
           const devSet = deviceSockets.get(revoked.deviceId);
@@ -814,7 +894,7 @@ export async function startLocalPaRelay({
           broadcastFleet();
           sendJson(res, 200, revoked);
         } catch (err) {
-          sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+          sendJson(res, 400, { ok: false, error: toPublicRelayError(err) });
         }
         return;
       }
@@ -833,6 +913,9 @@ export async function startLocalPaRelay({
       return;
     }
 
+    const authKind = auth.kind;
+    const authRole = auth.kind === "master" ? "master" : auth.device?.role || "unknown";
+
     if (parsedUrl.pathname === "/ws/node") {
       const nodeId = String(parsedUrl.searchParams.get("nodeId") ?? "").trim();
       if (!SAFE_NODE_ID_RE.test(nodeId)) {
@@ -845,6 +928,12 @@ export async function startLocalPaRelay({
         socket.destroy();
         return;
       }
+      // 严禁单设备节点凭据冒充/顶号其他 nodeId
+      if (auth.kind === "device" && auth.deviceId && auth.deviceId !== nodeId) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       const ws = upgradeToWebSocket(req, socket, head);
       if (!ws) return;
 
@@ -852,7 +941,7 @@ export async function startLocalPaRelay({
         auth.deviceId ||
         String(parsedUrl.searchParams.get("deviceId") ?? "").trim() ||
         nodeId;
-      socketMeta.set(ws, { role: "node", nodeId, deviceId });
+      socketMeta.set(ws, { role: "node", nodeId, deviceId, authKind, authRole });
       registerDeviceSocket(deviceId, ws);
 
       const prev = nodeSockets.get(nodeId);
@@ -910,7 +999,7 @@ export async function startLocalPaRelay({
         auth.deviceId ||
         String(parsedUrl.searchParams.get("deviceId") ?? "").trim() ||
         clientId;
-      socketMeta.set(ws, { role: "client", clientId, deviceId });
+      socketMeta.set(ws, { role: "client", clientId, deviceId, authKind, authRole });
       clientSockets.set(clientId, ws);
       registerDeviceSocket(deviceId, ws);
 

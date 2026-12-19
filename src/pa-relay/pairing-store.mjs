@@ -32,6 +32,8 @@ export function createLocalPairingStore({
   const devices = new Map();
   /** @type {Map<string, any>} */
   const pairings = new Map();
+  /** @type {Map<string, { attempts: number; resetAt: number; lockedUntil: number }>} */
+  const claimRateLimits = new Map();
 
   for (const d of initialDevices) {
     if (d?.deviceId && d?.tokenHash) {
@@ -129,6 +131,12 @@ export function createLocalPairingStore({
       return { ok: false, statusCode: 400, error: "pairId or pairCode is required" };
     }
 
+    const nowMs = Date.now();
+    const rateState = claimRateLimits.get(cleanDeviceId);
+    if (rateState && rateState.lockedUntil > nowMs) {
+      return { ok: false, statusCode: 429, error: "pair_locked" };
+    }
+
     let target = null;
     if (rawPairId) {
       target = pairings.get(rawPairId) ?? null;
@@ -161,25 +169,40 @@ export function createLocalPairingStore({
       const openTickets = [...pairings.values()].filter((p) => p.status === "open");
       target = openTickets.find((p) => p.pairCode === rawCode) ?? null;
       if (!target) {
-        let anyLocked = false;
-        for (const p of openTickets) {
-          p.attempts += 1;
-          if (p.attempts >= p.maxAttempts) {
-            p.status = "locked";
-            anyLocked = true;
-          }
+        // 仅当系统恰好仅有 1 张 open 票据时累计其失败次数防换 deviceId 暴力枚举；
+        // 多张并发 open 票据并存时绝不连坐锁死无关票据，仅按发起 deviceId 限流锁定。
+        if (openTickets.length === 1) {
+          const sole = openTickets[0];
+          sole.attempts += 1;
+          const locked = sole.attempts >= sole.maxAttempts;
+          if (locked) sole.status = "locked";
+          onChanged();
+          return {
+            ok: false,
+            statusCode: locked ? 429 : 401,
+            error: locked ? "pair_locked" : "invalid_pair_code"
+          };
         }
-        if (openTickets.length > 0) onChanged();
+        const nextCount = (rateState && rateState.resetAt > nowMs ? rateState.attempts : 0) + 1;
+        const locked = nextCount >= MAX_PAIR_ATTEMPTS;
+        claimRateLimits.set(cleanDeviceId, {
+          attempts: nextCount,
+          resetAt: nowMs + PAIR_TTL_MS,
+          lockedUntil: locked ? nowMs + PAIR_TTL_MS : 0
+        });
         return {
           ok: false,
-          statusCode: anyLocked ? 429 : 401,
-          error: anyLocked ? "pair_locked" : "invalid_pair_code"
+          statusCode: locked ? 429 : 401,
+          error: locked ? "pair_locked" : "invalid_pair_code"
         };
       }
     }
 
+    claimRateLimits.delete(cleanDeviceId);
     const verifyCode = computePairVerifyCode(target.pairId, cleanDeviceId);
+    const claimSecret = `eqcs_${crypto.randomBytes(24).toString("base64url")}`;
     target.status = "pending_approval";
+    target.claimSecretHash = sha256Hex(claimSecret);
     target.claim = {
       deviceId: cleanDeviceId,
       deviceName: cleanName,
@@ -195,6 +218,7 @@ export function createLocalPairingStore({
       pairId: target.pairId,
       status: target.status,
       verifyCode,
+      claimSecret,
       expiresAt: target.expiresAt,
       request: {
         pairId: target.pairId,
@@ -268,13 +292,22 @@ export function createLocalPairingStore({
     return { ok: true, pairId: target.pairId, status: "rejected" };
   };
 
-  const readStatusAndConsumeToken = ({ pairId, deviceId }) => {
+  const readStatusAndConsumeToken = ({ pairId, deviceId, claimSecret = "" }) => {
     cleanupExpired();
     const target = pairings.get(String(pairId ?? "").trim());
     if (!target) return { ok: false, statusCode: 404, error: "pair_not_found" };
     const cleanDeviceId = String(deviceId ?? "").trim();
     if (target.claim && cleanDeviceId && target.claim.deviceId !== cleanDeviceId) {
       return { ok: false, statusCode: 403, error: "device_mismatch" };
+    }
+    const cleanSecret = String(claimSecret ?? "").trim();
+    if (target.claimSecretHash) {
+      if (!cleanSecret) {
+        return { ok: false, statusCode: 403, error: "claim_secret_required" };
+      }
+      if (!timingEqualString(sha256Hex(cleanSecret), target.claimSecretHash)) {
+        return { ok: false, statusCode: 403, error: "invalid_claim_secret" };
+      }
     }
     if (target.status === "approved" && target.pendingDeviceToken && target.claim) {
       if (!cleanDeviceId || cleanDeviceId !== target.claim.deviceId) {
