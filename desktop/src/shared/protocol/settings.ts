@@ -554,6 +554,8 @@ export interface ExtensionPluginItem {
   failureMode: "fatal" | "degrade";
   enabled: boolean;
   active: boolean;
+  slimPresetManaged?: boolean;
+  disabledBySlim?: boolean;
   provides: string[];
   requires: string[];
   notes?: string;
@@ -562,7 +564,19 @@ export interface ExtensionPluginItem {
 export interface ExtensionsListData {
   profile: "raw" | "minimal" | "full";
   globalConfigPath: string;
+  slim?: boolean;
+  slimConfigured?: boolean;
+  slimSource?: "default" | "config" | "env";
+  slimExtensionIds?: string[];
   extensions: ExtensionPluginItem[];
+}
+
+export interface ExtensionsUpdateParams {
+  cwd: string;
+  profile?: "raw" | "minimal" | "full";
+  extensionId?: string;
+  enabled?: boolean;
+  slim?: boolean;
 }
 
 export interface SettingsExportBundle {

@@ -1,12 +1,20 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { ChevronRight, Loader2, Lock, Puzzle, Search } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronRight, Loader2, Lock, Puzzle, Search, Sparkles } from "lucide-react";
 import type { ExtensionPluginItem, ExtensionsListData } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
 import { useT } from "../../../lib/i18n";
 import { useDesktopStore } from "../../../store/useDesktopStore";
-import { ToggleSwitch } from "../SettingsPrimitives";
+import { SettingRow, SettingSection, ToggleSwitch } from "../SettingsPrimitives";
 import { MarketplacePanel } from "./MarketplacePanel";
 import { getCustomizeNextMessageNotice, SavedNoticeBanner } from "./SavedNoticeBanner";
+
+const DEFAULT_SLIM_EXTENSION_IDS = [
+  "companion",
+  "protocol-tools",
+  "doc-wiki",
+  "refine",
+  "automation-tools"
+] as const;
 
 export const PluginsTab: React.FC = () => {
   const cwd = useDesktopStore((s) => s.cwd);
@@ -21,16 +29,23 @@ export const PluginsTab: React.FC = () => {
   const [savingId, setSavingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const activeCwdRef = useRef(cwd);
+  activeCwdRef.current = cwd;
+  const saveOpSeqRef = useRef(0);
 
   const nextMessageNotice = getCustomizeNextMessageNotice(t.locale === "zh");
 
   useEffect(() => {
+    saveOpSeqRef.current += 1;
+    setSavingId(null);
+    setSavedNotice(null);
     if (!cwd) {
       setData(null);
       setLoading(false);
       return;
     }
     let cancelled = false;
+    setData(null);
     setLoading(true);
     setErrorMsg(null);
     void api
@@ -71,28 +86,121 @@ export const PluginsTab: React.FC = () => {
   }, [data, query]);
 
   const handleToggleExtension = async (ext: ExtensionPluginItem, nextEnabled: boolean) => {
-    if (!cwd || savingId) return;
+    if (!cwd || loading || savingId) return;
+    const reqCwd = cwd;
+    const opSeq = ++saveOpSeqRef.current;
     setSavingId(ext.id);
     setErrorMsg(null);
     setSavedNotice(null);
     try {
       const updated = await api.extensionsUpdate({
-        cwd,
+        cwd: reqCwd,
         extensionId: ext.id,
         enabled: nextEnabled
       });
+      if (activeCwdRef.current !== reqCwd || saveOpSeqRef.current !== opSeq) return;
       setData(updated);
       setSavedNotice(nextMessageNotice);
-      await refreshGovernance(cwd);
+      await refreshGovernance(reqCwd);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (activeCwdRef.current === reqCwd && saveOpSeqRef.current === opSeq) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setSavingId(null);
+      if (saveOpSeqRef.current === opSeq) {
+        setSavingId(null);
+      }
     }
   };
 
+  const handleToggleSlim = async (nextSlim: boolean) => {
+    if (!cwd || loading || savingId) return;
+    const reqCwd = cwd;
+    const opSeq = ++saveOpSeqRef.current;
+    setSavingId("__slim__");
+    setErrorMsg(null);
+    setSavedNotice(null);
+    try {
+      const updated = await api.extensionsUpdate({
+        cwd: reqCwd,
+        slim: nextSlim
+      });
+      if (activeCwdRef.current !== reqCwd || saveOpSeqRef.current !== opSeq) return;
+      setData(updated);
+      setSavedNotice(nextMessageNotice);
+      await refreshGovernance(reqCwd);
+    } catch (err) {
+      if (activeCwdRef.current === reqCwd && saveOpSeqRef.current === opSeq) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (saveOpSeqRef.current === opSeq) {
+        setSavingId(null);
+      }
+    }
+  };
+
+  const slimExtensionIds =
+    Array.isArray(data?.slimExtensionIds) && data.slimExtensionIds.length > 0
+      ? data.slimExtensionIds
+      : DEFAULT_SLIM_EXTENSION_IDS;
+  const isRawProfile = data?.profile === "raw";
+  const slimChecked = Boolean(data?.slimConfigured ?? data?.slim);
+  const slimEnvOverride = data?.slimSource === "env";
+
   return (
     <div id="plugins-ext" className="space-y-5">
+      <div data-testid="plugins-slim-section">
+        <SettingSection
+          id="plugins-slim-preset"
+          title={t("m19.plugins.slimSectionTitle")}
+          description={t("m19.plugins.slimSectionDesc")}
+        >
+          <SettingRow
+            id="plugins-slim-toggle-row"
+            icon={<Sparkles className="h-4 w-4 text-[var(--accent-primary)]" />}
+            title={t("m19.plugins.slimToggleTitle")}
+            description={
+              <div className="space-y-1.5">
+                <p>{t("m19.plugins.slimToggleDesc")}</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {slimExtensionIds.map((extId) => (
+                    <span
+                      key={extId}
+                      className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]"
+                    >
+                      {extId}
+                    </span>
+                  ))}
+                </div>
+                {slimEnvOverride && (
+                  <p className="text-[11.5px] font-medium text-[var(--status-warn)]">
+                    {data?.slim
+                      ? t("m19.plugins.slimEnvOverrideOn")
+                      : t("m19.plugins.slimEnvOverrideOff")}
+                  </p>
+                )}
+                {isRawProfile && (
+                  <p className="text-[11.5px] text-[var(--text-muted)]">
+                    {t("m19.plugins.slimRawHint")}
+                  </p>
+                )}
+              </div>
+            }
+            control={
+              <div data-testid="plugins-slim-toggle">
+                <ToggleSwitch
+                  checked={slimChecked}
+                  disabled={!cwd || loading || savingId !== null || isRawProfile}
+                  label={t("m19.plugins.slimToggleAria")}
+                  onChange={(next) => void handleToggleSlim(next)}
+                />
+              </div>
+            }
+          />
+        </SettingSection>
+      </div>
+
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="relative min-w-[200px] flex-1">
           <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-[var(--text-muted)]" />
@@ -171,6 +279,11 @@ export const PluginsTab: React.FC = () => {
                         fatal core
                       </span>
                     )}
+                    {ext.disabledBySlim && (
+                      <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
+                        {t("m19.plugins.slimDisabledBadge")}
+                      </span>
+                    )}
                   </div>
 
                   {ext.notes && (
@@ -199,7 +312,7 @@ export const PluginsTab: React.FC = () => {
                 <div className="shrink-0 pt-0.5">
                   <ToggleSwitch
                     checked={ext.enabled}
-                    disabled={isFatal || savingId === ext.id}
+                    disabled={isFatal || loading || savingId !== null}
                     label={`Toggle extension ${ext.id}`}
                     onChange={(next) => void handleToggleExtension(ext, next)}
                   />

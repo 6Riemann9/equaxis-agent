@@ -175,7 +175,7 @@ export default function dashboardCommandExtension(pi: ExtensionAPI) {
     services.configure(cwd);
     const [
       { runDoctor },
-      { profileExtensionSelection },
+      { resolveEffectiveExtensionSelection },
       { createFileMemoryPort },
       { detectCurrentSandbox },
       { loadSkillsFromDirectory }
@@ -190,9 +190,15 @@ export default function dashboardCommandExtension(pi: ExtensionAPI) {
     const doctor = runDoctor({ projectRoot: cwd, cwd, env: process.env });
     const cfg = services.config as Record<string, any>;
     const profile = String(cfg?.runtime?.profile ?? "full");
-    const selection = profileExtensionSelection(profile, cfg?.extensions ?? {});
+    const selection = resolveEffectiveExtensionSelection(profile, cfg?.extensions ?? {}, process.env);
     const activeExts = new Set<string>(selection ? selection.enabled : []);
-    const disabledExts = new Set<string>(Array.isArray(cfg?.extensions?.disabled) ? cfg.extensions.disabled : []);
+    const disabledExts = new Set<string>(
+      Array.isArray(selection?.disabled)
+        ? selection.disabled
+        : Array.isArray(cfg?.extensions?.disabled)
+          ? cfg.extensions.disabled
+          : []
+    );
     const isExtActive = (id: string) =>
       profile === "full" ? !disabledExts.has(id) : activeExts.has(id) && !disabledExts.has(id);
 

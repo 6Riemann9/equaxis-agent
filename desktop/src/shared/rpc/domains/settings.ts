@@ -3,6 +3,7 @@ import type {
   DesktopSettings,
   DesktopSettingsPatch,
   ExtensionsListData,
+  ExtensionsUpdateParams,
   MarketplaceCatalogParams,
   MarketplaceCatalogResult,
   MarketplaceInstallParams,
@@ -103,12 +104,7 @@ export interface SettingsRpcSchema {
     result: ExtensionsListData;
   };
   extensionsUpdate: {
-    params: {
-      cwd: string;
-      profile?: "raw" | "minimal" | "full";
-      extensionId?: string;
-      enabled?: boolean;
-    };
+    params: ExtensionsUpdateParams;
     result: ExtensionsListData;
   };
   marketplaceCatalog: {

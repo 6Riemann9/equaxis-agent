@@ -198,13 +198,20 @@ export async function commandsListOperation(
       importRepoModule<{
         profileExtensionSelection: (
           profile: string,
-          selection?: { enabled?: string[]; disabled?: string[] }
-        ) => { enabled: string[] } | null;
+          selection?: { enabled?: string[]; disabled?: string[]; slim?: boolean }
+        ) => { enabled: string[]; disabled?: string[] } | null;
+        resolveEffectiveExtensionSelection?: (
+          profile: string,
+          selection?: { enabled?: string[]; disabled?: string[]; slim?: boolean },
+          env?: NodeJS.ProcessEnv
+        ) => { enabled: string[]; disabled?: string[] } | null;
       }>("src/runtime-profiles.mjs", ctx.repoRoot).catch(() => null)
     ]);
     const profile = String(config?.runtime?.profile ?? "full");
     const selection = profilesMod
-      ? profilesMod.profileExtensionSelection(profile, config?.extensions)
+      ? profilesMod.resolveEffectiveExtensionSelection
+        ? profilesMod.resolveEffectiveExtensionSelection(profile, config?.extensions, process.env)
+        : profilesMod.profileExtensionSelection(profile, config?.extensions)
       : { enabled: [] };
 
     const manifestRel = String(config?.extensions?.manifest ?? ".pi/extensions/contracts.json");
@@ -214,7 +221,11 @@ export async function commandsListOperation(
     };
 
     const disabled = new Set<string>(
-      Array.isArray(config?.extensions?.disabled) ? config.extensions.disabled : []
+      Array.isArray(selection?.disabled)
+        ? selection.disabled
+        : Array.isArray(config?.extensions?.disabled)
+          ? config.extensions.disabled
+          : []
     );
     const enabledSet = selection ? new Set<string>(selection.enabled) : null;
 

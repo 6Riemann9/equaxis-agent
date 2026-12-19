@@ -14,11 +14,7 @@ import {
   resolveCliPiAgentDir,
   translateEquaxisPromptArgs
 } from "../src/cli-subcommands.mjs";
-import {
-  isRuntimeProfile,
-  resolveEffectiveExtensionSelection,
-  resolveRequiredExtensionsFromEnv
-} from "../src/runtime-profiles.mjs";
+import { isRuntimeProfile, resolveEffectiveExtensionSelection, resolveRequiredExtensionsFromEnv, resolveSlimExtensionsState } from "../src/runtime-profiles.mjs";
 import {
   checkExtensionContracts,
   extensionPaths,
@@ -133,9 +129,11 @@ function resolveEffectiveProfile({ cliProfile, env = process.env, configProfile 
 
 function applyEffectiveProfileToDoctorReport(report, profile, source, config) {
   const selection = resolveEffectiveExtensionSelection(profile, config?.extensions ?? {}, process.env);
+  const slimState = resolveSlimExtensionsState(config?.extensions ?? {}, process.env);
+  const slimNote = slimState.enabled && profile !== "raw" ? " [slim]" : "";
   const profileDetail = selection === null
     ? `${profile} (no Equaxis extensions loaded)`
-    : `${profile} (${selection.enabled.length ? selection.enabled.join(", ") : "all manifest extensions"})`;
+    : `${profile} (${selection.enabled.length ? selection.enabled.join(", ") : "all manifest extensions"})${slimNote}`;
   const sourceNote = source === "config" ? "" : ` [via ${source}]`;
   const checks = Array.isArray(report.checks)
     ? report.checks.map((check) => {

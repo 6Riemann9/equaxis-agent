@@ -3,10 +3,12 @@
  * 负责结构化审批匹配/策略判定、工具结束载荷、压缩/重试与助手轮次用量事件组装。
  */
 
+import { shouldRequestPlanConfirmation } from "#protocol/plan-mode";
 import { summarizeShellExecution } from "#protocol/sandbox-spec";
 import {
   countDiffLines,
   extractAskUserToolData,
+  extractTextFromContent,
   formatToolOutput,
   parseApprovalMetaFallback
 } from "./rpc-helpers.mjs";
@@ -264,7 +266,15 @@ export function buildToolEndEventPayload({
 }
 
 /** 提取助手消息用量统计并构建 `message_end` 事件对象 */
-export function buildMessageEndEventPayload({ sessionId, messageId, msg, permissionMode }) {
+export function buildMessageEndEventPayload({
+  sessionId,
+  messageId,
+  msg,
+  permissionMode,
+  userPrompt = "",
+  assistantText = "",
+  hasTodoPlan = false
+}) {
   const stopReason = String(msg.stopReason ?? "");
   const isAborted = stopReason === "aborted";
   const rawUsage = msg.usage;
@@ -292,8 +302,18 @@ export function buildMessageEndEventPayload({ sessionId, messageId, msg, permiss
   const provider = typeof msg.provider === "string" ? msg.provider.trim() : "";
   const model = typeof msg.model === "string" ? msg.model.trim() : "";
   const modelLabel = provider && model ? `${provider}/${model}` : undefined;
+  const finalAssistantText = extractTextFromContent(msg?.content) || String(assistantText ?? "");
   const planPending =
-    permissionMode === "plan" && stopReason !== "toolUse" && stopReason !== "error" && !isAborted;
+    permissionMode === "plan" &&
+    stopReason !== "toolUse" &&
+    stopReason !== "error" &&
+    !isAborted &&
+    shouldRequestPlanConfirmation({
+      userPrompt,
+      assistantText: finalAssistantText,
+      hasTodoPlan: Boolean(hasTodoPlan),
+      aborted: isAborted
+    });
   return {
     modelLabel,
     event: {

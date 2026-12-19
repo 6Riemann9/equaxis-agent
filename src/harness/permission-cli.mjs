@@ -6,6 +6,11 @@ import {
   projectReliabilityConfigForMode
 } from "#protocol/permission";
 import {
+  PLAN_MODE_SYSTEM_CONSTRAINT,
+  extractPlanConfirmationContextFromMessages,
+  shouldRequestPlanConfirmation
+} from "#protocol/plan-mode";
+import {
   clearSessionApprovalRules,
   listSessionApprovalRules,
   revokeSessionApprovalRule
@@ -16,18 +21,8 @@ const VALID_MODES_TEXT = PERMISSION_MODES.map((m) => m.id).join(", ");
 const PLAN_EXIT_MODES = new Set(["acceptEdits", "default", "auto"]);
 const NON_INTERACTIVE_UI_MODES = new Set(["rpc", "print", "json"]);
 
-// Plan Mode 只读约束提示：引导在探索期主动调用 todo_write 输出带验收标准的步骤清单
-export const PLAN_MODE_SYSTEM_CONSTRAINT = [
-  "<equaxis_plan_mode>",
-  "You are currently in **Plan Mode** (strict read-only exploration).",
-  "Rules:",
-  "- Do NOT modify files, create files, delete files, install dependencies, or run mutating git/shell commands.",
-  "- Only perform read-only inspection (reading files, searching symbols/code with grep/find/ls/lsp_query, checking git status/diff).",
-  "- During exploration, actively call `todo_write` to persist a structured step-by-step plan checklist where each item clearly states target files, dependencies (`blockedBy`), and concrete verification criteria (check/test commands).",
-  "- Produce a concise, concrete implementation plan specifying target files, step-by-step changes, edge cases, and verification criteria/commands.",
-  "- Wait for explicit user confirmation before executing any modifications (single-agent Auto/Step or Swarm parallel execution).",
-  "</equaxis_plan_mode>"
-].join("\n");
+// Plan Mode 只读约束提示（复用 #protocol/plan-mode 单一事实源：区分纯只读问答与实施规划）
+export { PLAN_MODE_SYSTEM_CONSTRAINT };
 
 /**
  * 从环境变量读取并校验桌面/CLI 注入的 7 档权限模式。
@@ -617,7 +612,22 @@ export function registerPermissionModeCommand(pi, deps) {
 }
 
 /**
- * 在 agent_end 时检查是否处于 Plan Mode 与交互 TUI；若满足则弹出确认跳转菜单，绝不阻塞 --mode rpc。
+ * 在 agent_end 时检查是否处于 Plan Mode 与交互 TUI；仅当本轮产出实施计划（非纯只读问答/空回复/中止）时弹出确认跳转菜单，绝不阻塞 --mode rpc。
+ * @param {{
+ *   ctx: any;
+ *   activeMode: string | null | undefined;
+ *   sandboxed?: boolean;
+ *   baseConfig?: Record<string, any>;
+ *   setActiveMode?: (nextMode: string | null) => void;
+ *   trace?: any;
+ *   updateStatus?: (ctx: any) => void;
+ *   event?: any;
+ *   messages?: any[];
+ *   userPrompt?: string;
+ *   assistantText?: string;
+ *   hasTodoPlan?: boolean;
+ *   aborted?: boolean;
+ * }} params
  */
 export async function handlePlanModeAgentEnd({
   ctx,
@@ -626,10 +636,44 @@ export async function handlePlanModeAgentEnd({
   baseConfig = {},
   setActiveMode,
   trace,
-  updateStatus
+  updateStatus,
+  event,
+  messages,
+  userPrompt,
+  assistantText,
+  hasTodoPlan = false,
+  aborted = false
 }) {
   if (activeMode !== "plan") return null;
   if (!canUseInteractiveSelect(ctx, { allowRpc: false })) return null;
+
+  const rawMessages = Array.isArray(messages)
+    ? messages
+    : Array.isArray(event?.messages)
+      ? event.messages
+      : typeof ctx?.sessionManager?.getBranch === "function"
+        ? ctx.sessionManager.getBranch()
+        : [];
+  const extracted = extractPlanConfirmationContextFromMessages(rawMessages);
+  const effectiveUserPrompt =
+    typeof userPrompt === "string" && userPrompt.trim() ? userPrompt : extracted.userPrompt;
+  const effectiveAssistantText =
+    typeof assistantText === "string" && assistantText.trim()
+      ? assistantText
+      : extracted.assistantText;
+  const effectiveHasTodoPlan = Boolean(hasTodoPlan) || extracted.hasTodoPlan;
+  const effectiveAborted = Boolean(aborted) || extracted.aborted;
+
+  if (
+    !shouldRequestPlanConfirmation({
+      userPrompt: effectiveUserPrompt,
+      assistantText: effectiveAssistantText,
+      hasTodoPlan: effectiveHasTodoPlan,
+      aborted: effectiveAborted
+    })
+  ) {
+    return { changed: false, mode: "plan", cancelled: false, skipped: "read_only_qa" };
+  }
 
   const isSandboxed = Boolean(sandboxed);
   const options = buildPlanConfirmationOptions(isSandboxed);

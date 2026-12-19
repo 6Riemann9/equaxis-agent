@@ -119,7 +119,12 @@ const VALID_APPROVAL_RISKS = new Set(["low", "medium", "high", "blocked"]);
 interface RuntimeProfilesModule {
   profileExtensionSelection: (
     profile: string,
-    selection?: { enabled?: string[]; disabled?: string[] }
+    selection?: { enabled?: string[]; disabled?: string[]; slim?: boolean }
+  ) => { enabled: string[]; disabled?: string[] } | null;
+  resolveEffectiveExtensionSelection?: (
+    profile: string,
+    selection?: { enabled?: string[]; disabled?: string[]; slim?: boolean },
+    env?: NodeJS.ProcessEnv
   ) => { enabled: string[]; disabled?: string[] } | null;
 }
 
@@ -251,7 +256,9 @@ function countActiveExtensions(
   const profile = String(config?.runtime?.profile ?? "full");
   if (profilesMod && compatMod) {
     try {
-      const selection = profilesMod.profileExtensionSelection(profile, config?.extensions ?? {});
+      const selection = profilesMod.resolveEffectiveExtensionSelection
+        ? profilesMod.resolveEffectiveExtensionSelection(profile, config?.extensions ?? {}, process.env)
+        : profilesMod.profileExtensionSelection(profile, config?.extensions ?? {});
       if (selection === null) return 0;
       return compatMod.extensionPaths(repoRoot, manifest!, {
         enabled: selection.enabled,

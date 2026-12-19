@@ -6,7 +6,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { loadEquaxisConfig } from "./equaxis-config.mjs";
 import { checkExtensionContracts, inspectPiInstallation } from "./extension-compat.mjs";
-import { isRuntimeProfile, profileExtensionSelection } from "./runtime-profiles.mjs";
+import {
+  isRuntimeProfile,
+  resolveEffectiveExtensionSelection,
+  resolveSlimExtensionsState
+} from "./runtime-profiles.mjs";
 import { ownPackageRoot, resolveRuntimeRoot } from "./runtime-root.mjs";
 
 /**
@@ -131,11 +135,13 @@ export function createPreflightProbes() {
         if (!isRuntimeProfile(profile)) {
           return { ok: false, detail: `unknown profile: ${String(profile)}` };
         }
-        const selection = profileExtensionSelection(profile, c.unifiedConfig.extensions ?? {});
+        const selection = resolveEffectiveExtensionSelection(profile, c.unifiedConfig.extensions ?? {}, c.env);
+        const slimState = resolveSlimExtensionsState(c.unifiedConfig.extensions ?? {}, c.env);
+        const slimNote = slimState.enabled && profile !== "raw" ? " [slim]" : "";
         const detail =
           selection === null
             ? `${profile} (no Equaxis extensions loaded)`
-            : `${profile} (${selection.enabled.length ? selection.enabled.join(", ") : "all manifest extensions"})`;
+            : `${profile} (${selection.enabled.length ? selection.enabled.join(", ") : "all manifest extensions"})${slimNote}`;
         return { ok: true, detail };
       }
     },

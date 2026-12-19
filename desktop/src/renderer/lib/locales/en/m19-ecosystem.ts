@@ -60,5 +60,15 @@ export const enM19Ecosystem: Record<keyof typeof zhM19Ecosystem, string> = {
   "m19.mcpDev.confirmPrompt": "Sandbox requested non-read-only tool: {action}",
   "m19.mcpDev.confirmOrigin": "Origin: {origin}",
   "m19.mcpDev.approveBtn": "Approve",
-  "m19.mcpDev.denyBtn": "Deny"
+  "m19.mcpDev.denyBtn": "Deny",
+
+  "m19.plugins.slimSectionTitle": "Slim Engineering Preset",
+  "m19.plugins.slimSectionDesc": "Keeps the 3-tier Runtime Profile contract intact while pausing low-frequency specialist extensions by default to speed up cold start; individual extensions below can still be re-enabled anytime.",
+  "m19.plugins.slimToggleTitle": "Enable Slim Engineering Preset (extensions.slim)",
+  "m19.plugins.slimToggleDesc": "Pauses these 5 low-frequency extensions by default:",
+  "m19.plugins.slimToggleAria": "Toggle Slim Engineering preset",
+  "m19.plugins.slimDisabledBadge": "Paused by Slim",
+  "m19.plugins.slimEnvOverrideOn": "Forced on by EQUAXIS_SLIM_EXTENSIONS env",
+  "m19.plugins.slimEnvOverrideOff": "Forced off by EQUAXIS_SLIM_EXTENSIONS env",
+  "m19.plugins.slimRawHint": "Current profile is raw (loads 0 Equaxis extensions); applies when using full or minimal."
 };

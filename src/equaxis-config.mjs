@@ -104,7 +104,7 @@ function sanitizeUntrustedProjectLayer(layer, projectRoot) {
     }
   }
 
-  // 2) 扩展清单与 raw profile（防止卸载治理扩展或替换 manifest）
+  // 2) 扩展清单、瘦身预设与 raw profile（未受信任项目不得篡改 extensions.slim / enabled / disabled / manifest 或卸载治理扩展）
   delete out.extensions;
   if (out.runtime && typeof out.runtime === "object" && out.runtime.profile === "raw") {
     delete out.runtime.profile;

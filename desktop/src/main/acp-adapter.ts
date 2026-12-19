@@ -5,6 +5,7 @@ import {
 } from "node:child_process";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { shouldRequestPlanConfirmation } from "#protocol/plan-mode";
 import type {
   AgentStreamEvent,
   ApprovalItem,
@@ -185,6 +186,9 @@ export class AcpAdapter implements AgentBackend {
   private isRunning = false;
   private currentMessageId: string | null = null;
   private lastAssistantMessageId: string | null = null;
+  private currentUserPrompt = "";
+  private currentAssistantText = "";
+  private turnHasTodoPlan = false;
   private currentModelLabel?: string;
   private thinkingLevel?: string;
   private agentInfo?: { name?: string; title?: string; version?: string };
@@ -332,6 +336,9 @@ export class AcpAdapter implements AgentBackend {
     this.isRunning = false;
     this.currentMessageId = null;
     this.lastAssistantMessageId = null;
+    this.currentUserPrompt = "";
+    this.currentAssistantText = "";
+    this.turnHasTodoPlan = false;
     this.currentModelLabel =
       options.model?.provider && options.model?.modelId
         ? `${options.model.provider}/${options.model.modelId}`
@@ -522,6 +529,9 @@ export class AcpAdapter implements AgentBackend {
     this.activeTools.clear();
     this.toolMessageByCallId.clear();
     this.isRunning = false;
+    this.currentUserPrompt = "";
+    this.currentAssistantText = "";
+    this.turnHasTodoPlan = false;
     this.rejectAllPending(new Error("ACP client stopped"));
 
     if (!child) {
@@ -581,6 +591,9 @@ export class AcpAdapter implements AgentBackend {
 
     this.currentMessageId = null;
     this.lastAssistantMessageId = null;
+    this.currentUserPrompt = String(params.message ?? "");
+    this.currentAssistantText = "";
+    this.turnHasTodoPlan = false;
     this.activeTools.clear();
     this.toolMessageByCallId.clear();
     this.isRunning = true;
@@ -598,8 +611,16 @@ export class AcpAdapter implements AgentBackend {
 
       if (this.currentMessageId) {
         const stopReason = String(result?.stopReason ?? "end_turn");
+        const aborted = stopReason === "cancelled" || stopReason === "refusal";
         const planPending =
-          this.permissionMode === "plan" && stopReason !== "cancelled" && stopReason !== "refusal";
+          this.permissionMode === "plan" &&
+          !aborted &&
+          shouldRequestPlanConfirmation({
+            userPrompt: this.currentUserPrompt,
+            assistantText: this.currentAssistantText,
+            hasTodoPlan: this.turnHasTodoPlan,
+            aborted
+          });
         this.emit({
           sessionId: this.sessionId,
           type: "message_end",
@@ -608,6 +629,9 @@ export class AcpAdapter implements AgentBackend {
         });
         this.currentMessageId = null;
       }
+      this.currentUserPrompt = "";
+      this.currentAssistantText = "";
+      this.turnHasTodoPlan = false;
 
       this.emit({ sessionId: this.sessionId, type: "agent_end" });
       this.activeTools.clear();
@@ -623,6 +647,9 @@ export class AcpAdapter implements AgentBackend {
       };
     } catch (err) {
       this.currentMessageId = null;
+      this.currentUserPrompt = "";
+      this.currentAssistantText = "";
+      this.turnHasTodoPlan = false;
       this.activeTools.clear();
       this.toolMessageByCallId.clear();
       const raw = err instanceof Error ? err.message : String(err);
@@ -663,6 +690,9 @@ export class AcpAdapter implements AgentBackend {
 
     this.activeTools.clear();
     this.toolMessageByCallId.clear();
+    this.currentUserPrompt = "";
+    this.currentAssistantText = "";
+    this.turnHasTodoPlan = false;
     if (this.isRunning) {
       this.isRunning = false;
       this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
@@ -1005,6 +1035,7 @@ export class AcpAdapter implements AgentBackend {
       const delta = extractUpdateDeltaText(update);
       if (!delta) return;
       const messageId = this.ensureAssistantMessageId();
+      this.currentAssistantText += delta;
       this.emit({
         sessionId: this.sessionId,
         type: "text_delta",
@@ -1033,6 +1064,9 @@ export class AcpAdapter implements AgentBackend {
       const toolId = String(update.toolCallId ?? update.id ?? `tool_${Date.now()}`);
       const meta = isPlainObject(update._meta) ? update._meta : undefined;
       const toolName = String(meta?.toolName ?? update.name ?? update.title ?? update.kind ?? "tool");
+      if (toolName === "todo_write") {
+        this.turnHasTodoPlan = true;
+      }
       const rawTitle = typeof update.title === "string" ? update.title : "";
       const argsSummary =
         summarizeToolArgs(update.rawInput ?? update.input ?? update.arguments) ||
@@ -1086,6 +1120,9 @@ export class AcpAdapter implements AgentBackend {
       if (!this.toolMessageByCallId.has(toolId) && !this.activeTools.has(toolId)) {
         const meta = isPlainObject(update._meta) ? update._meta : undefined;
         const toolName = String(meta?.toolName ?? update.name ?? update.title ?? update.kind ?? "tool");
+        if (toolName === "todo_write") {
+          this.turnHasTodoPlan = true;
+        }
         const card: ToolExecutionCard = {
           id: toolId,
           name: toolName,
