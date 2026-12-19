@@ -166,6 +166,17 @@ pub struct GitDiscardHunkParams {
     pub staged: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStageHunkParams {
+    pub cwd: String,
+    pub file_path: String,
+    pub hunk_index: usize,
+    pub old_start: Option<usize>,
+    pub new_start: Option<usize>,
+    pub staged: Option<bool>,
+}
+
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct OkResult {
@@ -1117,15 +1128,10 @@ pub fn git_discard(params: GitDiscardParams) -> Result<OkResult, String> {
     Ok(OkResult { ok: true })
 }
 
-fn run_git_apply_reverse(
-    repo_root: &Path,
-    extra_flag: Option<&str>,
-    patch: &[u8],
-) -> Result<(), String> {
-    let mut args = vec!["apply", "--reverse", "--whitespace=nowarn"];
-    if let Some(flag) = extra_flag {
-        args.push(flag);
-    }
+fn run_git_apply(repo_root: &Path, extra_flags: &[&str], patch: &[u8]) -> Result<(), String> {
+    let mut args = Vec::with_capacity(extra_flags.len() + 2);
+    args.push("apply");
+    args.extend_from_slice(extra_flags);
     args.push("-");
     let out = run_git_with_stdin(repo_root, &args, patch)?;
     if !out.status.success() {
@@ -1137,20 +1143,39 @@ fn run_git_apply_reverse(
     Ok(())
 }
 
-/// Discard uncommitted changes for a single diff hunk in a tracked text file inside the sandbox.
-pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String> {
-    let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
-    let resolved = resolve_git_target_paths(&canon_cwd, &params.file_path)?;
-    let repo_root = &resolved.repo_root;
-    let rel_slash = &resolved.repo_rel_slash;
+fn run_git_apply_reverse(
+    repo_root: &Path,
+    extra_flag: Option<&str>,
+    patch: &[u8],
+) -> Result<(), String> {
+    let mut flags = vec!["--reverse", "--whitespace=nowarn"];
+    if let Some(flag) = extra_flag {
+        flags.push(flag);
+    }
+    run_git_apply(repo_root, &flags, patch)
+}
 
+fn reject_if_symlink_leaf(safe_leaf_path: &Path, op_label: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(safe_leaf_path) {
+        if path_guard::is_symlink_or_reparse(&meta) {
+            return Err(format!(
+                "Hunk-level {} is not supported for symbolic links",
+                op_label
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_tracked_in_head(repo_root: &Path, rel_slash: &str, op_label: &str) -> Result<(), String> {
     let has_head = run_git(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"])
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !has_head {
-        return Err(
-            "Hunk-level discard is only supported for modified tracked text files".to_string(),
-        );
+        return Err(format!(
+            "Hunk-level {} is only supported for modified tracked text files",
+            op_label
+        ));
     }
 
     let tracked_out = run_git(
@@ -1162,10 +1187,71 @@ pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String
             .trim()
             .is_empty()
     {
-        return Err(
-            "Hunk-level discard is only supported for modified tracked text files".to_string(),
-        );
+        return Err(format!(
+            "Hunk-level {} is only supported for modified tracked text files",
+            op_label
+        ));
     }
+    Ok(())
+}
+
+fn ensure_tracked_in_index(
+    repo_root: &Path,
+    rel_slash: &str,
+    op_label: &str,
+) -> Result<(), String> {
+    let tracked_out = run_git(repo_root, &["ls-files", "--error-unmatch", "--", rel_slash])?;
+    if !tracked_out.status.success()
+        || String::from_utf8_lossy(&tracked_out.stdout)
+            .trim()
+            .is_empty()
+    {
+        return Err(format!(
+            "Hunk-level {} is only supported for modified tracked text files",
+            op_label
+        ));
+    }
+    Ok(())
+}
+
+fn validate_hunk_diff_header(raw_diff: &[u8], op_label: &str) -> Result<(), String> {
+    if raw_diff.is_empty() {
+        return Err("No diff hunks available for this file".to_string());
+    }
+    for line in raw_diff.split_inclusive(|&b| b == b'\n') {
+        if line.starts_with(b"@@ ") {
+            break;
+        }
+        if line.starts_with(b"Binary files ") || line.starts_with(b"GIT binary patch") {
+            return Err(format!(
+                "Hunk-level {} is not supported for binary files",
+                op_label
+            ));
+        }
+        if line.starts_with(b"new file mode ")
+            || line.starts_with(b"deleted file mode ")
+            || line.starts_with(b"rename from ")
+            || line.starts_with(b"old mode 120000")
+            || line.starts_with(b"new mode 120000")
+        {
+            return Err(format!(
+                "Hunk-level {} is only supported for modified tracked text files",
+                op_label
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Discard uncommitted changes for a single diff hunk in a tracked text file inside the sandbox.
+pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String> {
+    let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
+    let resolved = resolve_git_target_paths(&canon_cwd, &params.file_path)?;
+    reject_if_symlink_leaf(&resolved.safe_leaf_path, "discard")?;
+    let repo_root = &resolved.repo_root;
+    let rel_slash = &resolved.repo_rel_slash;
+
+    ensure_tracked_in_head(repo_root, rel_slash, "discard")?;
 
     let mut diff_args: Vec<&str> = vec!["diff", "--unified=3", "--no-color", "--no-ext-diff"];
     match params.staged {
@@ -1199,6 +1285,66 @@ pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String
                 run_git_apply_reverse(repo_root, None, &patch)?;
             }
         }
+    }
+
+    Ok(OkResult { ok: true })
+}
+
+/// Stage (`staged=false`) or unstage (`staged=true`) a single diff hunk in a tracked text file.
+pub fn git_stage_hunk(params: GitStageHunkParams) -> Result<OkResult, String> {
+    let unstage = params.staged.unwrap_or(false);
+    let op_label = if unstage { "unstage" } else { "stage" };
+    let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
+    let resolved = resolve_git_target_paths(&canon_cwd, &params.file_path)?;
+    reject_if_symlink_leaf(&resolved.safe_leaf_path, op_label)?;
+    let repo_root = &resolved.repo_root;
+    let rel_slash = &resolved.repo_rel_slash;
+
+    if unstage {
+        ensure_tracked_in_head(repo_root, rel_slash, op_label)?;
+    } else {
+        ensure_tracked_in_index(repo_root, rel_slash, op_label)?;
+    }
+
+    let mut diff_args: Vec<&str> = vec!["diff", "--unified=3", "--no-color", "--no-ext-diff"];
+    if unstage {
+        diff_args.push("--cached");
+    }
+    diff_args.push("--");
+    diff_args.push(rel_slash);
+
+    let diff_out = run_git_checked(repo_root, &diff_args)?;
+    validate_hunk_diff_header(&diff_out.stdout, op_label)?;
+    let patch = extract_single_hunk_patch(
+        &diff_out.stdout,
+        params.hunk_index,
+        params.old_start,
+        params.new_start,
+    )?;
+
+    if unstage {
+        run_git_apply(
+            repo_root,
+            &[
+                "--cached",
+                "--reverse",
+                "--recount",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+            ],
+            &patch,
+        )?;
+    } else {
+        run_git_apply(
+            repo_root,
+            &[
+                "--cached",
+                "--recount",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+            ],
+            &patch,
+        )?;
     }
 
     Ok(OkResult { ok: true })
@@ -1842,5 +1988,423 @@ diff --git a/single.txt b/single.txt
             fs::read_to_string(other_dir.join("secret.ts")).unwrap(),
             "modified-outside-subws\n"
         );
+    }
+
+    #[test]
+    fn git_stage_hunk_stages_and_unstages_individual_hunks_and_rejects_stale() {
+        let guard = init_temp_git_repo("equaxis-hunk-stage");
+        let repo = &guard.path;
+        let cwd_str = repo.to_string_lossy().into_owned();
+
+        let original_lines: Vec<String> = (1..=30).map(|n| format!("line {}", n)).collect();
+        let original = format!("{}\n", original_lines.join("\n"));
+        fs::write(repo.join("multi.txt"), &original).unwrap();
+        run_git_checked(repo, &["add", "multi.txt"]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init multi"]).unwrap();
+
+        let mut modified_lines = original_lines.clone();
+        modified_lines[1] = "line 2 edited".to_string();
+        modified_lines[27] = "line 28 edited".to_string();
+        let modified = format!("{}\n", modified_lines.join("\n"));
+        fs::write(repo.join("multi.txt"), &modified).unwrap();
+
+        let unstaged0 = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("multi.txt".to_string()),
+            staged: Some(false),
+        })
+        .unwrap();
+        assert_eq!(unstaged0.files.len(), 1);
+        assert_eq!(unstaged0.files[0].hunks.len(), 2);
+
+        // Stale oldStart must be rejected without touching index or working tree
+        let h1 = &unstaged0.files[0].hunks[1];
+        let stale_err = git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "multi.txt".to_string(),
+            hunk_index: 1,
+            old_start: Some(h1.old_start + 7),
+            new_start: Some(h1.new_start),
+            staged: Some(false),
+        })
+        .unwrap_err();
+        assert!(stale_err.contains("no longer matches"));
+        let staged_empty = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("multi.txt".to_string()),
+            staged: Some(true),
+        })
+        .unwrap();
+        assert!(staged_empty.files.is_empty());
+        assert_eq!(
+            fs::read_to_string(repo.join("multi.txt")).unwrap(),
+            modified
+        );
+
+        // Out-of-range hunkIndex must be rejected without polluting index
+        let oob_err = git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "multi.txt".to_string(),
+            hunk_index: 9,
+            old_start: None,
+            new_start: None,
+            staged: Some(false),
+        })
+        .unwrap_err();
+        assert!(oob_err.contains("out of range"));
+
+        // Stage ONLY hunk 1: index gets hunk 1, working tree keeps both, unstaged keeps hunk 0
+        git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "multi.txt".to_string(),
+            hunk_index: 1,
+            old_start: Some(h1.old_start),
+            new_start: Some(h1.new_start),
+            staged: Some(false),
+        })
+        .unwrap();
+
+        let staged1 = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("multi.txt".to_string()),
+            staged: Some(true),
+        })
+        .unwrap();
+        assert_eq!(staged1.files.len(), 1);
+        assert_eq!(staged1.files[0].hunks.len(), 1);
+        assert!(staged1.files[0].hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.line_type == "add" && l.content == "line 28 edited"));
+        assert!(!staged1.files[0].hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.content.contains("line 2 edited")));
+
+        let unstaged1 = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("multi.txt".to_string()),
+            staged: Some(false),
+        })
+        .unwrap();
+        assert_eq!(unstaged1.files.len(), 1);
+        assert_eq!(unstaged1.files[0].hunks.len(), 1);
+        assert!(unstaged1.files[0].hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.line_type == "add" && l.content == "line 2 edited"));
+        assert_eq!(
+            fs::read_to_string(repo.join("multi.txt")).unwrap(),
+            modified
+        );
+
+        // Stage remaining hunk 0 so both hunks are staged
+        let rem_h0 = &unstaged1.files[0].hunks[0];
+        git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "multi.txt".to_string(),
+            hunk_index: 0,
+            old_start: Some(rem_h0.old_start),
+            new_start: Some(rem_h0.new_start),
+            staged: Some(false),
+        })
+        .unwrap();
+        let unstaged_empty = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("multi.txt".to_string()),
+            staged: Some(false),
+        })
+        .unwrap();
+        assert!(unstaged_empty.files.is_empty());
+
+        let staged_both = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("multi.txt".to_string()),
+            staged: Some(true),
+        })
+        .unwrap();
+        assert_eq!(staged_both.files.len(), 1);
+        assert_eq!(staged_both.files[0].hunks.len(), 2);
+
+        // Partial unstage: unstage ONLY hunk 0, leaving hunk 1 staged and working tree intact
+        let sh0 = &staged_both.files[0].hunks[0];
+        git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "multi.txt".to_string(),
+            hunk_index: 0,
+            old_start: Some(sh0.old_start),
+            new_start: Some(sh0.new_start),
+            staged: Some(true),
+        })
+        .unwrap();
+
+        let staged_after_unstage = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("multi.txt".to_string()),
+            staged: Some(true),
+        })
+        .unwrap();
+        assert_eq!(staged_after_unstage.files.len(), 1);
+        assert_eq!(staged_after_unstage.files[0].hunks.len(), 1);
+        assert!(staged_after_unstage.files[0].hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.line_type == "add" && l.content == "line 28 edited"));
+
+        let unstaged_after_unstage = git_diff(GitDiffParams {
+            cwd: cwd_str,
+            file_path: Some("multi.txt".to_string()),
+            staged: Some(false),
+        })
+        .unwrap();
+        assert_eq!(unstaged_after_unstage.files.len(), 1);
+        assert_eq!(unstaged_after_unstage.files[0].hunks.len(), 1);
+        assert!(unstaged_after_unstage.files[0].hunks[0]
+            .lines
+            .iter()
+            .any(|l| l.line_type == "add" && l.content == "line 2 edited"));
+        assert_eq!(
+            fs::read_to_string(repo.join("multi.txt")).unwrap(),
+            modified
+        );
+    }
+
+    #[test]
+    fn git_stage_hunk_preserves_crlf_handles_zero_context_and_blocks_invalid() {
+        let guard = init_temp_git_repo("equaxis-hunk-stage-edge");
+        let repo = &guard.path;
+        let cwd_str = repo.to_string_lossy().into_owned();
+
+        let crlf_base = (1..=26)
+            .map(|n| format!("row {}", n))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            + "\r\n";
+        fs::write(repo.join("crlf.txt"), crlf_base.as_bytes()).unwrap();
+        fs::write(repo.join("empty.txt"), b"").unwrap();
+        fs::write(repo.join("bin.dat"), [0u8, 1, 2, 3, 255]).unwrap();
+        fs::write(repo.join("untracked.txt"), "new file\n").unwrap();
+        run_git_checked(repo, &["add", "crlf.txt", "empty.txt", "bin.dat"]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init edge"]).unwrap();
+
+        let mut crlf_rows: Vec<String> = (1..=26).map(|n| format!("row {}", n)).collect();
+        crlf_rows[0] = "row 1 staged".to_string();
+        crlf_rows[24] = "row 25 unstaged".to_string();
+        let crlf_edited = crlf_rows.join("\r\n") + "\r\n";
+        fs::write(repo.join("crlf.txt"), crlf_edited.as_bytes()).unwrap();
+        fs::write(repo.join("empty.txt"), "first\nsecond\n").unwrap();
+        fs::write(repo.join("bin.dat"), [0u8, 9, 8, 7, 255]).unwrap();
+
+        let crlf_diff = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("crlf.txt".to_string()),
+            staged: Some(false),
+        })
+        .unwrap();
+        assert_eq!(crlf_diff.files[0].hunks.len(), 2);
+
+        // Stage hunk 0 of CRLF file and verify index content retains CRLF line endings
+        git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "crlf.txt".to_string(),
+            hunk_index: 0,
+            old_start: Some(crlf_diff.files[0].hunks[0].old_start),
+            new_start: Some(crlf_diff.files[0].hunks[0].new_start),
+            staged: Some(false),
+        })
+        .unwrap();
+
+        let indexed_blob = run_git_checked(repo, &["show", ":crlf.txt"])
+            .unwrap()
+            .stdout;
+        let indexed_str = String::from_utf8(indexed_blob).unwrap();
+        assert!(indexed_str.contains("row 1 staged\r\n"));
+        assert!(indexed_str.contains("row 25\r\n"));
+        assert!(!indexed_str.contains("row 25 unstaged"));
+        assert_eq!(
+            indexed_str.matches('\r').count(),
+            indexed_str.matches('\n').count()
+        );
+
+        // Unstage hunk 0 of CRLF file and verify index returns to exact CRLF base
+        let staged_crlf = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("crlf.txt".to_string()),
+            staged: Some(true),
+        })
+        .unwrap();
+        git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "crlf.txt".to_string(),
+            hunk_index: 0,
+            old_start: Some(staged_crlf.files[0].hunks[0].old_start),
+            new_start: Some(staged_crlf.files[0].hunks[0].new_start),
+            staged: Some(true),
+        })
+        .unwrap();
+        let indexed_after = run_git_checked(repo, &["show", ":crlf.txt"])
+            .unwrap()
+            .stdout;
+        assert_eq!(String::from_utf8(indexed_after).unwrap(), crlf_base);
+
+        // Zero-context empty tracked file hunk (@@ -0,0 +1,2 @@) stages & unstages cleanly
+        git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "empty.txt".to_string(),
+            hunk_index: 0,
+            old_start: Some(0),
+            new_start: Some(1),
+            staged: Some(false),
+        })
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(
+                run_git_checked(repo, &["show", ":empty.txt"])
+                    .unwrap()
+                    .stdout
+            )
+            .unwrap(),
+            "first\nsecond\n"
+        );
+        git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "empty.txt".to_string(),
+            hunk_index: 0,
+            old_start: Some(0),
+            new_start: Some(1),
+            staged: Some(true),
+        })
+        .unwrap();
+        assert!(run_git_checked(repo, &["show", ":empty.txt"])
+            .unwrap()
+            .stdout
+            .is_empty());
+
+        // Reject path traversal, untracked file, and binary file
+        assert!(git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "../escape.txt".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: Some(false),
+        })
+        .is_err());
+
+        let untracked_err = git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "untracked.txt".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: Some(false),
+        })
+        .unwrap_err();
+        assert!(untracked_err.contains("tracked text files"));
+
+        let bin_err = git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str,
+            file_path: "bin.dat".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: Some(false),
+        })
+        .unwrap_err();
+        assert!(bin_err.contains("binary files"));
+    }
+
+    #[test]
+    fn git_stage_hunk_works_in_monorepo_subdirectory_and_blocks_sibling() {
+        let guard = init_temp_git_repo("equaxis-hunk-stage-mono");
+        let repo = &guard.path;
+        let app_dir = repo.join("packages").join("app");
+        let other_dir = repo.join("packages").join("other");
+        fs::create_dir_all(app_dir.join("src")).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+
+        let base_lines: Vec<String> = (1..=30).map(|n| format!("line {}", n)).collect();
+        let base = format!("{}\n", base_lines.join("\n"));
+        fs::write(app_dir.join("src/index.ts"), &base).unwrap();
+        fs::write(other_dir.join("secret.ts"), "keep\n").unwrap();
+        run_git_checked(repo, &["add", "."]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init mono"]).unwrap();
+
+        let mut mod_lines = base_lines.clone();
+        mod_lines[1] = "line 2 app".to_string();
+        mod_lines[27] = "line 28 app".to_string();
+        fs::write(
+            app_dir.join("src/index.ts"),
+            format!("{}\n", mod_lines.join("\n")),
+        )
+        .unwrap();
+        fs::write(other_dir.join("secret.ts"), "mutated\n").unwrap();
+
+        let sub_cwd = app_dir.to_string_lossy().into_owned();
+        let d_unstaged = git_diff(GitDiffParams {
+            cwd: sub_cwd.clone(),
+            file_path: Some("packages/app/src/index.ts".to_string()),
+            staged: Some(false),
+        })
+        .unwrap();
+        assert_eq!(d_unstaged.files.len(), 1);
+        assert_eq!(d_unstaged.files[0].hunks.len(), 2);
+
+        // Stage hunk 1 via repo-root relative path from monorepo subdir
+        let h1 = &d_unstaged.files[0].hunks[1];
+        git_stage_hunk(GitStageHunkParams {
+            cwd: sub_cwd.clone(),
+            file_path: "packages/app/src/index.ts".to_string(),
+            hunk_index: 1,
+            old_start: Some(h1.old_start),
+            new_start: Some(h1.new_start),
+            staged: Some(false),
+        })
+        .unwrap();
+
+        let d_staged = git_diff(GitDiffParams {
+            cwd: sub_cwd.clone(),
+            file_path: Some("packages/app/src/index.ts".to_string()),
+            staged: Some(true),
+        })
+        .unwrap();
+        assert_eq!(d_staged.files.len(), 1);
+        assert_eq!(d_staged.files[0].hunks.len(), 1);
+
+        // Unstage hunk 0 via cwd-relative path
+        let sh0 = &d_staged.files[0].hunks[0];
+        git_stage_hunk(GitStageHunkParams {
+            cwd: sub_cwd.clone(),
+            file_path: "src/index.ts".to_string(),
+            hunk_index: 0,
+            old_start: Some(sh0.old_start),
+            new_start: Some(sh0.new_start),
+            staged: Some(true),
+        })
+        .unwrap();
+        let d_staged_after = git_diff(GitDiffParams {
+            cwd: sub_cwd.clone(),
+            file_path: Some("packages/app/src/index.ts".to_string()),
+            staged: Some(true),
+        })
+        .unwrap();
+        assert!(d_staged_after.files.is_empty());
+
+        // Must NOT allow staging sibling package outside sub_cwd
+        let sibling_res = git_stage_hunk(GitStageHunkParams {
+            cwd: sub_cwd,
+            file_path: "packages/other/secret.ts".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: Some(false),
+        });
+        assert!(sibling_res.is_err());
+        let other_staged = run_git_checked(
+            repo,
+            &["diff", "--cached", "--", "packages/other/secret.ts"],
+        )
+        .unwrap();
+        assert!(other_staged.stdout.is_empty());
     }
 }

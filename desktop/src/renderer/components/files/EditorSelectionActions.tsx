@@ -66,6 +66,42 @@ export function buildEditorSelectionQuote(params: {
 }
 
 /**
+ * 无选区时按当前 1-based 光标行号捕获整行内容，生成精确 `path:L<n>` 代码引用块。
+ */
+export function buildCursorLineQuote(params: {
+  fullText: string;
+  line: number;
+  filePath: string;
+  lang?: string;
+}): EditorSelectionQuote | null {
+  const full = String(params.fullText ?? "").replace(/\r\n/g, "\n");
+  if (!full || !Number.isFinite(params.line)) return null;
+  const lineNo = Math.floor(params.line);
+  if (lineNo < 1) return null;
+
+  const lines = full.split("\n");
+  if (lineNo > lines.length) return null;
+
+  const body = lines[lineNo - 1] ?? "";
+  if (!body.trim()) return null;
+
+  const lineRangeLabel = String(lineNo);
+  const cleanFilePath = String(params.filePath ?? "").trim() || "file";
+  const locationLabel = `${cleanFilePath}:L${lineNo}`;
+  const fence = body.includes("```") ? "````" : "```";
+  const cleanLang = String(params.lang ?? "").replace(/[^a-zA-Z0-9_+-]/g, "");
+
+  return {
+    text: body,
+    startLine: lineNo,
+    endLine: lineNo,
+    lineRangeLabel,
+    locationLabel,
+    quoteText: `${locationLabel}\n${fence}${cleanLang}\n${body}\n${fence}`
+  };
+}
+
+/**
  * 为富文本预览（Markdown / CSV）选区生成带来源文件路径的引用块。
  */
 export function buildRichPreviewSelectionQuote(

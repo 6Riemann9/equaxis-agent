@@ -3,7 +3,6 @@ import { createPortal } from "react-dom";
 import { EqIcon } from "./EquaxisIcons";
 import {
   Check,
-  CheckCircle2,
   ChevronsDownUp,
   ChevronsUpDown,
   Copy,
@@ -17,6 +16,7 @@ import {
   X,
   Zap
 } from "lucide-react";
+import type { GitDiffResult } from "@shared/protocol";
 import type { ShadowCheckpointMeta } from "@shared/rpc/domains/git";
 import {
   buildLimitedDiffHunks,
@@ -36,23 +36,33 @@ import {
   filterProcessedDiffFiles,
   formatFileListPosLabel,
   refreshPreviewFileAfterRestore,
+  resolveActiveScopedDiff,
   resolveEffectiveFileListPosition,
   resolveFirstDiffFileLine,
   type ActiveDraft,
   type CheckpointCapableApi,
   type DiffLayoutMode,
+  type DiffScopeMode,
   type FileListPosition,
   type ProcessedDiffHunk
 } from "./changes/ChangesDiffHelpers";
 import { ChangesInlineComments } from "./changes/ChangesInlineComments";
+import { buildDiffHunkQuote, DiffHunkHeaderBar, DiffScopeEmptyState, DiffScopeSwitch } from "./changes/DiffHunkHeaderBar";
 import { ImageDiffViewer, isImageDiffFilePath } from "./changes/ImageDiffViewer";
 import { PierreDiffPoolProvider, PierreHunkDiffView } from "./changes/PierreDiffView";
+import { quoteToChatAndFocusComposer } from "./files/editor-chat-link";
 import { CheckpointTimelineBar } from "./CheckpointTimelineBar";
 import { ImageLightbox } from "./ImageLightbox";
 import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
 
-export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
-  initialLayoutMode = "unified"
+export type { DiffScopeMode };
+
+export const ChangesPane: React.FC<{
+  initialLayoutMode?: DiffLayoutMode;
+  initialDiffScope?: DiffScopeMode;
+}> = ({
+  initialLayoutMode = "unified",
+  initialDiffScope = "unstaged"
 }) => {
   const locale = useDesktopStore((s) => s.locale);
   const brandTheme = useDesktopStore((s) => s.brandTheme);
@@ -65,6 +75,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
   const removeReviewComment = useDesktopStore((s) => s.removeReviewComment);
   const discardGitFile = useDesktopStore((s) => s.discardGitFile);
   const discardGitHunk = useDesktopStore((s) => s.discardGitHunk);
+  const stageGitHunk = useDesktopStore((s) => s.stageGitHunk);
   const refreshGit = useDesktopStore((s) => s.refreshGit);
   const openFileEditor = useDesktopStore((s) => s.openFileEditor);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
@@ -73,6 +84,8 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
   const t = useT(locale);
   const headerSlot = usePaneHeaderSlot();
   const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>(initialLayoutMode);
+  const [diffScope, setDiffScope] = useState<DiffScopeMode>(initialDiffScope);
+  const [scopedDiff, setScopedDiff] = useState<{ cwd: string; scope: DiffScopeMode; result: GitDiffResult } | null>(null);
   const [filesOverride, setFilesOverride] = useState<boolean | null>(null);
   const [fileListPos, setFileListPos] = useState<FileListPosition>("auto");
   const [wordWrap, setWordWrap] = useState(false);
@@ -93,6 +106,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
   const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
   const [confirmDiscardHunkKey, setConfirmDiscardHunkKey] = useState<string | null>(null);
   const [discardingHunkKey, setDiscardingHunkKey] = useState<string | null>(null);
+  const [stagingHunkKey, setStagingHunkKey] = useState<string | null>(null);
   const [hunkDiscardError, setHunkDiscardError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [paneWidth, setPaneWidth] = useState(720);
@@ -105,9 +119,35 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const fileSectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const scopeReqSeqRef = useRef(0);
   const seenDiffPathsRef = useRef<Set<string>>(
     new Set((gitDiff?.files ?? []).map((file) => file.path))
   );
+
+  const loadScopedDiff = async (targetScope: DiffScopeMode, targetCwd: string) => {
+    if (!targetCwd || gitStatus?.isRepo === false) return;
+    const api = getDesktopClient();
+    if (typeof api.gitDiff !== "function") return;
+    const reqSeq = ++scopeReqSeqRef.current;
+    try {
+      const result = await api.gitDiff({ cwd: targetCwd, staged: targetScope === "staged" });
+      if (scopeReqSeqRef.current !== reqSeq || useDesktopStore.getState().cwd !== targetCwd) return;
+      setScopedDiff({ cwd: targetCwd, scope: targetScope, result });
+    } catch {
+      // catch-ok: 分区 Diff 拉取失败时回退使用主 Store gitDiff，不阻断视图渲染
+    }
+  };
+
+  useEffect(() => {
+    if (!cwd || gitStatus?.isRepo === false) {
+      setScopedDiff(null);
+      return;
+    }
+    void loadScopedDiff(diffScope, cwd);
+    return () => {
+      scopeReqSeqRef.current += 1;
+    };
+  }, [cwd, diffScope, gitDiff, gitStatus]);
 
   useEffect(() => {
     const el = rootRef.current;
@@ -158,11 +198,22 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
     };
   }, [menuOpen]);
 
-  const allDiffFiles = useMemo(() => gitDiff?.files ?? [], [gitDiff]);
+  const stagedFileCount = useMemo(
+    () => (gitStatus?.files ?? []).filter((f) => f.staged).length,
+    [gitStatus]
+  );
+  const { activeDiff, hasMatchingScopedDiff } = useMemo(
+    () => resolveActiveScopedDiff({ cwd, diffScope, gitDiff, gitStatus, scopedDiff }),
+    [cwd, diffScope, gitDiff, gitStatus, scopedDiff]
+  );
+  const allDiffFiles = useMemo(() => activeDiff?.files ?? [], [activeDiff]);
   const untrackedPaths = useMemo(() => collectUntrackedPathSet(gitStatus), [gitStatus]);
   const untrackedCount = useMemo(
-    () => allDiffFiles.filter((file) => untrackedPaths.has(file.path.replace(/\\/g, "/"))).length,
-    [allDiffFiles, untrackedPaths]
+    () =>
+      diffScope === "staged"
+        ? 0
+        : allDiffFiles.filter((file) => untrackedPaths.has(file.path.replace(/\\/g, "/"))).length,
+    [allDiffFiles, diffScope, untrackedPaths]
   );
   const rawFiles = useMemo(
     () =>
@@ -262,6 +313,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
     setHunkDiscardError(null);
     try {
       await refreshGit();
+      if (cwd) await loadScopedDiff(diffScope, cwd);
     } finally {
       setRefreshing(false);
     }
@@ -308,6 +360,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
   };
 
   const handleConfirmDiscardHunk = async (filePath: string, hunk: ProcessedDiffHunk) => {
+    if (discardingHunkKey || stagingHunkKey) return;
     const hunkKey = `${filePath}::${hunk.rawHunkIndex}`;
     setConfirmDiscardHunkKey(null);
     setHunkDiscardError(null);
@@ -317,12 +370,43 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
         filePath,
         hunkIndex: hunk.rawHunkIndex,
         oldStart: hunk.oldStart,
-        newStart: hunk.newStart
+        newStart: hunk.newStart,
+        staged: hasMatchingScopedDiff ? diffScope === "staged" : diffScope === "staged" ? true : undefined
       });
+      if (cwd) await loadScopedDiff(diffScope, cwd);
     } catch (err) {
       setHunkDiscardError(err instanceof Error ? err.message : String(err));
     } finally {
       setDiscardingHunkKey((cur) => (cur === hunkKey ? null : cur));
+    }
+  };
+
+  const handleStageHunk = async (filePath: string, hunk: ProcessedDiffHunk) => {
+    if (stagingHunkKey || discardingHunkKey) return;
+    const hunkKey = `${filePath}::${hunk.rawHunkIndex}`;
+    setConfirmDiscardHunkKey(null);
+    setHunkDiscardError(null);
+    setStagingHunkKey(hunkKey);
+    try {
+      await stageGitHunk({
+        filePath,
+        hunkIndex: hunk.rawHunkIndex,
+        oldStart: hunk.oldStart,
+        newStart: hunk.newStart,
+        staged: diffScope === "staged"
+      });
+      if (cwd) await loadScopedDiff(diffScope, cwd);
+    } catch (err) {
+      setHunkDiscardError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStagingHunkKey((cur) => (cur === hunkKey ? null : cur));
+    }
+  };
+
+  const handleQuoteHunk = (filePath: string, hunk: ProcessedDiffHunk) => {
+    const quoted = buildDiffHunkQuote({ filePath, hunk, staged: diffScope === "staged" });
+    if (quoted) {
+      quoteToChatAndFocusComposer(quoted.quoteText, { reason: "diff-hunk" });
     }
   };
 
@@ -498,6 +582,15 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
               {gitStatus.branch}
             </span>
           )}
+          <DiffScopeSwitch
+            diffScope={diffScope}
+            stagedFileCount={stagedFileCount}
+            locale={locale}
+            onChange={(nextScope) => {
+              setHunkDiscardError(null);
+              setDiffScope(nextScope);
+            }}
+          />
           <span className="tabular-nums font-mono text-[11px]">
             <span className="text-[var(--diff-add-text)]">+{visibleTotals.added}</span>{" "}
             <span className="text-[var(--diff-del-text)]">-{visibleTotals.removed}</span>
@@ -862,20 +955,14 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
 
         <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-[var(--bg-input)]/40 font-mono text-[11.5px] leading-[1.58]">
           {rawFiles.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center p-6 text-center font-sans">
-              <CheckCircle2 className="mb-2.5 h-8 w-8 text-[var(--status-ok)]/85" />
-              <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
-                {t("diffNoChanges")}
-              </p>
-              <button
-                type="button"
-                onClick={() => void handleRefresh()}
-                className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-              >
-                <EqIcon name="refresh-cw" size={12} className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
-                <span>{t("ccs.changes.refreshChanges")}</span>
-              </button>
-            </div>
+            <DiffScopeEmptyState
+              diffScope={diffScope}
+              stagedFileCount={stagedFileCount}
+              refreshing={refreshing}
+              locale={locale}
+              onSwitchScope={setDiffScope}
+              onRefresh={() => void handleRefresh()}
+            />
           ) : processedFiles.length === 0 ? (
             <div className="p-6 text-center font-sans text-[12px] text-[var(--text-muted)]">
               {t("ccs.changes.noMatches")}
@@ -969,50 +1056,24 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
                       <>
                         {limitedResult.hunks.map((hunk) => {
                         const hunkKey = `${file.path}::${hunk.rawHunkIndex}`;
-                        const isConfirmingHunk = confirmDiscardHunkKey === hunkKey;
-                        const isDiscardingHunk = discardingHunkKey === hunkKey;
                         return (
                         <div key={`${file.path}-hunk-${hunk.rawHunkIndex}`}>
-                          <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/45 px-3 py-0.5 text-[10.5px] text-[var(--accent-primary)]">
-                            <span className="min-w-0 truncate">{hunk.header}</span>
-                            {file.status === "modified" && (
-                              <div className="flex shrink-0 items-center gap-1 font-sans">
-                                {isConfirmingHunk ? (
-                                  <>
-                                    <button
-                                      type="button"
-                                      data-testid={`diff-hunk-confirm-btn-${hunk.rawHunkIndex}`}
-                                      disabled={isDiscardingHunk}
-                                      onClick={() => void handleConfirmDiscardHunk(file.path, hunk)}
-                                      className="rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20 disabled:opacity-50"
-                                    >
-                                      {t("diffDiscardHunkConfirm")}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setConfirmDiscardHunkKey(null)}
-                                      aria-label={t("diffCommentCancel")}
-                                      className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                    >
-                                      <X className="h-3 w-3" />
-                                    </button>
-                                  </>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    data-testid={`diff-hunk-discard-btn-${hunk.rawHunkIndex}`}
-                                    disabled={isDiscardingHunk}
-                                    onClick={() => setConfirmDiscardHunkKey(hunkKey)}
-                                    title={t("diffDiscardHunk")}
-                                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] transition-colors hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] disabled:opacity-50"
-                                  >
-                                    <RotateCcw className="h-2.5 w-2.5" />
-                                    <span>{t("diffDiscardHunk")}</span>
-                                  </button>
-                                )}
-                              </div>
-                            )}
-                          </div>
+                          <DiffHunkHeaderBar
+                            filePath={file.path}
+                            fileStatus={file.status}
+                            hunk={hunk}
+                            locale={locale}
+                            staged={diffScope === "staged"}
+                            canStageHunk={!untrackedPaths.has(file.path.replace(/\\/g, "/"))}
+                            isStaging={stagingHunkKey === hunkKey}
+                            isConfirmingDiscard={confirmDiscardHunkKey === hunkKey}
+                            isDiscarding={discardingHunkKey === hunkKey}
+                            onStageHunk={() => void handleStageHunk(file.path, hunk)}
+                            onQuoteHunk={() => handleQuoteHunk(file.path, hunk)}
+                            onRequestDiscard={() => setConfirmDiscardHunkKey(hunkKey)}
+                            onConfirmDiscard={() => void handleConfirmDiscardHunk(file.path, hunk)}
+                            onCancelDiscard={() => setConfirmDiscardHunkKey(null)}
+                          />
 
                           <PierreHunkDiffView
                             filePath={file.path}

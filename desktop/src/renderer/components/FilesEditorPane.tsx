@@ -25,9 +25,9 @@ import {
 } from "../lib/external-ide";
 import { ExternalIdeOpenButton } from "./ui/ExternalIdeOpenButton";
 import { usePaneHeaderSlot } from "./workspace/PaneHeaderSlotContext";
-import { appendMentionAttachment, appendQuoteAttachment } from "../lib/composer-attachments";
 import { useT } from "../lib/i18n";
 import {
+  buildCursorLineQuote,
   buildRichPreviewSelectionQuote,
   EditorContextMenu,
   type EditorSelectionQuote,
@@ -35,6 +35,10 @@ import {
   getParentDirectoryPath,
   mergeTreeChildren
 } from "./files/EditorSelectionActions";
+import {
+  mentionFileInChatAndFocusComposer,
+  quoteToChatAndFocusComposer
+} from "./files/editor-chat-link";
 import { EquaxisCodeEditor, type EquaxisCodeEditorHandle } from "./files/EquaxisCodeEditor";
 import { FilesTreeSidebar } from "./files/FilesTreeSidebar";
 import { contextMenuTrigger } from "../lib/useMenuNavigation";
@@ -120,7 +124,6 @@ export const FilesEditorPane: React.FC = () => {
   const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
   const setEditorDraft = useDesktopStore((s) => s.setEditorDraft);
   const saveFileEditor = useDesktopStore((s) => s.saveFileEditor);
-  const setComposerAttachments = useDesktopStore((s) => s.setComposerAttachments);
   const openSideChatWithQuote = useDesktopStore((s) => s.openSideChatWithQuote);
   const setCommandPaletteOpen = useDesktopStore((s) => s.setCommandPaletteOpen);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
@@ -441,8 +444,24 @@ export const FilesEditorPane: React.FC = () => {
   };
 
   const quoteSelectionToChat = (sel: EditorSelectionQuote) => {
-    setComposerAttachments((prev) => appendQuoteAttachment(prev, sel.quoteText));
+    quoteToChatAndFocusComposer(sel.quoteText, { reason: "editor-quote" });
     setSelectionPopoverPos(null);
+  };
+
+  const handleQuoteCurrentLine = () => {
+    if (!currentRelPath) return;
+    const fullText = cmEditorRef.current?.getDocText() ?? currentDraft;
+    const cursor = cmEditorRef.current?.getCursorPosition();
+    const line = cursor?.line ?? activeEditorTargetLine ?? 1;
+    const quote = buildCursorLineQuote({
+      fullText,
+      line,
+      filePath: mentionTarget || currentRelPath,
+      lang: currentLang
+    });
+    if (quote) {
+      quoteSelectionToChat(quote);
+    }
   };
 
   const sideAskSelection = (sel: EditorSelectionQuote) => {
@@ -608,7 +627,7 @@ export const FilesEditorPane: React.FC = () => {
                 title={t("fileInsertRef")}
                 onClick={() => {
                   if (mentionTarget) {
-                    setComposerAttachments((prev) => appendMentionAttachment(prev, mentionTarget));
+                    mentionFileInChatAndFocusComposer(mentionTarget);
                   }
                 }}
                 className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50 @[640px]:px-2"
@@ -617,10 +636,11 @@ export const FilesEditorPane: React.FC = () => {
                 <span className="hidden @[640px]:inline">{t("fileInsertRef")}</span>
               </button>
 
-              {editorSelection && (
+              {editorSelection ? (
                 <button
                   type="button"
                   data-testid="files-toolbar-quote-selection-btn"
+                  title={`${t("ccs.files.quoteSelection")} (${formatShortcutForDisplay("Mod+L")})`}
                   onClick={() => quoteSelectionToChat(editorSelection)}
                   className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-primary)]/50 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20"
                 >
@@ -631,6 +651,23 @@ export const FilesEditorPane: React.FC = () => {
                       : t("ccs.files.quoteSelection")}
                   </span>
                 </button>
+              ) : (
+                !hasRichMedia &&
+                !isBinary &&
+                !hasLoadFailure &&
+                viewMode === "source" && (
+                  <button
+                    type="button"
+                    data-testid="files-toolbar-quote-line-btn"
+                    aria-label={t("ccs.files.quoteCurrentLine")}
+                    title={`${t("ccs.files.quoteCurrentLineTitle")} (${formatShortcutForDisplay("Mod+L")})`}
+                    onClick={handleQuoteCurrentLine}
+                    className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50 @[640px]:px-2"
+                  >
+                    <Quote className="h-3 w-3 text-[var(--accent-primary)]" />
+                    <span className="hidden @[640px]:inline">{t("ccs.files.quoteCurrentLine")}</span>
+                  </button>
+                )
               )}
 
               {dualModeKind && !hasLoadFailure && (
@@ -1244,7 +1281,7 @@ export const FilesEditorPane: React.FC = () => {
           }
           onInsertFileMention={() => {
             if (mentionTarget) {
-              setComposerAttachments((prev) => appendMentionAttachment(prev, mentionTarget));
+              mentionFileInChatAndFocusComposer(mentionTarget);
             }
           }}
           onCopyFilePath={() => copyToClipboard(currentAbsPath || currentRelPath)}

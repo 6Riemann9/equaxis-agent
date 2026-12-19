@@ -306,6 +306,9 @@ export class DesktopRuntime implements DesktopRpcApi {
   async gitDiscardHunk(params: { cwd: string; filePath: string; hunkIndex: number; oldStart?: number; newStart?: number; staged?: boolean }): Promise<{ ok: boolean }> {
     return await this.nativeClient.gitDiscardHunk({ ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) });
   }
+  async gitStageHunk(params: { cwd: string; filePath: string; hunkIndex: number; oldStart?: number; newStart?: number; staged?: boolean }): Promise<{ ok: boolean }> {
+    return await this.nativeClient.gitStageHunk({ ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) });
+  }
 
   async prStatus(params: { cwd: string }): Promise<P.PrStatusSnapshot> {
     return await this.prService.getPrStatus({ cwd: this.assertAuthorizedWorkspace(params.cwd) });

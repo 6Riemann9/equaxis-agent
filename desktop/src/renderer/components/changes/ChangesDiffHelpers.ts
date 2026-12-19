@@ -257,7 +257,42 @@ export function formatCheckpointTime(iso: string): string {
 }
 
 export type DiffLayoutMode = "unified" | "split";
+export type DiffScopeMode = "unstaged" | "staged";
 export type FileListPosition = "auto" | "left" | "right";
+
+/** 按当前作用域（未暂存 / 已暂存）解析应展示的权威 Diff 快照（优先匹配分区实测结果，SSR/加载期安全回退） */
+export function resolveActiveScopedDiff(params: {
+  cwd: string;
+  diffScope: DiffScopeMode;
+  gitDiff: GitDiffResult | null;
+  gitStatus: GitStatusResult | null;
+  scopedDiff: { cwd: string; scope: DiffScopeMode; result: GitDiffResult } | null;
+}): { activeDiff: GitDiffResult | null; hasMatchingScopedDiff: boolean } {
+  const { cwd, diffScope, gitDiff, gitStatus, scopedDiff } = params;
+  const hasMatchingScopedDiff = Boolean(
+    scopedDiff && scopedDiff.cwd === cwd && scopedDiff.scope === diffScope
+  );
+  if (hasMatchingScopedDiff && scopedDiff) {
+    return { activeDiff: scopedDiff.result, hasMatchingScopedDiff: true };
+  }
+  if (!gitDiff) return { activeDiff: null, hasMatchingScopedDiff: false };
+  if (diffScope === "staged") {
+    const stagedSet = new Set(
+      (gitStatus?.files ?? []).filter((f) => f.staged).map((f) => f.path.replace(/\\/g, "/"))
+    );
+    const stagedFiles = gitDiff.files.filter((f) => stagedSet.has(f.path.replace(/\\/g, "/")));
+    return {
+      hasMatchingScopedDiff: false,
+      activeDiff: {
+        ...gitDiff,
+        files: stagedFiles,
+        added: stagedFiles.reduce((sum, f) => sum + f.added, 0),
+        removed: stagedFiles.reduce((sum, f) => sum + f.removed, 0)
+      }
+    };
+  }
+  return { activeDiff: gitDiff, hasMatchingScopedDiff: false };
+}
 
 export interface SplitRow {
   left: GitDiffLine | null;

@@ -51,6 +51,7 @@ import {
 } from "./composer/composer-input-helpers";
 import { ComposerInlineTokens, matchQuickInlineToken } from "./composer/SlashCommandPill";
 import { ComposerTtsButton, ComposerVoiceButton, ComposerVoiceErrorBanner, useVoiceDictation } from "./composer/ComposerVoiceControls";
+import { subscribeFocusComposer } from "./files/editor-chat-link";
 
 export { MessageAttachmentsList };
 export { executeComposerSubmit, type ComposerSubmitDeps };
@@ -131,6 +132,13 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const composerUiKey = toComposerUiKey(effectiveSessionId);
   const isExternalSession = Boolean(sessionIdProp && sessionIdProp !== activeSessionId);
   useQuickEntryFocus(textareaRef, !isExternalSession);
+  useEffect(
+    () => subscribeFocusComposer(() => textareaRef.current, !isExternalSession, () => {
+      const st = useDesktopStore.getState();
+      return !st.settingsOpen && !st.commandPaletteOpen && !st.shortcutCheatsheetOpen && !st.projectModalOpen && (typeof document === "undefined" || !hasVisibleBlockingOverlay(document, '[role="dialog"]'));
+    }),
+    [isExternalSession, textareaRef]
+  );
   const autoFocusedKeyRef = useRef<string | null>(null);
   const composerDraft =
     isExternalSession && effectiveSessionId

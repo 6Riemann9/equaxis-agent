@@ -24,6 +24,7 @@ export function createDesktopRpcHandlers(
     gitWorktreeRemove: (params) => runtime.gitWorktreeRemove(params),
     gitDiscard: (params) => runtime.gitDiscard(params),
     gitDiscardHunk: (params) => runtime.gitDiscardHunk(params),
+    gitStageHunk: (params) => runtime.gitStageHunk(params),
     prStatus: (params) => runtime.prStatus(params),
     prAutofix: (params) => runtime.prAutofix(params),
     prAutoMerge: (params) => runtime.prAutoMerge(params),

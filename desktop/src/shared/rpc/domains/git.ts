@@ -21,6 +21,7 @@ export const GIT_RPC_METHODS = [
   "gitWorktreeRemove",
   "gitDiscard",
   "gitDiscardHunk",
+  "gitStageHunk",
   "prStatus",
   "prAutofix",
   "prAutoMerge",
@@ -69,6 +70,17 @@ export interface GitRpcSchema extends CheckpointRpcSchema {
     result: { ok: boolean };
   };
   gitDiscardHunk: {
+    params: {
+      cwd: string;
+      filePath: string;
+      hunkIndex: number;
+      oldStart?: number;
+      newStart?: number;
+      staged?: boolean;
+    };
+    result: { ok: boolean };
+  };
+  gitStageHunk: {
     params: {
       cwd: string;
       filePath: string;
