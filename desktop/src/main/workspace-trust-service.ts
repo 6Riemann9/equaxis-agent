@@ -8,6 +8,7 @@ import { renameSyncWithRetry } from "./extras/shared.js";
 
 const TRUST_SCHEMA_VERSION = 1;
 const BUILTIN_EXTENSION_NAMES = new Set([
+  "ask-user",
   "ast-tools.ts",
   "browser.ts",
   "code-graph.ts",
