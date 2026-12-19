@@ -136,13 +136,31 @@ function extractNavButtons(html) {
   );
 }
 
+function extractPlainTextFromMarkup(markup) {
+  let out = "";
+  let inTag = false;
+  for (let i = 0; i < markup.length; i += 1) {
+    const ch = markup[i];
+    if (ch === "<") {
+      inTag = true;
+      continue;
+    }
+    if (ch === ">") {
+      inTag = false;
+      continue;
+    }
+    if (!inTag) out += ch;
+  }
+  return out.trim();
+}
+
 function extractSubtabButtons(html) {
   return [...html.matchAll(/<button\b([^>]*)data-testid="settings-subtab-([^"]+)"([^>]*)>([\s\S]*?)<\/button>/g)].map(
     ([full, before, id, afterAttrs, inner]) => ({
       id,
       attrs: `${before} ${afterAttrs}`,
       pressed: /aria-pressed="true"/.test(full),
-      text: inner.replace(/<[^>]+>/g, "").trim()
+      text: extractPlainTextFromMarkup(inner)
     })
   );
 }
