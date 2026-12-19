@@ -138,21 +138,28 @@ export function parseConnectorToolTarget(toolName) {
 
 /**
  * 将策略输入（JSON 字符串、Record、Array<{id,policy}> 或 Map）规范化为小写键查找表。
+ * 当非空 JSON 字符串解析失败时标记 `malformed: true`，交由调用方执行 Fail-Closed 拦截而非静默放行。
  */
 function normalizeConnectorPolicies(policies) {
   /** @type {Map<string, { rule: string; policy: "allow" | "ask" | "block" }>} */
   const map = new Map();
-  if (!policies) return map;
+  if (!policies) return { map, malformed: false };
 
   let source = policies;
   if (typeof source === "string") {
     const trimmed = source.trim();
-    if (!trimmed) return map;
+    if (!trimmed) return { map, malformed: false };
     try {
       source = JSON.parse(trimmed);
-    } catch {
-      // catch-ok: 无效 JSON 策略字符串安全降级为空映射，避免阻断调用分类。
-      return map;
+    } catch (err) {
+      console.warn(
+        "[policy/connector] Invalid connectorPolicies JSON; failing closed:",
+        err instanceof Error ? err.message : String(err)
+      );
+      return { map, malformed: true };
+    }
+    if (!source || typeof source !== "object") {
+      return { map, malformed: true };
     }
   }
 
@@ -174,7 +181,7 @@ function normalizeConnectorPolicies(policies) {
         addEntry(k, v);
       }
     }
-    return map;
+    return { map, malformed: false };
   }
 
   if (Array.isArray(source)) {
@@ -183,7 +190,7 @@ function normalizeConnectorPolicies(policies) {
         addEntry(item.id ?? item.connector, item.policy);
       }
     }
-    return map;
+    return { map, malformed: false };
   }
 
   if (typeof source === "object") {
@@ -192,7 +199,7 @@ function normalizeConnectorPolicies(policies) {
     }
   }
 
-  return map;
+  return { map, malformed: false };
 }
 
 /**
@@ -247,8 +254,18 @@ function getConnectorCategoryCandidates(lowerToolName) {
  */
 export function resolveConnectorToolPolicy(toolName, policies) {
   const target = parseConnectorToolTarget(toolName);
-  const policyMap = normalizeConnectorPolicies(policies);
-  if (!target.raw || policyMap.size === 0) return { matched: false };
+  const { map: policyMap, malformed } = normalizeConnectorPolicies(policies);
+  if (!target.raw) return { matched: false };
+  if (malformed) {
+    return {
+      matched: true,
+      connector: target.server ?? "connector-policy",
+      policy: "block",
+      scope: "malformed",
+      matchedRule: "<invalid-json>"
+    };
+  }
+  if (policyMap.size === 0) return { matched: false };
 
   const categoryCandidates = getConnectorCategoryCandidates(target.normalized);
 

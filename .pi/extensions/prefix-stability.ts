@@ -32,13 +32,13 @@ function writeState(filePath: string, state: { sample: string; at: string }): vo
       }
     }
   } catch {
-    // 仅用于可观测记录，写状态失败绝不阻塞推理主流程
+    // catch-ok: 仅用于可观测记录，写状态失败绝不阻塞推理主流程
   } finally {
     if (fs.existsSync(tmpPath)) {
       try {
         fs.unlinkSync(tmpPath);
       } catch {
-        // 忽略临时文件清理异常
+        // catch-ok: 临时状态文件清理失败不影响主流程
       }
     }
   }

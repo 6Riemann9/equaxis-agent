@@ -523,7 +523,7 @@ export default function companionExtension(pi: ExtensionAPI): void {
       try {
         traceDir = loadEquaxisConfigLayers(root).effective?.reliability?.traceDir ?? traceDir;
       } catch {
-        // keep the default
+        // catch-ok: 项目配置不可读时保持默认 .equaxis/runtime 路径
       }
       const action = String(params.action ?? "list").toLowerCase();
       if (action === "approve" || action === "deny") {
@@ -868,7 +868,7 @@ export default function companionExtension(pi: ExtensionAPI): void {
             try {
               traceDir = loadEquaxisConfigLayers(root).effective?.reliability?.traceDir ?? traceDir;
             } catch {
-              // default
+              // catch-ok: 项目配置不可读时保持默认 .equaxis/runtime 路径
             }
             const action = rest[0] ?? "list";
             if (action === "approve" || action === "deny") {

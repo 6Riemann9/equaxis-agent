@@ -36,6 +36,7 @@ COPY --chown=root:root src/config-sections.mjs ./src/config-sections.mjs
 COPY --chown=root:root src/equaxis-config.mjs ./src/equaxis-config.mjs
 COPY --chown=root:root src/model-slots.mjs ./src/model-slots.mjs
 COPY --chown=root:root src/model-slots-paths.mjs ./src/model-slots-paths.mjs
+COPY --chown=root:root src/pi-adapter ./src/pi-adapter
 COPY --chown=root:root src/runtime-root.mjs ./src/runtime-root.mjs
 COPY --chown=root:root src/scheduled-tasks-store.mjs ./src/scheduled-tasks-store.mjs
 COPY --chown=root:root src/handoff-packet.mjs ./src/handoff-packet.mjs

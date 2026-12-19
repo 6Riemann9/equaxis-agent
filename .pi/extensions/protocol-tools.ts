@@ -357,7 +357,7 @@ export default function protocolToolsExtension(pi: ExtensionAPI, options: Protoc
     })),
     dispose: async () => {
       for (const handle of activeHandles) {
-        try { handle.close(); } catch { /* best effort */ }
+        try { handle.close(); } catch { /* catch-ok: 协议子进程句柄在异常或清理阶段可能已提前关闭 */ }
       }
       activeHandles.clear();
     }
@@ -374,7 +374,7 @@ export default function protocolToolsExtension(pi: ExtensionAPI, options: Protoc
     })),
     dispose: async () => {
       for (const handle of activeHandles) {
-        try { handle.close(); } catch { /* best effort */ }
+        try { handle.close(); } catch { /* catch-ok: 协议子进程句柄在异常或清理阶段可能已提前关闭 */ }
       }
       activeHandles.clear();
     }

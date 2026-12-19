@@ -142,7 +142,7 @@ function desktopHomeOverride(): string | null {
     const home = globalConfig?.desktop?.home;
     if (typeof home === "string" && home.trim()) return path.resolve(home.trim());
   } catch {
-    // No global config or unreadable
+    // catch-ok: 全局 ~/.equaxis/config.json 不存在或不可读时继续按默认布局探测
   }
   return null;
 }
@@ -153,7 +153,7 @@ function resolveElectronBinary(desktopDir: string): string | null {
     const resolved = req(path.join(desktopDir, "node_modules", "electron", "index.js"));
     if (typeof resolved === "string" && existsSync(resolved)) return resolved;
   } catch {
-    // Fall back to explicit path checks
+    // catch-ok: require 解析 electron 失败时回退到 path.txt 与 .bin 探测
   }
   const pathTxt = path.join(desktopDir, "node_modules", "electron", "path.txt");
   if (existsSync(pathTxt)) {
@@ -162,7 +162,7 @@ function resolveElectronBinary(desktopDir: string): string | null {
       const candidate = path.join(desktopDir, "node_modules", "electron", "dist", rel);
       if (existsSync(candidate)) return candidate;
     } catch {
-      // ignore
+      // catch-ok: path.txt 不可读时回退检查 node_modules/.bin/electron
     }
   }
   const bin = path.join(

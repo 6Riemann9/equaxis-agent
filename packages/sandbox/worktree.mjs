@@ -434,15 +434,27 @@ export async function removeWorktree(projectRoot, id, options = {}) {
   const target = worktreePath(projectRoot, id);
   // 删除 worktree 前先安全解除依赖目录 junction/symlink，杜绝任何跟随删除主仓依赖的可能
   unlinkWorktreeDependencyLinks(target);
+  let gitRemoveErr = null;
+  let fsRemoveErr = null;
   try {
     await execGit(execImpl, ["worktree", "remove", "--force", target], projectRoot);
-  } catch {
-    // catch-ok: git worktree remove 失败时交由后续 fs.rmSync 兜底移除目录
+  } catch (err) {
+    gitRemoveErr = err instanceof Error ? err : new Error(String(err));
   }
-  try {
-    fs.rmSync(target, { recursive: true, force: true });
-  } catch {
-    // catch-ok: 兜底清理 worktree 残留目录尽力而为
+  if (fs.existsSync(target)) {
+    try {
+      fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    } catch (err) {
+      fsRemoveErr = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  const stillExists = fs.existsSync(target);
+  if (stillExists) {
+    const detail = fsRemoveErr?.message || gitRemoveErr?.message || "target directory still exists";
+    console.warn(`[sandbox/worktree] Failed to remove worktree (${target}): ${detail}`);
+    if (options.strict) {
+      throw new Error(`Failed to remove worktree (${target}): ${detail}`);
+    }
   }
   if (options.branch) {
     try {
@@ -452,6 +464,10 @@ export async function removeWorktree(projectRoot, id, options = {}) {
       // catch-ok: 分支不存在或尚未合入时跳过删除，保留未合并提交
     }
   }
+  return {
+    removed: !stillExists,
+    ...(stillExists ? { error: fsRemoveErr?.message || gitRemoveErr?.message || "worktree directory remained" } : {})
+  };
 }
 
 export async function prepareWorktreeSandbox(projectRoot, id, options = {}) {

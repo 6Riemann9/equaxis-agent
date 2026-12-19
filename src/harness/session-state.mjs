@@ -725,17 +725,29 @@ export function registerHarnessCommands(pi, deps) {
           return;
         }
         let liveSwitched = false;
+        let liveSwitchError = null;
         if (result.slot === "main" && result.provider && result.model && ctx?.modelRegistry?.find && typeof pi?.setModel === "function") {
           try {
             const nextModel = ctx.modelRegistry.find(result.provider, result.model);
             if (nextModel) liveSwitched = await pi.setModel(nextModel);
-          } catch {
-            // catch-ok: 部分轻量测试/mock 上下文不提供实时 setModel，仅写盘即可。
+          } catch (switchErr) {
+            liveSwitchError = switchErr instanceof Error ? switchErr.message : String(switchErr);
+            console.warn(`[equaxis-model] live pi.setModel failed (config already persisted): ${liveSwitchError}`);
           }
         }
-        trace(ctx, "model_slot_updated", { slot: result.slot, provider: result.provider, model: result.model, liveSwitched });
+        trace(ctx, "model_slot_updated", {
+          slot: result.slot,
+          provider: result.provider,
+          model: result.model,
+          liveSwitched,
+          ...(liveSwitchError ? { liveSwitchError } : {})
+        });
         const target = path.relative(cwd, result.file) || result.file;
-        const suffix = liveSwitched ? " (active immediately)" : "";
+        const suffix = liveSwitched
+          ? " (active immediately)"
+          : liveSwitchError
+            ? ` (saved; live switch failed: ${liveSwitchError})`
+            : "";
         ctx.ui.notify(result.provider ? `${result.slot}: ${result.provider}/${result.model} → ${target}${suffix}` : `${result.slot}: cleared → follows the session model (${target})`, "info");
       } catch (error) {
         ctx.ui.notify(`equaxis-model: ${String(error?.message ?? error)}`, "error");

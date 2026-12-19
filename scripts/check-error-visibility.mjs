@@ -8,9 +8,9 @@ import ts from "typescript";
 export const DEFAULT_BASELINE_REL = "scripts/error-visibility-baseline.json";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SCAN_TARGETS = ["src", "packages", "scripts", path.join("desktop", "src")];
+const SCAN_TARGETS = ["src", "packages", "scripts", path.join("desktop", "src"), path.join(".pi", "extensions")];
 const TARGET_EXT_RE = /\.(mjs|js|ts|tsx)$/i;
-const IGNORED_DIRS = new Set(["node_modules", "dist", "build", "target", ".git"]);
+const IGNORED_DIRS = new Set(["node_modules", "dist", "build", "target", ".git", "vendor"]);
 const CATCH_OK_MARKER_RE = /(?:^|\s)catch-ok\s*:(.*)$/;
 
 function walkTargetFiles(dir) {
