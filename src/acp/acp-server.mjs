@@ -8,6 +8,7 @@ import { ensureGitInfoExcludeRules, migrateLegacyPiAgentDirIfNeeded, resolveEqua
 import { PERMISSION_MODES, isValidPermissionMode } from "#protocol/permission";
 import { redactSecretText } from "#protocol/secrets";
 import { killProcessTree } from "#sandbox/process-tree";
+import { createPiRpcClient } from "../pi-adapter/index.mjs";
 
 export const ACP_PROTOCOL_VERSION = 1;
 
@@ -211,14 +212,6 @@ function createDefaultPiRunner(options = {}) {
   const runtimeProfile = options.runtimeProfile;
   const extraCliArgs = Array.isArray(options.cliArgs) ? options.cliArgs : [];
   const logDiag = options.onDiagnostic ?? ((msg) => process.stderr.write(`${msg}\n`));
-  let piModulePromise = null;
-
-  async function loadPiRpcClient() {
-    if (!piModulePromise) {
-      piModulePromise = import("@earendil-works/pi-coding-agent");
-    }
-    return await piModulePromise;
-  }
 
   async function ensureSessionRpc(session) {
     if (
@@ -237,7 +230,6 @@ function createDefaultPiRunner(options = {}) {
       session.runnerState = null;
     }
 
-    const { RpcClient } = await loadPiRpcClient();
     const args = ["--no-banner", ...extraCliArgs];
     if (runtimeProfile && !args.some((a) => a === "--profile" || a.startsWith("--profile="))) {
       args.push("--profile", runtimeProfile);
@@ -250,7 +242,7 @@ function createDefaultPiRunner(options = {}) {
         `[equaxis-acp] agentDir migration failed (${redactSecretText(String(migration.legacyDir ?? ""), { mode: "full" })} -> ${redactSecretText(String(migration.targetDir ?? ""), { mode: "full" })}): ${redactSecretText(String(migration.error ?? "unknown error"), { mode: "full" })}\n`
       );
     }
-    const rpc = new RpcClient({
+    const rpc = await createPiRpcClient({
       ...(cliPath ? { cliPath } : {}),
       cwd: session.cwd,
       env: {

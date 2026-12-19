@@ -14,6 +14,33 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const ADAPTER_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(ADAPTER_DIR, "..", "..");
 
+/** @type {Promise<any> | null} */
+let piCodingAgentModulePromise = null;
+
+/**
+ * 统一按需加载 `@earendil-works/pi-coding-agent` 主模块（进程级单例缓存）。
+ * 业务层严禁散落直接导入该包，统一经由此适配入口收口。
+ */
+export async function loadPiCodingAgentModule() {
+  if (!piCodingAgentModulePromise) {
+    piCodingAgentModulePromise = import("@earendil-works/pi-coding-agent").catch((err) => {
+      piCodingAgentModulePromise = null;
+      throw err;
+    });
+  }
+  return await piCodingAgentModulePromise;
+}
+
+/**
+ * 通过 Pi 适配层创建 `RpcClient` 实例（供 ACP Server 等运行时调用）。
+ *
+ * @param {Record<string, unknown>} options
+ */
+export async function createPiRpcClient(options) {
+  const { RpcClient } = await loadPiCodingAgentModule();
+  return new RpcClient(options);
+}
+
 /**
  * 向上查找 `@earendil-works/pi-ai` 内置服务商数据目录（`dist/providers/data`）。
  * 因 `pi-ai` 的 `exports` 未暴露 `./dist/*`，此处统一收口目录探测逻辑。
@@ -143,7 +170,7 @@ export async function ensurePiManagedToolBinary(toolName, options = {}) {
  * @returns {Promise<{ sessionFile: string; sessionId: string }>}
  */
 export async function forkPiSession(sourcePath, targetCwd, sessionDir, targetSessionId) {
-  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const { SessionManager } = await loadPiCodingAgentModule();
   const forked = SessionManager.forkFrom(sourcePath, targetCwd, sessionDir, { id: targetSessionId });
   return { sessionFile: forked.getSessionFile(), sessionId: forked.getSessionId() };
 }
