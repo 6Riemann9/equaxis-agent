@@ -14,12 +14,7 @@ import {
   resolveCliPiAgentDir,
   translateEquaxisPromptArgs
 } from "../src/cli-subcommands.mjs";
-import {
-  isRuntimeProfile,
-  resolveEffectiveExtensionSelection,
-  resolveRequiredExtensionsFromEnv,
-  resolveSlimExtensionsState
-} from "../src/runtime-profiles.mjs";
+import { isRuntimeProfile, resolveEffectiveExtensionSelection, resolveRequiredExtensionsFromEnv, resolveSlimExtensionsState } from "../src/runtime-profiles.mjs";
 import {
   checkExtensionContracts,
   extensionPaths,
