@@ -1,8 +1,11 @@
 import crypto from "node:crypto";
 import {
+  createPairClaimRateLimiter,
+  normalizePairClaimInput
+} from "#protocol/pa-relay-security";
+import {
   MAX_PAIR_ATTEMPTS,
   PAIR_TTL_MS,
-  SAFE_NODE_ID_RE,
   computePairVerifyCode,
   generateDeviceToken,
   generatePairCode
@@ -32,8 +35,10 @@ export function createLocalPairingStore({
   const devices = new Map();
   /** @type {Map<string, any>} */
   const pairings = new Map();
-  /** @type {Map<string, { attempts: number; resetAt: number; lockedUntil: number }>} */
-  const claimRateLimits = new Map();
+  const claimRateLimiter = createPairClaimRateLimiter({
+    maxAttempts: MAX_PAIR_ATTEMPTS,
+    windowMs: PAIR_TTL_MS
+  });
 
   for (const d of initialDevices) {
     if (d?.deviceId && d?.tokenHash) {
@@ -113,27 +118,24 @@ export function createLocalPairingStore({
     };
   };
 
-  const claimTicket = ({ pairId, pairCode, deviceId, deviceName, role, platform = "unknown", publicKey = "" }) => {
+  const claimTicket = (rawClaim) => {
     cleanupExpired();
-    const cleanDeviceId = String(deviceId ?? "").trim();
-    if (!SAFE_NODE_ID_RE.test(cleanDeviceId)) {
-      return { ok: false, statusCode: 400, error: "Invalid deviceId" };
+    const normalized = normalizePairClaimInput(rawClaim);
+    if (!normalized.ok) {
+      return normalized;
     }
-    const cleanRole = role === "node" ? "node" : role === "client" ? "client" : "";
-    if (!cleanRole) {
-      return { ok: false, statusCode: 400, error: "role must be node or client" };
-    }
-    const cleanName = String(deviceName ?? cleanDeviceId).trim().slice(0, 64) || cleanDeviceId;
-
-    const rawPairId = typeof pairId === "string" ? pairId.trim() : "";
-    const rawCode = typeof pairCode === "string" ? pairCode.trim() : "";
-    if (!rawPairId && !rawCode) {
-      return { ok: false, statusCode: 400, error: "pairId or pairCode is required" };
-    }
+    const {
+      deviceId: cleanDeviceId,
+      deviceName: cleanName,
+      role: cleanRole,
+      platform,
+      publicKey,
+      pairId: rawPairId,
+      pairCode: rawCode
+    } = normalized.value;
 
     const nowMs = Date.now();
-    const rateState = claimRateLimits.get(cleanDeviceId);
-    if (rateState && rateState.lockedUntil > nowMs) {
+    if (claimRateLimiter.isLocked(cleanDeviceId, nowMs)) {
       return { ok: false, statusCode: 429, error: "pair_locked" };
     }
 
@@ -183,22 +185,16 @@ export function createLocalPairingStore({
             error: locked ? "pair_locked" : "invalid_pair_code"
           };
         }
-        const nextCount = (rateState && rateState.resetAt > nowMs ? rateState.attempts : 0) + 1;
-        const locked = nextCount >= MAX_PAIR_ATTEMPTS;
-        claimRateLimits.set(cleanDeviceId, {
-          attempts: nextCount,
-          resetAt: nowMs + PAIR_TTL_MS,
-          lockedUntil: locked ? nowMs + PAIR_TTL_MS : 0
-        });
+        const failRes = claimRateLimiter.recordFailure(cleanDeviceId, nowMs);
         return {
           ok: false,
-          statusCode: locked ? 429 : 401,
-          error: locked ? "pair_locked" : "invalid_pair_code"
+          statusCode: failRes.statusCode,
+          error: failRes.error
         };
       }
     }
 
-    claimRateLimits.delete(cleanDeviceId);
+    claimRateLimiter.reset(cleanDeviceId);
     const verifyCode = computePairVerifyCode(target.pairId, cleanDeviceId);
     const claimSecret = `eqcs_${crypto.randomBytes(24).toString("base64url")}`;
     target.status = "pending_approval";
@@ -207,8 +203,8 @@ export function createLocalPairingStore({
       deviceId: cleanDeviceId,
       deviceName: cleanName,
       role: cleanRole,
-      platform: String(platform || "unknown").slice(0, 32),
-      ...(publicKey ? { publicKey: String(publicKey).slice(0, 512) } : {}),
+      platform,
+      ...(publicKey ? { publicKey } : {}),
       verifyCode,
       claimedAt: new Date().toISOString()
     };

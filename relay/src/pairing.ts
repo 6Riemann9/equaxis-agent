@@ -1,16 +1,12 @@
-export const PA_RELAY_CAPABILITIES = [
-  "dispatch_ack_v1",
-  "turn_bound_v1",
-  "offline_ack_delete_v1",
-  "pair_code_v1",
-  "device_token_v1",
-  "device_revoke_v1",
-  "rtc_signal_v1"
-];
+import {
+  PA_MAX_PAIR_ATTEMPTS as MAX_PAIR_ATTEMPTS,
+  PA_PAIR_TTL_MS as PAIR_TTL_MS,
+  PA_RELAY_CAPABILITIES,
+  createPairClaimRateLimiter,
+  normalizePairClaimInput
+} from "../../packages/protocol/pa-relay-security.mjs";
 
-export const PAIR_TTL_MS = 5 * 60_000;
-export const MAX_PAIR_ATTEMPTS = 5;
-const SAFE_NODE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+export { PA_RELAY_CAPABILITIES, PAIR_TTL_MS, MAX_PAIR_ATTEMPTS };
 
 export type StoredDeviceRow = {
   device_id: string;
@@ -45,7 +41,10 @@ export type StoredPairingRow = {
   claim_secret_hash?: string | null;
 };
 
-const cloudClaimRateLimits = new Map<string, { attempts: number; resetAt: number; lockedUntil: number }>();
+const cloudClaimRateLimiter = createPairClaimRateLimiter({
+  maxAttempts: MAX_PAIR_ATTEMPTS,
+  windowMs: PAIR_TTL_MS
+});
 
 export async function sha256Hex(value: string): Promise<string> {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
@@ -228,27 +227,23 @@ export function createCloudPairTicket(
 
 export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string, unknown>) {
   cleanupExpiredPairings(sql);
-  const cleanDeviceId = String(body.deviceId ?? "").trim();
-  if (!SAFE_NODE_ID_RE.test(cleanDeviceId)) {
-    return { ok: false, statusCode: 400, error: "Invalid deviceId" };
+  const normalized = normalizePairClaimInput(body);
+  if (!normalized.ok) {
+    return normalized;
   }
-  const role = body.role === "node" ? "node" : body.role === "client" ? "client" : "";
-  if (!role) {
-    return { ok: false, statusCode: 400, error: "role must be node or client" };
-  }
-  const deviceName = String(body.deviceName ?? cleanDeviceId).trim().slice(0, 64) || cleanDeviceId;
-  const platform = String(body.platform ?? "unknown").slice(0, 32);
-  const publicKey = body.publicKey ? String(body.publicKey).slice(0, 512) : null;
-  const rawPairId = typeof body.pairId === "string" ? body.pairId.trim() : "";
-  const rawCode = typeof body.pairCode === "string" ? body.pairCode.trim() : "";
-  if (!rawPairId && !rawCode) {
-    return { ok: false, statusCode: 400, error: "pairId or pairCode is required" };
-  }
+  const {
+    deviceId: cleanDeviceId,
+    deviceName,
+    role,
+    platform,
+    publicKey,
+    pairId: rawPairId,
+    pairCode: rawCode
+  } = normalized.value;
 
   // 检查发起方是否因高频猜码处于临时限流窗口（避免多票据并发时被全局锁死 DoS）
   const nowMs = Date.now();
-  const rateState = cloudClaimRateLimits.get(cleanDeviceId);
-  if (rateState && rateState.lockedUntil > nowMs) {
+  if (cloudClaimRateLimiter.isLocked(cleanDeviceId, nowMs)) {
     return { ok: false, statusCode: 429, error: "pair_locked" };
   }
 
@@ -299,22 +294,16 @@ export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string,
           error: locked ? "pair_locked" : "invalid_pair_code"
         };
       }
-      const nextCount = (rateState && rateState.resetAt > nowMs ? rateState.attempts : 0) + 1;
-      const locked = nextCount >= MAX_PAIR_ATTEMPTS;
-      cloudClaimRateLimits.set(cleanDeviceId, {
-        attempts: nextCount,
-        resetAt: nowMs + PAIR_TTL_MS,
-        lockedUntil: locked ? nowMs + PAIR_TTL_MS : 0
-      });
+      const failRes = cloudClaimRateLimiter.recordFailure(cleanDeviceId, nowMs);
       return {
         ok: false,
-        statusCode: locked ? 429 : 401,
-        error: locked ? "pair_locked" : "invalid_pair_code"
+        statusCode: failRes.statusCode,
+        error: failRes.error
       };
     }
   }
 
-  cloudClaimRateLimits.delete(cleanDeviceId);
+  cloudClaimRateLimiter.reset(cleanDeviceId);
   const verifyCode = await computeVerifyCode(target.pair_id, cleanDeviceId);
   const claimSecret = `eqcs_${randomBase64Url(24)}`;
   const claimSecretHash = await sha256Hex(claimSecret);
