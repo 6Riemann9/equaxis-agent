@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { File, Image, Zap } from "lucide-react";
 import { EqIcon, type EquaxisIconName } from "./EquaxisIcons";
-import { COWORK_ENABLED, type FileSearchMatch, type SessionSearchHit } from "@shared/protocol";
+import { type FileSearchMatch, type SessionSearchHit } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { redactSessionPreview, resolveSessionDisplayTitle } from "@shared/session-naming";
 import { getDesktopClient } from "../lib/client";
@@ -193,16 +193,6 @@ export const CommandPalette: React.FC = () => {
         icon: "code",
         run: () => setTopMode("code")
       },
-      ...(COWORK_ENABLED
-        ? [
-            {
-              id: "mode-cowork",
-              label: translate(locale, "cmdModeCowork"),
-              icon: "swarm" as const,
-              run: () => setSidebarView("cowork")
-            }
-          ]
-        : []),
       {
         id: "mode-chat",
         label: translate(locale, "cmdModeChat"),

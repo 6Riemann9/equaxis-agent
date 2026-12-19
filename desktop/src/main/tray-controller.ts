@@ -1,5 +1,4 @@
 import {
-  COWORK_ENABLED,
   type BackgroundApprovalItem,
   type BackgroundSessionTaskItem,
   type BackgroundTasksSnapshot,
@@ -366,7 +365,6 @@ export function buildTrayMenuTemplate(
       submenu: [
         { label: msg.routeChat, click: () => switchRoute("chat") },
         { label: msg.routeCode, click: () => switchRoute("code") },
-        ...(COWORK_ENABLED ? [{ label: msg.routeCowork, click: () => switchRoute("cowork") }] : []),
         { label: msg.routeScheduled, click: () => switchRoute("scheduled") },
         { label: msg.routeCustomize, click: () => switchRoute("customize") }
       ]

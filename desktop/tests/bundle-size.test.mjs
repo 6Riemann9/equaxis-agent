@@ -126,7 +126,6 @@ test("Vite manualChunks 与 SettingsModal 按 Tab 精细懒加载、空闲预取
   const appSrc = readRendererSource("App.tsx");
   for (const lazyView of [
     "CodeWorkspace",
-    "CoworkModeView",
     "CustomizeView",
     "ScheduledTasksView",
     "SettingsModal",
@@ -171,7 +170,6 @@ test("Vite manualChunks 与 SettingsModal 按 Tab 精细懒加载、空闲预取
     "PrivacyTab",
     "UsageTab",
     "CodeTab",
-    "CoworkTab",
     "ImportExportTab",
     "SystemTab",
     "VoiceTab",
@@ -364,6 +362,11 @@ test("产物门禁：主包 gzip < 250KB、SettingsModal < 120KB、无 shiki-was
   assert.ok(
     jsChunks.some((name) => /^McpAppSandboxView-[^/\\]+\.js$/i.test(name)),
     "必须生成独立的 McpAppSandboxView-*.js chunk"
+  );
+  assert.equal(
+    jsChunks.some((name) => /CoworkModeView/i.test(name)),
+    false,
+    "已停用的 CoworkModeView 死视图不得再打入 renderer 产物"
   );
 
   // 首屏 index.html 不得对惰性按需 chunk 注入 modulepreload

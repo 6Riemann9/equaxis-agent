@@ -533,9 +533,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       activeEditorTargetLine: targetLine,
       activeEditorJumpEpoch: (get().activeEditorJumpEpoch || 0) + 1,
       editorLoadError: null,
-      editorLoadErrorKind: null,
-      rightPanelOpen: true,
-      rightTab: "file"
+      editorLoadErrorKind: null
     });
 
     try {
@@ -932,9 +930,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       return;
     }
     set({
-      activePreviewMcpApp: normalizedResource,
-      rightPanelOpen: true,
-      rightTab: "preview"
+      activePreviewMcpApp: normalizedResource
     });
     if (get().sidebarView !== "sessions") {
       get().setSidebarView?.("sessions");
@@ -973,7 +969,6 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
         persistMinimizedPanes(nextMinimized);
       }
       return {
-        terminalOpen: true,
         paneLayout: nextLayout,
         openPanes: collectPanes(nextLayout),
         minimizedPanes: nextMinimized,
@@ -1013,7 +1008,6 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       return {
         terminalTabs: remaining,
         activeTerminalTabId: nextActive,
-        terminalOpen: remaining.length > 0 ? state.terminalOpen : false,
         paneLayout: nextLayout,
         openPanes: collectPanes(nextLayout),
         minimizedPanes: nextMinimized

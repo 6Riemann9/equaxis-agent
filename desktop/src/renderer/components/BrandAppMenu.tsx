@@ -14,7 +14,7 @@ import {
   ZoomIn,
   ZoomOut
 } from "lucide-react";
-import { COWORK_ENABLED, type BrandThemeId } from "@shared/protocol";
+import { type BrandThemeId } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { openTargetInExternalIde } from "../lib/external-ide";
@@ -44,13 +44,12 @@ const BRAND_THEME_CHOICES: ReadonlyArray<{
 ];
 
 const WORKSPACE_ROUTES: ReadonlyArray<{
-  id: "chat" | "code" | "cowork" | "scheduled" | "observability" | "customize";
+  id: "chat" | "code" | "scheduled" | "observability" | "customize";
   zh: string;
   en: string;
 }> = [
   { id: "chat", zh: "对话", en: "Chat" },
   { id: "code", zh: "代码", en: "Code" },
-  ...(COWORK_ENABLED ? [{ id: "cowork" as const, zh: "Cowork", en: "Cowork" }] : []),
   { id: "scheduled", zh: "定时", en: "Sched" },
   { id: "observability", zh: "观测", en: "Obs" },
   { id: "customize", zh: "扩展", en: "Ext" }
@@ -118,7 +117,6 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
   }, [open]);
 
   const activeRoute =
-    (COWORK_ENABLED && sidebarView === "cowork") ||
     sidebarView === "scheduled" ||
     sidebarView === "observability" ||
     sidebarView === "customize"
@@ -236,7 +234,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
             <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
               {t("brandMenu.workspace")}
             </div>
-            <div className={`grid gap-1 ${COWORK_ENABLED ? "grid-cols-6" : "grid-cols-5"}`}>
+            <div className="grid grid-cols-5 gap-1">
               {WORKSPACE_ROUTES.map((item) => {
                 const active = activeRoute === item.id;
                 return (

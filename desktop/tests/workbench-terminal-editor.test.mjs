@@ -54,8 +54,7 @@ async function loadModules() {
             'export { FilesEditorPane } from "./src/renderer/components/FilesEditorPane.tsx";',
             'export { MiniPaneRail } from "./src/renderer/components/MiniPaneRail.tsx";',
             'export { NetworkProfileBadgeView } from "./src/renderer/components/NetworkProfileBadge.tsx";',
-            'export { PaneErrorBoundary } from "./src/renderer/components/ui/PaneErrorBoundary.tsx";',
-            'export { CoworkModeView } from "./src/renderer/components/CoworkModeView.tsx";'
+            'export { PaneErrorBoundary } from "./src/renderer/components/ui/PaneErrorBoundary.tsx";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -411,8 +410,8 @@ test("FilesEditor 乐观锁冲突标记、跨项目保留基线哈希、强制�
   }
 });
 
-test("PR-5 主题对比度、Cowork Doctor 失败态与 TopNavBar PR 竞态保护验证", async () => {
-  const { NetworkProfileBadgeView, PaneErrorBoundary, CoworkModeView, useDesktopStore } = await loadModules();
+test("PR-5 主题对比度与 TopNavBar PR 竞态保护验证", async () => {
+  const { NetworkProfileBadgeView, PaneErrorBoundary } = await loadModules();
 
   const lowBadgeHtml = renderToStaticMarkup(
     React.createElement(NetworkProfileBadgeView, { profile: "low-bandwidth", locale: "zh" })
@@ -425,20 +424,6 @@ test("PR-5 主题对比度、Cowork Doctor 失败态与 TopNavBar PR 竞态保�
   const errHtml = renderToStaticMarkup(boundary.render());
   assert.match(errHtml, /var\(--status-danger\)/);
   assert.doesNotMatch(errHtml, /--accent-danger/);
-
-  // Cowork Doctor 非全过时不得展示绿色 PASS
-  useDesktopStore.setState({
-    cwd: "D:\\proj\\cowork",
-    locale: "zh",
-    harnessSnapshot: {
-      ok: false,
-      profile: "full",
-      doctor: { ok: false, checks: [{ id: "c1", ok: false }, { id: "c2", ok: true }] },
-      eval: { successRate: 0.5 }
-    }
-  });
-  const coworkHtml = renderToStaticMarkup(React.createElement(CoworkModeView));
-  assert.match(coworkHtml, /data-testid="cowork-doctor-status"[^>]*text-\[var\(--status-warn\)\][^>]*>1\/2 FAIL</);
 
   const topNavSrc = fs.readFileSync(path.join(desktopRoot, "src", "renderer", "components", "TopNavBar.tsx"), "utf8");
   assert.match(topNavSrc, /prEpochRef\.current !== epoch \|\| useDesktopStore\.getState\(\)\.cwd !== targetCwd/);

@@ -1,5 +1,4 @@
 import React, { useMemo, useState } from "react";
-import { COWORK_ENABLED } from "@shared/protocol";
 import { estimateSessionContextUsage } from "../../lib/composer-attachments";
 import { useT, type Locale } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
@@ -47,13 +46,12 @@ export const ContextMiniContent: React.FC<{
       estimateSessionContextUsage({
         messages,
         globalInstructions: settings.profile.globalInstructions,
-        coworkInstructions: COWORK_ENABLED ? settings.cowork.globalInstructions : "",
+        coworkInstructions: "",
         contextWindow: activeModelDescriptor?.contextWindow
       }),
     [
       messages,
       settings.profile.globalInstructions,
-      settings.cowork.globalInstructions,
       activeModelDescriptor?.contextWindow
     ]
   );

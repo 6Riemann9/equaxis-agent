@@ -15,7 +15,7 @@ import {
   Terminal,
   Wrench
 } from "lucide-react";
-import { COWORK_ENABLED, type ConnectorPolicyMap, type McpConfigData } from "../../shared/protocol";
+import { type ConnectorPolicyMap, type McpConfigData } from "../../shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
@@ -143,9 +143,7 @@ export const ContextInspectorPane: React.FC = () => {
       }
     }
 
-    const instructionTokens =
-      estimateTokensFromText(settings.profile.globalInstructions) +
-      (COWORK_ENABLED ? estimateTokensFromText(settings.cowork.globalInstructions) : 0);
+    const instructionTokens = estimateTokensFromText(settings.profile.globalInstructions);
 
     const mcpToolTokens = enabledMcpServers.length * 220;
     const skillCommandTokens = slashCommands.length * 48;
@@ -200,7 +198,6 @@ export const ContextInspectorPane: React.FC = () => {
   }, [
     messages,
     settings.profile.globalInstructions,
-    settings.cowork.globalInstructions,
     enabledMcpServers.length,
     slashCommands.length,
     memoryStats,
