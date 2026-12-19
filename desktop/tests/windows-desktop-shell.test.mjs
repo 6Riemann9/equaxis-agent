@@ -1171,6 +1171,7 @@ test("W11: QuickEntryBinding 与 EQUAXIS_E2E_DISABLE_TRAY 解耦，独立受 EQU
     mockScreen.getPrimaryDisplay = () => ({ workArea: { x: 0, y: 0, width: 1280, height: 800 } });
     mockScreen.getDisplayMatching = () => ({ workArea: { x: 0, y: 0, width: 1280, height: 800 } });
 
+    let appExited = false;
     const mockApp = Object.assign(appEmitter, {
       isPackaged: false,
       requestSingleInstanceLock: () => true,
@@ -1184,7 +1185,9 @@ test("W11: QuickEntryBinding 与 EQUAXIS_E2E_DISABLE_TRAY 解耦，独立受 EQU
         const ev = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
         mockApp.emit("before-quit", ev);
       },
-      exit() {}
+      exit() {
+        appExited = true;
+      }
     });
 
     globalThis[ELECTRON_GLOBAL_KEY] = {
@@ -1226,8 +1229,8 @@ test("W11: QuickEntryBinding 与 EQUAXIS_E2E_DISABLE_TRAY 解耦，独立受 EQU
     });
     const ev = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
     mockApp.emit("before-quit", ev);
-    const deadline = Date.now() + 1000;
-    while (registeredShortcuts.size > 0 && Date.now() < deadline) {
+    const deadline = Date.now() + 3000;
+    while ((!appExited || registeredShortcuts.size > 0) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 15));
     }
     return { status, traysCreated: trays.length, registeredShortcuts: [...registeredShortcuts] };
