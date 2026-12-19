@@ -234,7 +234,7 @@ test("localized disclosure renders plain text and reviewer details with theme va
     assert.ok(html.includes(locale === "en" ? "Session model" : "跟随会话"));
     assert.match(html, /--status-ok/);
     assert.match(html, /&lt;script&gt;/);
-    assert.doesNotMatch(html, /<script>/);
+    assert.equal(html.includes("<script"), false);
   }
 });
 

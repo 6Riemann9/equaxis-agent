@@ -140,7 +140,11 @@ export function registerIpcHandlers(
   handleTrusted("equaxis:openPath", async (_event, rawTargetPath: string, openOptions?: { mode?: "reveal" | "open" }) => {
     const raw = typeof rawTargetPath === "string" ? rawTargetPath.trim() : "";
     if (!raw || raw.includes("\0")) throw new Error("Target path is required");
-    const target = path.resolve(raw);
+    // 相对路径优先基于当前活动工作区解析，而非 Electron 主进程 process.cwd()
+    const baseCwd =
+      (typeof runtime.getActiveWorkspaceCwd === "function" ? runtime.getActiveWorkspaceCwd() : "") ||
+      runtime.defaultCwd;
+    const target = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseCwd, raw);
     const settings = await runtime.settingsGet();
     const allowedRoots = [defaultEquaxisHomeDir(), runtime.defaultCwd, settings.cowork.artifactsDir, ...runtime.getAuthorizedWorkspaceRoots()]
       .filter(Boolean).map((r) => path.resolve(r));

@@ -227,7 +227,13 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
 
     await getDesktopClient()
       .switchWorkspace?.({ cwd: trimmed })
-      .catch(() => undefined);
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        console.warn(`[workspace] switchWorkspace failed for ${trimmed}:`, msg);
+        if (storeEpochs.workspace === epoch && msg) {
+          set({ permissionNotice: msg });
+        }
+      });
     if (storeEpochs.workspace !== epoch) return;
 
     const [projCfg] = await Promise.all([
@@ -477,8 +483,12 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
         return;
       }
       set({ fileTree, treeLoading: false });
-    } catch {
+    } catch (err) {
       if (storeEpochs.workspace !== wEpoch || storeEpochs.fileTreeRefresh !== fEpoch) return;
+      console.warn(
+        `[workspace] refreshFileTree failed for ${cwd}:`,
+        err instanceof Error ? err.message : String(err ?? "")
+      );
       set({ treeLoading: false });
     }
   },

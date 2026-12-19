@@ -336,3 +336,25 @@ test("refreshWorkspace 支持通过 project.canonicalPath 匹配并恢复历史�
   await useDesktopStore.getState().refreshWorkspace(shortPath);
   assert.equal(useDesktopStore.getState().activeSessionId, canonSession.id);
 });
+
+test("switchWorkspace 后端切换失败时在同 epoch 下向 permissionNotice 透出错误提示", async (t) => {
+  const { useDesktopStore } = await loadStoreModule();
+  const targetDir = "D:\\proj\\unreachable-workspace";
+
+  installFakeWindow(
+    t,
+    createStubClient({
+      switchWorkspace: async () => {
+        throw new Error("Workspace directory is inaccessible");
+      }
+    })
+  );
+
+  useDesktopStore.setState({
+    cwd: "D:\\proj\\initial",
+    permissionNotice: null
+  });
+
+  await useDesktopStore.getState().switchWorkspace(targetDir);
+  assert.match(String(useDesktopStore.getState().permissionNotice ?? ""), /Workspace directory is inaccessible/);
+});

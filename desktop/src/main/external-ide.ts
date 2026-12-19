@@ -517,7 +517,10 @@ export async function launchExternalIde(
       selected = pickById(pref);
     }
     if (!selected) {
-      selected = ides.find((item) => item.available);
+      // auto 回退优先选取真实图形 IDE，不把始终可用的系统终端（如 PowerShell）当作默认编辑器
+      const isTerminalId = (id: ExternalIdeId) =>
+        id === "terminal" || id === "git-bash" || id === "wsl";
+      selected = ides.find((item) => item.available && !isTerminalId(item.id));
     }
     if (!selected) {
       throw new Error(

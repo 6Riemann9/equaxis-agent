@@ -299,3 +299,184 @@ test("DesktopRuntime.systemOpenInIde 强制校验工作区 canonical 边界并�
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("auto 偏好优先选择非终端图形 IDE，不把系统终端当默认编辑器", async () => {
+  const { mod, cleanup } = await loadExternalIdeModule();
+  const tmpDir = fs.mkdtempSync(path.join(desktopRoot, ".tmp-renderer-ide-"));
+  const rendererOut = path.join(tmpDir, "renderer-external-ide.mjs");
+  try {
+    await esbuild({
+      entryPoints: [path.join(desktopRoot, "src", "renderer", "lib", "external-ide.ts")],
+      outfile: rendererOut,
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      packages: "external"
+    });
+    const rendererMod = await import(pathToFileURL(rendererOut).href);
+
+    const spawned = [];
+    const spawnSuccess = (cmd, args) => {
+      spawned.push({ cmd, args });
+      const child = new EventEmitter();
+      child.unref = () => {};
+      return child;
+    };
+
+    const mixedIdes = [
+      { id: "terminal", label: "PowerShell", command: "pwsh.exe", available: true, supportsLineJump: false },
+      { id: "git-bash", label: "Git Bash", command: "bash.exe", available: true, supportsLineJump: false },
+      { id: "vscode", label: "VS Code", command: "code.cmd", available: true, supportsLineJump: true }
+    ];
+    const autoLaunch = await mod.launchExternalIde({
+      targetPath: "C:\\repo\\src\\index.ts",
+      isDirectory: false,
+      preferredIde: "auto",
+      detectedIdes: mixedIdes,
+      spawnManagedImpl: spawnSuccess
+    });
+    assert.equal(autoLaunch.ideId, "vscode");
+    assert.equal(spawned.at(-1)?.cmd, "code.cmd");
+    assert.equal(rendererMod.resolvePreferredExternalIde(mixedIdes, "auto")?.id, "vscode");
+
+    // 显式指定 terminal 时允许启动终端
+    const explicitTerminal = await mod.launchExternalIde({
+      targetPath: "C:\\repo",
+      isDirectory: true,
+      ideId: "terminal",
+      detectedIdes: mixedIdes,
+      spawnManagedImpl: spawnSuccess
+    });
+    assert.equal(explicitTerminal.ideId, "terminal");
+    assert.equal(rendererMod.resolvePreferredExternalIde(mixedIdes, "terminal")?.id, "terminal");
+
+    // 仅终端可用时：主进程 auto 回退与前端首选解析都不把终端当作默认图形 IDE
+    const terminalOnly = [
+      { id: "terminal", label: "PowerShell", command: "pwsh.exe", available: true, supportsLineJump: false },
+      { id: "vscode", label: "VS Code", command: "code.cmd", available: false, supportsLineJump: true }
+    ];
+    await assert.rejects(
+      () =>
+        mod.launchExternalIde({
+          targetPath: "C:\\repo\\src\\index.ts",
+          isDirectory: false,
+          preferredIde: "auto",
+          detectedIdes: terminalOnly,
+          spawnManagedImpl: spawnSuccess
+        }),
+      /No supported external IDE found/
+    );
+    assert.equal(rendererMod.resolvePreferredExternalIde(terminalOnly, "auto"), null);
+  } finally {
+    cleanup();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("equaxis:openPath 将相对路径基于当前活动工作区解析并拦截相对越界", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(desktopRoot, ".tmp-ipc-openpath-"));
+  const outFile = path.join(tmpDir, "ipc-handlers.mjs");
+  const wsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-openpath-ws-"));
+  const handlers = new Map();
+  const openedPaths = [];
+  const revealedPaths = [];
+  globalThis.__equaxisTestElectron = {
+    handlers,
+    openedPaths,
+    revealedPaths
+  };
+  try {
+    const electronStubPlugin = {
+      name: "electron-stub",
+      setup(buildApi) {
+        buildApi.onResolve({ filter: /^electron$/ }, () => ({
+          path: "electron",
+          namespace: "electron-stub"
+        }));
+        buildApi.onLoad({ filter: /.*/, namespace: "electron-stub" }, () => ({
+          contents: [
+            "export const app = { isPackaged: false, getPath: () => '', getVersion: () => '1.5.0' };",
+            "export const BrowserWindow = { fromWebContents: () => null };",
+            "export const ipcMain = { handle: (ch, fn) => { globalThis.__equaxisTestElectron.handlers.set(ch, fn); } };",
+            "export const shell = {",
+            "  openExternal: async () => {},",
+            "  openPath: async (p) => { globalThis.__equaxisTestElectron.openedPaths.push(p); return ''; },",
+            "  showItemInFolder: (p) => { globalThis.__equaxisTestElectron.revealedPaths.push(p); }",
+            "};",
+            "export const clipboard = { readText: () => '', writeText: () => {} };",
+            "export default { app, BrowserWindow, ipcMain, shell, clipboard };"
+          ].join("\n"),
+          loader: "js"
+        }));
+      }
+    };
+    await esbuild(
+      withProtocolEsbuildOptions({
+        entryPoints: [path.join(desktopRoot, "src", "main", "ipc-handlers.ts")],
+        outfile: outFile,
+        bundle: true,
+        platform: "node",
+        format: "esm",
+        packages: "external",
+        plugins: [electronStubPlugin]
+      })
+    );
+    const { registerIpcHandlers } = await import(pathToFileURL(outFile).href);
+
+    const projectA = path.join(wsRoot, "project-a");
+    const projectB = path.join(wsRoot, "project-b");
+    fs.mkdirSync(path.join(projectA, "src"), { recursive: true });
+    fs.mkdirSync(path.join(projectB, "src"), { recursive: true });
+    const fileInB = path.join(projectB, "src", "target.ts");
+    const outsideFile = path.join(wsRoot, "outside-secret.txt");
+    fs.writeFileSync(fileInB, "export const b = 1;\n", "utf8");
+    fs.writeFileSync(outsideFile, "secret", "utf8");
+
+    const runtime = {
+      defaultCwd: projectA,
+      getActiveWorkspaceCwd: () => projectB,
+      getAuthorizedWorkspaceRoots: () => [projectA, projectB],
+      isAuthorizedReadPath: () => false,
+      settingsGet: async () => ({ cowork: { artifactsDir: projectA } })
+    };
+    const mainFrame = { url: "equaxis://app/index.html", parent: null };
+    const fakeSender = {
+      id: 1,
+      getURL: () => "equaxis://app/index.html",
+      mainFrame
+    };
+    const fakeWindow = {
+      isDestroyed: () => false,
+      webContents: fakeSender
+    };
+    const fakeEvent = {
+      senderFrame: mainFrame,
+      sender: fakeSender
+    };
+
+    registerIpcHandlers(runtime, () => fakeWindow);
+
+    const openPathHandler = handlers.get("equaxis:openPath");
+    assert.equal(typeof openPathHandler, "function");
+
+    // 传入相对路径时必须解析到 activeWorkspaceCwd (projectB)，而非 defaultCwd (projectA) 或 process.cwd()
+    await openPathHandler(fakeEvent, "src/target.ts", { mode: "open" });
+    assert.equal(openedPaths.length, 1);
+    assert.equal(fs.realpathSync.native(openedPaths[0]), fs.realpathSync.native(fileInB));
+
+    // 默认 reveal 模式
+    await openPathHandler(fakeEvent, "src/target.ts");
+    assert.equal(revealedPaths.length, 1);
+    assert.equal(fs.realpathSync.native(revealedPaths[0]), fs.realpathSync.native(fileInB));
+
+    // 相对越界必须被拒绝
+    await assert.rejects(
+      () => openPathHandler(fakeEvent, "../outside-secret.txt", { mode: "open" }),
+      /Refusing to open path outside authorized Equaxis directories/
+    );
+  } finally {
+    delete globalThis.__equaxisTestElectron;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(wsRoot, { recursive: true, force: true });
+  }
+});

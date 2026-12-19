@@ -215,9 +215,9 @@ export class DesktopRuntime implements DesktopRpcApi {
     this.rpcHandlers = createDesktopRpcHandlers(this);
   }
 
-  getAuthorizedWorkspaceRoots(): string[] {
-    return this.workspaceAuth.getAuthorizedWorkspaceRoots();
-  }
+  getAuthorizedWorkspaceRoots(): string[] { return this.workspaceAuth.getAuthorizedWorkspaceRoots(); }
+  /** 返回当前活动工作区绝对路径（供主进程相对路径解析使用）。 */
+  getActiveWorkspaceCwd(): string { return this.workspaceAuth.getActiveWorkspaceCwd() || this.defaultCwd; }
 
   assertAuthorizedWorkspace(cwd: string | undefined, label: string = "cwd"): string {
     return this.workspaceAuth.assertAuthorizedWorkspace(cwd, label);

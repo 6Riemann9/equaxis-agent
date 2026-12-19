@@ -36,6 +36,7 @@ import {
   resolveWindowsAppUserModelId,
   resolveWindowsRelaunchCommand
 } from "./windows-aumid.js";
+import { resolveDefaultUpdaterSignaturePolicy } from "./auto-updater.js";
 import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js";
 import { readDesktopSettings, resolvePiAgentDir } from "./desktop-settings.js";
 import {
@@ -140,8 +141,8 @@ const DESKTOP_CSP = [
   "font-src 'self' data:",
   `frame-src ${MCP_SANDBOX_SCHEME}: blob: http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*`,
   "media-src 'self' data: blob:",
-  // 允许渲染层直接请求同源与本地 loopback TTS / HTTPS 远端端点，阻止非本机明文 HTTP 与未授权协议
-  "connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* https:",
+  // 允许渲染层直接请求同源与本地 loopback TTS / HTTPS 远端端点，阻止非本机明文 HTTP 与未授权协议（移除 Chromium CSP3 非法通配符 http://[::1]:*）
+  "connect-src 'self' http://127.0.0.1:* http://localhost:* https:",
   "object-src 'none'",
   "base-uri 'self'",
   "form-action 'none'",
@@ -328,7 +329,8 @@ export function createQuitLifecycleState(
       state.cleanupStarted = true;
       state.allowWindowClose = true;
       event.preventDefault();
-      void runWithTimeout(handlers.cleanup(), 3_000)
+      // 放宽退出清理上限至 6s，避免多进程（Pi RPC / Hub / Native / PA）收尾在 Windows 高负载下被提前截断
+      void runWithTimeout(handlers.cleanup(), 6_000)
         .catch(() => {
           // 退出清理异常不得阻断进程收尾退出
         })
@@ -345,6 +347,8 @@ export function createQuitLifecycleState(
     }
   };
 }
+
+export { resolveDefaultUpdaterSignaturePolicy } from "./auto-updater.js";
 
 /**
  * 判断是否以隐藏到托盘模式静默启动主窗口（不抢占前台焦点）。
@@ -933,7 +937,10 @@ export async function bootstrapElectronApp(): Promise<void> {
     startupTracer: defaultStartupTracer,
     autoStartSessionIndexWatcher: true,
     autoStartCompanionWorker: COWORK_ENABLED,
-    updaterInstallDeps: { onQuitApp: () => quitLifecycle.onTrayQuit() },
+    updaterInstallDeps: {
+      onQuitApp: () => quitLifecycle.onTrayQuit(),
+      signaturePolicy: resolveDefaultUpdaterSignaturePolicy({ isPackaged, env: process.env })
+    },
     onSettingsChanged: (nextSettings) => { applySystemSettings(nextSettings); },
     isWindowFocused: () => windowManager.isAnyFocused(),
     showNativeNotification: ({ title, body }) => {

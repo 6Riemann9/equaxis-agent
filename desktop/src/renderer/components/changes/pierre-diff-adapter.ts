@@ -70,6 +70,32 @@ export function buildHunkPatchText(
   ].join("\n");
 }
 
+/** 对整个 Hunk 的全部行内容与行号计算双 32 位 FNV-1a 哈希，彻底消除抽样碰撞导致的 Diff 陈旧缓存。 */
+export function computeHunkContentHash(hunk: ProcessedDiffHunk): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  const feed = (str: string) => {
+    for (let i = 0; i < str.length; i += 1) {
+      const code = str.charCodeAt(i);
+      h1 ^= code;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= (code ^ (i & 0xff));
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+  };
+  for (const line of hunk.lines) {
+    feed(line.type);
+    feed(":");
+    feed(String(line.oldLine ?? ""));
+    feed(":");
+    feed(String(line.newLine ?? ""));
+    feed(":");
+    feed(line.content);
+    feed("\n");
+  }
+  return `${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
+}
+
 /** 将单个 `ProcessedDiffHunk` 解析为带稳定 cacheKey 的 `@pierre/diffs` `FileDiffMetadata`。 */
 export function buildPierreHunkMetadata(
   filePath: string,
@@ -81,7 +107,8 @@ export function buildPierreHunkMetadata(
   const parsed = parsePatchFiles(patchText);
   const meta = parsed[0]?.files?.[0];
   if (!meta) return null;
-  meta.cacheKey = `${filePath}::${status}::${hunk.rawHunkIndex}::${hunk.oldStart}:${hunk.newStart}:${hunk.lines.length}:${patchText.length}`;
+  const contentHash = computeHunkContentHash(hunk);
+  meta.cacheKey = `${filePath}::${status}::${hunk.rawHunkIndex}::${hunk.oldStart}:${hunk.newStart}:${hunk.lines.length}:${patchText.length}:${contentHash}`;
   return meta;
 }
 

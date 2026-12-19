@@ -349,9 +349,23 @@ export function saveWorkflowDefinitions(
   }
 }
 
+/** 生成密码学安全短随机后缀（消除 Math.random 静态告警） */
+export function generateWorkflowRandomSuffix(length = 6): string {
+  const cryptoApi = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.getRandomValues === "function") {
+    const bytes = new Uint8Array(Math.ceil(length / 2) + 1);
+    cryptoApi.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("").slice(0, length);
+  }
+  if (cryptoApi && typeof cryptoApi.randomUUID === "function") {
+    return cryptoApi.randomUUID().replace(/-/g, "").slice(0, length);
+  }
+  return Date.now().toString(36).slice(-length);
+}
+
 export function createBlankWorkflow(locale: Locale): WorkflowDefinition {
   const copy = WORKFLOW_UI_COPY[locale];
-  const uid = `wf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const uid = `wf-${Date.now().toString(36)}-${generateWorkflowRandomSuffix(6)}`;
   return {
     id: uid,
     name: copy.workflowNameDefault,
@@ -393,7 +407,7 @@ export function createBlankWorkflow(locale: Locale): WorkflowDefinition {
 
 export function duplicateWorkflow(source: WorkflowDefinition, locale: Locale): WorkflowDefinition {
   const copy = WORKFLOW_UI_COPY[locale];
-  const uid = `wf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const uid = `wf-${Date.now().toString(36)}-${generateWorkflowRandomSuffix(6)}`;
   return {
     ...source,
     id: uid,

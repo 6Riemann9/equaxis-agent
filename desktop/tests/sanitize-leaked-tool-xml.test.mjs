@@ -495,3 +495,24 @@ test("6. 聊天组件 SSR 集成：仅清洗 assistant 消息正文，user 原�
   assert.equal(leakedOnlyWithToolsHtml.includes("equaxis-markdown"), false);
   assert.ok(leakedOnlyWithToolsHtml.includes("web_search"));
 });
+
+test("超长 blockquote 前缀线性解析防 ReDoS 且保持围栏代码块保护语义", () => {
+  const adversarialLine = `${"> ".repeat(4000)}normal text`;
+  const adversarialSpaces = `${" ".repeat(4000)}${">".repeat(4000)} still text`;
+  const quotedFence = [
+    "> > ```xml",
+    '> > <web_search"><query>inside-quoted-fence</query></web_search>',
+    "> > ```",
+    '<web_search"><query>outside-leaked</query></web_search>'
+  ].join("\n");
+  const payload = `${adversarialLine}\n${adversarialSpaces}\n${quotedFence}`;
+
+  const startedAt = performance.now();
+  const out = sanitizeLeakedToolCallXml(payload, { toolNames: ["web_search"] });
+  const elapsedMs = performance.now() - startedAt;
+
+  assert.ok(elapsedMs < 500, `sanitizeLeakedToolCallXml took too long (${elapsedMs.toFixed(1)}ms)`);
+  assert.ok(out.includes("inside-quoted-fence"), "引用块内的围栏代码块必须受保护");
+  assert.equal(out.includes("outside-leaked"), false, "围栏外泄漏的工具 XML 必须被清洗");
+  assert.ok(out.includes("still text"));
+});

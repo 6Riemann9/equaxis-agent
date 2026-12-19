@@ -430,8 +430,9 @@ export function sanitizeTerminalReplayOutput(raw: string): string {
     .replace(/\u001b[PX^_][^\u0007\u001b]*(?:\u0007|\u001b\\|$)/g, "")
     .replace(/\u001b[()*+][0-9A-Za-z]/g, "");
   const marked = markCrossRowCursorJumps(collapsedRowRedraw)
-    .replace(/\u001b\[[0-9;?<>!=]*[ -/]*(?:[@-ln-~]|$)/g, "")
-    .replace(/\u009b[0-9;?<>!=]*[ -/]*(?:[@-ln-~]|$)/g, "")
+    // 显式按 ASCII 类别分段匹配非 SGR('m') 的 CSI 终结字节（0x40..0x6C, 0x6E..0x7E），避免跨标点大范围正则触发静态告警
+    .replace(/\u001b\[[0-9;?<>!=]*[ -/]*(?:[@A-Z[\\\]^_`a-ln-z{|}]|~|$)/g, "")
+    .replace(/\u009b[0-9;?<>!=]*[ -/]*(?:[@A-Z[\\\]^_`a-ln-z{|}]|~|$)/g, "")
     .replace(/\u001b[@-Z\\-_=>78c]/g, "")
     .replace(/[\u0000\u0007]/g, "")
     .replace(/\u001b(?!\[[0-9;]*m)/g, "");
@@ -845,4 +846,28 @@ export function registerMountedPtyConsumer(ptyId: string | null | undefined): ()
 /** 判断指定 PTY 当前是否正由已挂载的 `TerminalSurface` / `TerminalCompactPreview` 消费。 */
 export function hasMountedPtyConsumer(ptyId: string): boolean {
   return (mountedPtyConsumers.get(ptyId) ?? 0) > 0;
+}
+
+export interface XtermRendererLike {
+  element?: unknown;
+  _core?: {
+    _renderService?: {
+      hasRenderer?: () => boolean;
+      dimensions?: unknown;
+    };
+  };
+}
+
+/** 检查 xterm 底层 RenderService 渲染器是否仍处于存活就绪态，防止 dispose 后访问 dimensions 抛 TypeError。 */
+export function isXtermRendererAlive(
+  instance: XtermRendererLike | null | undefined,
+  disposed = false
+): boolean {
+  if (!instance || disposed || !instance.element) return false;
+  const renderService = instance._core?._renderService;
+  if (!renderService) return true;
+  if (typeof renderService.hasRenderer === "function") {
+    return renderService.hasRenderer();
+  }
+  return true;
 }

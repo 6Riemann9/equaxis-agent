@@ -27,6 +27,7 @@ const {
   hasMountedPtyConsumer,
   hasTerminalReplaySnapshot,
   isConptyReplayRedrawFrame,
+  isXtermRendererAlive,
   normalizeTerminalShell,
   pruneEarlyPtyEvents,
   pruneTerminalReplaySnapshots,
@@ -774,4 +775,17 @@ test("terminal search shortcut, URL sanitizer, early PTY event buffer and mounte
   assert.equal(hasMountedPtyConsumer("pty-c1"), true);
   rel2();
   assert.equal(hasMountedPtyConsumer("pty-c1"), false);
+});
+
+test("isXtermRendererAlive 拦截已销毁或无渲染器实例，且非 SGR CSI 拆分清洗保持完整语义", () => {
+  assert.equal(isXtermRendererAlive(null), false);
+  assert.equal(isXtermRendererAlive({ element: null }), false);
+  assert.equal(isXtermRendererAlive({ element: {}, _core: { _renderService: { hasRenderer: () => true } } }, true), false);
+  assert.equal(isXtermRendererAlive({ element: {}, _core: { _renderService: { hasRenderer: () => false } } }, false), false);
+  assert.equal(isXtermRendererAlive({ element: {}, _core: { _renderService: { hasRenderer: () => true } } }, false), true);
+  assert.equal(isXtermRendererAlive({ element: {} }, false), true);
+
+  // 非 SGR CSI（擦行/隐藏光标/定位）均被清洗，普通文本与 SGR 颜色码完整保留
+  const mixed = "\u001b[?25l\u001b[2K\u001b[32mPASS\u001b[0m\u001b[1;1H done";
+  assert.equal(sanitizeTerminalReplayOutput(mixed), "\u001b[32mPASS\u001b[0m done");
 });

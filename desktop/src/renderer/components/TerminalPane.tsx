@@ -14,7 +14,8 @@ import {
   TERMINAL_SHELL_OPTIONS, bufferEarlyPtyEvent, classifyTerminalKey, clearSyncedPtySize,
   clearTerminalReplaySnapshot, drainEarlyPtyEvents, extractTerminalBufferSnapshot,
   filterConptyReplayFrame, formatTerminalReplayForWrite, getTerminalShortcutLabels,
-  getXtermSearchDecorations, getXtermTheme, hasTerminalReplaySnapshot, pruneTerminalReplaySnapshots,
+  getXtermSearchDecorations, getXtermTheme, hasTerminalReplaySnapshot, isXtermRendererAlive,
+  pruneTerminalReplaySnapshots,
   readTerminalPrefs, readTerminalReplaySnapshot, recordSyncedPtySize, registerMountedPtyConsumer,
   resolveTerminalPlatform, sanitizeTerminalExternalUrl, sanitizeTerminalReplayOutput,
   saveTerminalReplaySnapshot, syncPtySizeIfNeeded, writeTerminalPrefs,
@@ -102,6 +103,8 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const webglRef = useRef<WebglAddon | null>(null);
+  const disposedRef = useRef(false);
   const ptyIdRef = useRef<string | null>(tab.ptyId);
   const brandThemeRef = useRef(brandTheme);
   brandThemeRef.current = brandTheme;
@@ -162,14 +165,100 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     term.loadAddon(fitAddon);
     term.loadAddon(searchAddon);
     term.loadAddon(webLinksAddon);
-    term.open(el);
-    const searchResultsDisposable = searchAddon.onDidChangeResults?.((res) => {
-      onSearchResultsChangeRef.current(tab.id, res);
-    });
 
     let disposed = false;
+    disposedRef.current = false;
+    let opened = false;
+    let webglAddon: WebglAddon | null = null;
+    let webglFailed = false;
+    let surface: HTMLElement | null = null;
     let pasteInFlight = false;
     let suppressNativePasteUntil = 0;
+
+    const isRendererAlive = (instance: Terminal | null): boolean =>
+      isXtermRendererAlive(
+        instance as unknown as Parameters<typeof isXtermRendererAlive>[0],
+        disposed || disposedRef.current
+      );
+
+    const safeScrollToBottom = () => {
+      if (!opened || !isRendererAlive(term)) return;
+      try {
+        term.scrollToBottom();
+      } catch {
+        // catch-ok: 终端卸载过渡态或渲染器重建瞬间 scrollToBottom 可能触发 xterm dimensions 竞态
+      }
+    };
+
+    const disposeWebglSafely = () => {
+      const currentWebgl = webglAddon ?? webglRef.current;
+      webglAddon = null;
+      webglRef.current = null;
+      if (!currentWebgl) return;
+      try {
+        currentWebgl.dispose();
+      } catch {
+        // catch-ok: WebGL 上下文丢失或终端销毁时插件可能已提前释放
+      }
+    };
+
+    const attachWebglIfVisible = () => {
+      if (disposed || !opened || webglAddon || webglFailed) return;
+      if (el.clientWidth < 16 || el.clientHeight < 16) return;
+      try {
+        const webgl = new WebglAddon();
+        webgl.onContextLoss(() => {
+          if (disposed || disposedRef.current) return;
+          webglFailed = true;
+          disposeWebglSafely();
+        });
+        term.loadAddon(webgl);
+        webglAddon = webgl;
+        webglRef.current = webgl;
+      } catch {
+        // catch-ok: WebGL 不可用或被宿主策略拦截时保留默认 DOM/Canvas 渲染器
+        webglFailed = true;
+      }
+    };
+
+    const handleContextMenu = (event: MouseEvent) => {
+      if (disposed || !opened) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const hasSelection = term.hasSelection();
+      const selectedText = hasSelection ? term.getSelection() : "";
+      term.focus();
+      onOpenContextMenuRef.current({
+        tabId: tab.id,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        hasSelection,
+        selectedText
+      });
+    };
+
+    const ensureTerminalOpened = (): boolean => {
+      if (disposed) return false;
+      if (opened) {
+        attachWebglIfVisible();
+        return true;
+      }
+      // 隐藏（0x0）容器延迟到首次可见再 open，避免 xterm Viewport/WebGL 在不可见阶段产生半初始化渲染器
+      if (el.clientWidth < 16 || el.clientHeight < 16) return false;
+      term.open(el);
+      opened = true;
+      surface = term.element ?? el;
+      surface.addEventListener("contextmenu", handleContextMenu, true);
+      surface.addEventListener("paste", handleNativePaste, true);
+      attachWebglIfVisible();
+      return true;
+    };
+
+    const searchResultsDisposable = searchAddon.onDidChangeResults?.((res) => {
+      if (!disposed) {
+        onSearchResultsChangeRef.current(tab.id, res);
+      }
+    });
 
     const copySelectionToClipboard = async (overrideText?: string): Promise<boolean> => {
       const selected = overrideText !== undefined ? overrideText : term.getSelection();
@@ -196,22 +285,6 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       }
     };
 
-    // Capture phase on xterm's surface so native rightClickHandler won't move hidden textarea or pop OS menu.
-    const surface = term.element ?? el;
-    const handleContextMenu = (event: MouseEvent) => {
-      event.preventDefault();
-      event.stopPropagation();
-      const hasSelection = term.hasSelection();
-      const selectedText = hasSelection ? term.getSelection() : "";
-      term.focus();
-      onOpenContextMenuRef.current({
-        tabId: tab.id,
-        clientX: event.clientX,
-        clientY: event.clientY,
-        hasSelection,
-        selectedText
-      });
-    };
     const handleNativePaste = (event: ClipboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
@@ -227,23 +300,8 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       }
       void pasteFromClipboard();
     };
-    surface.addEventListener("contextmenu", handleContextMenu, true);
-    surface.addEventListener("paste", handleNativePaste, true);
 
-    // Safe WebGL acceleration with canvas/DOM fallback
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => {
-        try {
-          webgl.dispose();
-        } catch {
-          // catch-ok: WebGL 上下文丢失后销毁插件时对象可能已提前释放
-        }
-      });
-      term.loadAddon(webgl);
-    } catch {
-      // catch-ok: WebGL 不可用或被宿主策略拦截时保留默认 DOM/Canvas 渲染器
-    }
+    ensureTerminalOpened();
 
     const textDecoder = new TextDecoder("utf-8", { fatal: false });
     let pendingOutput = "";
@@ -467,6 +525,8 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
 
     const safeFit = () => {
       if (disposed || el.clientWidth < 16 || el.clientHeight < 16) return;
+      if (!ensureTerminalOpened()) return;
+      if (!isRendererAlive(term)) return;
       try {
         fitAddon.fit();
       } catch {
@@ -496,7 +556,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       term.write(replayText, () => {
         if (!disposed) {
           safeFit();
-          term.scrollToBottom();
+          safeScrollToBottom();
         }
       });
     }
@@ -506,7 +566,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       spawnRafId = null;
       if (disposed) return;
       safeFit();
-      term.scrollToBottom();
+      safeScrollToBottom();
       const liveTab =
         useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id) ?? latestTab;
 
@@ -591,6 +651,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
 
     return () => {
       disposed = true;
+      disposedRef.current = true;
       if (spawnRafId !== null) {
         window.cancelAnimationFrame(spawnRafId);
         spawnRafId = null;
@@ -615,9 +676,15 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
         const latestCursor = liveSnapTab?.outputCursor ?? liveSnapTab?.recentOutput?.length ?? 0;
         saveTerminalReplaySnapshot(tab.id, extractTerminalBufferSnapshot(term.buffer.active), latestCursor);
       }
-      surface.removeEventListener("contextmenu", handleContextMenu, true);
-      surface.removeEventListener("paste", handleNativePaste, true);
-      term.dispose();
+      surface?.removeEventListener("contextmenu", handleContextMenu, true);
+      surface?.removeEventListener("paste", handleNativePaste, true);
+      // 必须先于 term.dispose() 显式销毁 WebglAddon，避免 xterm 清空 RenderService._renderer 后再回调读 dimensions
+      disposeWebglSafely();
+      try {
+        term.dispose();
+      } catch {
+        // catch-ok: 终端卸载阶段 xterm 内部销毁异常不影响 React 清理收尾
+      }
       termRef.current = null;
       fitRef.current = null;
     };
@@ -627,28 +694,42 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
 
   // Sync theme, font family, font size and terminal options dynamically
   useEffect(() => {
-    if (termRef.current) {
-      termRef.current.options.theme = getXtermTheme(brandTheme);
+    const term = termRef.current;
+    if (!term || disposedRef.current) return;
+    try {
+      term.options.theme = getXtermTheme(brandTheme);
+    } catch {
+      // catch-ok: 主题切换恰逢终端未 open 或销毁过渡态时安全跳过
     }
   }, [brandTheme]);
 
   useEffect(() => {
     const term = termRef.current;
-    if (!term) return;
-    term.options.cursorStyle = prefs.cursorStyle;
-    term.options.cursorBlink = prefs.cursorBlink;
-    term.options.scrollback = prefs.scrollback;
+    if (!term || disposedRef.current) return;
+    try {
+      term.options.cursorStyle = prefs.cursorStyle;
+      term.options.cursorBlink = prefs.cursorBlink;
+      term.options.scrollback = prefs.scrollback;
+    } catch {
+      // catch-ok: 终端偏好更新恰逢销毁过渡态时安全跳过
+    }
   }, [prefs]);
 
   useEffect(() => {
     const term = termRef.current;
-    if (!term) return;
-    term.options.fontSize = effectiveFontSize;
-    term.options.fontFamily = buildCodeFontStack(codeFont);
+    if (!term || disposedRef.current) return;
+    try {
+      term.options.fontSize = effectiveFontSize;
+      term.options.fontFamily = buildCodeFontStack(codeFont);
+    } catch {
+      // catch-ok: 终端字体更新恰逢销毁过渡态时安全跳过
+    }
     const el = containerRef.current;
     if (active && paneVisible && el && el.clientWidth >= 16 && el.clientHeight >= 16) {
       try {
-        fitRef.current?.fit();
+        if (term.element) {
+          fitRef.current?.fit();
+        }
       } catch {
         // catch-ok: 字体更新期间若终端容器尚未就绪则安全跳过 fit
       }
@@ -660,13 +741,17 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     if (!active || !paneVisible) return;
     const rafId = window.requestAnimationFrame(() => {
       const el = containerRef.current;
+      const term = termRef.current;
+      if (!term || disposedRef.current) return;
       try {
-        if (el && el.clientWidth >= 16 && el.clientHeight >= 16) {
+        if (el && el.clientWidth >= 16 && el.clientHeight >= 16 && term.element) {
           fitRef.current?.fit();
         }
-        termRef.current?.scrollToBottom();
-        if (!compact) {
-          termRef.current?.focus();
+        if (term.element) {
+          term.scrollToBottom();
+          if (!compact) {
+            term.focus();
+          }
         }
       } catch {
         // catch-ok: 切回显示焦点或滚动到底部时元素可能正处于卸载过渡态
