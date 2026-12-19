@@ -207,7 +207,7 @@ function invokeSandboxRpc({
 
     let child;
     try {
-      child = spawnImpl(binaryPath, [], {
+      child = spawnImpl(binaryPath, ["--stdio", "--oneshot"], {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true
       });

@@ -159,9 +159,6 @@ async function loadAskUserExtension() {
         repoRoot,
         ".pi",
         "extensions",
-        "vendor",
-        "my-pi-setup",
-        "extensions",
         "ask-user",
         "index.ts"
       );

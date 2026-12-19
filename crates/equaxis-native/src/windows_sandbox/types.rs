@@ -109,6 +109,8 @@ pub struct SandboxExecResult {
     pub network_enforced_by_kernel: bool,
     pub network_isolation_mode: &'static str,
     pub acl_cleaned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

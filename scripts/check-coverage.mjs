@@ -517,13 +517,6 @@ export function inspectCoverageScope(repoRoot = DEFAULT_REPO_ROOT) {
 
   const nonLcovCandidates = [
     {
-      id: "vendor/my-pi-setup",
-      existsRel: path.join(".pi", "extensions", "vendor", "my-pi-setup", "test"),
-      scopePath: ".pi/extensions/vendor/my-pi-setup/",
-      reason: "Standalone vendored package tests",
-      commandHint: "npm --prefix .pi/extensions/vendor/my-pi-setup test"
-    },
-    {
       id: "desktop-main-ts",
       existsRel: path.join("desktop", "src", "main"),
       scopePath: "desktop/src/main/*.ts",

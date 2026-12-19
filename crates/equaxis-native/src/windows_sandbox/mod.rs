@@ -167,6 +167,7 @@ mod imp {
 
             let want_app_container = params.network_mode.as_deref() == Some("none")
                 && params.windows_mode.as_deref() != Some("restricted-token");
+            let mut app_container_fallback_reason: Option<String> = None;
             if want_app_container {
                 match exec_app_container(
                     &self.sink,
@@ -177,9 +178,8 @@ mod imp {
                     start,
                 ) {
                     Ok(result) => return Ok(result),
-                    Err(_err) => {
-                        #[cfg(test)]
-                        eprintln!("[windows_sandbox] AppContainer fallback reason: {}", _err);
+                    Err(err) => {
+                        eprintln!("[windows_sandbox] AppContainer fallback reason: {}", err);
                         if take_if_cancelled(&self.registry, &run_id) {
                             return Ok(aborted_exec_result(
                                 run_id,
@@ -190,12 +190,18 @@ mod imp {
                                 true,
                             ));
                         }
+                        app_container_fallback_reason = Some(err);
                     }
                 }
-                // AppContainer 因环境策略或可执行 ACL 不可用时，安全回退原有 Restricted Token 路径并诚实上报无内核断网
+                // AppContainer 因环境策略或可执行 ACL 不可用时，安全回退原有 Restricted Token 路径并诚实上报无内核断网与失败原因
             }
 
-            exec_restricted_token(&self.sink, &self.registry, &params, run_id, start)
+            let mut res =
+                exec_restricted_token(&self.sink, &self.registry, &params, run_id, start)?;
+            if app_container_fallback_reason.is_some() {
+                res.fallback_reason = app_container_fallback_reason;
+            }
+            Ok(res)
         }
 
         pub fn kill(&self, params: SandboxKillParams) -> Result<SandboxKillResult, String> {

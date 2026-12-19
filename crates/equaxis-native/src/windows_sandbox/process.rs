@@ -84,6 +84,7 @@ pub(super) fn aborted_exec_result(
         network_enforced_by_kernel,
         network_isolation_mode,
         acl_cleaned,
+        fallback_reason: None,
     }
 }
 
@@ -284,6 +285,7 @@ fn run_spawned_process(
         network_enforced_by_kernel,
         network_isolation_mode,
         acl_cleaned,
+        fallback_reason: None,
     })
 }
 

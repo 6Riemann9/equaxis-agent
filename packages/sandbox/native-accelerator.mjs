@@ -99,7 +99,7 @@ function invokeRustRpcOnce(binaryPath, method, params, { spawnImpl = spawn, time
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawnImpl(binaryPath, [], {
+      child = spawnImpl(binaryPath, ["--stdio", "--oneshot"], {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true
       });

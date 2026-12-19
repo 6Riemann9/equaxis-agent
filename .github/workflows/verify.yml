@@ -113,13 +113,13 @@ jobs:
           if (paths.has("scripts/setup-python.mjs")) {
             throw new Error("Removed dead script scripts/setup-python.mjs leaked into package");
           }
-          for (const legacyDir of ["subagents", "background-terminals", "file-search", "git-info", "copy-all", "firecrawl-search", "model-info", "summaries", "ui-customization", "workflows"]) {
-            const prefix = `.pi/extensions/vendor/my-pi-setup/extensions/${legacyDir}/`;
-            for (const p of paths) {
-              if (p.startsWith(prefix)) {
-                throw new Error(`Removed vendored extension ${p} leaked into package`);
-              }
+          for (const p of paths) {
+            if (p.startsWith(".pi/extensions/vendor/")) {
+              throw new Error(`Removed vendored extension tree ${p} leaked into package`);
             }
+          }
+          if (!paths.has(".pi/extensions/ask-user/index.ts")) {
+            throw new Error("Missing first-party .pi/extensions/ask-user/index.ts in npm pack");
           }
           if (!paths.has("scripts/eval-benchmark.mjs")) {
             throw new Error("Missing scripts/eval-benchmark.mjs in npm pack");
@@ -208,9 +208,6 @@ jobs:
         env:
           EQUAXIS_HUB_PORT: "0"
         run: npm test
-
-      - name: Vendored extensions test suite
-        run: npm --prefix .pi/extensions/vendor/my-pi-setup test
 
       - name: Offline eval benchmark suite
         shell: bash
@@ -536,10 +533,6 @@ jobs:
         env:
           EQUAXIS_HUB_PORT: "0"
         run: npm test
-
-      - name: Vendored extensions test suite
-        if: needs.changes.outputs.run_core == 'true'
-        run: npm --prefix .pi/extensions/vendor/my-pi-setup test
 
       - name: Offline eval benchmark suite
         if: needs.changes.outputs.run_core == 'true'
