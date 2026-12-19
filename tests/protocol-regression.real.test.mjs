@@ -16,19 +16,20 @@ const projectRoot = path.resolve(import.meta.dirname, "..");
 /** Memoised: the probe spawns a process, so it runs once per suite. */
 let cachedDapPython;
 
-function waitForPort(port, timeoutMs = 10000) {
+/** 向操作系统动态申请当前未被占用且不在 Windows ExcludedPortRange 内的 127.0.0.1 临时空闲端口 */
+function reserveEphemeralPort() {
   return new Promise((resolve, reject) => {
-    const deadline = Date.now() + timeoutMs;
-    const attempt = () => {
-      const socket = net.createConnection({ host: "127.0.0.1", port });
-      socket.once("connect", () => { socket.destroy(); resolve(); });
-      socket.once("error", () => {
-        socket.destroy();
-        if (Date.now() > deadline) reject(new Error("adapter port never opened"));
-        else setTimeout(attempt, 250);
+    const server = net.createServer();
+    server.unref();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      server.close((closeErr) => {
+        if (closeErr) reject(closeErr);
+        else resolve(port);
       });
-    };
-    attempt();
+    });
   });
 }
 
@@ -117,47 +118,98 @@ test("real debugpy adapter (TCP) initializes and launches a fixture", { skip: da
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-dap-real-"));
   const program = path.join(root, "fixture.py");
   fs.writeFileSync(program, "print(42)\n", "utf8");
-  const port = 42000 + Math.floor(Math.random() * 10000);
-  // debugpy.adapter is a TCP server, not a stdio process; the equaxis
-  // protocol transport connects to it over a socket.
-  const adapter = spawn(resolveDapPython(), ["-m", "debugpy.adapter", "--port", String(port), "--host", "127.0.0.1"], { stdio: "ignore", detached: true });
+
+  let adapter = null;
   let handle = null;
-  t.after(() => {
+  const cleanupAdapter = () => {
     handle?.close();
-    try { killProcessTree(adapter.pid); } catch { /* catch-ok: debugpy 子进程在异常路径下可能已提前退出 */ }
+    handle = null;
+    if (adapter?.pid) {
+      try { killProcessTree(adapter.pid); } catch { /* catch-ok: debugpy 子进程在异常路径下可能已提前退出 */ }
+    }
+    adapter = null;
+  };
+  t.after(() => {
+    cleanupAdapter();
     // let the debuggee exit and release the directory before cleanup
     return new Promise((resolve) => setTimeout(() => {
       try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* catch-ok: Windows 句柄延迟释放时忽略临时目录清理错误 */ }
       resolve();
     }, 500));
   });
-  // 仅在内核尚未 listen 返回 ECONNREFUSED 时重试同一真实客户端连接，绝不发一次性探测连接以免 debugpy 误判重置会话
-  async function connectWithRetry(timeoutMs = 10_000) {
-    const deadline = Date.now() + timeoutMs;
-    while (true) {
-      const candidate = connectProtocolSocket("127.0.0.1", port);
-      const outcome = await new Promise((resolve) => {
-        const onConnect = () => {
-          candidate.socket.off("error", onError);
-          resolve({ ok: true, candidate });
-        };
-        const onError = (err) => {
-          candidate.socket.off("connect", onConnect);
-          candidate.close();
-          resolve({ ok: false, error: err });
-        };
-        candidate.socket.once("connect", onConnect);
-        candidate.socket.once("error", onError);
+
+  // 仅在内核尚未 listen 返回 ECONNREFUSED 时重试同一真实客户端连接，绝不发一次性探测连接以免 debugpy 误判重置会话；
+  // 同步监听子进程提前退出与 stderr，消除 Windows 随机端口冲突与 Defender 冷启动超时引发的假阴性。
+  async function startAndConnectAdapter(maxAttempts = 2) {
+    let lastError = null;
+    const connectTimeoutMs = process.platform === "win32" ? 25_000 : 12_000;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const port = await reserveEphemeralPort();
+      const stderrChunks = [];
+      let exitedCode = null;
+      let exitedSignal = null;
+      let spawnErr = null;
+      const proc = spawn(
+        resolveDapPython(),
+        ["-m", "debugpy.adapter", "--port", String(port), "--host", "127.0.0.1"],
+        { stdio: ["ignore", "ignore", "pipe"], windowsHide: true }
+      );
+      adapter = proc;
+      proc.stderr?.on("data", (chunk) => {
+        if (stderrChunks.length < 32) stderrChunks.push(String(chunk));
       });
-      if (outcome.ok) return outcome.candidate;
-      if (outcome.error?.code !== "ECONNREFUSED" || Date.now() >= deadline) {
-        throw outcome.error;
+      proc.once("error", (err) => {
+        spawnErr = err;
+      });
+      proc.once("exit", (code, signal) => {
+        exitedCode = code;
+        exitedSignal = signal;
+      });
+
+      const deadline = Date.now() + connectTimeoutMs;
+      while (true) {
+        if (spawnErr) {
+          lastError = spawnErr;
+          break;
+        }
+        if (exitedCode !== null || exitedSignal !== null) {
+          const detail = stderrChunks.join("").trim().slice(0, 400);
+          lastError = new Error(
+            `debugpy.adapter exited early (code=${exitedCode}, signal=${exitedSignal}, port=${port})${detail ? `: ${detail}` : ""}`
+          );
+          break;
+        }
+        const candidate = connectProtocolSocket("127.0.0.1", port);
+        const outcome = await new Promise((resolve) => {
+          const onConnect = () => {
+            candidate.socket.off("error", onError);
+            resolve({ ok: true, candidate });
+          };
+          const onError = (err) => {
+            candidate.socket.off("connect", onConnect);
+            candidate.close();
+            resolve({ ok: false, error: err });
+          };
+          candidate.socket.once("connect", onConnect);
+          candidate.socket.once("error", onError);
+        });
+        if (outcome.ok) return outcome.candidate;
+        if (outcome.error?.code !== "ECONNREFUSED" || Date.now() >= deadline) {
+          const detail = stderrChunks.join("").trim().slice(0, 400);
+          lastError = detail
+            ? new Error(`${outcome.error?.message ?? outcome.error} (port=${port}, stderr=${detail})`)
+            : outcome.error;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200));
       }
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      cleanupAdapter();
     }
+    throw lastError ?? new Error("Failed to connect to debugpy.adapter");
   }
+
   try {
-    handle = await connectWithRetry();
+    handle = await startAndConnectAdapter();
     const init = await request(handle.transport, "initialize", {
       adapterID: "python", clientID: "equaxis-test", clientName: "equaxis-test",
       pathFormat: "path", linesStartAt1: true, columnsStartAt1: true
@@ -168,8 +220,7 @@ test("real debugpy adapter (TCP) initializes and launches a fixture", { skip: da
     assert.equal(launch.success, true, "launch should succeed for a runnable fixture");
     assert.equal(launch.command, "launch");
   } catch (error) {
-    handle?.close();
-    try { adapter.kill(); } catch { /* catch-ok: 适配器进程可能已在超时或握手失败前终止 */ }
+    cleanupAdapter();
     throw error;
   }
 });

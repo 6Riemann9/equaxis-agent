@@ -7,6 +7,7 @@ import { resolveNativeAccelerator } from "#sandbox/native-accelerator";
 import { killProcessTree, spawnTracked } from "#sandbox/process-tree";
 import { assertPathInsideBase } from "#protocol/path-safety";
 import { inspectHostCredentialPath, isOutsideWorkspace, matchesProtectedPath } from "./policy.mjs";
+import { ensurePiManagedToolBinary } from "./pi-adapter/index.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_LIMIT = 100;
@@ -242,17 +243,9 @@ export async function ensureRgBinary(options = {}) {
   const offlineEnv = (options.env ?? process.env)?.PI_OFFLINE === "1";
   if (options.offline === true || offlineEnv) return null;
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
-  const mgrPath = path.join(repoRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "utils", "tools-manager.js");
-  if (!fs.existsSync(mgrPath)) return null;
-  try {
-    const mod = await import(pathToFileURL(mgrPath).href);
-    const resolved = await mod.ensureTool?.("rg");
-    if (!resolved) return null;
-    return resolveRgBinary({ ...options, rgPath: resolved }) || resolved;
-  } catch {
-    // catch-ok: Pi tools-manager 不可用或离线时安全返回 null
-    return null;
-  }
+  const resolved = await ensurePiManagedToolBinary("rg", { repoRoot });
+  if (!resolved) return null;
+  return resolveRgBinary({ ...options, rgPath: resolved }) || resolved;
 }
 
 /**

@@ -885,6 +885,55 @@ export function buildWindowsRestrictedInvocation(spec, command, args = [], optio
 }
 
 /**
+ * 解析容器运行的非 root `--user` 参数（单一事实源，供一次性调用与会话复用容器共用）。
+ * 除非显式声明 `allowRoot: true`，否则始终注入非 root 身份防止容器内 root 提权。
+ */
+export function resolveContainerUserArgs(containerConfig = {}) {
+  if (containerConfig?.allowRoot === true) return [];
+  const configured = typeof containerConfig?.user === "string" ? containerConfig.user.trim() : "";
+  if (configured) {
+    return ["--user", configured];
+  }
+  if (typeof process.getuid === "function" && typeof process.getgid === "function") {
+    const uid = process.getuid();
+    const gid = process.getgid();
+    if (uid > 0) {
+      return ["--user", `${uid}:${gid}`];
+    }
+  }
+  return ["--user", "1000:1000"];
+}
+
+/**
+ * 为宿主机存在的受保护路径追加 `:ro` 只读覆盖挂载（Fail-Closed：除 ENOENT/ENOTDIR 外任何异常直接阻断启动）。
+ */
+export function appendProtectedReadOnlyMounts(args, spec, pathMapper, options = {}) {
+  const lstatImpl = options.lstatSyncImpl ?? fs.lstatSync;
+  const seenProtectedTargets = new Set();
+  for (const prot of resolveProtectedTargets(spec)) {
+    let stat;
+    try {
+      stat = lstatImpl(prot);
+    } catch (err) {
+      const code = /** @type {{ code?: string } | null} */ (err)?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        continue;
+      }
+      throw new Error(
+        `Failed to inspect protected sandbox path (${prot}): ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (stat.isSymbolicLink()) continue;
+    const protHost = pathMapper.resolveHostPath(prot);
+    const protContainer = pathMapper.toContainerPath(protHost);
+    if (!seenProtectedTargets.has(protContainer)) {
+      seenProtectedTargets.add(protContainer);
+      args.push("-v", `${protHost}:${protContainer}:ro`);
+    }
+  }
+}
+
+/**
  * 构建 OCI Container (Docker / Podman) 无特权隔离运行参数。
  */
 export function buildContainerInvocation(spec, command, args = [], options = {}) {
@@ -899,6 +948,7 @@ export function buildContainerInvocation(spec, command, args = [], options = {})
     "run",
     "--rm",
     "--init",
+    ...resolveContainerUserArgs(cCfg),
     "--read-only",
     "--cap-drop=ALL",
     "--security-opt=no-new-privileges",
@@ -961,22 +1011,8 @@ export function buildContainerInvocation(spec, command, args = [], options = {})
     runArgs.push("-v", `${entry.host}:${entry.container}:rw`);
   }
 
-  // 对宿主机真实存在的受保护路径追加 :ro 只读覆盖，防止通过可写挂载改写 .env / .git / *.pem
-  const seenProtectedTargets = new Set();
-  for (const prot of resolveProtectedTargets(spec)) {
-    try {
-      if (fs.existsSync(prot) && !fs.lstatSync(prot).isSymbolicLink()) {
-        const protHost = pathMapper.resolveHostPath(prot);
-        const protContainer = pathMapper.toContainerPath(protHost);
-        if (!seenProtectedTargets.has(protContainer)) {
-          seenProtectedTargets.add(protContainer);
-          runArgs.push("-v", `${protHost}:${protContainer}:ro`);
-        }
-      }
-    } catch {
-      // catch-ok: 跳过不可访问的宿主机受保护路径覆盖挂载
-    }
-  }
+  // 对宿主机真实存在的受保护路径追加 :ro 只读覆盖，防止通过可写挂载改写 .env / .git / *.pem（异常 Fail-Closed）
+  appendProtectedReadOnlyMounts(runArgs, spec, pathMapper, { lstatSyncImpl: options.lstatSyncImpl });
 
   runArgs.push("-w", pathMapper.toContainerPath(spec.cwd), image, command, ...args);
 

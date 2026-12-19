@@ -28,6 +28,7 @@ import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadPiAiBuiltinCatalog } from "./pi-adapter/index.mjs";
 import { resolveExplicitAgentDir } from "#protocol/equaxis-paths";
 import { inspectAuthEntry } from "#protocol/auth-entry";
 import { setAtPath } from "./config-sections.mjs";
@@ -133,79 +134,11 @@ function providerModels(entry) {
 }
 
 /**
- * Locate pi-ai's bundled provider data by walking up from this file:
- * node_modules/@earendil-works/pi-ai/... (hoisted) or the copy nested under
- * pi-coding-agent. require.resolve cannot be used — pi-ai's package.json
- * `exports` field does not expose ./package.json or ./dist/*.
- */
-function findPiaiDataDir() {
-  let dir = path.dirname(fileURLToPath(import.meta.url));
-  const suffixes = [
-    path.join("node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data"),
-    path.join("node_modules", "@earendil-works", "pi-coding-agent", "node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data")
-  ];
-  while (true) {
-    for (const suffix of suffixes) {
-      const candidate = path.join(dir, suffix);
-      if (fs.existsSync(candidate)) return candidate;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
-}
-
-/**
- * The bundled pi-ai catalog: dist/providers/data/<provider>.json, each shaped
- * { [api]: { [modelId]: { id, … } } }. Returns an empty Map when pi-ai is
- * not resolvable from this package.
+ * The bundled pi-ai catalog: delegated to `src/pi-adapter/index.mjs`.
+ * Returns an empty Map when pi-ai is not resolvable from this package.
  */
 export function loadBuiltinCatalog() {
-  const catalog = new Map();
-  const dataDir = findPiaiDataDir();
-  if (!dataDir) return catalog;
-  let files = [];
-  try {
-    files = fs.readdirSync(dataDir).filter((file) => !file.startsWith(".") && file.endsWith(".json"));
-  } catch {
-    return catalog;
-  }
-  for (const file of files) {
-    const provider = path.basename(file, ".json");
-    let parsed;
-    try {
-      parsed = JSON.parse(fs.readFileSync(path.join(dataDir, file), "utf8"));
-    } catch {
-      continue;
-    }
-    const models = new Map();
-    for (const [apiKey, apiEntry] of Object.entries(parsed ?? {})) {
-      if (typeof apiEntry !== "object" || apiEntry === null) continue;
-      for (const [key, value] of Object.entries(apiEntry)) {
-        if (
-          typeof value === "object" &&
-          value !== null &&
-          typeof value.id === "string" &&
-          value.id &&
-          (value.id === key || key.endsWith(`:${value.id}`))
-        ) {
-          const api = typeof value.api === "string" && value.api.trim() ? value.api.trim() : apiKey;
-          const tlm =
-            value.thinkingLevelMap && typeof value.thinkingLevelMap === "object" && !Array.isArray(value.thinkingLevelMap)
-              ? value.thinkingLevelMap
-              : undefined;
-          models.set(value.id, {
-            name: typeof value.name === "string" ? value.name : null,
-            ...(typeof value.reasoning === "boolean" ? { reasoning: value.reasoning } : {}),
-            ...(tlm ? { thinkingLevelMap: tlm } : {}),
-            ...(api ? { api } : {})
-          });
-        }
-      }
-    }
-    if (models.size) catalog.set(provider, models);
-  }
-  return catalog;
+  return loadPiAiBuiltinCatalog(path.dirname(fileURLToPath(import.meta.url)));
 }
 
 /**

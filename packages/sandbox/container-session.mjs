@@ -1,12 +1,12 @@
 import { execFile, spawn } from "node:child_process";
-import fs from "node:fs";
 import { buildProxyEnv } from "./network-proxy.mjs";
 import {
+  appendProtectedReadOnlyMounts,
   assertSafeContainerMounts,
   buildToolSubprocessEnv,
   createContainerPathMapper,
+  resolveContainerUserArgs,
   resolveNetworkIsolationMetadata,
-  resolveProtectedTargets,
   sanitizeToolSubprocessEnv
 } from "./os-backends.mjs";
 import { killProcessTree, spawnTracked } from "./process-tree.mjs";
@@ -21,6 +21,7 @@ export function createContainerSession({
   proxyPort = null,
   spawnImpl = spawn,
   execFileImpl = execFile,
+  lstatSyncImpl,
   platform = process.platform
 } = {}) {
   const cCfg = spec?.container ?? {};
@@ -62,6 +63,7 @@ export function createContainerSession({
       "run",
       "-d",
       "--init",
+      ...resolveContainerUserArgs(cCfg),
       "--label", "equaxis.sandbox=1",
       "--read-only",
       "--cap-drop=ALL",
@@ -110,22 +112,8 @@ export function createContainerSession({
       args.push("-v", `${entry.host}:${entry.container}:rw`);
     }
 
-    // 对真实存在的受保护路径加挂 :ro 只读覆盖，防止写入 .env / .git / *.pem / *.key
-    const seenProtectedTargets = new Set();
-    for (const prot of resolveProtectedTargets(spec)) {
-      try {
-        if (fs.existsSync(prot) && !fs.lstatSync(prot).isSymbolicLink()) {
-          const protHost = pathMapper.resolveHostPath(prot);
-          const protContainer = pathMapper.toContainerPath(protHost);
-          if (!seenProtectedTargets.has(protContainer)) {
-            seenProtectedTargets.add(protContainer);
-            args.push("-v", `${protHost}:${protContainer}:ro`);
-          }
-        }
-      } catch {
-        // catch-ok: 探测受保护路径 stat 失败时跳过该只读挂载项
-      }
-    }
+    // 对真实存在的受保护路径加挂 :ro 只读覆盖，防止写入 .env / .git / *.pem / *.key（异常 Fail-Closed）
+    appendProtectedReadOnlyMounts(args, spec, pathMapper, { lstatSyncImpl });
 
     args.push("-w", pathMapper.toContainerPath(spec.cwd), image, "sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done");
     return args;

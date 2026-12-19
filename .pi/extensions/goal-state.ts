@@ -140,7 +140,7 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
         });
         trace(ctx, "goal_subagent_evidence", { taskId: event.id, label: event.label, status: event.status });
       } catch {
-        // best effort — goal evidence must not break subagent flow
+        // catch-ok: 目标证据记录为尽力而为，失败绝不中断子代理执行流
       }
     });
   });

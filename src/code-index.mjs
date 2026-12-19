@@ -160,7 +160,9 @@ function matchAliasRules(cwd, specifier, rules) {
       if (specifier.length < prefix.length + suffix.length) continue;
       const wildcard = specifier.slice(prefix.length, specifier.length - suffix.length);
       for (const target of rule.targets) {
-        const substituted = target.replace("*", wildcard);
+        const targetStar = target.indexOf("*");
+        const substituted =
+          targetStar === -1 ? target : `${target.slice(0, targetStar)}${wildcard}${target.slice(targetStar + 1)}`;
         const resolved = resolveCandidateFile(cwd, path.resolve(rule.baseDir, substituted));
         if (resolved) return resolved;
       }

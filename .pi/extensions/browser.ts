@@ -77,7 +77,7 @@ function readEffectiveBrowserSettings(desktopSettingsPath?: string): {
         }
       };
     } catch {
-      // fall through to settings file
+      // catch-ok: 环境变量 JSON 解析失败时回退读取桌面端配置文件
     }
   }
 
@@ -104,7 +104,7 @@ function readEffectiveBrowserSettings(desktopSettingsPath?: string): {
       };
     }
   } catch {
-    // ignore invalid settings file
+    // catch-ok: 桌面配置文件不存在或格式损坏时安全回退默认浏览器配置
   }
 
   return {

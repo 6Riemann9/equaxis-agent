@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { assertPathInsideProjectOrRuntime, listProjectRuntimeCandidateDirs, resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { loadEquaxisConfig } from "../equaxis-config.mjs";
+import { forkPiSession } from "../pi-adapter/index.mjs";
 
 const SWARM_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MENTION_RE = /(?<![A-Za-z0-9_.+-])@([a-z0-9][a-z0-9_-]*)/g;
@@ -32,10 +33,11 @@ export function sanitizeHubSessionId(raw) {
 }
 
 export async function forkPiSessionFile(sourcePath, targetCwd, sessionDir, targetSessionId) {
-  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
-  const forked = SessionManager.forkFrom(sourcePath, targetCwd, sessionDir, { id: targetSessionId });
-  return { sessionFile: forked.getSessionFile(), sessionId: forked.getSessionId() };
+  return await forkPiSession(sourcePath, targetCwd, sessionDir, targetSessionId);
 }
+
+/** 配置文件存在但损坏/解析失败时的 Fail-Closed 保守默认成本熔断阈值（美元） */
+export const DEFAULT_FALLBACK_MAX_COST_USD = 5;
 
 export function readConfigMaxCostUsd(projectRoot) {
   try {
@@ -43,10 +45,22 @@ export function readConfigMaxCostUsd(projectRoot) {
     if (cfg?.reliability?.costBrake?.enabled && Number(cfg.reliability.costBrake.maxSessionCostUsd) > 0) {
       return Number(cfg.reliability.costBrake.maxSessionCostUsd);
     }
-  } catch {
-    // catch-ok: 读取配置失败时退化为无默认预算上限
+    return null;
+  } catch (err) {
+    const code = /** @type {{ code?: string } | null} */ (err)?.code;
+    if (code === "ENOENT") {
+      return null;
+    }
+    console.warn(
+      "[swarm/board-store] Failed to load Equaxis config for cost brake; applying conservative fallback cap:",
+      {
+        projectRoot,
+        fallbackCapUsd: DEFAULT_FALLBACK_MAX_COST_USD,
+        error: err instanceof Error ? err.message : String(err)
+      }
+    );
+    return DEFAULT_FALLBACK_MAX_COST_USD;
   }
-  return null;
 }
 
 const MAX_SESSION_COST_CACHE = 512;
