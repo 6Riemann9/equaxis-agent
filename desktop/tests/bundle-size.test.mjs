@@ -150,10 +150,13 @@ test("Vite manualChunks 与 SettingsModal 按 Tab 精细懒加载、空闲预取
   assert.match(appSrc, /<Suspense\b/);
 
   const settingsModalSrc = readRendererSource(path.join("components", "SettingsModal.tsx"));
-  assert.equal(
-    /^\s*import\s+[^;]*from\s+["']\.\/settings\//m.test(settingsModalSrc),
-    false,
-    "SettingsModal.tsx 不得静态导入 ./settings/* 面板模块"
+  const staticSettingsImports = [
+    ...settingsModalSrc.matchAll(/^\s*import\s+(?!type\b)[^;]*from\s+["'](\.\/settings\/[^"']+)["']/gm)
+  ].map((m) => m[1]);
+  assert.deepEqual(
+    staticSettingsImports.filter((spec) => spec !== "./settings/settings-nav-config"),
+    [],
+    "SettingsModal.tsx 不得静态导入 ./settings/* 面板模块（仅允许纯路由元数据 settings-nav-config）"
   );
   for (const lazyTab of [
     "BrowserTab",
@@ -166,6 +169,7 @@ test("Vite manualChunks 与 SettingsModal 按 Tab 精细懒加载、空闲预取
     "ProjectDetailTab",
     "SessionsGovernanceTab",
     "GeneralTab",
+    "MascotTab",
     "AppearanceTab",
     "PrivacyTab",
     "UsageTab",
@@ -176,6 +180,7 @@ test("Vite manualChunks 与 SettingsModal 按 Tab 精细懒加载、空闲预取
     "StorageTab",
     "ShortcutsTab",
     "SshRemoteTab",
+    "RemoteControlTab",
     "DeveloperTab"
   ]) {
     assert.match(

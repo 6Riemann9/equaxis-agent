@@ -113,7 +113,8 @@ test("desktop/tests/e2e 包含可控 Mock CLI 与 Electron 6 条核心主路径�
     "必须覆盖路径 ④ Teleport 接力与释放"
   );
   assert.ok(
-    combinedSpecs.includes("settings-tab-hooks") &&
+    combinedSpecs.includes("settings-tab-system") &&
+      combinedSpecs.includes("settings-subtab-hooks") &&
       combinedSpecs.includes("hooks.json") &&
       combinedSpecs.includes("hooks-log.jsonl"),
     "必须覆盖路径 ⑤ Hooks 保存落盘与运行触发 hooks-log.jsonl"

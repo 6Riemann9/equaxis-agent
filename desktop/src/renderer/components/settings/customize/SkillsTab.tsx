@@ -1,15 +1,25 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { ArrowRight, Pencil, Search, Sparkles, Trash2, X } from "lucide-react";
-import type { SkillItem } from "@shared/protocol";
+import { ArrowRight, Pencil, Play, Search, Sparkles, Terminal, Trash2, X } from "lucide-react";
+import type { SkillItem, SlashCommandItem } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
 import { useT } from "../../../lib/i18n";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { SegmentedControl } from "../SettingsPrimitives";
 import { getCustomizeNextMessageNotice, SavedNoticeBanner } from "./SavedNoticeBanner";
 
-export const SkillsTab: React.FC = () => {
+export interface SkillsTabProps {
+  /** 嵌入独立工作台视图（如 CustomizeView）时适配搜索占位符 */
+  embedded?: boolean;
+  /** 外部刷新序号（递增时重新拉取本地 SKILL.md 与工作区斜杠命令） */
+  refreshNonce?: number;
+}
+
+export const SkillsTab: React.FC<SkillsTabProps> = ({
+  embedded = false,
+  refreshNonce = 0
+}) => {
   const cwd = useDesktopStore((s) => s.cwd);
-  const locale = useDesktopStore((s) => s.settings.appearance.locale);
+  const locale = useDesktopStore((s) => s.locale ?? s.settings.appearance.locale);
   const slashCommands = useDesktopStore((s) => s.slashCommands);
   const insertCommandInChat = useDesktopStore((s) => s.insertCommandInChat);
 
@@ -19,6 +29,7 @@ export const SkillsTab: React.FC = () => {
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [query, setQuery] = useState("");
   const [scopeFilter, setScopeFilter] = useState<"all" | "user" | "project">("all");
+  const [sourceFilter, setSourceFilter] = useState<"all" | SlashCommandItem["source"]>("all");
   const [sortBy, setSortBy] = useState<"name" | "updated">("name");
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
@@ -44,11 +55,23 @@ export const SkillsTab: React.FC = () => {
       .then((list) => {
         if (!cancelled) setSkills(list);
       })
-      .catch(() => undefined);
+      .catch(() => {
+        // catch-ok: 桥接未就绪或读取技能列表失败时保留当前列表
+      });
+    if (refreshNonce > 0 && cwd) {
+      void api
+        .commandsList({ cwd })
+        .then((nextCommands) => {
+          if (!cancelled) useDesktopStore.setState({ slashCommands: nextCommands });
+        })
+        .catch(() => {
+          // catch-ok: 刷新斜杠命令失败时保留现有命令缓存
+        });
+    }
     return () => {
       cancelled = true;
     };
-  }, [cwd, api]);
+  }, [cwd, api, refreshNonce]);
 
   useEffect(() => {
     if (!savedNotice) return;
@@ -76,10 +99,37 @@ export const SkillsTab: React.FC = () => {
   const filteredCommands = useMemo(() => {
     const q = query.trim().toLowerCase();
     return slashCommands.filter((c) => {
+      if (sourceFilter !== "all" && c.source !== sourceFilter) return false;
       if (!q) return true;
       return c.name.toLowerCase().includes(q) || c.description.toLowerCase().includes(q);
     });
-  }, [slashCommands, query]);
+  }, [slashCommands, query, sourceFilter]);
+
+  const commandSourceCounts = useMemo(() => {
+    const counts: Record<string, number> = {
+      all: slashCommands.length,
+      skill: 0,
+      prompt: 0,
+      extension: 0,
+      builtin: 0
+    };
+    for (const c of slashCommands) {
+      counts[c.source] = (counts[c.source] ?? 0) + 1;
+    }
+    return counts;
+  }, [slashCommands]);
+
+  const runImmediately = (cmd: SlashCommandItem) => {
+    const before = useDesktopStore.getState();
+    before.setSettingsOpen(false);
+    before.setSidebarView("sessions");
+    before.setTopMode("code");
+    before.openPane("chat");
+    const state = useDesktopStore.getState();
+    void state.sendPrompt(`/${cmd.name}`, [], {
+      targetSessionId: state.activeSessionId ?? undefined
+    });
+  };
 
   const refreshSlashCommands = () => {
     if (!cwd) return;
@@ -88,7 +138,9 @@ export const SkillsTab: React.FC = () => {
       .then((nextCommands) => {
         useDesktopStore.setState({ slashCommands: nextCommands });
       })
-      .catch(() => undefined);
+      .catch(() => {
+        // catch-ok: 保存/删除技能后刷新斜杠命令失败不影响本地保存结果
+      });
   };
 
   const openCreateForm = () => {
@@ -188,7 +240,9 @@ export const SkillsTab: React.FC = () => {
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={t("sx.skills.searchPlaceholder")}
+            placeholder={t(
+              embedded ? "sx.customize.skillsFilterPlaceholder" : "sx.skills.searchPlaceholder"
+            )}
             className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-3 pl-8 text-[12.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
           />
         </div>
@@ -424,34 +478,81 @@ export const SkillsTab: React.FC = () => {
 
       {/* Active Workspace Slash Commands */}
       <section className="space-y-2.5">
-        <div className="text-[12px] font-medium text-[var(--text-secondary)]">
-          {t("sx.skills.workspaceHeading")} ({filteredCommands.length})
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+            {t("sx.skills.workspaceHeading")} ({filteredCommands.length})
+          </span>
+          <div className="flex flex-wrap items-center gap-1">
+            {(["all", "skill", "prompt", "extension", "builtin"] as const).map((src) => (
+              <button
+                key={src}
+                type="button"
+                data-testid={`skills-source-filter-${src}`}
+                onClick={() => setSourceFilter(src)}
+                className={`rounded-lg px-2 py-1 text-[11px] font-medium capitalize transition-colors ${
+                  sourceFilter === src
+                    ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
+                    : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {src}{" "}
+                <span className="font-mono text-[10px] opacity-75 tabular-nums">
+                  ({commandSourceCounts[src] ?? 0})
+                </span>
+              </button>
+            ))}
+          </div>
         </div>
-        <div className="grid grid-cols-1 gap-2 @[540px]:grid-cols-2">
-          {filteredCommands.map((cmd) => (
-            <button
-              key={`${cmd.source}-${cmd.name}`}
-              type="button"
-              onClick={() => insertCommandInChat(cmd.name)}
-              className="flex min-w-0 items-start justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-left transition-colors hover:border-[var(--accent-primary)]/55"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-[12px] font-semibold text-[var(--accent-primary)]">
-                    /{cmd.name}
-                  </span>
-                  <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                    {cmd.source}
-                  </span>
-                </div>
-                <p className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
-                  {cmd.description || t("sx.skills.workspaceCommandFallback")}
-                </p>
+        {filteredCommands.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 px-4 py-8 text-center">
+            <Terminal className="mx-auto mb-2 h-6 w-6 text-[var(--text-muted)]" />
+            <p className="text-[12px] text-[var(--text-muted)]">
+              {t("sx.customize.noMatchingCommands")}
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-2 @[540px]:grid-cols-2">
+            {filteredCommands.map((cmd) => (
+              <div
+                key={`${cmd.source}-${cmd.name}`}
+                className="flex min-w-0 items-stretch gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 transition-colors hover:border-[var(--accent-primary)]/55"
+              >
+                <button
+                  type="button"
+                  data-command-insert={cmd.name}
+                  title={t("sx.customize.tryHint")}
+                  onClick={() => insertCommandInChat(cmd.name)}
+                  className="flex min-w-0 flex-1 items-start justify-between gap-2 rounded-lg px-1.5 py-0.5 text-left transition-colors hover:bg-[var(--bg-hover)]/60"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[12px] font-semibold text-[var(--accent-primary)]">
+                        /{cmd.name}
+                      </span>
+                      <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                        {cmd.source}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
+                      {cmd.description || t("sx.skills.workspaceCommandFallback")}
+                    </p>
+                  </div>
+                  <ArrowRight className="mt-1 h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                </button>
+                <button
+                  type="button"
+                  data-command-execute={cmd.name}
+                  title={t("sx.customize.runBtn")}
+                  onClick={() => runImmediately(cmd)}
+                  className="inline-flex shrink-0 items-center gap-1 self-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                >
+                  <Play className="h-2.5 w-2.5 text-[var(--accent-primary)]" />
+                  <span>{t("sx.customize.runBtn")}</span>
+                </button>
               </div>
-              <ArrowRight className="mt-1 h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-            </button>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   );

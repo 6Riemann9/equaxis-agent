@@ -151,13 +151,28 @@ async function launchIsolatedDesktop(
   return { electronApp, window, tempDir, repoDir, e2eHomeDir, pageErrors, cleanup };
 }
 
+const SETTINGS_SUBTAB_PARENTS: Record<string, string> = {
+  mascot: "appearance",
+  unassigned: "storage",
+  "import-export": "storage",
+  ssh: "remote-control",
+  developer: "system",
+  hooks: "system"
+};
+
 async function openSettingsTab(window: Page, tabId: string): Promise<void> {
   const modal = window.getByRole("dialog", { name: /设置|Settings/i });
   if (!(await modal.isVisible().catch(() => false))) {
     await window.getByRole("button", { name: /打开设置|Open settings/i }).click();
     await expect(modal).toBeVisible({ timeout: 10_000 });
   }
-  await window.getByTestId(`settings-tab-${tabId}`).click();
+  const parentTab = SETTINGS_SUBTAB_PARENTS[tabId];
+  if (parentTab) {
+    await window.getByTestId(`settings-tab-${parentTab}`).click();
+    await window.getByTestId(`settings-subtab-${tabId}`).click();
+  } else {
+    await window.getByTestId(`settings-tab-${tabId}`).click();
+  }
 }
 
 async function createSessionFromSidebar(window: Page): Promise<string> {
