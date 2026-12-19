@@ -36,14 +36,22 @@ after(async () => {
 // the throwaway workspace.
 process.chdir(workspace);
 
+const extensionsDir = path.join(repoRoot, ".pi", "extensions");
 const loaded = await discoverAndLoadExtensions(
-  [path.join(repoRoot, ".pi", "extensions")],
+  [extensionsDir],
   workspace,
   path.join(repoRoot, ".pi", "agent")
 );
 
+function normalizeLoadedEntry(extPath) {
+  const rel = path.relative(extensionsDir, extPath).replaceAll("\\", "/");
+  return rel.replace(/\/index\.(?:ts|mts|js|mjs)$/i, "");
+}
+
 function extensionNamed(name) {
-  const found = loaded.extensions.find((extension) => path.basename(extension.path) === name);
+  const found = loaded.extensions.find(
+    (extension) => path.basename(extension.path) === name || normalizeLoadedEntry(extension.path) === name
+  );
   assert.ok(found, `extension not loaded: ${name}`);
   return found;
 }
@@ -91,13 +99,14 @@ test("every Equaxis extension loads through Pi's loader without errors", () => {
   const manifest = JSON.parse(fs.readFileSync(new URL("../.pi/extensions/contracts.json", import.meta.url), "utf8"));
   const expected = manifest.extensions.filter((entry) => !entry.entry.startsWith("vendor/"));
   assert.equal(loaded.extensions.length, expected.length, `expected all ${expected.length} contracted extensions to load`);
-  const loadedEntries = new Set(loaded.extensions.map((ext) => path.basename(ext.path)));
+  const loadedEntries = new Set(loaded.extensions.map((ext) => normalizeLoadedEntry(ext.path)));
   for (const entry of expected) {
     assert.ok(loadedEntries.has(entry.entry), `contracted extension ${entry.entry} did not load`);
   }
 });
 
 test("extensions register the tools, flags and commands the harness depends on", () => {
+  assert.ok(extensionNamed("ask-user").tools.has("ask_user"));
   assert.ok(extensionNamed("tool-catalog.ts").tools.has("tool_search"));
   assert.ok(extensionNamed("tool-scheduler.ts").tools.has("tool_schedule"));
   assert.ok(extensionNamed("subagent-engine.ts").tools.has("subagent_spawn"));

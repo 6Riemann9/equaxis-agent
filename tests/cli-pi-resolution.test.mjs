@@ -429,7 +429,7 @@ test("#243-07 Layout 1 (hoisted): flat project-local install resolves Pi 1.8.0 a
   assert.equal(setupRes.ok, true, JSON.stringify(setupRes.steps));
   assert.equal(rootNpmCalls.length, 0, `unexpected npm install in hoisted root: ${JSON.stringify(rootNpmCalls)}`);
   assert.equal(setupRes.steps.find((s) => s.name === "npm install")?.detail, "already installed");
-  assert.equal(setupRes.steps.find((s) => s.name === "Vendored extensions")?.detail, "dependencies available");
+  assert.equal(setupRes.steps.find((s) => s.name === "Vendored extensions"), undefined);
 
   const { discoverAndLoadExtensions } = await import(
     pathToFileURL(path.join(projDir, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "index.js")).href

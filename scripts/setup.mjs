@@ -2,7 +2,7 @@
 
 /**
  * One-command Equaxis onboarding: checks the Node.js toolchain, installs missing
- * JS dependencies (root, vendored extensions, and Desktop), verifies the Desktop /
+ * JS dependencies (root and Desktop), verifies the Desktop /
  * Rust native status, validates the unified config, and runs the doctor.
  * Idempotent and non-destructive.
  *
