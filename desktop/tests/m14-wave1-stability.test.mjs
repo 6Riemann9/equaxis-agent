@@ -102,7 +102,6 @@ async function loadM14Wave1Modules() {
               'export * from "./src/renderer/components/ui/PaneErrorBoundary.tsx";',
               'export * from "./src/renderer/lib/client.ts";',
               'export { BrandAppMenu } from "./src/renderer/components/BrandAppMenu.tsx";',
-              'export { CoworkTab } from "./src/renderer/components/settings/PreferencesTabs.tsx";',
               'export { DeveloperTab } from "./src/renderer/components/settings/SystemAndDevTabs.tsx";',
               'export { SystemUpdateSection } from "./src/renderer/components/settings/SystemUpdateSection.tsx";',
               'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";'
@@ -524,7 +523,6 @@ test("M14-11 Web Bridge client explicitly rejects openPath and hides local open 
     disposeDesktopClient,
     getDesktopClient,
     BrandAppMenu,
-    CoworkTab,
     DeveloperTab,
     SystemUpdateSection,
     useDesktopStore
@@ -577,11 +575,6 @@ test("M14-11 Web Bridge client explicitly rejects openPath and hides local open 
   const webBrandMenuHtml = renderToStaticMarkup(React.createElement(BrandAppMenu, { defaultOpen: true }));
   assert.equal(webBrandMenuHtml.includes('data-testid="brand-menu-open-folder"'), false);
 
-  const webCoworkHtml = renderToStaticMarkup(React.createElement(CoworkTab));
-  assert.ok(webCoworkHtml.includes("D:/test/artifacts"), "路径文本应保留只读显示");
-  assert.equal(webCoworkHtml.includes(">打开<"), false);
-  assert.equal(webCoworkHtml.includes('title="打开目录"'), false);
-
   const webDevHtml = renderToStaticMarkup(React.createElement(DeveloperTab));
   assert.equal(webDevHtml.includes("<span>~/.equaxis</span>"), false);
 
@@ -627,10 +620,6 @@ test("M14-11 Web Bridge client explicitly rejects openPath and hides local open 
   };
   const electronBrandMenuHtml = renderToStaticMarkup(React.createElement(BrandAppMenu, { defaultOpen: true }));
   assert.ok(electronBrandMenuHtml.includes('data-testid="brand-menu-open-folder"'));
-
-  const electronCoworkHtml = renderToStaticMarkup(React.createElement(CoworkTab));
-  assert.ok(electronCoworkHtml.includes(">打开<"));
-  assert.ok(electronCoworkHtml.includes('title="打开目录"'));
 
   const electronDevHtml = renderToStaticMarkup(React.createElement(DeveloperTab));
   assert.ok(electronDevHtml.includes("<span>~/.equaxis</span>"));

@@ -447,12 +447,6 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     projectLayoutBindings: initialPresetsState.projectBindings,
     activeLayoutPresetId: initialPresetsState.activePresetId || null,
 
-    rightPanelOpen: true,
-    rightPanelWidth: 370,
-    rightTab: "diff",
-    terminalOpen: false,
-    terminalHeight: 240,
-
     setTopMode: (topMode: TopNavMode) => {
       applyTopModeChange(topMode, "sessions", (state) => {
         const base = state.navHistory.slice(0, state.navHistoryIndex + 1);
@@ -664,7 +658,7 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
               ? { splitSessionId: remainingSessionIds[0] ?? null }
               : {}),
           ...(pane === "terminal"
-            ? { terminalTabs: [], activeTerminalTabId: null, terminalOpen: false }
+            ? { terminalTabs: [], activeTerminalTabId: null }
             : {})
         };
       });
@@ -903,7 +897,7 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
         splitSessionId: nextSplit,
         activeLayoutPresetId: target.id,
         ...(tabsToKill.length > 0
-          ? { terminalTabs: [], activeTerminalTabId: null, terminalOpen: false }
+          ? { terminalTabs: [], activeTerminalTabId: null }
           : {})
       });
 
@@ -966,20 +960,6 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
       const next = resetLayoutPresetsState(snapshotPresetsState(), opts);
       commitPresetsState(next, true);
       get().applyLayoutPreset("focus-chat", { skipPersist: true });
-    },
-
-    setRightPanelOpen: (rightPanelOpen) => set({ rightPanelOpen }),
-    setRightPanelWidth: (rightPanelWidth) =>
-      set({ rightPanelWidth: Math.max(320, Math.min(780, rightPanelWidth)) }),
-    setRightTab: (rightTab) => set({ rightTab, rightPanelOpen: true }),
-    setTerminalOpen: (terminalOpen) => {
-      const tabs = get().terminalTabs;
-      set({ terminalOpen });
-      if (terminalOpen && tabs.length === 0) {
-        get().addTerminalTab();
-      }
-    },
-    setTerminalHeight: (terminalHeight) =>
-      set({ terminalHeight: Math.max(150, Math.min(520, terminalHeight)) })
+    }
   };
 };

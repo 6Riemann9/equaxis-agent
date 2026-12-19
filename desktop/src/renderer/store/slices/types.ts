@@ -77,7 +77,6 @@ import type { PaneDropZone, SplitDirection, SplitLayoutNode } from "../../lib/sp
 import type { SessionGroupBy } from "../../lib/sidebar-projects";
 import type { SessionMessageWindowMeta } from "../session-retention";
 
-export type RightTab = "diff" | "preview" | "governance" | "file";
 export type ThemeMode = "dark" | "light";
 export type SessionFilter = "active" | "archived";
 export type TaskCenterSection = "sessions" | "scheduled" | "templates";
@@ -200,13 +199,6 @@ export interface LayoutSlice {
   projectLayoutBindings: Record<string, string>;
   activeLayoutPresetId: string | null;
 
-  // Legacy layout fields retained for backward compatibility
-  rightPanelOpen: boolean;
-  rightPanelWidth: number;
-  rightTab: RightTab;
-  terminalOpen: boolean;
-  terminalHeight: number;
-
   // Actions
   setTopMode: (mode: TopNavMode) => void;
   setSidebarView: (view: SidebarView, section?: TaskCenterSection) => void;
@@ -280,12 +272,6 @@ export interface LayoutSlice {
     projectPath?: string;
     clearCustomPresets?: boolean;
   }) => void;
-
-  setRightPanelOpen: (open: boolean) => void;
-  setRightPanelWidth: (width: number) => void;
-  setRightTab: (tab: RightTab) => void;
-  setTerminalOpen: (open: boolean) => void;
-  setTerminalHeight: (height: number) => void;
 }
 
 /** 工作区文件树、编辑器、Git、Worktree、终端与 Preview 状态 Slice */

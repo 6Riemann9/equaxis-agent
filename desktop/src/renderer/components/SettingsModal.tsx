@@ -1,6 +1,5 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, Users, type LucideIcon } from "lucide-react";
-import { COWORK_ENABLED } from "@shared/protocol";
+import { ArrowRight, type LucideIcon } from "lucide-react";
 import { translate, useT, type I18nKey } from "../lib/i18n";
 import { normalizeProjectPathKey } from "../lib/layout-presets";
 import { sanitizeUserFacingError } from "../lib/sanitize-notice";
@@ -59,9 +58,6 @@ const UsageTab = React.lazy(() =>
 );
 const CodeTab = React.lazy(() =>
   import("./settings/PreferencesTabs").then((m) => ({ default: m.CodeTab }))
-);
-const CoworkTab = React.lazy(() =>
-  import("./settings/PreferencesTabs").then((m) => ({ default: m.CoworkTab }))
 );
 const ImportExportTab = React.lazy(() =>
   import("./settings/PreferencesTabs").then((m) => ({ default: m.ImportExportTab }))
@@ -179,13 +175,6 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "code-bypass", tab: "code", titleKey: "sx.settings.search.codeBypass", keywords: "bypass sandbox permissions 跳过" },
   { id: "code-parallel", tab: "code", titleKey: "sx.settings.search.codeParallel", keywords: "battery awake 电池 休眠 唤醒" },
   { id: "code-sessions", tab: "code", titleKey: "sx.settings.search.codeSessions", keywords: "archive output style concise technical 归档 输出风格" },
-  ...(COWORK_ENABLED
-    ? [
-        { id: "cowork-dir", tab: "cowork" as const, titleKey: "sx.settings.search.coworkDir" as const, keywords: "artifacts directory folder 目录 产物" },
-        { id: "cowork-trust", tab: "cowork" as const, titleKey: "sx.settings.search.coworkTrust" as const, keywords: "trusted folders whitelist 信任 文件夹" },
-        { id: "cowork-instr", tab: "cowork" as const, titleKey: "sx.settings.search.coworkInstr" as const, keywords: "cowork instructions 协同指令" }
-      ]
-    : []),
   { id: "export", tab: "import-export", titleKey: "sx.settings.search.export", keywords: "export backup json 导出 备份" },
   { id: "import", tab: "import-export", titleKey: "sx.settings.search.import", keywords: "import restore json 导入 恢复" },
   { id: "ssh-env", tab: "ssh", titleKey: "sx.settings.search.sshEnv", keywords: "ssh host local cloud remote 远程 主机" },
@@ -259,9 +248,6 @@ const navGroups: { groupKey: I18nKey; items: NavItem[] }[] = [
   {
     groupKey: "sx.settings.groupTools",
     items: [
-      ...(COWORK_ENABLED
-        ? [{ id: "cowork" as const, labelKey: "settingsTabCowork" as const, icon: Users }]
-        : []),
       { id: "browser", labelKey: "settingsTabBrowser", eqIcon: "globe" },
       { id: "skills", labelKey: "settingsTabSkills", eqIcon: "book-open" },
       { id: "connectors", labelKey: "settingsTabConnectors", eqIcon: "plug" },
@@ -457,7 +443,7 @@ export const SettingsModal: React.FC = () => {
       case "code":
         return <CodeTab />;
       case "cowork":
-        return COWORK_ENABLED ? <CoworkTab /> : <GeneralTab />;
+        return <GeneralTab />;
       case "import-export":
         return <ImportExportTab />;
       case "ssh":

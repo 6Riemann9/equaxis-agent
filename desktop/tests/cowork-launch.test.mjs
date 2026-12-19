@@ -5,8 +5,6 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import React from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -70,7 +68,6 @@ async function loadModules() {
         build({
           stdin: {
             contents: [
-              'export { CoworkModeView, isGitWorktreeUnavailableError, resolveCoworkLaunchOptions, launchCoworkTask } from "./src/renderer/components/CoworkModeView.tsx";',
               'export { COWORK_ENABLED } from "./src/shared/protocol.ts";',
               'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";'
             ].join("\n"),
@@ -119,87 +116,6 @@ async function loadModules() {
   }
   return await compiledPromise;
 }
-
-test("resolveCoworkLaunchOptions 正确判定空工作区、非 Git 目录与 Git 仓库状态", async () => {
-  const { uiMod } = await loadModules();
-  const { resolveCoworkLaunchOptions } = uiMod;
-
-  assert.deepEqual(resolveCoworkLaunchOptions({ cwd: "" }), { canLaunch: false, useIsolatedWorktree: false });
-  assert.deepEqual(resolveCoworkLaunchOptions({ cwd: "   ", gitStatus: { isRepo: true } }), {
-    canLaunch: false,
-    useIsolatedWorktree: false
-  });
-  assert.deepEqual(resolveCoworkLaunchOptions({ cwd: null }), { canLaunch: false, useIsolatedWorktree: false });
-
-  assert.deepEqual(resolveCoworkLaunchOptions({ cwd: "D:\\test\\my-text", gitStatus: { isRepo: false } }), {
-    canLaunch: true,
-    useIsolatedWorktree: false
-  });
-  assert.deepEqual(resolveCoworkLaunchOptions({ cwd: "D:\\test\\repo", gitStatus: { isRepo: true } }), {
-    canLaunch: true,
-    useIsolatedWorktree: true
-  });
-  assert.deepEqual(resolveCoworkLaunchOptions({ cwd: "D:\\test\\repo", gitStatus: null }), {
-    canLaunch: true,
-    useIsolatedWorktree: true
-  });
-});
-
-test("launchCoworkTask 显式传 mode=code 并在无 Git 或无提交仓库自动降级而不吞掉真实报错", async () => {
-  const { uiMod } = await loadModules();
-  const { launchCoworkTask, isGitWorktreeUnavailableError } = uiMod;
-
-  assert.equal(isGitWorktreeUnavailableError(new Error("fatal: not a git repository")), true);
-  assert.equal(isGitWorktreeUnavailableError(new Error("fatal: invalid reference: HEAD")), true);
-  assert.equal(isGitWorktreeUnavailableError(new Error("Permission mode denied")), false);
-
-  // 1. 已知非 Git 目录：一次直连当前工作区创建，不触发 worktree
-  const nonGitCalls = [];
-  const nonGitRes = await launchCoworkTask({
-    cwd: "D:\\test\\my-text",
-    gitStatus: { isRepo: false },
-    createSession: async (opts) => {
-      nonGitCalls.push(opts);
-      return { id: "sess-nongit" };
-    }
-  });
-  assert.deepEqual(nonGitCalls, [{ mode: "code", cwd: "D:\\test\\my-text", isolatedWorktree: false }]);
-  assert.deepEqual(nonGitRes, { session: { id: "sess-nongit" }, isolated: false, fallbackUsed: false });
-
-  // 2. gitStatus 未知，且首轮遇空仓库 invalid reference: HEAD：自动降级一次重试
-  const emptyRepoCalls = [];
-  const fallbackRes = await launchCoworkTask({
-    cwd: "D:\\test\\empty-git",
-    gitStatus: null,
-    createSession: async (opts) => {
-      emptyRepoCalls.push(opts);
-      if (opts.isolatedWorktree) {
-        throw new Error('git ["worktree", "add"] failed: fatal: invalid reference: HEAD');
-      }
-      return { id: "sess-fallback" };
-    }
-  });
-  assert.deepEqual(emptyRepoCalls, [
-    { mode: "code", cwd: "D:\\test\\empty-git", isolatedWorktree: true },
-    { mode: "code", cwd: "D:\\test\\empty-git", isolatedWorktree: false }
-  ]);
-  assert.deepEqual(fallbackRes, { session: { id: "sess-fallback" }, isolated: false, fallbackUsed: true });
-
-  // 3. 真实权限或目录异常：不降级、仅调用一次并原样抛出
-  const realErrCalls = [];
-  await assert.rejects(
-    launchCoworkTask({
-      cwd: "D:\\test\\repo",
-      gitStatus: { isRepo: true },
-      createSession: async (opts) => {
-        realErrCalls.push(opts);
-        throw new Error('Permission mode "bypass" is blocked without sandbox');
-      }
-    }),
-    /Permission mode "bypass" is blocked without sandbox/
-  );
-  assert.equal(realErrCalls.length, 1);
-});
 
 test("后端 sessionsCreateOperation 在 isolatedWorktree=true 时保持 Fail-Closed 并返回友好报错，false 时正常创建", async () => {
   const { sessionHelpersMod } = await loadModules();
@@ -268,38 +184,6 @@ test("后端 sessionsCreateOperation 在 isolatedWorktree=true 时保持 Fail-Cl
   assert.equal(created.session.id, "stub-session-id-1234");
   assert.equal(created.session.cwd, path.resolve(workDir));
   assert.equal(created.session.branch, undefined);
-});
-
-test("CoworkModeView 在非 Git 与 Git 工作区下渲染对应新建按钮文案与提示", async () => {
-  const { uiMod } = await loadModules();
-  const { CoworkModeView, useDesktopStore } = uiMod;
-
-  useDesktopStore.setState({
-    cwd: "D:\\test\\my-text",
-    locale: "zh",
-    bootstrap: { sandboxed: false },
-    gitStatus: { isRepo: false, branch: "", ahead: 0, behind: 0, added: 0, removed: 0, dirty: false, files: [], elapsedMs: 1 },
-    approvals: [],
-    sessionApprovalRules: [],
-    sessions: [],
-    worktrees: [],
-    scheduledTasks: [],
-    harnessSnapshot: null,
-    companionOverview: null
-  });
-
-  const nonGitHtml = renderToStaticMarkup(React.createElement(CoworkModeView));
-  assert.ok(nonGitHtml.includes("新建协同任务"), "非 Git 目录应展示「新建协同任务」按钮");
-  assert.ok(nonGitHtml.includes("当前目录不是 Git 仓库"), "非 Git 目录应包含工作区提示 title");
-  assert.equal(nonGitHtml.includes("新建隔离协同任务"), false);
-
-  useDesktopStore.setState({
-    cwd: "D:\\test\\equaxis-agent",
-    gitStatus: { isRepo: true, branch: "main", ahead: 0, behind: 0, added: 0, removed: 0, dirty: false, files: [], elapsedMs: 1 }
-  });
-
-  const gitRepoHtml = renderToStaticMarkup(React.createElement(CoworkModeView));
-  assert.ok(gitRepoHtml.includes("新建隔离协同任务"), "Git 仓库应展示「新建隔离协同任务」按钮");
 });
 
 test("COWORK_ENABLED 为 false 时，setSidebarView('cowork') 自动回落到 'sessions'", async () => {

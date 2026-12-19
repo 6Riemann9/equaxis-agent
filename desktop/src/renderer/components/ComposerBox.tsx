@@ -2,7 +2,7 @@ import { StarterActions } from "./composer/StarterActions";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CornerDownLeft, ListPlus } from "lucide-react";
 import { EqIcon } from "./EquaxisIcons";
-import { COWORK_ENABLED, type FileSearchMatch, type InlineReviewComment, type MidTurnSendMode } from "@shared/protocol";
+import { type FileSearchMatch, type InlineReviewComment, type MidTurnSendMode } from "@shared/protocol";
 import { useIsSessionAborting } from "../lib/abort-state";
 import { useQuickEntryFocus } from "../hooks/useQuickEntryFocus";
 import { getDesktopClient } from "../lib/client";
@@ -526,12 +526,12 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     () => estimateSessionContextUsage({
       messages: activeMessages,
       globalInstructions: settings.profile.globalInstructions,
-      coworkInstructions: COWORK_ENABLED ? settings.cowork.globalInstructions : "",
+      coworkInstructions: "",
       draft: composerDraft,
       attachments,
       contextWindow: activeModelObj?.contextWindow
     }),
-    [activeMessages, settings.profile.globalInstructions, settings.cowork.globalInstructions, composerDraft, attachments, activeModelObj?.contextWindow]
+    [activeMessages, settings.profile.globalInstructions, composerDraft, attachments, activeModelObj?.contextWindow]
   );
 
   const activeComments =

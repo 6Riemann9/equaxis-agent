@@ -3,7 +3,7 @@ import {
   AlertCircle, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown,
   ListFilter, Pin, Plus, X
 } from "lucide-react";
-import { COWORK_ENABLED, type DesktopSessionInfo, type GitWorktreeInfo } from "@shared/protocol";
+import { type DesktopSessionInfo, type GitWorktreeInfo } from "@shared/protocol";
 import { resolveSessionDisplayTitle } from "@shared/session-naming";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { isAskUserApprovalItem } from "../lib/approval-display";
@@ -16,7 +16,6 @@ import { buildSidebarProjectGroups, listSidebarSessions, formatCompactRelativeAg
 import { useSpringIndicator } from "../lib/spring";
 import type { WorktreeExitAction } from "../lib/worktree-exit";
 import { useDesktopStore } from "../store/useDesktopStore";
-import { NerdCoworkMeshIcon } from "./NerdChromeIcons";
 import { EqChatIcon, EqCodeIcon, EqCustomizeIcon, EqIcon, EqNewProjectIcon, EqObservabilityIcon, EqTasksIcon } from "./EquaxisIcons";
 import { clampPopoverPosition } from "./sidebar/menu-position";
 
@@ -535,9 +534,6 @@ export const SessionSidebar: React.FC = () => {
 
         <div className="space-y-0.5 pt-1">
           {[
-            ...(COWORK_ENABLED
-              ? [{ id: "cowork" as const, labelKey: "navCowork" as const, icon: NerdCoworkMeshIcon, count: securityApprovals.length, warn: true }]
-              : []),
             { id: "scheduled" as const, labelKey: "vm.center.title" as const, icon: EqTasksIcon, count: pendingApprovalSessionIds.size || runningSessionIds.size, warn: pendingApprovalSessionIds.size > 0 },
             { id: "observability" as const, labelKey: "navObservability" as const, icon: EqObservabilityIcon, count: 0, warn: false },
             { id: "customize" as const, labelKey: "navCustomize" as const, icon: EqCustomizeIcon, count: 0, warn: false }

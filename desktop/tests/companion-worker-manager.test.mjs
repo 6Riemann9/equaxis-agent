@@ -77,7 +77,6 @@ async function loadModules() {
           stdin: {
             contents: [
               'export { CompanionTeamCard, shouldPollCompanion, countPendingCompanionTasks } from "./src/renderer/components/cowork/CompanionTeamCard.tsx";',
-              'export { CoworkModeView } from "./src/renderer/components/CoworkModeView.tsx";',
               'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";'
             ].join("\n"),
             resolveDir: desktopRoot,
@@ -374,9 +373,9 @@ test("Companion CLI 与 backends.mjs 正确识别非仓库 EQUAXIS_COMPANION_PRO
   assert.match(out, /@doc-writer/);
 });
 
-test("CompanionTeamCard / CoworkModeView SSR 与轮询助手函数渲染所有 Worker 与任务状态", async () => {
+test("CompanionTeamCard SSR 与轮询助手函数渲染所有 Worker 与任务状态", async () => {
   const { uiMod } = await loadModules();
-  const { CompanionTeamCard, CoworkModeView, useDesktopStore, shouldPollCompanion, countPendingCompanionTasks } = uiMod;
+  const { CompanionTeamCard, shouldPollCompanion, countPendingCompanionTasks } = uiMod;
 
   const baseOverview = {
     available: true,
@@ -430,20 +429,19 @@ test("CompanionTeamCard / CoworkModeView SSR 与轮询助手函数渲染所有 W
   );
 
   // 1. 未启动且有 pending 任务：显示 Worker 未启动、引导提示条和启动按钮
-  useDesktopStore.setState({
-    cwd: "D:\\test\\proj",
-    locale: "zh",
-    bootstrap: { sandboxed: false },
-    gitStatus: { isRepo: false, branch: "", ahead: 0, behind: 0, added: 0, removed: 0, dirty: false, files: [], elapsedMs: 1 },
-    approvals: [],
-    sessionApprovalRules: [],
-    sessions: [],
-    worktrees: [],
-    scheduledTasks: [],
-    harnessSnapshot: null,
-    companionOverview: baseOverview
-  });
-  const stoppedHtml = renderToStaticMarkup(React.createElement(CoworkModeView));
+  const stoppedHtml = renderToStaticMarkup(
+    React.createElement(CompanionTeamCard, {
+      cwd: "D:\\test\\proj",
+      locale: "zh",
+      companionOverview: baseOverview,
+      formatRelativeTime: () => "刚刚",
+      onRefreshCompanion: async () => {},
+      onSubmitTask: async () => {},
+      onStartWorker: async () => {},
+      onStopWorker: async () => {},
+      onError: () => {}
+    })
+  );
   assert.ok(stoppedHtml.includes("Worker 未启动"));
   assert.ok(stoppedHtml.includes("当前有 1 条排队任务等待执行"));
   assert.ok(stoppedHtml.includes("启动 Worker"));

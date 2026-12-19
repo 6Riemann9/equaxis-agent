@@ -5,7 +5,7 @@ import { resizeHandle } from "./lib/resize-handle";
 import { createTranslator } from "./lib/i18n";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { matchesShortcutEvent, matchSessionSlotShortcut } from "@shared/shortcuts";
-import { COWORK_ENABLED, type WorkspaceTrustStatus } from "@shared/protocol";
+import { type WorkspaceTrustStatus } from "@shared/protocol";
 import { getDesktopClient } from "./lib/client";
 import { normalizeProjectPathKey } from "./lib/layout-presets";
 import {
@@ -32,9 +32,6 @@ const ChatModeView = React.lazy(() =>
 const CodeWorkspace = React.lazy(() =>
   import("./components/CodeWorkspace").then((m) => ({ default: m.CodeWorkspace }))
 );
-const CoworkModeView = React.lazy(() =>
-  import("./components/CoworkModeView").then((m) => ({ default: m.CoworkModeView }))
-);
 const CustomizeView = React.lazy(() =>
   import("./components/CustomizeView").then((m) => ({ default: m.CustomizeView }))
 );
@@ -60,7 +57,7 @@ const WorkspaceTrustModal = React.lazy(() =>
   loadAppOverlays().then((m) => ({ default: m.WorkspaceTrustModal }))
 );
 
-const ROUTE_ORDER = ["chat", "code", "cowork", "scheduled", "observability", "customize"] as const;
+const ROUTE_ORDER = ["chat", "code", "scheduled", "observability", "customize"] as const;
 type RouteKey = (typeof ROUTE_ORDER)[number];
 
 export const App: React.FC = () => {
@@ -100,15 +97,13 @@ export const App: React.FC = () => {
 
   // 依据主视图路由索引变化方向计算 120fps 合成入场位移方向
   const routeKey: RouteKey =
-    COWORK_ENABLED && sidebarView === "cowork"
-      ? "cowork"
-      : sidebarView === "scheduled"
-        ? "scheduled"
-        : sidebarView === "observability"
-          ? "observability"
-          : sidebarView === "customize"
-            ? "customize"
-            : topMode;
+    sidebarView === "scheduled"
+      ? "scheduled"
+      : sidebarView === "observability"
+        ? "observability"
+        : sidebarView === "customize"
+          ? "customize"
+          : topMode;
   const prevRouteRef = useRef<RouteKey>(routeKey);
   const enterDirRef = useRef<number>(8);
   if (prevRouteRef.current !== routeKey) {
@@ -486,9 +481,6 @@ export const App: React.FC = () => {
   const renderMainRoute = () => {
     if (paActiveNodeId !== "local") {
       return <RemoteNodeWorkspace />;
-    }
-    if (COWORK_ENABLED && sidebarView === "cowork") {
-      return <CoworkModeView />;
     }
     if (sidebarView === "scheduled") {
       return <ScheduledTasksView />;

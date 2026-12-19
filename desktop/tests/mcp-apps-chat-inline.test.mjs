@@ -431,8 +431,10 @@ test("workspace-slice openMcpAppInPreview 校验资源并联动打开/恢复 Pre
   assert.equal(afterOpen.openPanes.includes("preview"), true);
   assert.equal(afterOpen.minimizedPanes.includes("preview"), false);
   assert.equal(afterOpen.maximizedPane, null);
-  assert.equal(afterOpen.rightPanelOpen, true);
-  assert.equal(afterOpen.rightTab, "preview");
+  // 废弃布局字段已收敛清理至现代 paneLayout，不再残留在 store 状态中
+  assert.equal("rightPanelOpen" in afterOpen, false);
+  assert.equal("rightTab" in afterOpen, false);
+  assert.equal("terminalOpen" in afterOpen, false);
 
   // 4. 重复打开同一资源应产生新对象引用以便 AppPreviewPane 重新切回展示
   const firstRef = afterOpen.activePreviewMcpApp;

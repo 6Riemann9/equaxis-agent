@@ -3,7 +3,6 @@ import { createPortal } from "react-dom";
 import {
   ArchiveRestore,
   ArrowLeftRight,
-  Bot,
   ChevronRight,
   FolderInput,
   Monitor,
@@ -11,7 +10,6 @@ import {
   Unlock
 } from "lucide-react";
 import {
-  COWORK_ENABLED,
   type DesktopSessionInfo,
   type RegisteredProjectItem,
   type TeleportLockState,
@@ -934,22 +932,6 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
             equaxis teleport
           </span>
         </button>
-
-        {COWORK_ENABLED && (
-          <button
-            type="button"
-            data-testid="teleport-to-companion-btn"
-            disabled={teleportBusyTarget !== null}
-            onClick={() => void handleTeleportTarget("companion")}
-            className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-          >
-            <span className="flex items-center gap-2">
-              <Bot className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-              <span>{t("sx.sidebar.teleportSendCompanion")}</span>
-            </span>
-            <span className="font-mono text-[10px] text-[var(--text-muted)]">worker</span>
-          </button>
-        )}
 
         <button
           type="button"
