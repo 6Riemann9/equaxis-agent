@@ -462,12 +462,12 @@ test("equaxis:openPath 将相对路径基于当前活动工作区解析并拦截
     // 传入相对路径时必须解析到 activeWorkspaceCwd (projectB)，而非 defaultCwd (projectA) 或 process.cwd()
     await openPathHandler(fakeEvent, "src/target.ts", { mode: "open" });
     assert.equal(openedPaths.length, 1);
-    assert.equal(fs.realpathSync(openedPaths[0]), fs.realpathSync(fileInB));
+    assert.equal(fs.realpathSync.native(openedPaths[0]), fs.realpathSync.native(fileInB));
 
     // 默认 reveal 模式
     await openPathHandler(fakeEvent, "src/target.ts");
     assert.equal(revealedPaths.length, 1);
-    assert.equal(fs.realpathSync(revealedPaths[0]), fs.realpathSync(fileInB));
+    assert.equal(fs.realpathSync.native(revealedPaths[0]), fs.realpathSync.native(fileInB));
 
     // 相对越界必须被拒绝
     await assert.rejects(
