@@ -52,8 +52,12 @@ export function readConfigMaxCostUsd(projectRoot) {
       return null;
     }
     console.warn(
-      `[swarm/board-store] Failed to load Equaxis config for cost brake (${projectRoot}), applying conservative fallback cap ($${DEFAULT_FALLBACK_MAX_COST_USD}):`,
-      err instanceof Error ? err.message : String(err)
+      "[swarm/board-store] Failed to load Equaxis config for cost brake; applying conservative fallback cap:",
+      {
+        projectRoot,
+        fallbackCapUsd: DEFAULT_FALLBACK_MAX_COST_USD,
+        error: err instanceof Error ? err.message : String(err)
+      }
     );
     return DEFAULT_FALLBACK_MAX_COST_USD;
   }
