@@ -52,13 +52,14 @@ class PaRtcChannel extends ChangeNotifier {
   PaRtcChannel({
     PaRtcPeerAdapter? adapter,
     this.handshakeTimeout = kPaRtcHandshakeTimeout,
-  }) : _adapter = adapter ?? NoopPaRtcPeerAdapter();
+  })  : _adapter = adapter ?? NoopPaRtcPeerAdapter(),
+        _enabled = adapter != null && adapter is! NoopPaRtcPeerAdapter;
 
   final PaRtcPeerAdapter _adapter;
   final Duration handshakeTimeout;
 
   PaRtcState _state = PaRtcState.idle;
-  bool _enabled = true;
+  bool _enabled;
   String _activeNodeId = '';
   String _activeConnGen = '';
   String _targetDeviceId = '';
@@ -67,16 +68,19 @@ class PaRtcChannel extends ChangeNotifier {
 
   final Map<String, ({String streamId, int lastSeq})> _seqCursor = {};
 
+  /// 当前运行环境是否已接入真实原生 WebRTC PeerConnection 适配器（非 Noop 回退）。
+  bool get isSupported => _adapter is! NoopPaRtcPeerAdapter;
   PaRtcState get state => _state;
-  bool get enabled => _enabled;
+  bool get enabled => isSupported && _enabled;
   String get activeNodeId => _activeNodeId;
   String get activeConnGen => _activeConnGen;
-  String get badgeLabel => _state == PaRtcState.connected ? '直连' : '中继';
+  String get badgeLabel => isSupported && _state == PaRtcState.connected ? '直连' : '中继';
 
   void setEnabled(bool nextEnabled) {
-    if (_enabled == nextEnabled) return;
-    _enabled = nextEnabled;
-    if (!nextEnabled) {
+    final effective = isSupported && nextEnabled;
+    if (_enabled == effective) return;
+    _enabled = effective;
+    if (!effective) {
       unawaited(closeSession(fallback: false));
     }
     notifyListeners();

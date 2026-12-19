@@ -42,7 +42,10 @@ export type StoredPairingRow = {
   claimed_at: string | null;
   pending_device_token: string | null;
   pending_approval_secret?: string | null;
+  claim_secret_hash?: string | null;
 };
+
+const cloudClaimRateLimits = new Map<string, { attempts: number; resetAt: number; lockedUntil: number }>();
 
 export async function sha256Hex(value: string): Promise<string> {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
@@ -74,8 +77,16 @@ function randomBase64Url(byteLen: number): string {
 }
 
 function randomPairCode(): string {
-  const arr = crypto.getRandomValues(new Uint32Array(1));
-  return String(arr[0] % 1_000_000).padStart(6, "0");
+  // 拒绝采样避免 2^32 % 1_000_000 产生的模偏差（消除 CodeQL biased-cryptographic-random）
+  const range = 1_000_000;
+  const limit = Math.floor(0x1_0000_0000 / range) * range;
+  const arr = new Uint32Array(1);
+  while (true) {
+    crypto.getRandomValues(arr);
+    if (arr[0] < limit) {
+      return String(arr[0] % range).padStart(6, "0");
+    }
+  }
 }
 
 async function computeVerifyCode(pairId: string, deviceId: string): Promise<string> {
@@ -116,12 +127,14 @@ export function initPairingTables(sql: SqlStorage): void {
       verify_code TEXT,
       claimed_at TEXT,
       pending_device_token TEXT,
-      pending_approval_secret TEXT
+      pending_approval_secret TEXT,
+      claim_secret_hash TEXT
     );
   `);
   for (const alterSql of [
     "ALTER TABLE devices ADD COLUMN approval_secret TEXT",
-    "ALTER TABLE pairings ADD COLUMN pending_approval_secret TEXT"
+    "ALTER TABLE pairings ADD COLUMN pending_approval_secret TEXT",
+    "ALTER TABLE pairings ADD COLUMN claim_secret_hash TEXT"
   ]) {
     try {
       sql.exec(alterSql);
@@ -232,6 +245,13 @@ export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string,
     return { ok: false, statusCode: 400, error: "pairId or pairCode is required" };
   }
 
+  // 检查发起方是否因高频猜码处于临时限流窗口（避免多票据并发时被全局锁死 DoS）
+  const nowMs = Date.now();
+  const rateState = cloudClaimRateLimits.get(cleanDeviceId);
+  if (rateState && rateState.lockedUntil > nowMs) {
+    return { ok: false, statusCode: 429, error: "pair_locked" };
+  }
+
   let target: StoredPairingRow | null = null;
   if (rawPairId) {
     target =
@@ -261,27 +281,43 @@ export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string,
       .toArray();
     target = openRows.find((r) => r.pair_code === rawCode) ?? null;
     if (!target) {
-      let anyLocked = false;
-      for (const r of openRows) {
-        const nextAttempts = r.attempts + 1;
-        const locked = nextAttempts >= r.max_attempts;
-        if (locked) anyLocked = true;
+      // 仅在系统恰好只有 1 张 open 票据时递增其失败次数（防换 deviceId 暴力猜码）；
+      // 存在多张并发 open 票据时绝不连坐锁死无关票据，仅对发起 deviceId 执行独立限流锁定。
+      if (openRows.length === 1) {
+        const sole = openRows[0];
+        const nextAttempts = sole.attempts + 1;
+        const locked = nextAttempts >= sole.max_attempts;
         sql.exec(
           "UPDATE pairings SET attempts = ?, status = ? WHERE pair_id = ?",
           nextAttempts,
           locked ? "locked" : "open",
-          r.pair_id
+          sole.pair_id
         );
+        return {
+          ok: false,
+          statusCode: locked ? 429 : 401,
+          error: locked ? "pair_locked" : "invalid_pair_code"
+        };
       }
+      const nextCount = (rateState && rateState.resetAt > nowMs ? rateState.attempts : 0) + 1;
+      const locked = nextCount >= MAX_PAIR_ATTEMPTS;
+      cloudClaimRateLimits.set(cleanDeviceId, {
+        attempts: nextCount,
+        resetAt: nowMs + PAIR_TTL_MS,
+        lockedUntil: locked ? nowMs + PAIR_TTL_MS : 0
+      });
       return {
         ok: false,
-        statusCode: anyLocked ? 429 : 401,
-        error: anyLocked ? "pair_locked" : "invalid_pair_code"
+        statusCode: locked ? 429 : 401,
+        error: locked ? "pair_locked" : "invalid_pair_code"
       };
     }
   }
 
+  cloudClaimRateLimits.delete(cleanDeviceId);
   const verifyCode = await computeVerifyCode(target.pair_id, cleanDeviceId);
+  const claimSecret = `eqcs_${randomBase64Url(24)}`;
+  const claimSecretHash = await sha256Hex(claimSecret);
   const claimedAt = new Date().toISOString();
   sql.exec(
     `UPDATE pairings
@@ -292,7 +328,8 @@ export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string,
          claimed_platform = ?,
          claimed_public_key = ?,
          verify_code = ?,
-         claimed_at = ?
+         claimed_at = ?,
+         claim_secret_hash = ?
      WHERE pair_id = ?`,
     cleanDeviceId,
     deviceName,
@@ -301,6 +338,7 @@ export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string,
     publicKey,
     verifyCode,
     claimedAt,
+    claimSecretHash,
     target.pair_id
   );
 
@@ -309,6 +347,7 @@ export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string,
     pairId: target.pair_id,
     status: "pending_approval",
     verifyCode,
+    claimSecret,
     expiresAt: target.expires_at,
     request: {
       pairId: target.pair_id,
@@ -402,7 +441,12 @@ export function rejectCloudPairTicket(sql: SqlStorage, pairId: string) {
   return { ok: true, pairId: target.pair_id, status: "rejected" };
 }
 
-export function readAndConsumeCloudPairStatus(sql: SqlStorage, pairId: string, deviceId: string) {
+export async function readAndConsumeCloudPairStatus(
+  sql: SqlStorage,
+  pairId: string,
+  deviceId: string,
+  claimSecret = ""
+) {
   cleanupExpiredPairings(sql);
   const target =
     sql.exec<StoredPairingRow>("SELECT * FROM pairings WHERE pair_id = ?", pairId.trim()).toArray()[0] ??
@@ -411,6 +455,16 @@ export function readAndConsumeCloudPairStatus(sql: SqlStorage, pairId: string, d
   const cleanDeviceId = deviceId.trim();
   if (target.claimed_device_id && cleanDeviceId && target.claimed_device_id !== cleanDeviceId) {
     return { ok: false, statusCode: 403, error: "device_mismatch" };
+  }
+  const cleanSecret = claimSecret.trim();
+  if (target.claim_secret_hash) {
+    if (!cleanSecret) {
+      return { ok: false, statusCode: 403, error: "claim_secret_required" };
+    }
+    const candidateHash = await sha256Hex(cleanSecret);
+    if (!(await timingSafeEqualStr(candidateHash, target.claim_secret_hash))) {
+      return { ok: false, statusCode: 403, error: "invalid_claim_secret" };
+    }
   }
   if (target.status === "approved" && target.pending_device_token && target.claimed_device_id) {
     if (!cleanDeviceId || cleanDeviceId !== target.claimed_device_id) {

@@ -123,4 +123,14 @@ void main() {
     expect(rtc.badgeLabel, '中继');
     expect(rtc.shouldUseDirect('list_sessions', 'win-2'), isFalse);
   });
+
+  test('默认 NoopPaRtcPeerAdapter 诚实标记 isSupported=false 且不可被虚报启用', () {
+    final rtc = PaRtcChannel();
+    addTearDown(rtc.dispose);
+    expect(rtc.isSupported, isFalse);
+    expect(rtc.enabled, isFalse);
+    expect(rtc.badgeLabel, '中继');
+    rtc.setEnabled(true);
+    expect(rtc.enabled, isFalse);
+  });
 }

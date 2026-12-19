@@ -140,13 +140,26 @@ test("M1 配对与安全：6位配对码认领、防连错5次锁定、单次消
   assert.equal(appRes.status, 200);
 
   const wrongDevStatus = await fetch(
-    `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(ticket.pairId)}&deviceId=other`
+    `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(ticket.pairId)}&deviceId=other`,
+    { headers: { "X-Equaxis-Claim-Secret": claimed.claimSecret } }
   );
   assert.equal(wrongDevStatus.status, 403);
 
+  // 未携带或错误 claimSecret 即使知道 pairId+deviceId 也严禁抢夺明文凭证
+  const missingSecretStatus = await fetch(
+    `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(ticket.pairId)}&deviceId=phone-android-1`
+  );
+  assert.equal(missingSecretStatus.status, 403);
+  const wrongSecretStatus = await fetch(
+    `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(ticket.pairId)}&deviceId=phone-android-1`,
+    { headers: { "X-Equaxis-Claim-Secret": "eqcs_forged" } }
+  );
+  assert.equal(wrongSecretStatus.status, 403);
+
   const okStatus = await (
     await fetch(
-      `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(ticket.pairId)}&deviceId=phone-android-1`
+      `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(ticket.pairId)}&deviceId=phone-android-1`,
+      { headers: { "X-Equaxis-Claim-Secret": claimed.claimSecret } }
     )
   ).json();
   assert.equal(okStatus.status, "approved");
@@ -155,7 +168,8 @@ test("M1 配对与安全：6位配对码认领、防连错5次锁定、单次消
 
   const secondPoll = await (
     await fetch(
-      `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(ticket.pairId)}&deviceId=phone-android-1`
+      `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(ticket.pairId)}&deviceId=phone-android-1`,
+      { headers: { "X-Equaxis-Claim-Secret": claimed.claimSecret } }
     )
   ).json();
   assert.equal(secondPoll.status, "consumed");
@@ -202,17 +216,20 @@ test("M1 配对与安全：6位配对码认领、防连错5次锁定、单次消
       body: JSON.stringify({})
     })
   ).json();
-  await fetch(`${relay.baseUrl}/api/pair/claim`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      pairCode: ticket3.pairCode,
-      deviceId: "pc-home-2",
-      deviceName: "家里主机",
-      role: "node",
-      platform: "win32"
+  const claim3 = await (
+    await fetch(`${relay.baseUrl}/api/pair/claim`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pairCode: ticket3.pairCode,
+        deviceId: "pc-home-2",
+        deviceName: "家里主机",
+        role: "node",
+        platform: "win32"
+      })
     })
-  });
+  ).json();
+  assert.ok(claim3.claimSecret, "claim 必须下发一次性 claimSecret");
   await fetch(`${relay.baseUrl}/api/pair/approve`, {
     method: "POST",
     headers: { Authorization: `Bearer ${okStatus.deviceToken}`, "Content-Type": "application/json" },
@@ -220,7 +237,8 @@ test("M1 配对与安全：6位配对码认领、防连错5次锁定、单次消
   });
   const pcStatus = await (
     await fetch(
-      `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(ticket3.pairId)}&deviceId=pc-home-2`
+      `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(ticket3.pairId)}&deviceId=pc-home-2`,
+      { headers: { "X-Equaxis-Claim-Secret": claim3.claimSecret } }
     )
   ).json();
   assert.match(pcStatus.deviceToken, /^eqdv_/);

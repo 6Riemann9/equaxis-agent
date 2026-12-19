@@ -103,6 +103,7 @@ export async function claimPairingCodeHttp(params: {
   pairId: string;
   status: string;
   verifyCode: string;
+  claimSecret?: string;
   expiresAt: string;
 }> {
   const endpoint = buildRelayHttpEndpoint(params.relayUrl, "/api/pair/claim");
@@ -122,6 +123,7 @@ export async function claimPairingCodeHttp(params: {
     pairId: string;
     status: string;
     verifyCode: string;
+    claimSecret?: string;
     expiresAt: string;
   }>(res, "Failed to claim pairing code");
   return {
@@ -129,6 +131,7 @@ export async function claimPairingCodeHttp(params: {
     pairId: String(data.pairId ?? ""),
     status: String(data.status ?? "claimed"),
     verifyCode: String(data.verifyCode ?? ""),
+    ...(typeof data.claimSecret === "string" && data.claimSecret ? { claimSecret: data.claimSecret } : {}),
     expiresAt: String(data.expiresAt ?? "")
   };
 }
@@ -149,12 +152,17 @@ export async function readPairingStatusOnceHttp(params: {
   relayUrl: string;
   pairId: string;
   deviceId: string;
+  claimSecret?: string;
 }): Promise<PairStatusPollResult> {
   const endpoint = buildRelayHttpEndpoint(params.relayUrl, "/api/pair/status", {
     pairId: params.pairId,
     deviceId: params.deviceId
   });
-  const res = await fetch(endpoint, { method: "GET" });
+  const headers: Record<string, string> = {};
+  if (params.claimSecret) {
+    headers["X-Equaxis-Claim-Secret"] = params.claimSecret;
+  }
+  const res = await fetch(endpoint, { method: "GET", headers });
   let data: (PairStatusPollResult & { ok?: boolean; error?: string }) | null = null;
   try {
     data = (await res.json()) as PairStatusPollResult & { ok?: boolean; error?: string };
@@ -259,6 +267,7 @@ export async function waitForPairingApprovalHttp(params: {
   relayUrl: string;
   pairId: string;
   deviceId: string;
+  claimSecret?: string;
   timeoutMs?: number;
   pollIntervalMs?: number;
   signal?: AbortSignal;
@@ -282,7 +291,8 @@ export async function waitForPairingApprovalHttp(params: {
       const st = await readPairingStatusOnceHttp({
         relayUrl: params.relayUrl,
         pairId: params.pairId,
-        deviceId: params.deviceId
+        deviceId: params.deviceId,
+        claimSecret: params.claimSecret
       });
       if (st.status === "approved" && st.deviceToken) {
         return {
@@ -362,6 +372,7 @@ export async function executeNodePairClaim(params: {
     relayUrl,
     pairId: claim.pairId,
     deviceId,
+    claimSecret: claim.claimSecret,
     timeoutMs: params.timeoutMs,
     signal: controller.signal
   })

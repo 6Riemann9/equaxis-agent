@@ -415,13 +415,17 @@ export class PaRelayWebClient {
     method: "GET" | "POST" = "GET",
     body?: unknown,
     withAuth = true,
-    relayBase?: string
+    relayBase?: string,
+    extraHeaders?: Record<string, string>
   ): Promise<T> {
     const base = normalizeHttpOrigin(relayBase ?? this.getRelayUrl());
     if (!base) {
       throw new Error("Relay address is not configured");
     }
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...(extraHeaders ?? {})
+    };
     if (withAuth && this.token) {
       headers.Authorization = `Bearer ${this.token}`;
     }
@@ -752,6 +756,7 @@ export class PaRelayWebClient {
         ok: boolean;
         pairId: string;
         verifyCode: string;
+        claimSecret?: string;
         expiresAt: string;
       }>(
         "/api/pair/claim",
@@ -775,6 +780,7 @@ export class PaRelayWebClient {
       this.emitUiState();
 
       const activePairId = res.pairId;
+      const activeClaimSecret = typeof res.claimSecret === "string" ? res.claimSecret : "";
       this.pairPollTimer = setInterval(() => {
         if (!this.pendingPair || this.token) {
           this.stopPairPolling();
@@ -788,7 +794,9 @@ export class PaRelayWebClient {
           `/api/pair/status?pairId=${encodeURIComponent(activePairId)}&deviceId=${encodeURIComponent(this.deviceId)}`,
           "GET",
           undefined,
-          false
+          false,
+          undefined,
+          activeClaimSecret ? { "X-Equaxis-Claim-Secret": activeClaimSecret } : undefined
         )
           .then((st) => {
             if (st.status === "approved" && st.deviceToken) {

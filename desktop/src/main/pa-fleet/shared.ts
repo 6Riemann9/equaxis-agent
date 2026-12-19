@@ -338,7 +338,7 @@ export function buildClientWsUrl(relayUrl: string, token: string): string {
 export function quoteCliArg(value: string): string {
   if (!value) return '""';
   if (/^[A-Za-z0-9._:/=?&@-]+$/.test(value)) return value;
-  return `"${value.replace(/"/g, '\\"')}"`;
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
 export function resolveNearestCanonicalPath(targetPath: string): string {

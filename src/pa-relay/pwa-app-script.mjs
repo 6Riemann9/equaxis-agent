@@ -815,8 +815,8 @@ function onCmdRes(f){
 }
 function loadDiffF(fp){if(!fp||diff.patches[fp])return;diff.patches[fp]={loading:true,patch:""};rDiff();sendCmd("get_diff_file",{cwd:diff.cwd||curCwd(),filePath:fp},{filePath:fp});}
 
-async function apiReq(path,method="GET",body=null,withAuth=true){
-  const hd={"Content-Type":"application/json"};
+async function apiReq(path,method="GET",body=null,withAuth=true,extraHeaders=null){
+  const hd={"Content-Type":"application/json",...(extraHeaders||{})};
   if(withAuth&&tok)hd["Authorization"]="Bearer "+tok;
   const res=await fetch(baseUrl()+path,{method,headers:hd,...(body?{body:JSON.stringify(body)}:{})});
   const data=await res.json().catch(()=>({ok:false,error:"响应解析失败"}));
@@ -830,12 +830,13 @@ async function startPairClaim({pairId,pairCode}){
     stopPairPoll();
     const dn=($("deviceNameInput")?.value||"").trim()||("手机网页 · "+(navigator.platform||"Web").slice(0,16));
     const res=await apiReq("/api/pair/claim","POST",{...(pairId?{pairId}:{}),...(pairCode?{pairCode}:{}),deviceId:devId,deviceName:dn,role:"client",platform:"web"},false);
-    pairState={pairId:res.pairId,verifyCode:res.verifyCode,statusText:"请在已授权电脑确认接入..."};
+    pairState={pairId:res.pairId,verifyCode:res.verifyCode,claimSecret:res.claimSecret||"",statusText:"请在已授权电脑确认接入..."};
     rAuth();
     pairPollTmr=setInterval(async()=>{
       if(!pairState||tok){stopPairPoll();return;}
       try{
-        const st=await apiReq("/api/pair/status?pairId="+encodeURIComponent(pairState.pairId)+"&deviceId="+encodeURIComponent(devId),"GET",null,false);
+        const stHeaders=pairState.claimSecret?{"X-Equaxis-Claim-Secret":pairState.claimSecret}:null;
+        const st=await apiReq("/api/pair/status?pairId="+encodeURIComponent(pairState.pairId)+"&deviceId="+encodeURIComponent(devId),"GET",null,false,stHeaders);
         if(st.status==="approved"&&st.deviceToken){
           stopPairPoll();pairState=null;tok=st.deviceToken;lsS("eq.pa.token",tok);
           toast("配对成功，正在接入舰队");rAll();connectWs();

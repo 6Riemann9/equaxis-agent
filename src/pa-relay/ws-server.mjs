@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const DEFAULT_MAX_WS_MESSAGE_BYTES = 4 * 1024 * 1024;
 
 function encodeWsFrame(opcode, payloadBuf) {
   const len = payloadBuf.length;
@@ -28,7 +29,8 @@ function encodeWsFrame(opcode, payloadBuf) {
  * 零外部依赖的 RFC 6455 WebSocket 服务端升级封装（供 Local/VPS 自托管 PA Relay 使用）。
  * 兼容标准 Browser / Node WebSocket `send()` / `close()` / EventEmitter 事件模型。
  */
-export function upgradeToWebSocket(req, socket, head) {
+export function upgradeToWebSocket(req, socket, head, { maxMessageBytes = DEFAULT_MAX_WS_MESSAGE_BYTES } = {}) {
+  const maxBytes = Math.max(1024, Number(maxMessageBytes) || DEFAULT_MAX_WS_MESSAGE_BYTES);
   const key = req.headers["sec-websocket-key"];
   if (typeof key !== "string" || !key.trim()) {
     socket.destroy();
@@ -57,6 +59,7 @@ export function upgradeToWebSocket(req, socket, head) {
   let buffer = head?.length ? Buffer.from(head) : Buffer.alloc(0);
   let fragOpcode = 0;
   let fragChunks = [];
+  let fragBytes = 0;
 
   const cleanup = () => {
     if (closed) return;
@@ -100,6 +103,11 @@ export function upgradeToWebSocket(req, socket, head) {
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
+      if (!masked) {
+        // RFC 6455 §5.1：服务端收到未掩码的客户端帧必须以 1002 Protocol Error 关闭连接
+        emitter.close(1002, "Client frames must be masked");
+        return;
+      }
       let payloadLen = b1 & 0x7f;
       let offset = 2;
 
@@ -110,12 +118,16 @@ export function upgradeToWebSocket(req, socket, head) {
       } else if (payloadLen === 127) {
         if (buffer.length < offset + 8) return;
         const bigLen = buffer.readBigUInt64BE(offset);
-        if (bigLen > 16n * 1024n * 1024n) {
+        if (bigLen > BigInt(maxBytes)) {
           emitter.close(1009, "Payload too large");
           return;
         }
         payloadLen = Number(bigLen);
         offset += 8;
+      }
+      if (payloadLen > maxBytes) {
+        emitter.close(1009, "Payload too large");
+        return;
       }
 
       const maskOffset = offset;
@@ -144,13 +156,22 @@ export function upgradeToWebSocket(req, socket, head) {
       if (opcode !== 0x0) {
         fragOpcode = opcode;
         fragChunks = [payload];
+        fragBytes = payload.length;
       } else {
+        if (fragBytes + payload.length > maxBytes) {
+          fragChunks = [];
+          fragBytes = 0;
+          emitter.close(1009, "Fragmented message too large");
+          return;
+        }
         fragChunks.push(payload);
+        fragBytes += payload.length;
       }
 
       if (fin) {
         const full = fragChunks.length === 1 ? fragChunks[0] : Buffer.concat(fragChunks);
         fragChunks = [];
+        fragBytes = 0;
         if (fragOpcode === 0x1 || fragOpcode === 0x2) {
           emitter.emit("message", full.toString("utf8"));
         }
@@ -159,6 +180,11 @@ export function upgradeToWebSocket(req, socket, head) {
   };
 
   socket.on("data", (chunk) => {
+    if (buffer.length + chunk.length > maxBytes + 64 * 1024) {
+      buffer = Buffer.alloc(0);
+      emitter.close(1009, "Receive buffer limit exceeded");
+      return;
+    }
     buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
     pump();
   });

@@ -883,8 +883,14 @@ class _ChatScreenState extends State<ChatScreen> {
               contentPadding: EdgeInsets.zero,
               dense: true,
               title: Text('WebRTC 直连加速', style: TextStyle(fontSize: 12.5, color: p.textPrimary)),
+              subtitle: c.rtcChannel.isSupported
+                  ? null
+                  : Text(
+                      '预览版暂未接入原生 WebRTC，统一走加密 WSS 中继',
+                      style: TextStyle(fontSize: 11, color: p.textMuted),
+                    ),
               value: c.rtcEnabled,
-              onChanged: (v) => c.setRtcEnabled(v),
+              onChanged: c.rtcChannel.isSupported ? (v) => c.setRtcEnabled(v) : null,
             ),
             const SizedBox(height: 12),
             Text('在线设备 (${nodes.where((n) => n.online).length}/${nodes.length})',
