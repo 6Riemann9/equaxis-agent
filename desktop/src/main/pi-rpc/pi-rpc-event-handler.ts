@@ -1,3 +1,4 @@
+import { shouldRequestPlanConfirmation } from "#protocol/plan-mode";
 import { summarizeShellExecution } from "#protocol/sandbox-spec";
 import { createVerificationProjection } from "#protocol/verification";
 import type { ToolExecutionCard } from "../../shared/protocol.js";
@@ -38,6 +39,9 @@ export interface PiRpcStreamState {
   awaitingNextTurnStart?: boolean;
   turnInProgress?: boolean;
   interruptingForSteer?: boolean;
+  lastUserPrompt?: string;
+  turnAssistantText?: string;
+  turnHasTodoPlan?: boolean;
   review?: ReturnType<typeof createVerificationProjection>;
   reviewToolIds?: Set<string>;
 }
@@ -89,6 +93,12 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
       } else if (routed.route === "approval_staged") {
         stageStructuredApprovalEvent(ctx.stagedStructuredEvents, routed.payload);
       } else if (routed.route === "agent_event") {
+        if (
+          routed.event.type === "todo_updated" &&
+          (streamState.isRunning || streamState.turnInProgress)
+        ) {
+          streamState.turnHasTodoPlan = true;
+        }
         ctx.emit(routed.event);
       }
       return;
@@ -137,6 +147,8 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
     streamState.agentStartCounter += 1;
     streamState.awaitingNextTurnStart = false;
     streamState.isRunning = true;
+    streamState.turnAssistantText = "";
+    streamState.turnHasTodoPlan = false;
     ctx.emit({ sessionId, type: "status", isRunning: true });
     return;
   }
@@ -237,8 +249,16 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
 
   if (type === "message_start") {
     const msg = raw.message as Record<string, any> | undefined;
+    if (msg?.role === "user") {
+      const userText = extractTextFromContent(msg.content);
+      if (userText) streamState.lastUserPrompt = userText;
+      streamState.turnAssistantText = "";
+      streamState.turnHasTodoPlan = false;
+      return;
+    }
     if (msg?.role === "assistant") {
       streamState.turnInProgress = true;
+      streamState.turnAssistantText = "";
       const messageId = generateBackendMessageId();
       streamState.currentMessageId = messageId;
       streamState.lastAssistantMessageId = messageId;
@@ -266,6 +286,7 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
     if (!ev) return;
 
     if (ev.type === "text_delta" && typeof ev.delta === "string") {
+      streamState.turnAssistantText = (streamState.turnAssistantText ?? "") + ev.delta;
       ctx.emit({ sessionId, type: "text_delta", messageId, delta: ev.delta });
     } else if (ev.type === "thinking_delta" && typeof ev.delta === "string") {
       ctx.emit({ sessionId, type: "thinking_delta", messageId, delta: ev.delta });
@@ -284,6 +305,9 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
     }
     streamState.lastAssistantMessageId = messageId;
     const toolName = String(raw.toolName ?? "tool");
+    if (toolName === "todo_write") {
+      streamState.turnHasTodoPlan = true;
+    }
     const isCheck = streamState.review?.isCheckTool(toolName, raw.args);
     const filePath = isCheck ? undefined : extractToolFilePath(raw.args);
     const writeAdded = isCheck ? undefined : extractWriteAddedLines(toolName, raw.args);
@@ -375,6 +399,11 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
 
   if (type === "message_end") {
     const msg = raw.message as Record<string, any> | undefined;
+    if (msg?.role === "user") {
+      const userText = extractTextFromContent(msg.content);
+      if (userText) streamState.lastUserPrompt = userText;
+      return;
+    }
     if (msg?.role === "assistant") {
       const messageId =
         streamState.currentMessageId ?? streamState.lastAssistantMessageId ?? `msg_${Date.now()}`;
@@ -429,11 +458,18 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
               ...(Number.isFinite(rawCostTotal) && rawCostTotal > 0 ? { costUsd: rawCostTotal } : {})
             }
           : undefined;
+      const assistantText = extractTextFromContent(msg.content) || streamState.turnAssistantText || "";
       const planPending =
         ctx.permissionMode === "plan" &&
         stopReason !== "toolUse" &&
         stopReason !== "error" &&
-        !isAborted;
+        !isAborted &&
+        shouldRequestPlanConfirmation({
+          userPrompt: streamState.lastUserPrompt ?? "",
+          assistantText,
+          hasTodoPlan: Boolean(streamState.turnHasTodoPlan),
+          aborted: isAborted
+        });
       ctx.emit({
         sessionId,
         type: "message_end",
@@ -445,6 +481,7 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
         ...(usage ? { usage } : {})
       });
       streamState.currentMessageId = null;
+      streamState.turnAssistantText = "";
     }
     return;
   }
@@ -470,6 +507,9 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
     streamState.isRunning = false;
     streamState.turnInProgress = false;
     streamState.currentMessageId = null;
+    streamState.lastUserPrompt = "";
+    streamState.turnAssistantText = "";
+    streamState.turnHasTodoPlan = false;
     ctx.activeTools.clear();
     ctx.toolMessageByCallId.clear();
     ctx.stagedStructuredEvents.length = 0;

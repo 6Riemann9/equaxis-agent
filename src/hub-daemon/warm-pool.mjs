@@ -1,8 +1,31 @@
 import path from "node:path";
+import { loadEquaxisConfig } from "../equaxis-config.mjs";
+import { resolveEffectiveExtensionSelection } from "../runtime-profiles.mjs";
 import { normalizeFsPathForCompare, nowIso } from "./security-utils.mjs";
 import { extractBackendPid, isBackendAlive } from "./session-approvals.mjs";
 
 const DEFAULT_MAX_IDLE_MS = 15 * 60_000;
+
+export function computeExtensionConfigFingerprint(cwd, options = {}) {
+  try {
+    const env = options?.env ?? process.env;
+    const cfg = loadEquaxisConfig(
+      cwd,
+      options?.globalConfigPath ? { globalConfigPath: options.globalConfigPath } : undefined
+    );
+    const profile = String(cfg?.runtime?.profile ?? "full");
+    const selection = resolveEffectiveExtensionSelection(profile, cfg?.extensions ?? {}, env);
+    return JSON.stringify({
+      profile,
+      slim: Boolean(cfg?.extensions?.slim),
+      enabled: selection?.enabled ?? null,
+      disabled: selection?.disabled ?? null
+    });
+  } catch {
+    // catch-ok: 读取配置失败时不阻断预热池，按空指纹保守回退
+    return "";
+  }
+}
 
 /**
  * Hub Daemon 单机 Warm Standby 预热池：
@@ -20,6 +43,7 @@ export function createWarmStandbyPool({
   let warmingCwd = null;
   let warmingExecutionEnv = null;
   let warmingPermissionMode = null;
+  let warmingExtFingerprint = null;
   let disposed = false;
   let hits = 0;
   let misses = 0;
@@ -50,13 +74,15 @@ export function createWarmStandbyPool({
   } = {}) => {
     if (disposed || typeof createBackend !== "function") return false;
     const resolvedCwd = path.resolve(cwd || process.cwd());
+    const extFingerprint = computeExtensionConfigFingerprint(resolvedCwd);
 
     if (
       slot &&
       isSlotAlive(slot) &&
       normalizeFsPathForCompare(slot.cwd, platform) === normalizeFsPathForCompare(resolvedCwd, platform) &&
       slot.executionEnv === executionEnv &&
-      slot.permissionMode === permissionMode
+      slot.permissionMode === permissionMode &&
+      slot.extensionFingerprint === extFingerprint
     ) {
       return true;
     }
@@ -67,7 +93,8 @@ export function createWarmStandbyPool({
         warmingCwd &&
         normalizeFsPathForCompare(warmingCwd, platform) === normalizeFsPathForCompare(resolvedCwd, platform) &&
         warmingExecutionEnv === executionEnv &&
-        warmingPermissionMode === permissionMode
+        warmingPermissionMode === permissionMode &&
+        warmingExtFingerprint === extFingerprint
       ) {
         return warmingPromise;
       }
@@ -78,7 +105,8 @@ export function createWarmStandbyPool({
         isSlotAlive(slot) &&
         normalizeFsPathForCompare(slot.cwd, platform) === normalizeFsPathForCompare(resolvedCwd, platform) &&
         slot.executionEnv === executionEnv &&
-        slot.permissionMode === permissionMode
+        slot.permissionMode === permissionMode &&
+        slot.extensionFingerprint === extFingerprint
       ) {
         return true;
       }
@@ -93,6 +121,7 @@ export function createWarmStandbyPool({
     warmingCwd = resolvedCwd;
     warmingExecutionEnv = executionEnv;
     warmingPermissionMode = permissionMode;
+    warmingExtFingerprint = extFingerprint;
     const startedAt = Date.now();
     const task = (async () => {
       let capturedPid = null;
@@ -104,6 +133,7 @@ export function createWarmStandbyPool({
           cwd: resolvedCwd,
           permissionMode,
           executionEnv,
+          extensionFingerprint: extFingerprint,
           model,
           thinkingLevel,
           onChildPid: (childPid) => {
@@ -124,6 +154,7 @@ export function createWarmStandbyPool({
           cwd: resolvedCwd,
           permissionMode,
           executionEnv,
+          extensionFingerprint: extFingerprint,
           model,
           thinkingLevel
         });
@@ -143,6 +174,7 @@ export function createWarmStandbyPool({
           cwd: resolvedCwd,
           permissionMode,
           executionEnv,
+          extensionFingerprint: extFingerprint,
           model,
           thinkingLevel,
           pid: capturedPid ?? extractBackendPid(backend),
@@ -168,6 +200,7 @@ export function createWarmStandbyPool({
           warmingCwd = null;
           warmingExecutionEnv = null;
           warmingPermissionMode = null;
+          warmingExtFingerprint = null;
         }
       }
     })();
@@ -207,15 +240,18 @@ export function createWarmStandbyPool({
     }
 
     const resolvedCwd = path.resolve(cwd || process.cwd());
+    const expectedExtFingerprint = computeExtensionConfigFingerprint(resolvedCwd);
+    const extMatches = !slot?.extensionFingerprint || slot.extensionFingerprint === expectedExtFingerprint;
     if (
       !slot ||
       !isSlotAlive(slot) ||
+      !extMatches ||
       normalizeFsPathForCompare(slot.cwd, platform) !== normalizeFsPathForCompare(resolvedCwd, platform)
     ) {
-      if (slot && !isSlotAlive(slot)) {
-        const dead = slot;
+      if (slot && (!isSlotAlive(slot) || !extMatches)) {
+        const stale = slot;
         slot = null;
-        void stopBackendQuietly(dead.backend);
+        void stopBackendQuietly(stale.backend);
       }
       misses += 1;
       return null;

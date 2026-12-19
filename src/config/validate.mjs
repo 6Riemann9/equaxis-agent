@@ -98,6 +98,11 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
 
   assertRecord(config.extensions, configPath, "extensions");
   assertLocalPath(config.extensions.manifest, configPath, "extensions.manifest");
+  if (config.extensions.slim !== undefined) {
+    assertBoolean(config.extensions.slim, configPath, "extensions.slim");
+  } else if (!Object.isFrozen(config.extensions)) {
+    config.extensions.slim = false;
+  }
   for (const field of ["enabled", "disabled"]) {
     assertNonEmptyStringArray(config.extensions[field], configPath, `extensions.${field}`);
   }

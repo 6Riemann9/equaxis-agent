@@ -226,7 +226,14 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
       services: { ...base.runtime.services, ...(normalizedCustom.runtime?.services ?? {}) },
       gates: { ...base.runtime.gates, ...(normalizedCustom.runtime?.gates ?? {}) }
     },
-    extensions: { ...base.extensions, ...(normalizedCustom.extensions ?? {}) },
+    extensions: {
+      ...base.extensions,
+      ...(normalizedCustom.extensions ?? {}),
+      slim:
+        normalizedCustom.extensions?.slim !== undefined
+          ? normalizedCustom.extensions.slim
+          : (base.extensions?.slim ?? false)
+    },
     reliability: {
       ...base.reliability,
       ...sanitizedCustomReliability,

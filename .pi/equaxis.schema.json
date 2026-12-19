@@ -191,6 +191,9 @@
           "type": "string",
           "minLength": 1
         },
+        "slim": {
+          "type": "boolean"
+        },
         "enabled": {
           "type": "array",
           "items": {

@@ -283,14 +283,69 @@ test("reliability-harness /mode hot-switches modes, guards writes/prompts, and h
   assert.equal(allowedReadInPlan, undefined);
 
   // 4) --mode rpc 无头模式下 agent_end 绝不阻塞调用 ctx.ui.select
+  const planMessages = [
+    { role: "user", content: [{ type: "text", text: "plan refactor for src/demo.ts" }] },
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "text",
+          text: "## Implementation Plan\n1. Update `src/demo.ts`\n2. Run `node --test tests/permission-cli.test.mjs`"
+        }
+      ]
+    }
+  ];
   selectCalls.length = 0;
   const rpcCtx = makeCtx({ hasUI: true, mode: "rpc" });
-  await agentEnd({ type: "agent_end", messages: [] }, rpcCtx);
+  await agentEnd({ type: "agent_end", messages: planMessages }, rpcCtx);
   assert.equal(selectCalls.length, 0, "agent_end must never block --mode rpc with interactive select");
 
-  // 5) 交互 TUI 下 agent_end 弹出 Plan Mode 确认菜单：选保持 plan 仍停留在 plan，选 acceptEdits 后放行写入
-  nextSelectValue = (_title, options) => options.find((opt) => opt.startsWith("plan "));
+  // 4b) OBS-002：Plan Mode 下空回复、纯只读问答与中止回合不弹出确认菜单
   await agentEnd({ type: "agent_end", messages: [] }, tuiCtx);
+  assert.equal(selectCalls.length, 0, "empty Plan Mode reply must not prompt for confirmation");
+
+  await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "Explain how `permission-cli.mjs` works", systemPrompt: baseUpstreamPrompt },
+    tuiCtx
+  );
+  await agentEnd(
+    {
+      type: "agent_end",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "Explain how `permission-cli.mjs` works" }] },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "It validates permission transitions and formats /mode selections." }]
+        }
+      ]
+    },
+    tuiCtx
+  );
+  assert.equal(selectCalls.length, 0, "read-only Q&A in Plan Mode must not prompt for confirmation");
+
+  await agentEnd(
+    {
+      type: "agent_end",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "plan refactor" }] },
+        {
+          role: "assistant",
+          stopReason: "aborted",
+          content: [{ type: "text", text: "## Implementation Plan\n1. Partial..." }]
+        }
+      ]
+    },
+    tuiCtx
+  );
+  assert.equal(selectCalls.length, 0, "aborted Plan Mode turn must not prompt for confirmation");
+
+  // 5) 交互 TUI 下 agent_end 产出实施计划时弹出 Plan Mode 确认菜单：选保持 plan 仍停留在 plan，选 acceptEdits 后放行写入
+  await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "plan refactor", systemPrompt: baseUpstreamPrompt },
+    tuiCtx
+  );
+  nextSelectValue = (_title, options) => options.find((opt) => opt.startsWith("plan "));
+  await agentEnd({ type: "agent_end", messages: planMessages }, tuiCtx);
   assert.equal(selectCalls.length, 1);
   assert.equal(selectCalls[0].options.some((opt) => opt.startsWith("bypass ")), false);
   const stillBlockedWrite = await toolCall(
@@ -299,9 +354,24 @@ test("reliability-harness /mode hot-switches modes, guards writes/prompts, and h
   );
   assert.equal(stillBlockedWrite?.block, true);
 
-  // 选 acceptEdits 退出 Plan Mode
+  // 选 acceptEdits 退出 Plan Mode（包含 todo_write 计划清单同样触发确认）
   nextSelectValue = (_title, options) => options.find((opt) => opt.startsWith("acceptEdits "));
-  await agentEnd({ type: "agent_end", messages: [] }, tuiCtx);
+  await agentEnd(
+    {
+      type: "agent_end",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "总结一下接下来怎么改" }] },
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", name: "todo_write", arguments: { items: [{ id: "1", title: "edit demo" }] } },
+            { type: "text", text: "已整理好分步清单，待确认。" }
+          ]
+        }
+      ]
+    },
+    tuiCtx
+  );
   assert.equal(selectCalls.length, 2);
   assert.match(statuses.get("equaxis") ?? "", /\(acceptEdits\)/);
 

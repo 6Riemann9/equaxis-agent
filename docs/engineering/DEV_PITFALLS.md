@@ -378,7 +378,7 @@
 ### 待拍板产品边界（Observations）
 
 - **`OBS-001`（工作区外只读探查）**：当前默认策略对工作区外只读命令（如 `read ../...`、`Get-ChildItem -Path ..`）免审批放行（受保护凭据目录仍拦截）。后续是否对 `../` 只读探查加审批或提示，需按产品定位决策。
-- **`OBS-002`（Plan Mode 纯只读问答）**：Plan Mode 面对纯知识问答或只读查询时仍倾向产出改造计划并弹出确认卡片，可评估是否区分「只读问答」与「需要改代码的规划」。
+- **`OBS-002`（Plan Mode 纯只读问答 — 已落地单源区分，边界实证记录）**：已通过零依赖 `#protocol/plan-mode`（`buildPlanModeSystemConstraint` + `shouldRequestPlanConfirmation`）统一接入 CLI `handlePlanModeAgentEnd`、Desktop Direct Pi RPC `handlePiRpcEvent`、Desktop ACP `AcpAdapter` 与 Hub Daemon `buildMessageEndEventPayload` 四条出口。对纯只读问答/代码解释/状态查询且未产出 `todo_write` 清单或实施计划结构的回复不再触发确认卡片/菜单；对包含 `todo_write`、结构化实施计划或明确改动规划意图的回复仍保持确认闭环（已覆盖本地单元测试与集成测试；含糊极短提示词仍按启发式边界保守判定，且完整 Electron 桌面端交互待实机签收）。
 
 ### 刻意保留的平台与工程边界（不要私自“修掉”）
 

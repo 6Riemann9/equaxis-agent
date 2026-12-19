@@ -46,6 +46,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
   },
   extensions: {
     manifest: ".pi/extensions/contracts.json",
+    slim: false,
     enabled: [],
     disabled: []
   },

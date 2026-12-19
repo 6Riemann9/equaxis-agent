@@ -104,6 +104,9 @@ export function createDefaultPiRpcSessionBackend({
   let lastPromptParams = null;
   let stallRetryCount = 0;
   let turnHadTools = false;
+  let lastUserPrompt = "";
+  let turnAssistantText = "";
+  let turnHasTodoPlan = false;
   let isCompacting = false;
   let isAutoRetrying = false;
   let agentStartCounter = 0;
@@ -235,7 +238,10 @@ export function createDefaultPiRpcSessionBackend({
         sessionApprovalRules,
         sessionId,
         syncWatchdogHold,
-        emit
+        emit: (ev) => {
+          if (ev?.type === "todo_updated" && isRunning) turnHasTodoPlan = true;
+          emit(ev);
+        }
       });
       return;
     }
@@ -443,6 +449,8 @@ export function createDefaultPiRpcSessionBackend({
       isRunning = true;
       isCompacting = false;
       isAutoRetrying = false;
+      turnAssistantText = "";
+      turnHasTodoPlan = false;
       stallWatchdog?.startTurn();
       syncWatchdogHold();
       emit({ sessionId, type: "status", isRunning: true });
@@ -495,11 +503,16 @@ export function createDefaultPiRpcSessionBackend({
     if (type === "message_start") {
       const msg = raw.message;
       if (msg?.role === "user") {
+        const userText = extractTextFromContent(msg.content);
+        if (userText) lastUserPrompt = userText;
+        turnAssistantText = "";
+        turnHasTodoPlan = false;
         traceCtl.onUserMessageStart();
       } else if (msg?.role === "assistant") {
         const messageId = `msg_${Date.now()}_${randomUUID().slice(0, 8)}`;
         currentMessageId = messageId;
         lastAssistantMessageId = messageId;
+        turnAssistantText = "";
         currentModelLabel = msg.provider && msg.model ? `${msg.provider}/${msg.model}` : currentModelLabel;
         emit({ sessionId, type: "message_start", messageId, ...(currentModelLabel ? { modelLabel: currentModelLabel } : {}) });
       }
@@ -517,6 +530,7 @@ export function createDefaultPiRpcSessionBackend({
       }
       if ((ev.type === "text_delta" || ev.type === "thinking_delta") && typeof ev.delta === "string") {
         if (ev.delta.length > 0) stallWatchdog?.noteProgress();
+        if (ev.type === "text_delta") turnAssistantText += ev.delta;
         if (!review.isChecking()) emit({ sessionId, type: ev.type, messageId, delta: ev.delta });
       }
       return;
@@ -529,6 +543,7 @@ export function createDefaultPiRpcSessionBackend({
       if (!currentMessageId && !lastAssistantMessageId) currentMessageId = messageId;
       lastAssistantMessageId = messageId;
       const toolName = String(raw.toolName ?? "tool");
+      if (toolName === "todo_write") turnHasTodoPlan = true;
       const isCheck = review.isCheckTool(toolName, raw.args);
       const filePath = isCheck ? undefined : extractToolFilePath(raw.args);
       const writeAdded = isCheck ? undefined : extractWriteAddedLines(toolName, raw.args);
@@ -585,6 +600,11 @@ export function createDefaultPiRpcSessionBackend({
 
     if (type === "message_end") {
       const msg = raw.message;
+      if (msg?.role === "user") {
+        const userText = extractTextFromContent(msg.content);
+        if (userText) lastUserPrompt = userText;
+        return;
+      }
       if (msg?.role === "assistant") {
         const messageId = currentMessageId ?? lastAssistantMessageId ?? `msg_${Date.now()}`;
         const stopReason = String(msg.stopReason ?? "");
@@ -602,11 +622,15 @@ export function createDefaultPiRpcSessionBackend({
           sessionId,
           messageId,
           msg,
-          permissionMode
+          permissionMode,
+          userPrompt: lastUserPrompt,
+          assistantText: turnAssistantText,
+          hasTodoPlan: turnHasTodoPlan
         });
         if (modelLabel) currentModelLabel = modelLabel;
         emit(event);
         currentMessageId = null;
+        turnAssistantText = "";
       }
       return;
     }
@@ -638,6 +662,9 @@ export function createDefaultPiRpcSessionBackend({
       abortRequested = false;
       isRunning = false;
       currentMessageId = null;
+      lastUserPrompt = "";
+      turnAssistantText = "";
+      turnHasTodoPlan = false;
       traceCtl.clearQueue();
       reviewToolIds.clear();
       activeTools.clear();
@@ -770,6 +797,9 @@ export function createDefaultPiRpcSessionBackend({
       lastPromptParams = null;
       stallRetryCount = 0;
       turnHadTools = false;
+      lastUserPrompt = "";
+      turnAssistantText = "";
+      turnHasTodoPlan = false;
       isCompacting = false;
       isAutoRetrying = false;
       agentStartCounter = 0;
@@ -997,6 +1027,9 @@ export function createDefaultPiRpcSessionBackend({
       pendingApprovalRuleSyncCommands.length = 0;
       traceCtl.resetAll();
       isRunning = false;
+      lastUserPrompt = "";
+      turnAssistantText = "";
+      turnHasTodoPlan = false;
 
       destroyStreamSafe(target?.stdin);
       destroyStreamSafe(target?.stdout);
@@ -1020,9 +1053,14 @@ export function createDefaultPiRpcSessionBackend({
         if (!isMidRunStreamingPrompt) {
           stallRetryCount = 0;
           turnHadTools = false;
+          turnAssistantText = "";
+          turnHasTodoPlan = false;
         }
         if (!isMidRunStreamingPrompt || params?.streamingBehavior !== "followUp") {
           lastPromptParams = params && typeof params === "object" ? { ...params } : { message: msgText };
+          if (!isLeadingSlashCommand(msgText)) {
+            lastUserPrompt = msgText;
+          }
         }
       }
       abortRequested = false;

@@ -55,14 +55,15 @@ function validateAndPersistLayer(
   atomicWriteJsonFile(targetPath, doc);
 }
 
-/** 读取当前运行时 Profile 及扩展清单启用/激活状态。 */
+/** 读取当前运行时 Profile、extensions.slim 生效状态及扩展清单启用/激活状态。 */
 export async function listExtensionsAndProfile(
   cwd: string,
   services: EquaxisServices,
-  options: { repoRoot?: string; globalConfigPath?: string } = {}
+  options: { repoRoot?: string; globalConfigPath?: string; env?: NodeJS.ProcessEnv } = {}
 ): Promise<ExtensionsListData> {
   const resolvedCwd = path.resolve(cwd);
   const repoRoot = options.repoRoot ?? services.getRepoRoot();
+  const env = options.env ?? process.env;
 
   const [configMod, profilesMod] = await Promise.all([
     importRepoModule<{
@@ -75,10 +76,25 @@ export async function listExtensionsAndProfile(
       };
     }>("src/equaxis-config.mjs", repoRoot),
     importRepoModule<{
+      SLIM_ENGINEERING_DISABLED_EXTENSIONS?: readonly string[];
       profileExtensionSelection: (
         profile: string,
-        selection?: { enabled?: string[]; disabled?: string[] }
+        selection?: { enabled?: string[]; disabled?: string[]; slim?: boolean }
       ) => { enabled: string[]; disabled?: string[] } | null;
+      resolveEffectiveExtensionSelection?: (
+        profile: string,
+        selection?: { enabled?: string[]; disabled?: string[]; slim?: boolean },
+        env?: NodeJS.ProcessEnv
+      ) => { enabled: string[]; disabled?: string[] } | null;
+      resolveSlimExtensionsState?: (
+        selection?: { enabled?: string[]; disabled?: string[]; slim?: boolean },
+        env?: NodeJS.ProcessEnv
+      ) => {
+        enabled: boolean;
+        configured: boolean;
+        source: "default" | "config" | "env";
+        envOverride: boolean | null;
+      };
     }>("src/runtime-profiles.mjs", repoRoot)
   ]);
 
@@ -96,13 +112,33 @@ export async function listExtensionsAndProfile(
   const manifest = readJsonObjectSafe(manifestPath) ?? { extensions: [] };
   const rawList = Array.isArray(manifest.extensions) ? manifest.extensions : [];
 
-  const selection = profilesMod.profileExtensionSelection(profile, effective?.extensions ?? {});
+  const extCfg = effective?.extensions ?? {};
+  const slimExtensionIds = Array.isArray(profilesMod.SLIM_ENGINEERING_DISABLED_EXTENSIONS)
+    ? profilesMod.SLIM_ENGINEERING_DISABLED_EXTENSIONS.map(String)
+    : [];
+  const slimIdsSet = new Set<string>(slimExtensionIds);
+  const slimState = profilesMod.resolveSlimExtensionsState
+    ? profilesMod.resolveSlimExtensionsState(extCfg, env)
+    : {
+        enabled: Boolean(extCfg?.slim),
+        configured: Boolean(extCfg?.slim),
+        source: (extCfg?.slim ? "config" : "default") as "default" | "config" | "env",
+        envOverride: null
+      };
+  const selection = profilesMod.resolveEffectiveExtensionSelection
+    ? profilesMod.resolveEffectiveExtensionSelection(profile, extCfg, env)
+    : profilesMod.profileExtensionSelection(profile, extCfg);
+
+  const explicitEnabledSet = new Set<string>(
+    Array.isArray(extCfg?.enabled) ? extCfg.enabled.map(String) : []
+  );
+  const explicitDisabledSet = new Set<string>(
+    Array.isArray(extCfg?.disabled) ? extCfg.disabled.map(String) : []
+  );
   const disabledSet = new Set<string>(
     Array.isArray(selection?.disabled)
       ? selection.disabled.map(String)
-      : Array.isArray(effective?.extensions?.disabled)
-        ? effective.extensions.disabled.map(String)
-        : []
+      : [...explicitDisabledSet]
   );
   const enabledSet = selection ? new Set<string>(selection.enabled.map(String)) : null;
 
@@ -111,10 +147,18 @@ export async function listExtensionsAndProfile(
     .map((ext) => {
       const id = String(ext.id);
       const failureMode: "fatal" | "degrade" = ext.failureMode === "fatal" ? "fatal" : "degrade";
-      const explicitlyDisabled = failureMode !== "fatal" && disabledSet.has(id);
+      const slimPresetManaged = slimIdsSet.has(id);
+      const disabledBySlim =
+        failureMode !== "fatal" &&
+        slimState.enabled &&
+        profile !== "raw" &&
+        slimPresetManaged &&
+        !explicitEnabledSet.has(id) &&
+        !explicitDisabledSet.has(id);
+      const effectivelyDisabled = failureMode !== "fatal" && disabledSet.has(id);
       const active =
         failureMode === "fatal" ||
-        (!explicitlyDisabled &&
+        (!effectivelyDisabled &&
           selection !== null &&
           (profile === "full" || (enabledSet !== null && enabledSet.has(id))));
 
@@ -122,8 +166,10 @@ export async function listExtensionsAndProfile(
         id,
         entry: String(ext.entry ?? ""),
         failureMode,
-        enabled: !explicitlyDisabled,
+        enabled: !effectivelyDisabled,
         active,
+        slimPresetManaged,
+        disabledBySlim,
         provides: Array.isArray(ext.provides) ? ext.provides.map(String) : [],
         requires: Array.isArray(ext.requires) ? ext.requires.map(String) : [],
         ...(ext.promptImpact?.notes ? { notes: String(ext.promptImpact.notes) } : {})
@@ -133,6 +179,10 @@ export async function listExtensionsAndProfile(
   return {
     profile,
     globalConfigPath: layers.globalPath,
+    slim: slimState.enabled,
+    slimConfigured: slimState.configured,
+    slimSource: slimState.source,
+    slimExtensionIds,
     extensions
   };
 }
@@ -148,6 +198,7 @@ export async function updateExtensionsOrProfile(
     profile?: "raw" | "minimal" | "full";
     extensionId?: string;
     enabled?: boolean;
+    slim?: boolean;
     scope?: EquaxisConfigScope;
   },
   services: EquaxisServices,
@@ -156,6 +207,7 @@ export async function updateExtensionsOrProfile(
     globalConfigPath?: string;
     projectConfigPath?: string;
     scope?: EquaxisConfigScope;
+    env?: NodeJS.ProcessEnv;
   } = {}
 ): Promise<ExtensionsListData> {
   const resolvedCwd = path.resolve(cwd);
@@ -166,6 +218,9 @@ export async function updateExtensionsOrProfile(
   }
   if (params.profile !== undefined && !VALID_PROFILES.has(params.profile)) {
     throw new Error(`Invalid runtime profile: "${String(params.profile)}"`);
+  }
+  if (params.slim !== undefined && typeof params.slim !== "boolean") {
+    throw new Error(`Invalid extensions.slim value: expected boolean`);
   }
 
   const configMod = await importRepoModule<EquaxisConfigModule>("src/equaxis-config.mjs", repoRoot);
@@ -179,7 +234,7 @@ export async function updateExtensionsOrProfile(
   const projectExists = fs.existsSync(projectReadPath);
   const projectRaw = projectExists ? (readJsonObjectSafe(projectReadPath) ?? {}) : {};
 
-  // 检测项目级 .equaxis/equaxis.json 或遗留 .pi/equaxis.json 是否正在覆盖 runtime.profile 或 extensions.enabled/disabled
+  // 检测项目级 .equaxis/equaxis.json 或遗留 .pi/equaxis.json 是否正在覆盖 runtime.profile 或 extensions 字段
   const projectRuntime = projectRaw.runtime as Record<string, any> | undefined;
   const projectExtensions = projectRaw.extensions as Record<string, any> | undefined;
   const projectOverridesProfile =
@@ -192,11 +247,16 @@ export async function updateExtensionsOrProfile(
         typeof projectExtensions === "object" &&
         (Array.isArray(projectExtensions.enabled) || Array.isArray(projectExtensions.disabled))
     );
+  const projectOverridesSlim =
+    projectExists &&
+    Boolean(projectExtensions && typeof projectExtensions === "object" && typeof projectExtensions.slim === "boolean");
 
   const profileScope: "global" | "project" =
     requestedScope === "auto" ? (projectOverridesProfile ? "project" : "global") : requestedScope;
   const extScope: "global" | "project" =
     requestedScope === "auto" ? (projectOverridesExtensions ? "project" : "global") : requestedScope;
+  const slimScope: "global" | "project" =
+    requestedScope === "auto" ? (projectOverridesSlim ? "project" : "global") : requestedScope;
 
   const defaultSchemaVersion = Number(configMod.EQUAXIS_CONFIG_SCHEMA_VERSION ?? 1);
   const nextGlobal = buildWritableLayerDoc(globalRaw, defaultSchemaVersion);
@@ -210,6 +270,16 @@ export async function updateExtensionsOrProfile(
       dirtyProject = true;
     } else {
       nextGlobal.runtime.profile = params.profile;
+      dirtyGlobal = true;
+    }
+  }
+
+  if (typeof params.slim === "boolean") {
+    if (slimScope === "project") {
+      nextProject.extensions.slim = params.slim;
+      dirtyProject = true;
+    } else {
+      nextGlobal.extensions.slim = params.slim;
       dirtyGlobal = true;
     }
   }
@@ -238,17 +308,27 @@ export async function updateExtensionsOrProfile(
         : [];
 
     const targetProfile = params.profile ?? currentList.profile;
+    const effectiveSlimAfter =
+      params.slim !== undefined
+        ? currentList.slimSource === "env"
+          ? Boolean(currentList.slim)
+          : params.slim
+        : Boolean(currentList.slim);
+    const isSlimManaged = Boolean(meta.slimPresetManaged);
     const enabledList = new Set<string>(rawEnabled.map(String));
     const disabledList = new Set<string>(rawDisabled.map(String));
 
     if (params.enabled) {
       disabledList.delete(extId);
-      if (targetProfile !== "full") {
+      if (targetProfile !== "full" || (effectiveSlimAfter && isSlimManaged)) {
         enabledList.add(extId);
       }
     } else {
+      const wasExplicitEnabled = enabledList.has(extId);
       enabledList.delete(extId);
-      disabledList.add(extId);
+      if (!(effectiveSlimAfter && isSlimManaged && wasExplicitEnabled)) {
+        disabledList.add(extId);
+      }
     }
 
     targetDoc.extensions.enabled = [...enabledList];
@@ -261,7 +341,13 @@ export async function updateExtensionsOrProfile(
   if (dirtyProject) {
     validateAndPersistLayer(configMod, nextProject, projectPath);
   }
-  if (dirtyGlobal || (!dirtyProject && params.profile === undefined && params.extensionId === undefined)) {
+  if (
+    dirtyGlobal ||
+    (!dirtyProject &&
+      params.profile === undefined &&
+      params.extensionId === undefined &&
+      params.slim === undefined)
+  ) {
     validateAndPersistLayer(configMod, nextGlobal, globalPath);
   }
 

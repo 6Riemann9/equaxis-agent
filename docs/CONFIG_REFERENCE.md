@@ -88,6 +88,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
 | `extensions.manifest` | string (minLen 1) | `".pi/extensions/contracts.json"` | Required · Restart/reload required · 指向扩展 contracts.json 的相对路径（默认使用运行包内置清单）。 |
+| `extensions.slim` | boolean | `false` | Restart/reload required · 开启后默认停用 5 个低频专科扩展（companion、protocol-tools、doc-wiki、refine、automation-tools）以缩短冷启动并收窄工具面；显式写入 extensions.enabled 的扩展仍优先保留，环境变量 EQUAXIS_SLIM_EXTENSIONS 可临时覆写。 |
 | `extensions.enabled` | array<string> | `[]` | Required · Restart/reload required · 不受 profile 限制强制激活的扩展 ID 列表（不可与 disabled 重叠）；按 R 重载生效。 |
 | `extensions.disabled` | array<string> | `[]` | Required · Restart/reload required · 显式禁用的非 fatal 扩展 ID 列表（不可与 enabled 重叠）；按 R 重载生效。 |
 

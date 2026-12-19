@@ -2,6 +2,27 @@ declare module "#protocol/sandbox-spec" {
   export function summarizeShellExecution(raw: unknown): import("../protocol/chat.js").ShellExecution | undefined;
 }
 
+declare module "#protocol/plan-mode" {
+  export const PLAN_MODE_SYSTEM_CONSTRAINT: string;
+  export function buildPlanModeSystemConstraint(options?: { includeTodoHint?: boolean }): string;
+  export function stripPlanModePromptWrapper(raw: unknown): string;
+  export function hasStructuredImplementationPlan(assistantText: unknown): boolean;
+  export function hasPlanOrChangeIntent(userPrompt: unknown): boolean;
+  export function isReadOnlyQuestionPrompt(userPrompt: unknown): boolean;
+  export function shouldRequestPlanConfirmation(params?: {
+    userPrompt?: unknown;
+    assistantText?: unknown;
+    hasTodoPlan?: boolean;
+    aborted?: boolean;
+  }): boolean;
+  export function extractPlanConfirmationContextFromMessages(rawMessages: unknown): {
+    userPrompt: string;
+    assistantText: string;
+    hasTodoPlan: boolean;
+    aborted: boolean;
+  };
+}
+
 declare module "#protocol/verification" {
   export interface VerificationNotice {
     entryId: string;

@@ -58,5 +58,15 @@ export const zhM19Ecosystem = {
   "m19.mcpDev.confirmPrompt": "沙箱请求执行非只读工具：{action}",
   "m19.mcpDev.confirmOrigin": "来源：{origin}",
   "m19.mcpDev.approveBtn": "允许执行",
-  "m19.mcpDev.denyBtn": "拒绝"
+  "m19.mcpDev.denyBtn": "拒绝",
+
+  "m19.plugins.slimSectionTitle": "轻量工程瘦身模式",
+  "m19.plugins.slimSectionDesc": "不改变三档 Runtime Profile 契约，默认停用低频专科扩展以缩短冷启动并收窄工具面；下方仍可按需单独启用任意扩展。",
+  "m19.plugins.slimToggleTitle": "启用 Slim Engineering 预设（extensions.slim）",
+  "m19.plugins.slimToggleDesc": "开启后默认停用以下 5 个低频扩展：",
+  "m19.plugins.slimToggleAria": "切换轻量工程瘦身模式",
+  "m19.plugins.slimDisabledBadge": "瘦身停用",
+  "m19.plugins.slimEnvOverrideOn": "环境变量 EQUAXIS_SLIM_EXTENSIONS 已强制开启",
+  "m19.plugins.slimEnvOverrideOff": "环境变量 EQUAXIS_SLIM_EXTENSIONS 已强制关闭",
+  "m19.plugins.slimRawHint": "当前为 raw 档位（不加载任何 Equaxis 扩展），切换为 full 或 minimal 后生效。"
 } as const;

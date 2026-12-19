@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { buildPlanModeSystemConstraint as buildProtocolPlanModeSystemConstraint } from "#protocol/plan-mode";
 import {
   PERMISSION_MODES,
   type InlineReviewComment,
@@ -532,19 +533,10 @@ export async function evaluateToolPermission(params: {
 }
 
 /**
- * Plan Mode 只读探索约束提示词，发送给 Agent 时注入约束与计划产出结构。
+ * Plan Mode 只读探索约束提示词，委托 `#protocol/plan-mode` 单一事实源区分纯只读问答与实施规划。
  */
 export function buildPlanModeSystemConstraint(): string {
-  return [
-    "<equaxis_plan_mode>",
-    "You are currently in **Plan Mode** (strict read-only exploration).",
-    "Rules:",
-    "- Do NOT modify files, create files, delete files, install dependencies, or run mutating git/shell commands.",
-    "- Only perform read-only inspection (reading files, searching symbols/code, checking git status/diff).",
-    "- Produce a concise, concrete implementation plan specifying target files, step-by-step changes, edge cases, and verification commands.",
-    "- Wait for explicit user confirmation before executing any modifications.",
-    "</equaxis_plan_mode>"
-  ].join("\n");
+  return buildProtocolPlanModeSystemConstraint({ includeTodoHint: true });
 }
 
 function safeCodeFence(snippet: string): string {

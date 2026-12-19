@@ -14,6 +14,7 @@ const PROTOCOL_SUBPATH_FILES = Object.freeze({
   "#protocol/memory-port": "memory-port.mjs",
   "#protocol/path-safety": "path-safety.mjs",
   "#protocol/permission": "permission.mjs",
+  "#protocol/plan-mode": "plan-mode.mjs",
   "#protocol/pr-core": "pr-core.mjs",
   "#protocol/prompt-injection": "prompt-injection.mjs",
   "#protocol/sandbox-spec": "sandbox-spec.mjs",

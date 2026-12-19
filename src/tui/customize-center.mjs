@@ -12,7 +12,11 @@ import { Input, fuzzyFilter, matchesKey } from "@earendil-works/pi-tui";
 import { HOOKS_CONFIG_SCHEMA_VERSION, HOOK_LIFECYCLE_EVENTS, globalHooksConfigPath, projectHooksConfigPath, projectHooksWritePath, validateHooksConfig } from "#protocol/hooks-schema";
 import { resolveProjectConfigWritePath } from "#protocol/equaxis-paths";
 import { DEFAULT_EQUAXIS_CONFIG, loadEquaxisConfigLayers, mergeConfig, migrateEquaxisConfig, validateEquaxisConfig } from "../equaxis-config.mjs";
-import { profileExtensionSelection } from "../runtime-profiles.mjs";
+import {
+  SLIM_ENGINEERING_DISABLED_EXTENSIONS,
+  resolveEffectiveExtensionSelection,
+  resolveSlimExtensionsState
+} from "../runtime-profiles.mjs";
 import { ownPackageRoot } from "../runtime-root.mjs";
 import { parseSkillFile } from "../skill-store.mjs";
 import { defaultThemeAdapter, truncateAnsiWidth } from "./equaxis-tui-view.mjs";
@@ -111,32 +115,69 @@ export function resolveCustomizePaths(options = {}) {
   };
 }
 
-/** 读取扩展插件清单、当前 Profile 与启停状态。 */
+/** 读取扩展插件清单、当前 Profile 与启停状态（统一经 resolveEffectiveExtensionSelection 计算 extensions.slim）。 */
 export function loadPluginsState(options = {}) {
   const paths = resolveCustomizePaths(options);
   const layers = loadEquaxisConfigLayers(paths.cwd, { globalConfigPath: paths.globalConfigPath });
   const contracts = Array.isArray(readJsonSafe(paths.contractsPath)?.extensions) ? readJsonSafe(paths.contractsPath).extensions : [];
   const profile = layers.effective?.runtime?.profile ?? "full";
-  const enabledCfg = Array.isArray(layers.effective?.extensions?.enabled) ? layers.effective.extensions.enabled : [];
-  const disabledCfg = Array.isArray(layers.effective?.extensions?.disabled) ? layers.effective.extensions.disabled : [];
-  const selection = profileExtensionSelection(profile, { enabled: enabledCfg, disabled: disabledCfg });
+  const effectiveExt = layers.effective?.extensions ?? {};
+  const enabledCfg = Array.isArray(effectiveExt.enabled) ? effectiveExt.enabled : [];
+  const disabledCfg = Array.isArray(effectiveExt.disabled) ? effectiveExt.disabled : [];
+  const env = options.env ?? process.env;
+  const slimState = resolveSlimExtensionsState(effectiveExt, env);
+  const slimIds = new Set(SLIM_ENGINEERING_DISABLED_EXTENSIONS);
+  const selection = resolveEffectiveExtensionSelection(profile, {
+    enabled: enabledCfg,
+    disabled: disabledCfg,
+    slim: Boolean(effectiveExt.slim)
+  }, env);
   const disabledSet = new Set(Array.isArray(selection?.disabled) ? selection.disabled : disabledCfg);
+  const explicitEnabledSet = new Set(enabledCfg);
+  const explicitDisabledSet = new Set(disabledCfg);
   const enabledSet = selection ? new Set(selection.enabled) : null;
   const projExts = layers.project?.extensions, globExts = layers.global?.extensions;
 
   const plugins = contracts.map((c) => {
     const fatal = c.failureMode === "fatal";
+    const slimPresetManaged = slimIds.has(c.id);
+    const disabledBySlim =
+      !fatal && slimState.enabled && profile !== "raw" && slimPresetManaged && !explicitEnabledSet.has(c.id) && !explicitDisabledSet.has(c.id);
     const active = fatal || (selection !== null && !disabledSet.has(c.id) && (profile === "full" || enabledSet.has(c.id)));
     const source = (projExts?.enabled?.includes(c.id) || projExts?.disabled?.includes(c.id)) ? "project"
-      : (globExts?.enabled?.includes(c.id) || globExts?.disabled?.includes(c.id)) ? "global" : "default";
+      : (globExts?.enabled?.includes(c.id) || globExts?.disabled?.includes(c.id)) ? "global"
+        : disabledBySlim ? "slim" : "default";
     return {
       id: c.id, labelZh: PLUGIN_LABELS_ZH[c.id] ?? c.id, entry: c.entry, failureMode: c.failureMode ?? "warn", fatal, enabled: active,
+      slimPresetManaged, disabledBySlim,
       provides: Array.isArray(c.provides) ? c.provides : [], requires: Array.isArray(c.requires) ? c.requires : [],
       note: c.promptImpact?.notes ?? "", source
     };
   }).sort((a, b) => Number(b.fatal) - Number(a.fatal) || Number(b.enabled) - Number(a.enabled) || a.id.localeCompare(b.id));
 
-  return { paths, profile, plugins };
+  return {
+    paths,
+    profile,
+    slim: slimState.enabled,
+    slimConfigured: slimState.configured,
+    slimSource: slimState.source,
+    slimExtensionIds: [...SLIM_ENGINEERING_DISABLED_EXTENSIONS],
+    plugins
+  };
+}
+
+/** 切换轻量工程瘦身预设（extensions.slim）并持久化到 project / global 配置。 */
+export function toggleSlimPresetState(options = {}) {
+  const { scope = "project" } = options;
+  const snapshot = loadPluginsState(options);
+  const nextSlim = options.slim !== undefined ? Boolean(options.slim) : !snapshot.slimConfigured;
+  const targetFile = scope === "global" ? snapshot.paths.globalConfigPath : snapshot.paths.projectConfigPath;
+  writeValidatedEquaxisScope(targetFile, (doc) => {
+    const ext = (doc.extensions && typeof doc.extensions === "object" && !Array.isArray(doc.extensions)) ? doc.extensions : {};
+    ext.slim = nextSlim;
+    doc.extensions = ext;
+  });
+  return { ok: true, slim: nextSlim, file: targetFile, state: loadPluginsState(options) };
 }
 
 /** 切换扩展插件开关（fatal 核心锁定扩展严禁关闭，支持 project / global 持久化）。 */
@@ -147,15 +188,17 @@ export function togglePluginState(options = {}) {
   const nextEnabled = options.enabled !== undefined ? Boolean(options.enabled) : !item.enabled;
   if (item.fatal && !nextEnabled) throw new Error(`核心扩展 "${pluginId}" 为 fatal 级别（[核心锁定]），禁止关闭`);
   const targetFile = scope === "global" ? snapshot.paths.globalConfigPath : snapshot.paths.projectConfigPath;
+  const isSlimManaged = SLIM_ENGINEERING_DISABLED_EXTENSIONS.includes(pluginId);
   writeValidatedEquaxisScope(targetFile, (doc) => {
     const ext = (doc.extensions && typeof doc.extensions === "object" && !Array.isArray(doc.extensions)) ? doc.extensions : {};
     const en = new Set(Array.isArray(ext.enabled) ? ext.enabled : []), dis = new Set(Array.isArray(ext.disabled) ? ext.disabled : []);
     if (nextEnabled) {
       dis.delete(pluginId);
-      if (snapshot.profile !== "full") en.add(pluginId);
+      if (snapshot.profile !== "full" || (snapshot.slim && isSlimManaged)) en.add(pluginId);
     } else {
+      const wasExplicitEnabled = en.has(pluginId);
       en.delete(pluginId);
-      dis.add(pluginId);
+      if (!(snapshot.slim && isSlimManaged && wasExplicitEnabled)) dis.add(pluginId);
     }
     ext.enabled = [...en]; ext.disabled = [...dis]; doc.extensions = ext;
   });
