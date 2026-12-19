@@ -1,12 +1,19 @@
 import crypto from "node:crypto";
+import {
+  PA_APPROVAL_TTL_MS,
+  PA_MAX_PAIR_ATTEMPTS,
+  PA_PAIR_TTL_MS,
+  PA_RELAY_CAPABILITIES as SHARED_PA_RELAY_CAPABILITIES,
+  PA_SAFE_NODE_ID_RE
+} from "#protocol/pa-relay-security";
 
 export const PA_PROTOCOL_VERSION = 2;
 export const DEFAULT_COALESCE_MS = 35;
-export const DEFAULT_APPROVAL_TTL_MS = 10 * 60_000;
+export const DEFAULT_APPROVAL_TTL_MS = PA_APPROVAL_TTL_MS;
 export const MAX_PA_FRAME_BYTES = 512 * 1024;
-export const PAIR_TTL_MS = 5 * 60_000;
-export const MAX_PAIR_ATTEMPTS = 5;
-export const SAFE_NODE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+export const PAIR_TTL_MS = PA_PAIR_TTL_MS;
+export const MAX_PAIR_ATTEMPTS = PA_MAX_PAIR_ATTEMPTS;
+export const SAFE_NODE_ID_RE = PA_SAFE_NODE_ID_RE;
 
 /** 节点（桌面端 / CLI Uplink）能力声明列表 */
 export const PA_NODE_CAPABILITIES = [
@@ -19,16 +26,8 @@ export const PA_NODE_CAPABILITIES = [
   "rtc_signal_v1"
 ];
 
-/** 中继（Local Relay / Cloudflare Worker Relay）能力声明列表 */
-export const PA_RELAY_CAPABILITIES = [
-  "dispatch_ack_v1",
-  "turn_bound_v1",
-  "offline_ack_delete_v1",
-  "pair_code_v1",
-  "device_token_v1",
-  "device_revoke_v1",
-  "rtc_signal_v1"
-];
+/** 中继（Local Relay / Cloudflare Worker Relay）能力声明列表（源于 #protocol/pa-relay-security 单一事实源） */
+export const PA_RELAY_CAPABILITIES = [...SHARED_PA_RELAY_CAPABILITIES];
 
 /**
  * 为高危审批按钮生成防伪造、带过期时间的确定性 HMAC-SHA256 签名。

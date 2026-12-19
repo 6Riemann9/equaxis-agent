@@ -1,5 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  PA_APPROVAL_TTL_MS as APPROVAL_TTL_MS,
+  PA_SAFE_NODE_ID_RE as SAFE_NODE_ID_RE,
+  PA_SECURITY_HEADERS as SECURITY_HEADERS,
+  canManagePaFleet as canManageFleetDevices,
+  toPublicPaRelayError as toPublicRelayError,
+  validateNodeWsAuthorization
+} from "../../packages/protocol/pa-relay-security.mjs";
+import {
   PA_RELAY_CAPABILITIES,
   approveCloudPairTicket,
   authorizeCloudCredential,
@@ -50,9 +58,6 @@ type StoredOfflineRow = {
   queued_at: string;
 };
 
-const APPROVAL_TTL_MS = 10 * 60_000;
-const SAFE_NODE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
-
 /** 使用 Web Crypto API 为高危审批动作生成防伪造 HMAC-SHA256 签名（支持可选 responseValue） */
 async function signApprovalWebCrypto(
   secret: string,
@@ -94,26 +99,6 @@ function extractRequestToken(url: URL, headers: Headers): string {
   if (m?.[1]) return m[1].trim();
   const xTok = headers.get("X-Equaxis-Token")?.trim();
   return xTok || "";
-}
-
-const SECURITY_HEADERS: Record<string, string> = {
-  "X-Content-Type-Options": "nosniff",
-  "X-Frame-Options": "DENY",
-  "Referrer-Policy": "no-referrer"
-};
-
-/** 仅向客户端返回安全可控的短错误提示，绝不透出堆栈或内部路径（消除 CodeQL stack-trace-exposure）。 */
-function toPublicRelayError(err: unknown, fallback = "Invalid request"): string {
-  if (err instanceof SyntaxError) return "Invalid JSON body";
-  const msg = err instanceof Error ? err.message : "";
-  if (msg === "Invalid JSON body" || msg === "Payload too large") return msg;
-  return fallback;
-}
-
-function canManageFleetDevices(auth: { kind?: string; device?: { role?: string } | null }): boolean {
-  if (auth.kind === "master") return true;
-  if (auth.kind === "device" && auth.device?.role === "client") return true;
-  return false;
 }
 
 function jsonNoStore(data: unknown, status = 200): Response {
@@ -639,17 +624,14 @@ export class FleetRelayDO extends DurableObject<Env> {
           : "auth:node";
 
     if (url.pathname === "/ws/node") {
-      const nodeId = (url.searchParams.get("nodeId") ?? "").trim();
-      if (!SAFE_NODE_ID_RE.test(nodeId)) {
-        return new Response("Invalid nodeId", { status: 400, headers: SECURITY_HEADERS });
+      const nodeCheck = validateNodeWsAuthorization(auth, url.searchParams.get("nodeId"));
+      if (!nodeCheck.ok) {
+        return new Response(nodeCheck.error, {
+          status: nodeCheck.statusCode,
+          headers: SECURITY_HEADERS
+        });
       }
-      if (auth.kind === "device" && auth.device?.role === "client") {
-        return new Response("Forbidden", { status: 403, headers: SECURITY_HEADERS });
-      }
-      // 严禁已签发单设备节点凭据冒充/顶号其他 nodeId
-      if (auth.kind === "device" && auth.deviceId && auth.deviceId !== nodeId) {
-        return new Response("Node identity mismatch", { status: 403, headers: SECURITY_HEADERS });
-      }
+      const nodeId = nodeCheck.nodeId;
 
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);

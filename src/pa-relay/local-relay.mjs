@@ -3,9 +3,14 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import {
+  PA_SECURITY_HEADERS as SECURITY_HEADERS,
+  canManagePaFleet as canManageFleetDevices,
+  toPublicPaRelayError as toPublicRelayError,
+  validateNodeWsAuthorization
+} from "#protocol/pa-relay-security";
+import {
   DEFAULT_APPROVAL_TTL_MS,
   PA_RELAY_CAPABILITIES,
-  SAFE_NODE_ID_RE,
   generateRelayToken,
   normalizeNodeHello,
   normalizeNodeSnapshot,
@@ -24,24 +29,6 @@ import {
 import { upgradeToWebSocket } from "./ws-server.mjs";
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
-const SECURITY_HEADERS = {
-  "X-Content-Type-Options": "nosniff",
-  "X-Frame-Options": "DENY",
-  "Referrer-Policy": "no-referrer"
-};
-
-/** 仅向客户端返回安全可控的短错误提示，绝不透出堆栈或内部路径（消除 CodeQL stack-trace-exposure）。 */
-function toPublicRelayError(err, fallback = "Invalid request") {
-  const msg = err instanceof Error ? err.message : "";
-  if (msg === "Invalid JSON body" || msg === "Payload too large") return msg;
-  return fallback;
-}
-
-function canManageFleetDevices(auth) {
-  if (auth?.kind === "master") return true;
-  if (auth?.kind === "device" && auth?.device?.role === "client") return true;
-  return false;
-}
 
 function extractCredential(parsedUrl, headers = {}) {
   const queryTok = parsedUrl.searchParams.get("token");
@@ -917,23 +904,14 @@ export async function startLocalPaRelay({
     const authRole = auth.kind === "master" ? "master" : auth.device?.role || "unknown";
 
     if (parsedUrl.pathname === "/ws/node") {
-      const nodeId = String(parsedUrl.searchParams.get("nodeId") ?? "").trim();
-      if (!SAFE_NODE_ID_RE.test(nodeId)) {
-        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+      const nodeCheck = validateNodeWsAuthorization(auth, parsedUrl.searchParams.get("nodeId"));
+      if (!nodeCheck.ok) {
+        const statusText = nodeCheck.statusCode === 400 ? "Bad Request" : "Forbidden";
+        socket.write(`HTTP/1.1 ${nodeCheck.statusCode} ${statusText}\r\n\r\n`);
         socket.destroy();
         return;
       }
-      if (auth.kind === "device" && auth.device?.role === "client") {
-        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      // 严禁单设备节点凭据冒充/顶号其他 nodeId
-      if (auth.kind === "device" && auth.deviceId && auth.deviceId !== nodeId) {
-        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-        socket.destroy();
-        return;
-      }
+      const nodeId = nodeCheck.nodeId;
       const ws = upgradeToWebSocket(req, socket, head);
       if (!ws) return;
 
