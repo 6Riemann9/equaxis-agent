@@ -469,8 +469,7 @@ test("all GitHub Actions uses references are pinned to 40-char commit SHAs with 
     ["docker/setup-buildx-action", "8d2750c68a42422c14e847fe6c8ac0403b4cbd6f"],
     ["docker/login-action", "c94ce9fb468520275223c153574b00df6fe4bcc9"],
     ["docker/metadata-action", "c299e40c65443455700f0fdfc63efafe5b349051"],
-    ["docker/build-push-action", "10e90e3645eae34f1e60eeb005ba3a3d33f178e8"],
-    ["subosito/flutter-action", "65e5822761c45b7f5db6a348c78e39e77e3ff2dc"]
+    ["docker/build-push-action", "10e90e3645eae34f1e60eeb005ba3a3d33f178e8"]
   ]);
 
   const workflows = loadAllWorkflows();
@@ -822,12 +821,17 @@ test("verify.yml configures actionlint, static-check, Linux/Windows core & inlin
   assert.ok(relayCiIdx !== -1 && relayTypecheckIdx > relayCiIdx && rootCiIdx > relayTypecheckIdx && paTestIdx > rootCiIdx);
   assert.equal(paRelay.steps[paTestIdx].env.EQUAXIS_HUB_PORT, "0");
 
-  // 5.5 mobile-flutter: 使用 SHA 固定 flutter-action，由 run_mobile 独立触发
-  const flutterSetup = mobileFlutter.steps.find((s) => (s.uses ?? "").startsWith("subosito/flutter-action@"));
-  assert.ok(flutterSetup, "verify.yml mobile-flutter must use subosito/flutter-action");
-  assert.equal(flutterSetup.with.channel, "stable");
-  assert.equal(flutterSetup.with["flutter-version"], "3.50.1");
-  assert.equal(flutterSetup.with.cache, "true");
+  // 5.5 mobile-flutter: 使用 SHA 固定 actions/cache + 官方 SHA-256 校验 Flutter 3.50.1 安装（兼容仓库强制 SHA 锁定），由 run_mobile 独立触发
+  assert.equal(
+    mobileFlutter.steps.some((s) => (s.uses ?? "").startsWith("subosito/flutter-action@")),
+    false,
+    "verify.yml mobile-flutter must not depend on subosito/flutter-action (unpinned inner actions/cache@v5)"
+  );
+  const flutterCache = mobileFlutter.steps.find((s) => s.id === "flutter-cache");
+  assert.ok(flutterCache && (flutterCache.uses ?? "").startsWith("actions/cache@"));
+  const flutterInstall = mobileFlutter.steps.find((s) => (s.run ?? "").includes("flutter_linux_3.50.1-stable.tar.xz"));
+  assert.ok(flutterInstall, "verify.yml mobile-flutter must download official Flutter 3.50.1 tarball");
+  assert.ok((flutterInstall.run ?? "").includes("sha256sum -c -"), "Flutter SDK tarball must verify SHA-256");
   const flutterPubGetIdx = mobileFlutter.steps.findIndex((s) => (s.run ?? "").includes("flutter pub get --enforce-lockfile"));
   const flutterAnalyzeIdx = mobileFlutter.steps.findIndex((s) => (s.run ?? "").includes("flutter analyze --no-pub"));
   const flutterTestIdx = mobileFlutter.steps.findIndex((s) => (s.run ?? "").includes("flutter test --no-pub"));
