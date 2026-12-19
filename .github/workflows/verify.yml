@@ -449,11 +449,38 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+      - name: Cache Flutter 3.50.1 SDK & Pub Cache
+        id: flutter-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          channel: stable
-          flutter-version: "3.50.1"
-          cache: true
+          path: |
+            ~/.equaxis-ci/flutter-3.50.1
+            ~/.pub-cache
+          key: flutter-linux-3.50.1-${{ hashFiles('mobile/pubspec.lock') }}
+          restore-keys: |
+            flutter-linux-3.50.1-
+
+      - name: Install Flutter 3.50.1 SDK (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLUTTER_ROOT="$HOME/.equaxis-ci/flutter-3.50.1"
+          FLUTTER_SHA256="4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678"
+          if [ ! -x "$FLUTTER_ROOT/bin/flutter" ]; then
+            mkdir -p "$HOME/.equaxis-ci"
+            TARBALL="$(mktemp /tmp/flutter-3.50.1-XXXXXX.tar.xz)"
+            trap 'rm -f "$TARBALL"' EXIT
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_3.50.1-stable.tar.xz" \
+              -o "$TARBALL"
+            echo "${FLUTTER_SHA256}  ${TARBALL}" | sha256sum -c -
+            rm -rf "$FLUTTER_ROOT" "$HOME/.equaxis-ci/flutter"
+            tar -xJf "$TARBALL" -C "$HOME/.equaxis-ci"
+            mv "$HOME/.equaxis-ci/flutter" "$FLUTTER_ROOT"
+          fi
+          echo "$FLUTTER_ROOT/bin" >> "$GITHUB_PATH"
+          echo "PUB_CACHE=$HOME/.pub-cache" >> "$GITHUB_ENV"
+          "$FLUTTER_ROOT/bin/flutter" --version --suppress-analytics
 
       - name: Install Flutter dependencies
         working-directory: mobile
