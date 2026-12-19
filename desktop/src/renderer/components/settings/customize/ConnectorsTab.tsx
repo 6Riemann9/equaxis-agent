@@ -19,13 +19,24 @@ import {
   type ConnectorCardDescriptor
 } from "./connector-policy-helpers";
 
-export const ConnectorsTab: React.FC = () => {
+export interface ConnectorsTabProps {
+  /** 嵌入独立工作台视图（如 CustomizeView）时展示权限设置快捷入口 */
+  embedded?: boolean;
+  /** 外部刷新序号（递增时重新拉取策略与 MCP 服务器列表） */
+  refreshNonce?: number;
+}
+
+export const ConnectorsTab: React.FC<ConnectorsTabProps> = ({
+  embedded = false,
+  refreshNonce = 0
+}) => {
   const cwd = useDesktopStore((s) => s.cwd);
   const bootstrap = useDesktopStore((s) => s.bootstrap);
   const harnessSnapshot = useDesktopStore((s) => s.harnessSnapshot);
   const memoryStats = useDesktopStore((s) => s.memoryStats);
   const permissionMode = useDesktopStore((s) => s.permissionMode);
-  const locale = useDesktopStore((s) => s.settings.appearance.locale);
+  const locale = useDesktopStore((s) => s.locale ?? s.settings.appearance.locale);
+  const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
   const t = useT(locale);
   const api = getDesktopClient();
@@ -43,19 +54,38 @@ export const ConnectorsTab: React.FC = () => {
   const nextMessageNotice = getCustomizeNextMessageNotice(t.locale === "zh");
 
   useEffect(() => {
+    let cancelled = false;
     void api
       .connectorPoliciesGet()
-      .then((res) => setPolicies(res ?? {}))
-      .catch(() => undefined);
-  }, [api]);
+      .then((res) => {
+        if (!cancelled) setPolicies(res ?? {});
+      })
+      .catch(() => {
+        // catch-ok: 桥接未就绪或策略文件缺失时保留默认连接器策略视图
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, cwd, refreshNonce]);
 
   useEffect(() => {
-    if (!cwd) return;
+    if (!cwd) {
+      setMcpServers([]);
+      return;
+    }
+    let cancelled = false;
     void api
       .mcpServersGet({ cwd })
-      .then((res) => setMcpServers(res?.servers ?? []))
-      .catch(() => undefined);
-  }, [api, cwd]);
+      .then((res) => {
+        if (!cancelled) setMcpServers(res?.servers ?? []);
+      })
+      .catch(() => {
+        // catch-ok: 读取 MCP 服务器列表失败时保持空列表降级展示
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, cwd, refreshNonce]);
 
   useEffect(() => {
     if (!savedNotice) return;
@@ -248,9 +278,22 @@ export const ConnectorsTab: React.FC = () => {
             className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-3 pl-8 text-[12.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
           />
         </div>
-        <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)]">
-          mode: <strong className="text-[var(--accent-primary)]">{permissionMode}</strong>
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-secondary)]">
+            mode: <strong className="text-[var(--accent-primary)]">{permissionMode}</strong>
+          </span>
+          {embedded && (
+            <button
+              type="button"
+              data-testid="connectors-open-permission-settings"
+              onClick={() => openSettingsAt("privacy")}
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            >
+              <Shield className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              <span>{t("sx.customize.permissionSettingsBtn")}</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {errorMsg && (

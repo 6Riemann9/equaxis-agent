@@ -315,10 +315,11 @@ test("SettingsModal SSR: open 从 false -> true -> false 连续切换无 Hooks �
   const nav = openHtml.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? "";
   const tabs = [...nav.matchAll(/<button\b[^>]*data-testid="settings-tab-([^"]+)"[^>]*>([\s\S]*?)<\/button>/g)];
   assert.equal((nav.match(/aria-current="page"/g) ?? []).length, 1);
-  for (const id of ["general", "appearance", "voice", "storage", "unassigned"]) {
+  for (const id of ["general", "appearance", "voice", "storage", "remote-control", "system"]) {
     assert.ok(tabs.some(([, tab]) => tab === id), id);
   }
-  assert.ok(tabs.length >= 20);
+  // 瘦身收敛为 4 组 16 项主导航（未注册项目时底部附加 1 个 projects 占位按钮，共 17 个）
+  assert.equal(tabs.length, 17);
   for (const [, id, content] of tabs) {
     const svg = content.match(/<svg\b[^>]*>/)?.[0] ?? "";
     assert.match(svg, /width="18"/, id);

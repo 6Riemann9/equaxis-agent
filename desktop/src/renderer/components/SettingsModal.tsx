@@ -1,13 +1,40 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, type LucideIcon } from "lucide-react";
-import { translate, useT, type I18nKey } from "../lib/i18n";
+import { ArrowRight } from "lucide-react";
+import { translate, useT } from "../lib/i18n";
 import { normalizeProjectPathKey } from "../lib/layout-presets";
 import { sanitizeUserFacingError } from "../lib/sanitize-notice";
+import { useSpringIndicator } from "../lib/spring";
 import { useFocusTrap } from "../lib/useFocusTrap";
 import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
-import { EqIcon, type EquaxisIconName } from "./EquaxisIcons";
+import { EqIcon } from "./EquaxisIcons";
+import {
+  SETTINGS_NAV_GROUPS,
+  buildSettingsSearchEntries,
+  countSearchMatchesByPrimaryTab,
+  filterSettingsSearchEntries,
+  getPrimarySettingsNavMeta,
+  getSettingsSubSections,
+  getSettingsSubtitleKey,
+  resolveSettingsTabTarget,
+  type PrimarySettingsNavMeta,
+  type PrimarySettingsTabId,
+  type ResolvedSettingsTabTarget,
+  type SettingsSearchIndexEntry,
+  type SettingsSubSectionId,
+  type SettingsSubSectionItem,
+  type SettingsTabId
+} from "./settings/settings-nav-config";
+
+export { resolveSettingsTabTarget };
+export type {
+  PrimarySettingsTabId,
+  ResolvedSettingsTabTarget,
+  SettingsSubSectionId,
+  SettingsTabId
+};
+
 const BrowserTab = React.lazy(() =>
   import("./settings/BrowserTab").then((m) => ({ default: m.BrowserTab }))
 );
@@ -84,58 +111,14 @@ const DeveloperTab = React.lazy(() =>
   import("./settings/SystemAndDevTabs").then((m) => ({ default: m.DeveloperTab }))
 );
 
-export type SettingsTabId =
-  | "general"
-  | "system"
-  | "voice"
-  | "storage"
-  | "appearance"
-  | "mascot"
-  | "shortcuts"
-  | "notifications"
-  | "models"
-  | "browser"
-  | "privacy"
-  | "usage"
-  | "code"
-  | "cowork"
-  | "import-export"
-  | "ssh"
-  | "remote-control"
-  | "developer"
-  | "hooks"
-  | "skills"
-  | "connectors"
-  | "plugins"
-  | "projects"
-  | "unassigned";
-
-interface NavItem {
-  id: SettingsTabId;
-  labelKey: Extract<I18nKey, `settingsTab${string}`>;
-  icon?: LucideIcon;
-  eqIcon?: EquaxisIconName;
-}
-
-function renderSettingsNavIcon(item: NavItem, active: boolean, className: string) {
-  if (item.eqIcon) {
-    return <EqIcon name={item.eqIcon} size={18} active={active} className={className} />;
-  }
-  const Icon = item.icon;
-  return Icon ? <Icon aria-hidden="true" size={18} strokeWidth={1.65} className={className} /> : null;
+function renderSettingsNavIcon(item: PrimarySettingsNavMeta, active: boolean, className: string) {
+  return <EqIcon name={item.eqIcon} size={18} active={active} className={className} />;
 }
 
 const navRow = "flex min-h-[34px] w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[14px] md:px-3 leading-5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] aria-[current=page]:bg-[var(--bg-active)] aria-[current=page]:font-medium focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent-primary)]";
 const navGroupTitle = "px-2 pb-1 md:px-3 text-[13px] font-medium leading-5 text-[var(--text-muted)]";
 
-interface SearchIndexEntry {
-  id: string;
-  tab: SettingsTabId;
-  titleKey: I18nKey;
-  keywords: string;
-}
-
-const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
+export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchIndexEntry[] = [
   { id: "avatar", tab: "general", titleKey: "sx.settings.search.avatar", keywords: "profile name avatar 个人资料 头像 昵称" },
   { id: "work-role", tab: "general", titleKey: "sx.settings.search.workRole", keywords: "role work engineering 职业 角色" },
   { id: "global-instr", tab: "general", titleKey: "sx.settings.search.globalInstr", keywords: "prompt system instructions 全局指令 偏好" },
@@ -162,7 +145,7 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "model-slots", tab: "models", titleKey: "sx.settings.search.modelSlots", keywords: "slots main dream advisor fallback worker planner critic challenge review routing preset 预设 路由 独立审查 反例 双盲 分工 本机端点 模型槽位 默认模型 备用" },
   { id: "browser-mode", tab: "browser", titleKey: "sx.settings.search.browserMode", keywords: "browser cdp chrome edge playwright preview headless profile allowlist localhost 浏览器 网页 截图 调试" },
   { id: "privacy-endpoint", tab: "privacy", titleKey: "sx.settings.search.privacyEndpoint", keywords: "privacy endpoint provider telemetry otlp 隐私 端点 遥测" },
-  { id: "cross-project-memory", tab:"privacy", titleKey:"sx.cross.title", keywords:"memory sharing project authorization forget 跨项目 记忆 共享 授权 遗忘" },
+  { id: "cross-project-memory", tab: "privacy", titleKey: "sx.cross.title", keywords: "memory sharing project authorization forget 跨项目 记忆 共享 授权 遗忘" },
   { id: "privacy-toggles", tab: "privacy", titleKey: "sx.settings.search.privacyToggles", keywords: "redact telemetry updates 脱敏 更新" },
   { id: "sandbox-write", tab: "privacy", titleKey: "prefs.privacy.writeConditions", keywords: "windows sandbox write permissions folder access 沙箱 写入 目录 权限 检查" },
   { id: "permissions", tab: "privacy", titleKey: "sx.settings.search.permissions", keywords: "permission plan acceptEdits auto dontAsk bypass sandbox 权限 沙箱" },
@@ -189,103 +172,70 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "unassigned-sessions", tab: "unassigned", titleKey: "sx.settings.search.unassignedSessions", keywords: "history removed unassigned orphan sessions delete reassign export batch 会话历史 历史记录 已移除 未归属 删除 迁移 导出 批量" }
 ];
 
-const TAB_SUBTITLE_KEYS: Record<SettingsTabId, I18nKey> = {
-  general: "sx.settings.sub.general",
-  system: "sx.settings.sub.system",
-  voice: "sx.settings.sub.voice",
-  storage: "sx.settings.sub.storage",
-  appearance: "sx.settings.sub.appearance",
-  mascot: "mascot.subtitle",
-  shortcuts: "sx.settings.sub.shortcuts",
-  notifications: "sx.settings.sub.notifications",
-  models: "sx.settings.sub.models",
-  browser: "sx.settings.sub.browser",
-  code: "sx.settings.sub.code",
-  cowork: "sx.settings.sub.cowork",
-  privacy: "sx.settings.sub.privacy",
-  usage: "sx.settings.sub.usage",
-  ssh: "sx.settings.sub.ssh",
-  "remote-control": "sx.settings.sub.remoteControl",
-  developer: "sx.settings.sub.developer",
-  hooks: "sx.settings.sub.hooks",
-  skills: "sx.settings.sub.skills",
-  connectors: "sx.settings.sub.connectors",
-  plugins: "sx.settings.sub.plugins",
-  "import-export": "sx.settings.sub.importExport",
-  projects: "sx.settings.sub.projects",
-  unassigned: "sx.settings.sub.unassigned"
+const settingsSearchEntries = buildSettingsSearchEntries(SETTINGS_SEARCH_INDEX, translate);
+
+const SettingsSubtabSegmentedControl: React.FC<{
+  value: SettingsSubSectionId;
+  sections: readonly SettingsSubSectionItem[];
+  onChange: (next: SettingsSubSectionId) => void;
+  ariaLabel: string;
+}> = ({ value, sections, onChange, ariaLabel }) => {
+  const brandTheme = useDesktopStore((s) => s.brandTheme);
+  const locale = useDesktopStore((s) => s.locale);
+  const t = useT(locale);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const pillRef = useSpringIndicator<SettingsSubSectionId>({
+    containerRef,
+    activeKey: value,
+    itemSelector: (val) => `[data-seg-val="${val}"]`,
+    axis: "x",
+    brandTheme,
+    layoutDeps: [locale, sections.length]
+  });
+
+  return (
+    <div
+      ref={containerRef}
+      role="group"
+      aria-label={ariaLabel}
+      data-testid="settings-subtab-bar"
+      className="relative inline-flex max-w-full overflow-x-auto rounded-lg bg-[var(--bg-input)] p-[3px] ring-1 ring-inset ring-[var(--border-strong)]"
+    >
+      <div
+        ref={pillRef}
+        aria-hidden="true"
+        className="eq-spring-pill pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-md opacity-0 transition-opacity duration-150"
+      />
+      {sections.map((section) => {
+        const active = value === section.id;
+        return (
+          <button
+            key={section.id}
+            type="button"
+            data-testid={`settings-subtab-${section.id}`}
+            data-seg-val={section.id}
+            aria-pressed={active}
+            onClick={() => onChange(section.id)}
+            className={`relative z-10 inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1 text-[13px] font-medium transition-colors active:scale-[0.97] ${
+              active
+                ? "font-semibold text-[var(--text-primary)]"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            {t(section.labelKey)}
+          </button>
+        );
+      })}
+    </div>
+  );
 };
-
-const navGroups: { groupKey: I18nKey; items: NavItem[] }[] = [
-  {
-    groupKey: "sx.settings.groupPersonal",
-    items: [
-      { id: "general", labelKey: "settingsTabGeneral", eqIcon: "settings" },
-      { id: "appearance", labelKey: "settingsTabAppearance", eqIcon: "sun" },
-      { id: "mascot", labelKey: "settingsTabMascot", eqIcon: "sparkles" },
-      { id: "notifications", labelKey: "settingsTabNotifications", eqIcon: "bell" },
-      { id: "voice", labelKey: "settingsTabVoice", eqIcon: "mic" },
-      { id: "shortcuts", labelKey: "settingsTabShortcuts", eqIcon: "keyboard" },
-      { id: "system", labelKey: "settingsTabSystem", eqIcon: "monitor" }
-    ]
-  },
-  {
-    groupKey: "sx.settings.groupConnect",
-    items: [
-      { id: "models", labelKey: "settingsTabModels", eqIcon: "cpu" },
-      { id: "usage", labelKey: "settingsTabUsage", eqIcon: "gauge" }
-    ]
-  },
-  {
-    groupKey: "sx.settings.groupData",
-    items: [
-      { id: "privacy", labelKey: "settingsTabPrivacy", eqIcon: "sandbox" },
-      { id: "unassigned", labelKey: "settingsTabUnassigned", eqIcon: "history" },
-      { id: "storage", labelKey: "settingsTabStorage", eqIcon: "hard-drive" },
-      { id: "import-export", labelKey: "settingsTabImportExport", eqIcon: "download" }
-    ]
-  },
-  {
-    groupKey: "sx.settings.groupTools",
-    items: [
-      { id: "browser", labelKey: "settingsTabBrowser", eqIcon: "globe" },
-      { id: "skills", labelKey: "settingsTabSkills", eqIcon: "book-open" },
-      { id: "connectors", labelKey: "settingsTabConnectors", eqIcon: "plug" },
-      { id: "plugins", labelKey: "settingsTabPlugins", eqIcon: "puzzle" }
-    ]
-  },
-  {
-    groupKey: "sx.settings.groupSystem",
-    items: [
-      { id: "code", labelKey: "settingsTabCode", eqIcon: "code" },
-      { id: "hooks", labelKey: "settingsTabHooks", eqIcon: "workflow" },
-      { id: "ssh", labelKey: "settingsTabSsh", eqIcon: "server" },
-      { id: "remote-control", labelKey: "settingsTabRemoteControl", eqIcon: "smartphone" },
-      { id: "developer", labelKey: "settingsTabDeveloper", eqIcon: "terminal" }
-    ]
-  }
-];
-const navById = new Map<string, NavItem>();
-for (const group of navGroups) {
-  for (const item of group.items) navById.set(item.id, item);
-}
-navById.set("projects", { id: "projects", labelKey: "settingsTabProjects", eqIcon: "files" });
-
-const settingsSearchEntries = SETTINGS_SEARCH_INDEX.flatMap((entry) => {
-  const nav = navById.get(entry.tab);
-  if (!nav) return [];
-  const text = [
-    translate("zh", entry.titleKey), translate("en", entry.titleKey),
-    translate("zh", nav.labelKey), translate("en", nav.labelKey),
-    entry.keywords, entry.tab
-  ].join(" ").toLowerCase();
-  return [{ ...entry, nav, text }];
-});
 
 export const SettingsModal: React.FC = () => {
   const open = useDesktopStore((s) => s.settingsOpen);
   const setOpen = useDesktopStore((s) => s.setSettingsOpen);
-  const hasWindowsProject = useDesktopStore(s => Boolean(s.cwd && s.bootstrap?.sandboxProfile?.backend.startsWith("windows-")));
+  const hasWindowsProject = useDesktopStore((s) =>
+    Boolean(s.cwd && s.bootstrap?.sandboxProfile?.backend.startsWith("windows-"))
+  );
   const rawActiveTab = useDesktopStore((s) => s.settingsActiveTab);
   const setSettingsActiveTab = useDesktopStore((s) => s.setSettingsActiveTab);
   const registeredProjects = useDesktopStore((s) => s.registeredProjects);
@@ -326,8 +276,12 @@ export const SettingsModal: React.FC = () => {
     };
   }, []);
 
-  const activeNavMeta = navById.get(rawActiveTab) ?? navGroups[0].items[0];
-  const activeTab = activeNavMeta.id;
+  const resolvedTarget = resolveSettingsTabTarget(rawActiveTab);
+  const activeTab = resolvedTarget.primaryTab;
+  const activeSubSection = resolvedTarget.subSection;
+  const activeViewId = resolvedTarget.viewId;
+  const activeNavMeta = getPrimarySettingsNavMeta(activeTab);
+  const activeSubSections = getSettingsSubSections(activeTab);
 
   useEffect(() => {
     if (!open) return;
@@ -336,20 +290,15 @@ export const SettingsModal: React.FC = () => {
 
   useFocusTrap(dialogRef, {
     active: open,
-    onEscape: () => searchQuery ? setSearchQuery("") : setOpen(false)
+    onEscape: () => (searchQuery ? setSearchQuery("") : setOpen(false))
   });
 
-  const searchMatches = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return [];
-    const words = q.split(/\s+/);
-    return settingsSearchEntries.filter((item) => {
-      if (item.id === "sandbox-write" && !hasWindowsProject) return false;
-      return words.every((word) => item.text.includes(word));
-    });
-  }, [searchQuery, hasWindowsProject]);
+  const searchMatches = useMemo(
+    () => filterSettingsSearchEntries(settingsSearchEntries, searchQuery, { hasWindowsProject }),
+    [searchQuery, hasWindowsProject]
+  );
 
-  const selectMatch = (item: SearchIndexEntry) => {
+  const selectMatch = (item: SettingsSearchIndexEntry) => {
     setSettingsActiveTab(item.tab);
     setSearchQuery("");
     setResultIndex(0);
@@ -377,19 +326,22 @@ export const SettingsModal: React.FC = () => {
       return true;
     };
     const frame = requestAnimationFrame(jump);
-    const observer = new MutationObserver(() => { if (jump()) observer.disconnect(); });
+    const observer = new MutationObserver(() => {
+      if (jump()) observer.disconnect();
+    });
     observer.observe(panel, { childList: true, subtree: true });
     const timeout = window.setTimeout(() => setJumpTarget(""), 1800);
-    return () => { cancelAnimationFrame(frame); observer.disconnect(); window.clearTimeout(timeout); };
-  }, [jumpTarget, open, activeTab]);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      window.clearTimeout(timeout);
+    };
+  }, [jumpTarget, open, activeViewId]);
 
-  const matchCountByTab = useMemo(() => {
-    const counts: Partial<Record<SettingsTabId, number>> = {};
-    for (const m of searchMatches) {
-      counts[m.tab] = (counts[m.tab] ?? 0) + 1;
-    }
-    return counts;
-  }, [searchMatches]);
+  const matchCountByTab = useMemo(
+    () => countSearchMatchesByPrimaryTab(searchMatches),
+    [searchMatches]
+  );
 
   const selectedProjectKey = settingsSelectedProject
     ? normalizeProjectPathKey(settingsSelectedProject)
@@ -397,9 +349,11 @@ export const SettingsModal: React.FC = () => {
 
   useEffect(() => {
     rightPanelRef.current?.scrollTo({ top: 0 });
-  }, [activeTab, selectedProjectKey, searchQuery]);
+  }, [activeViewId, selectedProjectKey, searchQuery]);
   useEffect(() => {
-    if (open) dialogRef.current?.querySelector('nav [aria-current="page"]')?.scrollIntoView({ block: "nearest" });
+    if (open) {
+      dialogRef.current?.querySelector('nav [aria-current="page"]')?.scrollIntoView({ block: "nearest" });
+    }
   }, [open, activeTab, selectedProjectKey, registeredProjects.length]);
 
   const selectedProjectItem = useMemo(
@@ -410,12 +364,12 @@ export const SettingsModal: React.FC = () => {
     [registeredProjects, selectedProjectKey]
   );
 
-  const activeTabSubtitle = t(TAB_SUBTITLE_KEYS[activeTab] ?? "sx.settings.sub.general");
+  const activeTabSubtitle = t(getSettingsSubtitleKey(resolvedTarget));
 
   if (!open) return null;
 
   const renderTabContent = () => {
-    switch (activeTab) {
+    switch (activeViewId) {
       case "general":
         return <GeneralTab />;
       case "voice":
@@ -442,8 +396,6 @@ export const SettingsModal: React.FC = () => {
         return <UsageTab />;
       case "code":
         return <CodeTab />;
-      case "cowork":
-        return <GeneralTab />;
       case "import-export":
         return <ImportExportTab />;
       case "ssh":
@@ -494,20 +446,31 @@ export const SettingsModal: React.FC = () => {
             {/* Search Box */}
             <div className="px-3 pb-2">
               <div className="relative">
-                <EqIcon name="search" size={16} className="pointer-events-none absolute top-2.5 left-2.5 h-4 w-4 text-[var(--text-muted)]" />
+                <EqIcon
+                  name="search"
+                  size={16}
+                  className="pointer-events-none absolute top-2.5 left-2.5 h-4 w-4 text-[var(--text-muted)]"
+                />
                 <input
                   ref={searchRef}
                   aria-keyshortcuts="Control+F Meta+F"
                   title={t("sx.settings.jumpHint") + " · Ctrl+F"}
                   value={searchQuery}
-                  onChange={(e) => { setSearchQuery(e.target.value); setResultIndex(0); }}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setResultIndex(0);
+                  }}
                   onKeyDown={(e) => {
                     if (isImeComposingKeyEvent(e)) return;
                     if (searchMatches.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
                       e.preventDefault();
-                      const next = (resultIndex + (e.key === "ArrowDown" ? 1 : -1) + searchMatches.length) % searchMatches.length;
+                      const next =
+                        (resultIndex + (e.key === "ArrowDown" ? 1 : -1) + searchMatches.length) %
+                        searchMatches.length;
                       setResultIndex(next);
-                      rightPanelRef.current?.querySelector('[data-result-index="' + next + '"]')?.scrollIntoView({block:"nearest"});
+                      rightPanelRef.current
+                        ?.querySelector('[data-result-index="' + next + '"]')
+                        ?.scrollIntoView({ block: "nearest" });
                     }
                     if (e.key === "Enter" && searchMatches.length > 0) {
                       e.preventDefault();
@@ -516,9 +479,16 @@ export const SettingsModal: React.FC = () => {
                   }}
                   placeholder={t("sx.settings.jumpHint")}
                   aria-label={translate(locale, "settingsSearchPlaceholder")}
-                  className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] pr-8 pl-9 text-[13px] md:pr-14 text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
+                  className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] pr-8 pl-9 text-[13px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)] md:pr-14"
                 />
-                {!searchQuery && <kbd aria-hidden="true" className="pointer-events-none absolute top-2 right-2 hidden rounded border border-[var(--border-subtle)] px-1 text-[11px] leading-[18px] md:block text-[var(--text-muted)]">Ctrl F</kbd>}
+                {!searchQuery && (
+                  <kbd
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-2 right-2 hidden rounded border border-[var(--border-subtle)] px-1 text-[11px] leading-[18px] text-[var(--text-muted)] md:block"
+                  >
+                    Ctrl F
+                  </kbd>
+                )}
                 {searchQuery && (
                   <button
                     type="button"
@@ -532,13 +502,14 @@ export const SettingsModal: React.FC = () => {
               </div>
             </div>
 
-            {/* Navigation Groups */}
-            <nav aria-label={t("settingsTitle")} className="eq-settings-nav min-h-0 flex-1 space-y-4 scroll-py-2 overflow-y-auto overscroll-contain px-2.5 pt-2 pb-4">
-              {navGroups.map((group) => (
+            {/* Navigation Groups (4 groups, 16 primary items + bottom Projects) */}
+            <nav
+              aria-label={t("settingsTitle")}
+              className="eq-settings-nav min-h-0 flex-1 space-y-4 scroll-py-2 overflow-y-auto overscroll-contain px-2.5 pt-2 pb-4"
+            >
+              {SETTINGS_NAV_GROUPS.map((group) => (
                 <div key={group.groupKey}>
-                  <div className={navGroupTitle}>
-                    {t(group.groupKey)}
-                  </div>
+                  <div className={navGroupTitle}>{t(group.groupKey)}</div>
                   {group.items.map((item) => {
                     const active = activeTab === item.id;
                     const hits = matchCountByTab[item.id] ?? 0;
@@ -555,11 +526,15 @@ export const SettingsModal: React.FC = () => {
                         className={navRow}
                       >
                         <span className="flex min-w-0 items-center gap-2 md:gap-3">
-                          {renderSettingsNavIcon(item, active, active ? "shrink-0 text-[var(--accent-primary)]" : "shrink-0")}
+                          {renderSettingsNavIcon(
+                            item,
+                            active,
+                            active ? "shrink-0 text-[var(--accent-primary)]" : "shrink-0"
+                          )}
                           <span className="min-w-0 break-words">{t(item.labelKey)}</span>
                         </span>
                         {hits > 0 && (
-                          <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--accent-primary)]">
+                          <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--accent-primary)] tabular-nums">
                             {hits}
                           </span>
                         )}
@@ -572,9 +547,7 @@ export const SettingsModal: React.FC = () => {
               {/* Project List Section */}
               <div className="space-y-0.5 pt-1">
                 <div className="flex items-center justify-between pr-1.5">
-                  <span className={navGroupTitle}>
-                    {t("sx.settings.projectsHeading")}
-                  </span>
+                  <span className={navGroupTitle}>{t("sx.settings.projectsHeading")}</span>
                   <button
                     type="button"
                     data-testid="settings-add-project-btn"
@@ -664,7 +637,9 @@ export const SettingsModal: React.FC = () => {
                         </button>
                       </div>
                       {quickAddError && (
-                        <div className="break-all text-[10.5px] text-red-500">{quickAddError}</div>
+                        <div className="break-all text-[10.5px] text-[var(--status-danger)]">
+                          {quickAddError}
+                        </div>
                       )}
                     </form>
                   </div>
@@ -675,7 +650,10 @@ export const SettingsModal: React.FC = () => {
                     type="button"
                     data-testid="settings-tab-projects"
                     aria-current={activeTab === "projects" ? "page" : undefined}
-                    onClick={() => { setSearchQuery(""); setSettingsActiveTab("projects"); }}
+                    onClick={() => {
+                      setSearchQuery("");
+                      setSettingsActiveTab("projects");
+                    }}
                     className={navRow}
                   >
                     <span className="flex min-w-0 items-center gap-2 md:gap-3">
@@ -712,15 +690,22 @@ export const SettingsModal: React.FC = () => {
                           <span className="truncate">{proj.name}</span>
                         </span>
                         <span className="flex shrink-0 items-center gap-1">
-                          {proj.pinned && <EqIcon name="pin" size={10} active className="h-2.5 w-2.5 text-[var(--accent-primary)]" />}
+                          {proj.pinned && (
+                            <EqIcon
+                              name="pin"
+                              size={10}
+                              active
+                              className="h-2.5 w-2.5 text-[var(--accent-primary)]"
+                            />
+                          )}
                           {!proj.exists && (
                             <span
-                              className="h-1.5 w-1.5 rounded-full bg-red-500"
+                              className="h-1.5 w-1.5 rounded-full bg-[var(--status-danger)]"
                               title={t("sx.settings.dirMissing")}
                             />
                           )}
                           {hits > 0 && isSelected && (
-                            <span className="rounded-full bg-[var(--accent-soft)] px-1.5 font-mono text-[10px] font-semibold text-[var(--accent-primary)]">
+                            <span className="rounded-full bg-[var(--accent-soft)] px-1.5 font-mono text-[10px] font-semibold text-[var(--accent-primary)] tabular-nums">
                               {hits}
                             </span>
                           )}
@@ -734,7 +719,12 @@ export const SettingsModal: React.FC = () => {
           </aside>
 
           {/* Right Panel */}
-          <div ref={rightPanelRef} className="@container min-h-0 min-w-0 flex-1 overflow-y-auto scroll-pt-24 [&_[id][tabindex]:focus]:outline-2 [&_section[id][tabindex]:focus]:outline-offset-4 [&_div[id][tabindex]:focus]:-outline-offset-2 [&_[id][tabindex]:focus]:outline-[var(--accent-primary)] bg-[var(--bg-canvas)]">
+          <div
+            ref={rightPanelRef}
+            className={`@container min-h-0 min-w-0 flex-1 overflow-y-auto bg-[var(--bg-canvas)] ${
+              activeSubSections.length > 1 ? "scroll-pt-36" : "scroll-pt-24"
+            } [&_[id][tabindex]:focus]:outline-2 [&_section[id][tabindex]:focus]:outline-offset-4 [&_div[id][tabindex]:focus]:-outline-offset-2 [&_[id][tabindex]:focus]:outline-[var(--accent-primary)]`}
+          >
             <div className="sticky top-0 z-20 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-5 py-4 @2xl:px-7">
               <div className="flex items-center gap-3">
                 <div className="min-w-0">
@@ -747,11 +737,28 @@ export const SettingsModal: React.FC = () => {
                     {activeTabSubtitle}
                   </p>
                 </div>
-                <button type="button" onClick={() => setOpen(false)} aria-label={translate(locale,"settingsClose")}
-                  className="ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]">
+                <button
+                  type="button"
+                  onClick={() => setOpen(false)}
+                  aria-label={translate(locale, "settingsClose")}
+                  className="ml-auto flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                >
                   <EqIcon name="x" size={20} className="h-5 w-5" />
                 </button>
               </div>
+              {activeSubSections.length > 1 && activeSubSection && (
+                <div className="mt-3">
+                  <SettingsSubtabSegmentedControl
+                    value={activeSubSection}
+                    sections={activeSubSections}
+                    ariaLabel={t("sx.settings.subtabAriaLabel")}
+                    onChange={(nextSub) => {
+                      setSearchQuery("");
+                      setSettingsActiveTab(nextSub);
+                    }}
+                  />
+                </div>
+              )}
             </div>
 
             <div className="p-5 @2xl:p-7">
@@ -791,7 +798,7 @@ export const SettingsModal: React.FC = () => {
                           data-result-index={index}
                           data-highlighted={index === resultIndex}
                           onClick={() => selectMatch(m)}
-                          className="flex items-center justify-between gap-2 scroll-mt-20 rounded-lg bg-[var(--bg-canvas)]/70 data-[highlighted=true]:bg-[var(--accent-soft)] data-[highlighted=true]:ring-[var(--accent-primary)] px-3 py-2 text-left text-[13px] ring-1 ring-[var(--border-subtle)]/70 transition-colors hover:bg-[var(--bg-active)] hover:ring-[var(--accent-primary)]/50"
+                          className="flex scroll-mt-20 items-center justify-between gap-2 rounded-lg bg-[var(--bg-canvas)]/70 px-3 py-2 text-left text-[13px] ring-1 ring-[var(--border-subtle)]/70 transition-colors hover:bg-[var(--bg-active)] hover:ring-[var(--accent-primary)]/50 data-[highlighted=true]:bg-[var(--accent-soft)] data-[highlighted=true]:ring-[var(--accent-primary)]"
                         >
                           {renderSettingsNavIcon(m.nav, false, "shrink-0 text-[var(--text-secondary)]")}
                           <div className="min-w-0 flex-1">
@@ -799,7 +806,9 @@ export const SettingsModal: React.FC = () => {
                               {t(m.titleKey)}
                             </div>
                             <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
-                              {t(m.nav.labelKey)}
+                              {m.sub
+                                ? `${t(m.nav.labelKey)} · ${t(m.sub.labelKey)}`
+                                : t(m.nav.labelKey)}
                             </div>
                           </div>
                           <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
@@ -810,7 +819,7 @@ export const SettingsModal: React.FC = () => {
                 </div>
               )}
 
-              <div key={activeTab} className="eq-view-enter">
+              <div key={activeViewId} className="eq-view-enter">
                 <Suspense
                   fallback={
                     <div

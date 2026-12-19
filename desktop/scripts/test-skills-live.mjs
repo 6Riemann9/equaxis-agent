@@ -111,7 +111,8 @@ export async function checkProjectHistory({ page, id, phase, runtime, agent, set
   assert.equal(phase, "history");
   setStage("history after cold restart");
   await page.getByRole("button", { name: "打开设置", exact: true }).first().click();
-  await id("settings-tab-unassigned").click();
+  await id("settings-tab-storage").click();
+  await id("settings-subtab-unassigned").click();
   const row = id("gov-session-" + sid);
   await row.waitFor();
   assert.equal(await menu.count(), 0);

@@ -369,9 +369,10 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       const { window, repoDir, e2eHomeDir, pageErrors } = ctx;
       await createSessionFromSidebar(window);
 
-      // 打开设置中心 -> Hooks 编排面板 -> 新增规则并保存
+      // 打开设置中心 -> 系统与开发 -> 生命周期钩子编排面板 -> 新增规则并保存
       await window.getByRole("button", { name: /打开设置|Open settings/i }).click();
-      await window.getByTestId("settings-tab-hooks").click();
+      await window.getByTestId("settings-tab-system").click();
+      await window.getByTestId("settings-subtab-hooks").click();
       await window.getByRole("button", { name: /新建 Hook|New Hook/i }).click();
 
       await window.getByLabel(/规则名称|Rule Name/i).fill("E2E Tool Audit Hook");
@@ -424,7 +425,8 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
 
       // 回到设置中心 Hooks 日志页签，确认 UI 可观测到真实执行记录
       await window.getByRole("button", { name: /打开设置|Open settings/i }).click();
-      await window.getByTestId("settings-tab-hooks").click();
+      await window.getByTestId("settings-tab-system").click();
+      await window.getByTestId("settings-subtab-hooks").click();
       await window.getByTestId("hooks-rpc-refresh-btn").click();
       await window.locator('button:has-text("执行日志"), button:has-text("Logs")').first().click();
       await expect(window.getByRole("dialog")).toContainText("E2E Tool Audit Hook");
@@ -572,7 +574,8 @@ test("陪伴 · mascot settings, persistence and session reactions", async ({}, 
       await expect.poll(() => workbench.evaluate((w) => w.isMinimized())).toBe(false);
     }
     await expect(dialog).toBeVisible();
-    await expect(page.getByTestId("settings-tab-mascot")).toHaveAttribute("aria-current", "page");
+    await expect(page.getByTestId("settings-tab-appearance")).toHaveAttribute("aria-current", "page");
+    await expect(page.getByTestId("settings-subtab-mascot")).toHaveAttribute("aria-pressed", "true");
     await expect.poll(() => dialog.locator("img").evaluateAll((items: HTMLImageElement[]) =>
       items.every((img) => img.complete && img.naturalWidth > 0))).toBe(true);
     await screenshot("settings");
