@@ -2,6 +2,15 @@
 
 All notable changes to Equaxis are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/), versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### 全项目深度评审整改（5 组独立 PR）
+- **桌面端运行态、编辑器与 CSP / 更新签名修复**：修复 `TerminalPane` xterm `dimensions` 崩溃、`equaxis:openPath` 相对路径按活跃工作区解析、外部 IDE 自动探测误选系统终端与动作失败静默吞错、Diff Hunk 哈希碰撞及只读文件切换防丢草稿；收敛 `DESKTOP_CSP`、延长退出超时并接入默认更新签名策略，清零桌面端 8 条 CodeQL 告警。
+- **核心策略/沙箱 Fail-Closed 与运行时收口**：修复连接器策略损坏与 Swarm 预算配置损坏的 Fail-Open 缺陷；统一容器沙箱非 root `--user` 与只读挂载校验；补齐实时切模失败可观测性与 Worktree 残留告警；收口 Pi 1.8.0 私有耦合至 `src/pi-adapter/index.mjs`；将 `.pi/extensions/` 纳入空 `catch` 门禁并根治 Windows `debugpy` 端口冲突，清零后端 2 条 CodeQL 告警。
+- **PA Relay 云/本地双边安全硬化与 Flutter 移动端加固**：云端与本地中继同步落实 `nodeId === auth.deviceId` 绑定、节点角色防越权管理、`claimSecret` 轮询鉴权、按 `deviceId` 限流防连坐、RFC 6455 掩码与分片字节上限、本地回环默认监听与 `0o600` 权限落盘，清零 PA 侧 4 条 CodeQL 告警；Flutter 端加固 `AndroidManifest.xml` 并诚实暴露 `PaRtcChannel.isSupported`。
+- **Rust 原生引擎 `--oneshot` / 按需线程池与历史 Vendor 清理**：`equaxis-native` 新增 `--oneshot` 直通路径与按需 `LazyRpcPool`，完善 Windows AppContainer 回退诊断日志；将 `ask-user` 迁为一等扩展并清理 `.pi/extensions/vendor/my-pi-setup/` 历史死代码与依赖告警。
+- **桌面连接器单一事实源、轻量扩展瘦身预设与文档对齐**：`CustomizeView` 与 `ConnectorsTab` 统一复用 `buildCoreConnectorCatalog` / `defaultDecisionForConnector`；在保持 `ADR-0007` 三档 Profile（`raw` / `minimal` / `full`）不变前提下新增 `EQUAXIS_SLIM_EXTENSIONS=1` 轻量瘦身开关；清理 `ACCEPTANCE_TEST_PLAN.md` 个人路径与过期引用并沉淀 `DEV_PITFALLS.md` 防回归红线。
+
 ## [1.5.0] - 2026-12-06 — 可用性稳定化：CLI 凭据与子命令治理、审批/权限硬化、Windows 进程/沙箱与更新可靠性
 
 ### CLI 凭据对齐、本地子命令与一键更新/初始化

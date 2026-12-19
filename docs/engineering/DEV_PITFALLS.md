@@ -365,6 +365,14 @@
 - **PR `#238`（`9ce1f9b`）**：PA 凭据跨配对/密钥环隔离与配置写盘竞态修复（F04 / F05 / F10 PA 项）。
 - **PR `#239`（`c5bcb5c`）**：核心与桌面端全矩阵跨平台 CI 修复收口（`main` CI 全绿）。
 
+### 阶段性闭环与防回归红线（2026-12-20 全项目深度评审与 5 PR 收口）
+
+1. **xterm.js WebGL 渲染器生命周期守卫（`TerminalPane`）**：面板最小化、隐藏或销毁期间，若 WebGL addon 卸载晚于 `terminal.dispose()` 或残留 rAF/ResizeObserver 回调访问已销毁的 `_renderService`，将直接抛出 `Cannot read properties of undefined (reading 'dimensions')`。任何 `fit()` / `refresh()` / 字体切换前必须过 `isXtermRendererAlive` 守卫，卸载序须先释放 addon、取消 rAF、再 `terminal.dispose()`。
+2. **CodeQL `js/tainted-format-string` 静态首参红线**：在 Node / Electron / Relay 中调用 `console.warn` / `console.error` 时，第一参数禁止使用包含路径、用户输入或运行态变量的模板字符串（会被识别为可控格式串注入），必须写成纯静态字面量，并将路径或错误对象放入第二参数的结构化载荷中。
+3. **Windows 8.3 短路径断言必须用 `fs.realpathSync.native()`**：GitHub Actions Windows runner 的 `os.tmpdir()` 常返回 `C:\Users\RUNNER~1\...`，而 `fs.realpathSync()` 在 Windows 上不会展开 8.3 短文件名，与生产代码使用的 `fs.realpathSync.native()` 产生不一致；跨平台路径相等断言须统一调用 `fs.realpathSync.native()`。
+4. **PA Relay 云端与本地双边安全契约对称**：云端 `relay/src/{index,pairing}.ts` 与本地 `src/pa-relay/{local-relay,pairing-store,ws-server}.mjs` 必须同步保持四条不变量：`/ws/node` 强校验 `nodeId === auth.deviceId`、管理端接口与控制帧拒绝 `role === "node"`、`claim` 签发一次性高熵 `claimSecret` 供 `/api/pair/status` 鉴权且按 `deviceId` 限流防连坐、以及本地 `ws-server` 强制 RFC 6455 客户端掩码校验（`1002`）与分片累计字节上限（`1009`）。注：当前验证覆盖本地自动化测试与类型检查，公网 Cloudflare Worker 真实部署与 Android 真机弱网切换仍待实机签收。
+5. **桌面连接器单一事实源与目录型一等扩展加载**：`CustomizeView` 与设置页 `ConnectorsTab` 统一消费 `connector-policy-helpers.ts` 的 `buildCoreConnectorCatalog` 与 `defaultDecisionForConnector`，严禁再次各自复制连接器清单或默认策略表；此外目录型一等扩展（如 `.pi/extensions/ask-user/index.ts`）由 Pi 加载器解析至 `index.ts`，集成测试核对 `contracts.json` 清单时须按相对扩展目录归一化匹配而非仅取 `path.basename`。
+
 ---
 
 ### 待拍板产品边界（Observations）

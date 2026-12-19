@@ -12,6 +12,7 @@ import { SegmentedControl } from "../SettingsPrimitives";
 import { ConnectorServerPolicyCard } from "./ConnectorServerPolicyCard";
 import { getCustomizeNextMessageNotice, SavedNoticeBanner } from "./SavedNoticeBanner";
 import {
+  buildCoreConnectorCatalog,
   defaultDecisionForConnector,
   extractToolOverridesForServer,
   SERVER_ID_RE,
@@ -162,66 +163,16 @@ export const ConnectorsTab: React.FC = () => {
     }
   ].filter((item) => !query.trim() || item.label.toLowerCase().includes(query.trim().toLowerCase()));
 
-  const connectorItems = useMemo(() => {
-    const checks = harnessSnapshot?.doctor?.checks ?? [];
-    const byId = new Map(checks.map((c) => [c.id, c]));
-    const engineOk = Boolean(bootstrap?.engineHealth?.ok);
-    const list: ConnectorCardDescriptor[] = [
-      {
-        id: "mcp-bridge",
-        name: "MCP & Protocol Tools Bridge",
-        status: byId.get("protocol-tools")?.ok === false ? "degraded" : "connected",
-        tools: ["advisor_consult", "lsp_probe", "dap_probe"]
-      },
-      {
-        id: "lsp-adapter",
-        name: "LSP Language Server",
-        status: byId.get("protocol-adapters")?.ok === false ? "degraded" : "configured",
-        tools: ["lsp_probe", "diagnostics"]
-      },
-      {
-        id: "dap-adapter",
-        name: "DAP Debug Adapter",
-        status: byId.get("protocol-adapters")?.ok === false ? "degraded" : "configured",
-        tools: ["dap_probe", "breakpoints"]
-      },
-      {
-        id: "memory-mcp",
-        name: "File Memory & Wiki Store",
-        status: byId.get("memory-port")?.ok === false ? "degraded" : "connected",
-        subtitle: `${memoryStats?.totalMemories ?? 0} memories`,
-        tools: ["memory"]
-      },
-      {
-        id: "rust-native",
-        name: "Equaxis Rust Native Engine",
-        status: engineOk ? "connected" : "offline",
-        tools: ["fs.tree", "fs.search", "git.diff", "pty.spawn"]
-      },
-      {
-        id: "browser",
-        name: "Managed / CDP Interactive Browser",
-        status: "configured",
-        tools: ["browser_action"]
-      },
-      {
-        id: "web-crawler",
-        name: "SSRF-Guarded Web Crawler",
-        status: "configured",
-        subtitle: t.locale === "zh"
-          ? "只读公网搜索与抓取（内建 SSRF 拦截；Shell 出网由「项目设置 → 沙箱出站网络」管理）"
-          : "SSRF-guarded public web search & crawl (Shell egress is configured under Project Settings)",
-        tools: ["web_search", "web_crawl", "web_fetch"]
-      },
-      {
-        id: "companion",
-        name: "Equaxis Companion Extensions",
-        status: byId.get("extension-contracts")?.ok === false ? "degraded" : "connected",
-        tools: ["companion_submit_task", "tool_search"]
-      }
-    ];
-    return list;
-  }, [harnessSnapshot, bootstrap, memoryStats, t.locale]);
+  const connectorItems = useMemo<ConnectorCardDescriptor[]>(
+    () =>
+      buildCoreConnectorCatalog({
+        locale: t.locale,
+        bootstrap,
+        harnessSnapshot,
+        memoryStats
+      }),
+    [harnessSnapshot, bootstrap, memoryStats, t.locale]
+  );
 
   const builtinConnectorIds = useMemo(
     () => new Set(connectorItems.map((c) => c.id)),

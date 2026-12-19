@@ -15,58 +15,19 @@ import {
 } from "lucide-react";
 import type {
   ConnectorPolicyMap,
-  PermissionMode,
   SlashCommandItem,
   ToolPolicyDecision
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { useT, type I18nKey } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
+import {
+  buildCoreConnectorCatalog,
+  defaultDecisionForConnector,
+  type CoreConnectorCatalogEntry
+} from "./settings/customize/connector-policy-helpers";
 
 type CustomizeTab = "connectors" | "skills" | "refine";
-
-interface ConnectorDescriptor {
-  id: string;
-  name: string;
-  category: string;
-  status: "connected" | "degraded" | "offline" | "configured";
-  detail: string;
-  tools: string[];
-}
-
-function defaultDecisionForConnector(
-  id: string,
-  permissionMode: PermissionMode
-): ToolPolicyDecision {
-  if (permissionMode === "plan") {
-    if (id === "rust-native" || id === "web-crawler" || id === "memory-mcp") return "allow";
-    return "block";
-  }
-  if (permissionMode === "zen") {
-    return "allow";
-  }
-  if (permissionMode === "dontAsk") {
-    return id === "companion" ? "block" : "allow";
-  }
-  if (id === "web-crawler" || id === "dap-adapter") return "ask";
-  return "allow";
-}
-
-function parseAdapterStatus(detail: string, kind: "lsp" | "dap"): {
-  status: "connected" | "degraded" | "offline";
-  text: string;
-} {
-  const regex = new RegExp(`${kind}=([^;]+)`, "i");
-  const match = regex.exec(detail);
-  const snippet = match ? match[1].trim() : detail;
-  if (/available\b/i.test(snippet) && !/unavailable/i.test(snippet)) {
-    return { status: "connected", text: snippet };
-  }
-  if (/skipped|unconfigured/i.test(snippet)) {
-    return { status: "offline", text: snippet };
-  }
-  return { status: "degraded", text: snippet || "not detected" };
-}
 
 export const CustomizeView: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
@@ -147,84 +108,17 @@ export const CustomizeView: React.FC = () => {
     }
   };
 
-  // 组装探测到的 MCP / Protocol / Extension 连接器清单
-  const connectors = useMemo<ConnectorDescriptor[]>(() => {
-    const checks = harnessSnapshot?.doctor?.checks ?? [];
-    const byId = new Map(checks.map((c) => [c.id, c]));
-    const adapterDetail = byId.get("protocol-adapters")?.detail ?? "";
-    const protocolToolsDetail = byId.get("protocol-tools")?.detail ?? "";
-    const extDetail = byId.get("extension-contracts")?.detail ?? "";
-    const memoryDetail = byId.get("memory-port")?.detail ?? "";
-
-    const lsp = parseAdapterStatus(adapterDetail, "lsp");
-    const dap = parseAdapterStatus(adapterDetail, "dap");
-    const engineOk = Boolean(bootstrap?.engineHealth?.ok);
-
-    return [
-      {
-        id: "mcp-bridge",
-        name: "MCP & Protocol Tools Bridge",
-        category: "MCP / Tool Protocol",
-        status: byId.get("protocol-tools")?.ok === false ? "degraded" : "connected",
-        detail: protocolToolsDetail || t("sx.customize.protocolBridgeReady"),
-        tools: ["advisor_consult", "lsp_probe", "dap_probe"]
-      },
-      {
-        id: "lsp-adapter",
-        name: "LSP Language Server",
-        category: "Code Intelligence",
-        status: lsp.status,
-        detail: lsp.text,
-        tools: ["lsp_probe", "diagnostics", "hover"]
-      },
-      {
-        id: "dap-adapter",
-        name: "DAP Debug Adapter",
-        category: "Debugger Protocol",
-        status: dap.status,
-        detail: dap.text,
-        tools: ["dap_probe", "breakpoints"]
-      },
-      {
-        id: "memory-mcp",
-        name: "File Memory & Wiki Store",
-        category: "Long-Term Memory",
-        status: byId.get("memory-port")?.ok === false ? "degraded" : "connected",
-        detail:
-          memoryDetail ||
-          `${memoryStats?.backend ?? "file"} · ${memoryStats?.totalMemories ?? 0} notes & wiki`,
-        tools: ["memory"]
-      },
-      {
-        id: "rust-native",
-        name: "Equaxis Rust Native Engine",
-        category: "FS / Git / ConPTY",
-        status: engineOk ? "connected" : "offline",
-        detail: engineOk
-          ? `v${bootstrap?.engineHealth?.version ?? "0.6.0"} (${bootstrap?.engineHealth?.latencyMs ?? 0}ms)`
-          : bootstrap?.engineHealth?.error || "equaxis-native unavailable",
-        tools: ["fs.tree", "fs.search", "fs.write", "git.diff", "pty.spawn"]
-      },
-      {
-        id: "web-crawler",
-        name: "SSRF-Guarded Web Crawler",
-        category: "Network / Fetch",
-        status: "configured",
-        detail: t("sx.customize.crawlerGuard"),
-        tools: ["web_search", "web_crawl", "web_fetch"]
-      },
-      {
-        id: "companion",
-        name: "Equaxis Companion Extensions",
-        category: "Equaxis Extension Contracts",
-        status: byId.get("extension-contracts")?.ok === false ? "degraded" : "connected",
-        detail:
-          extDetail ||
-          `${harnessSnapshot?.runtime?.activeExtensions ?? 0} active extensions`,
-        tools: ["companion_submit_task", "companion_topology", "tool_search", "tool_schedule"]
-      }
-    ];
-  }, [harnessSnapshot, bootstrap, memoryStats, t]);
+  // 从连接器单一事实源组装 MCP / Protocol / Extension 连接器清单
+  const connectors = useMemo<CoreConnectorCatalogEntry[]>(
+    () =>
+      buildCoreConnectorCatalog({
+        locale: t.locale,
+        bootstrap,
+        harnessSnapshot,
+        memoryStats
+      }),
+    [harnessSnapshot, bootstrap, memoryStats, t.locale]
+  );
 
   // Skills & Commands 过滤
   const filteredCommands = useMemo(() => {

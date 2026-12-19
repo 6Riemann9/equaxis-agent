@@ -36,7 +36,7 @@
 | **Desktop 静态校验** | ESLint + jsx-a11y + TypeScript 严格类型校验 | `npm --prefix desktop run lint && npm --prefix desktop run typecheck` | 0 error |
 | **Rust 代码质量与单测** | `cargo fmt`、`cargo clippy -D warnings`、`cargo test`（含 `checkpoint_engine` / `content_search` / `fs_engine` / `git_diff_parser` / `git_engine` / `main` / `path_guard` / `pty_engine` / `windows_sandbox`，Windows 实测 65 项 Rust 测试） | `cargo test --manifest-path crates/equaxis-native/Cargo.toml` | 0 warning，全部通过 |
 | **主仓 Node 自动化套件** | 207 个 `.test.mjs` 文件（[tests/](../../tests)） | `npm test` | 0 fail（Windows 下仅 Linux 专项如 `bwrap` / `wake-linux` 允许 skip） |
-| **Vendored 扩展测试** | `.pi/extensions/vendor/my-pi-setup` 内扩展测试 | `npm --prefix .pi/extensions/vendor/my-pi-setup test` | 全部通过 |
+| **一等交互扩展测试** | `.pi/extensions/ask-user`（已从旧 `vendor/my-pi-setup` 迁为一等扩展）随主仓 `npm test` 回归 | `npm test` | 全部通过 |
 | **协议适配器回归** | `lsp-client`（8）、`dap-client`（11）、`ast-tools`（11）、`extension.integration`（8） | `npm run test:protocols` | 全部通过（无意外 skipped） |
 | **离线 Eval Benchmark** | 8 大套件 / 40 项校验 / 189 细分样本（含定量基线对比） | `npm run eval:bench -- --baseline --json` | `score = 1`，`FP = 0`，`FN = 0`，无基线倒退 |
 | **代码覆盖率棘轮** | `root` 域 341 源文件 LCOV 统计（基线总行 `85.78%`、分支 `71.85%`、函数 `84.57%`；另可通过 `npm run test:coverage:all` 采集 `root + desktop` 双域 347 归并文件：行 `84.83%`、分支 `71.96%`、函数 `83.71%`） | `npm run test:coverage` | 相对 [coverage-baseline.json](../../scripts/coverage-baseline.json) 下跌 `<= 1.0%` |
@@ -98,7 +98,7 @@ python --version       # 可选，3.12+；执行 DAP 测试需要安装 debugpy
 2. **初始化仓库依赖与环境自检**：
 
 ```powershell
-cd C:\Users\EDY\.gemini\antigravity\scratch\equaxis-agent
+cd <repo-root>
 npm run setup
 node scripts/equaxis.mjs doctor --json
 ```
@@ -136,7 +136,7 @@ $env:EQUAXIS_HUB_PORT = "0"
 ### Phase A：静态代码、架构依赖与工程棘轮门禁
 
 ```powershell
-cd C:\Users\EDY\.gemini\antigravity\scratch\equaxis-agent
+cd <repo-root>
 npm run check
 npm --prefix desktop run lint
 npm --prefix desktop run typecheck
@@ -159,12 +159,11 @@ cargo clippy --manifest-path crates/equaxis-native/Cargo.toml --all-targets -- -
 | 9 | [check-a11y-icon-buttons.mjs](../../scripts/check-a11y-icon-buttons.mjs) | 检查纯图标按钮是否缺少 `aria-label` / `title` 无障碍标签 |
 | 10 | [check-docs-drift.mjs](../../scripts/check-docs-drift.mjs) | 校验 `README*`、`CLI_REFERENCE.md`、`CONFIG_REFERENCE.md` 与源码零漂移，排除陈旧断言 |
 
-### Phase B：主仓单测、Vendored 扩展、协议回归、Eval 基准与覆盖率
+### Phase B：主仓单测、协议回归、Eval 基准与覆盖率
 
 ```powershell
 $env:EQUAXIS_HUB_PORT = "0"
 npm test
-npm --prefix .pi/extensions/vendor/my-pi-setup test
 npm run test:protocols
 npm run eval:bench -- --baseline --json
 npm run test:coverage
@@ -303,7 +302,7 @@ node scripts/generate-sbom.mjs --out-dir "$env:TEMP\equaxis-sbom-qa" --verify
 
 | 用例 ID | 级别 | 测试项 | 前置条件 | 操作步骤 | 预期结果（验收通过标准） | 关联自动化测试 |
 |---|---|---|---|---|---|---|
-| `AT-DESK-01` | P0 | Chat / Cowork / Code 三视图与 5 套布局预设 | 启动 Equaxis Desktop，打开 `$testRepo` | 1. 切换顶部 Chat / Cowork / Code 三模态<br>2. 打开布局预设分别切换 `focus-chat`（聚焦对话）、`code-review`（双栏代码审查）、`fullstack-workbench`（三栏全栈工作台）、`preview-debug`（预览+终端调试）、`editor-assistant`（代码编辑+对话）<br>3. 开启 Split 双栏并列查看两个会话 | 1. 三视图界面面板按职责精准切换，无闪烁白屏<br>2. 5 套预设布局生效且支持按项目默认绑定记忆<br>3. Split 双栏两侧对话互不串流 | [desktop/tests/e2e/electron-workbench-m6.spec.ts](../../desktop/tests/e2e/electron-workbench-m6.spec.ts) |
+| `AT-DESK-01` | P0 | Chat / Code 双视图（Cowork 按 `ADR-0007` 停用）与 5 套布局预设 | 启动 Equaxis Desktop，打开 `$testRepo` | 1. 切换顶部 Chat / Code 双模态（确认已按 `ADR-0007` 隐藏停用的 Cowork 视图）<br>2. 打开布局预设分别切换 `focus-chat`（聚焦对话）、`code-review`（双栏代码审查）、`fullstack-workbench`（三栏全栈工作台）、`preview-debug`（预览+终端调试）、`editor-assistant`（代码编辑+对话）<br>3. 开启 Split 双栏并列查看两个会话 | 1. 双视图界面面板按职责精准切换，无闪烁白屏<br>2. 5 套预设布局生效且支持按项目默认绑定记忆<br>3. Split 双栏两侧对话互不串流 | [desktop/tests/e2e/electron-workbench-m6.spec.ts](../../desktop/tests/e2e/electron-workbench-m6.spec.ts) |
 | `AT-DESK-02` | P0 | 流式对话、Shiki 高亮、路径胶囊、灯箱与 IME 防误发 | 进入 Chat 视图并关联真实可用模型，模拟回复只验渲染 | 1. 启用中文输入法，在 Composer 输入拼音处于 `composition` 选词态时按下 `Enter`，再确认上屏后按 `Enter` 发送<br>2. 观察流式回复、多语言代码块高亮、消息内文件路径胶囊点击与图片点击<br>3. 粘贴图片/文件作为附件发送 | 1. IME 选词期间按 `Enter` **绝对不会误发**；`compositionend` 后按 `Enter` 才正常发送<br>2. 代码块由纯 JS Shiki 正确高亮且有复制按钮<br>3. 点击路径胶囊默认联动打开预览/文件视图；点击图片打开全屏缩放灯箱 | [desktop/tests/e2e/electron-resilience-m5.spec.ts](../../desktop/tests/e2e/electron-resilience-m5.spec.ts)<br>[desktop/tests/shiki-highlight.test.mjs](../../desktop/tests/shiki-highlight.test.mjs)<br>[desktop/tests/chat-file-links.test.mjs](../../desktop/tests/chat-file-links.test.mjs) |
 | `AT-DESK-03` | P0 | 侧栏多项目、中文/空格路径与移出列表 | 准备含中文与空格的测试目录（如 `C:\Users\中文 用户\My Workspace`） | 1. 在桌面端添加该中文/空格项目路径并新建会话<br>2. 在 Code 视图浏览文件树、编辑一个文件并保存，检查 Git 状态<br>3. 右键将某非活跃测试项目从列表移除 | 1. 路径扫描、文件读写、Git diff/status 全程无 `U+FFFD` 乱码或转义异常<br>2. 移出项目后侧栏即时更新，**不删除磁盘物理源码目录** | [desktop/tests/multi-project-sessions.test.mjs](../../desktop/tests/multi-project-sessions.test.mjs)<br>[desktop/tests/sidebar-multi-project-ui.test.mjs](../../desktop/tests/sidebar-multi-project-ui.test.mjs) |
 | `AT-DESK-04` | P1 | 命令面板、快捷键速查与无障碍焦点陷阱 | 打开桌面工作台主窗口 | 1. 按 `Mod+K` 打开 `CommandPalette`，搜索工作区文件、斜杠命令（`>`）和历史会话<br>2. 按 `Mod+/` 打开 `ShortcutCheatsheetModal`，检索快捷键并点击跳转到设置快捷键页修改 `toggleSideChat`<br>3. 在弹窗内连续按 `Tab` / `Shift+Tab` 后按 `Esc` | 1. 命令面板命中准确且支持直接跳转/切换<br>2. `Tab`/`Shift+Tab` 严格锁定在弹窗内部闭环循环（不逃逸到底层页面）<br>3. `Esc` 关闭后焦点准确归还给触发前的元素 | [desktop/tests/e2e/electron-a11y-focus-trap.spec.ts](../../desktop/tests/e2e/electron-a11y-focus-trap.spec.ts)<br>[desktop/tests/use-focus-trap.test.mjs](../../desktop/tests/use-focus-trap.test.mjs) |
@@ -550,8 +549,7 @@ node scripts/generate-sbom.mjs --out-dir "$env:TEMP\equaxis-sbom-qa" --verify
 |---|---|---|---|
 | 静态门禁（10 项棘轮） | `npm run check` | `[ ] Pass  [ ] Fail` | |
 | Desktop Lint & Typecheck | `npm --prefix desktop run lint && npm --prefix desktop run typecheck` | `[ ] Pass  [ ] Fail` | |
-| 主仓单元测试（207 文件） | `npm test` | `[ ] Pass  [ ] Fail`（数量：`___ / ___`） | |
-| Vendored 扩展测试 | `npm --prefix .pi/extensions/vendor/my-pi-setup test` | `[ ] Pass  [ ] Fail` | |
+| 主仓单元测试（含原 `ask-user` 一等扩展） | `npm test` | `[ ] Pass  [ ] Fail`（数量：`___ / ___`） | |
 | 协议回归 & Eval Baseline | `npm run test:protocols` & `npm run eval:bench -- --baseline --json` | `[ ] Pass  [ ] Fail`（Eval score：`____`） | |
 | Rust Native 单测 & 沙箱实测 | `cargo test` & `Windows live native` | `[ ] Pass  [ ] Fail` | |
 | Desktop 单测（130 文件）& 构建 | `npm --prefix desktop test` & `npm run desktop:build` | `[ ] Pass  [ ] Fail`（数量：`___ / ___`） | |

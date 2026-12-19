@@ -1,11 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   RUNTIME_PROFILES,
+  SLIM_ENGINEERING_DISABLED_EXTENSIONS,
   isRuntimeProfile,
+  isSlimExtensionsEnabled,
   profileExtensionSelection,
+  resolveEffectiveExtensionSelection,
   resolveRequiredExtensionsFromEnv
 } from "../src/runtime-profiles.mjs";
+import { extensionPaths } from "../src/extension-compat.mjs";
 
 test("profile extension sets keep only raw/minimal/full with full as default", () => {
   // minimal: governance core only (policy/approval/trace/budget live in reliability).
@@ -85,4 +92,65 @@ test("resolveRequiredExtensionsFromEnv parses comma-separated list and forces sw
     }),
     ["memory", "code-graph", "swarm"]
   );
+});
+
+test("EQUAXIS_SLIM_EXTENSIONS 在保留三档契约前提下按需关闭低频扩展并尊重显式 enabled", () => {
+  assert.equal(isSlimExtensionsEnabled({}), false);
+  assert.equal(isSlimExtensionsEnabled({ EQUAXIS_SLIM_EXTENSIONS: "0" }), false);
+  assert.equal(isSlimExtensionsEnabled({ EQUAXIS_SLIM_EXTENSIONS: "false" }), false);
+  assert.equal(isSlimExtensionsEnabled({ EQUAXIS_SLIM_EXTENSIONS: "1" }), true);
+  assert.equal(isSlimExtensionsEnabled({ EQUAXIS_SLIM_EXTENSIONS: " true " }), true);
+
+  // 未启用时与 profileExtensionSelection 完全一致
+  assert.deepEqual(
+    resolveEffectiveExtensionSelection("full", { disabled: ["browser"] }, {}),
+    { enabled: [], disabled: ["browser"] }
+  );
+
+  // 启用瘦身预设：full 合并 5 项低频禁用列表
+  const slimFull = resolveEffectiveExtensionSelection(
+    "full",
+    { disabled: ["browser"] },
+    { EQUAXIS_SLIM_EXTENSIONS: "1" }
+  );
+  assert.deepEqual(slimFull.enabled, []);
+  assert.ok(slimFull.disabled.includes("browser"));
+  for (const id of SLIM_ENGINEERING_DISABLED_EXTENSIONS) {
+    assert.ok(slimFull.disabled.includes(id), `expected slim preset to disable ${id}`);
+  }
+
+  // 用户显式 enabled 的扩展优先保留，不被瘦身预设覆盖禁用
+  const withExplicit = resolveEffectiveExtensionSelection(
+    "full",
+    { enabled: ["doc-wiki"], disabled: ["browser"] },
+    { EQUAXIS_SLIM_EXTENSIONS: "1" }
+  );
+  assert.equal(withExplicit.disabled.includes("doc-wiki"), false);
+  assert.equal(withExplicit.disabled.includes("companion"), true);
+
+  // raw 与 minimal 边界安全
+  assert.equal(resolveEffectiveExtensionSelection("raw", {}, { EQUAXIS_SLIM_EXTENSIONS: "1" }), null);
+  const slimMinimal = resolveEffectiveExtensionSelection("minimal", {}, { EQUAXIS_SLIM_EXTENSIONS: "1" });
+  assert.ok(slimMinimal.enabled.includes("harness-panel"));
+  assert.ok(slimMinimal.enabled.includes("dashboard-command"));
+
+  // 与真实 contracts.json 和 extensionPaths 联动：全部瘦身 ID 均存在于清单且非 fatal，且真实加载路径被过滤
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, ".pi", "extensions", "contracts.json"), "utf8")
+  );
+  const byId = new Map(manifest.extensions.map((ext) => [ext.id, ext]));
+  for (const id of SLIM_ENGINEERING_DISABLED_EXTENSIONS) {
+    const entry = byId.get(id);
+    assert.ok(entry, `slim extension ${id} must exist in contracts.json`);
+    assert.notEqual(entry.failureMode, "fatal", `slim extension ${id} must not be fatal`);
+  }
+  const fullPaths = extensionPaths(repoRoot, manifest, { enabled: [] });
+  const slimPaths = extensionPaths(repoRoot, manifest, slimFull);
+  assert.ok(slimPaths.length < fullPaths.length, "slim preset must load fewer extensions than full");
+  for (const id of SLIM_ENGINEERING_DISABLED_EXTENSIONS) {
+    const entry = byId.get(id);
+    const expectedPath = path.join(repoRoot, ".pi", "extensions", entry.entry);
+    assert.equal(slimPaths.includes(expectedPath), false, `slim preset must exclude ${entry.entry}`);
+  }
 });
