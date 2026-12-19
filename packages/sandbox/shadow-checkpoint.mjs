@@ -182,7 +182,7 @@ function invokeShadowRpcOnce(binaryPath, method, params, runtime = {}) {
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = spawnImpl(binaryPath, ["--stdio"], {
+      child = spawnImpl(binaryPath, ["--stdio", "--oneshot"], {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true
       });

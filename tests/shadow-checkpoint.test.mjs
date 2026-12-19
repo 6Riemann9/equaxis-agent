@@ -258,7 +258,7 @@ test("shadow-checkpoint wrapper encodes NDJSON-RPC frames and decodes responses/
     calls.map((c) => c.req.method),
     ["checkpoint.snapshot", "checkpoint.list", "checkpoint.diff", "checkpoint.restore"]
   );
-  assert.deepEqual(calls[0].args, ["--stdio"]);
+  assert.deepEqual(calls[0].args, ["--stdio", "--oneshot"]);
   assert.equal(calls[0].opts.windowsHide, true);
   assert.equal("spawnImpl" in calls[0].req.params, false);
   assert.equal("explicitPath" in calls[0].req.params, false);

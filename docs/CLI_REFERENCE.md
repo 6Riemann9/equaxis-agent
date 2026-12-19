@@ -118,7 +118,7 @@ Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 |
 | `tool-catalog` | `tool-catalog.ts` | `degrade` | `tool_search` | — |
 | `tool-scheduler` | `tool-scheduler.ts` | `degrade` | `tool_schedule`, `grep_batch` | — |
 | `protocol-tools` | `protocol-tools.ts` | `degrade` | `advisor_consult`, `lsp_probe`, `dap_probe` | — |
-| `ask-user` | `vendor/my-pi-setup/extensions/ask-user` | `degrade` | `ask_user` | — |
+| `ask-user` | `ask-user` | `degrade` | `ask_user` | — |
 | `subagent-engine` | `subagent-engine.ts` | `degrade` | `subagent_schedule`, `subagent_spawn`, `subagent_wait`, `subagent_list`, `subagent_cancel`, `subagent_message`, `subagent_messages`, `subagent_check` | — |
 | `companion` | `companion.ts` | `degrade` | `companion_create_teammate`, `companion_list_teammates`, `companion_submit_task`, `companion_send_message`, `companion_task_status`, `companion_logs`, `companion_artifacts`, `companion_routines`, `companion_credentials`, `companion_approvals`, `companion_backends`, `companion_template`, `companion_patch`, `companion_revert`, `companion_topology` | `/companion` |
 | `ast-tools` | `ast-tools.ts` | `degrade` | `ast_inspect`, `ast_rename` | — |

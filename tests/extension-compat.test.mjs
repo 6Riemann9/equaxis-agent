@@ -317,11 +317,10 @@ test("ast-tools, code-graph, doc-wiki, and settings-panel stay lazy and idle unt
   }
 });
 
-test("tool-catalog indexes live extension tools, intent-gate avoids systemPrompt mutation, and child-session excludes subagent_schedule & companion_*", async (t) => {
-  const [{ default: toolCatalogExt }, { default: intentGateExt }, { CHILD_EXCLUDED_TOOL_NAMES }, { resetTelemetryHubs }] = await Promise.all([
+test("tool-catalog indexes live extension tools and intent-gate avoids systemPrompt mutation", async (t) => {
+  const [{ default: toolCatalogExt }, { default: intentGateExt }, { resetTelemetryHubs }] = await Promise.all([
     import("../.pi/extensions/tool-catalog.ts"),
     import("../.pi/extensions/intent-gate.ts"),
-    import("../.pi/extensions/vendor/my-pi-setup/extensions/shared/child-session.ts"),
     import("../src/extension-runtime-services.mjs")
   ]);
   t.after(async () => { await resetTelemetryHubs(); });
@@ -366,35 +365,24 @@ test("tool-catalog indexes live extension tools, intent-gate avoids systemPrompt
   assert.equal(gateRes.systemPrompt, undefined, "intent-gate must preserve stable systemPrompt prefix");
   assert.equal(gateRes.message?.customType, "equaxis-intent-gate");
   assert.match(gateRes.message?.content, /QUICK/);
-
-  // 3) child-session exclusion list covers subagent_schedule & companion_*
-  assert.ok(CHILD_EXCLUDED_TOOL_NAMES.includes("subagent_schedule"));
-  assert.ok(CHILD_EXCLUDED_TOOL_NAMES.includes("companion_submit_task"));
-  assert.ok(CHILD_EXCLUDED_TOOL_NAMES.includes("companion_create_teammate"));
 });
 
-test("removed redundant vendored extensions are absent and contracts.json entries all resolve on disk", () => {
-  const vendorExtensionsDir = path.join(projectRoot, ".pi", "extensions", "vendor", "my-pi-setup", "extensions");
-  for (const removed of [
-    "subagents",
-    "background-terminals",
-    "file-search",
-    "git-info",
-    "copy-all",
-    "firecrawl-search",
-    "model-info",
-    "summaries",
-    "ui-customization",
-    "workflows"
-  ]) {
-    assert.equal(fs.existsSync(path.join(vendorExtensionsDir, removed)), false, `redundant vendored extension ${removed} must be removed`);
-  }
-  for (const kept of ["ask-user", "shared"]) {
-    assert.equal(fs.existsSync(path.join(vendorExtensionsDir, kept)), true, `active vendored directory ${kept} must remain`);
-  }
-
-  const vendorPkg = JSON.parse(fs.readFileSync(path.join(projectRoot, ".pi", "extensions", "vendor", "my-pi-setup", "package.json"), "utf8"));
-  assert.equal(String(vendorPkg.scripts?.test ?? "").includes("file-search"), false, "vendor test script must not reference deleted file-search");
+test("legacy vendor/my-pi-setup tree is removed, first-party ask-user exists, and contracts.json entries all resolve on disk", () => {
+  assert.equal(
+    fs.existsSync(path.join(projectRoot, ".pi", "extensions", "vendor", "my-pi-setup")),
+    false,
+    "legacy vendored my-pi-setup directory must be completely removed"
+  );
+  assert.equal(
+    fs.existsSync(path.join(projectRoot, ".pi", "extensions", "ask-user", "index.ts")),
+    true,
+    "first-party .pi/extensions/ask-user/index.ts must exist"
+  );
+  assert.equal(
+    fs.existsSync(path.join(projectRoot, ".pi", "extensions", "ask-user", "prompt.ts")),
+    true,
+    "first-party .pi/extensions/ask-user/prompt.ts must exist"
+  );
 
   const report = checkExtensionContracts({ projectRoot });
   assert.equal(report.ok, true, report.errors.map((e) => e.message).join("; "));
@@ -403,6 +391,10 @@ test("removed redundant vendored extensions are absent and contracts.json entrie
   for (const entryPath of resolved) {
     assert.equal(fs.existsSync(entryPath), true, `contract entry must exist on disk: ${entryPath}`);
   }
+  const byId = new Map(report.manifest.extensions.map((ext) => [ext.id, ext]));
+  assert.equal(byId.get("ask-user")?.entry, "ask-user");
+  assert.equal(byId.get("memory")?.promptImpact?.tools, 2);
+  assert.equal(byId.get("context-hygiene")?.promptImpact?.tools, 1);
 });
 
 test("extensionPaths supports full with stale enabled, honors disabled, and force-loads required & fatal extensions", () => {

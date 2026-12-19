@@ -674,7 +674,6 @@ test("verify.yml configures actionlint, static-check, Linux/Windows core & inlin
   for (const allOsCmd of [
     "npm ci --prefer-offline --no-audit --no-fund",
     "npm test",
-    "npm --prefix .pi/extensions/vendor/my-pi-setup test",
     "npm run eval:bench -- --baseline --json",
     "npm run test:protocols"
   ]) {

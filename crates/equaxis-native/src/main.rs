@@ -13,13 +13,16 @@ use pty_engine::{PtyEvent, PtyEventSink, PtyManager};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use windows_sandbox::{SandboxEvent, SandboxEventSink, SandboxManager};
 
 #[derive(Debug, PartialEq, Eq)]
 enum CliAction {
-    Run { suppress_tty_notice: bool },
+    Run {
+        suppress_tty_notice: bool,
+        oneshot: bool,
+    },
     ShowHelp,
     ShowVersion,
     UnknownArg(String),
@@ -27,16 +30,22 @@ enum CliAction {
 
 fn parse_cli_action(args: &[String]) -> CliAction {
     let mut suppress_tty_notice = false;
+    let mut oneshot = false;
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => return CliAction::ShowHelp,
             "-V" | "--version" => return CliAction::ShowVersion,
             "--stdio" => suppress_tty_notice = true,
+            "--oneshot" => {
+                oneshot = true;
+                suppress_tty_notice = true;
+            }
             other => return CliAction::UnknownArg(other.to_string()),
         }
     }
     CliAction::Run {
         suppress_tty_notice,
+        oneshot,
     }
 }
 
@@ -46,9 +55,9 @@ fn format_help_text() -> String {
 Equaxis Desktop 无界面后台原生引擎（通过 stdin/stdout 收发 NDJSON-RPC 帧，并非图形界面客户端）。\n\
 \n\
 用法:\n\
-  equaxis-native [--stdio]     启动 NDJSON-RPC 循环（--stdio 显式静默交互终端提示）\n\
-  equaxis-native --version     显示版本号\n\
-  equaxis-native --help        显示本帮助信息\n\
+  equaxis-native [--stdio] [--oneshot]   启动 NDJSON-RPC 循环（--oneshot 单线程直通零线程池开销）\n\
+  equaxis-native --version               显示版本号\n\
+  equaxis-native --help                  显示本帮助信息\n\
 \n\
 启动桌面图形界面:\n\
   请在 Equaxis 仓库根目录运行 `npm run desktop`（或安装 Equaxis Desktop 安装包）。\n\
@@ -283,10 +292,45 @@ fn truncate_log_preview(raw: &str, max_chars: usize) -> String {
     out
 }
 
-fn run_ndjson_loop<R: BufRead>(
+trait RpcJobSink {
+    fn submit(&mut self, job: RpcJob) -> Result<(), (Value, &'static str)>;
+}
+
+impl RpcJobSink for &mpsc::SyncSender<RpcJob> {
+    fn submit(&mut self, job: RpcJob) -> Result<(), (Value, &'static str)> {
+        self.try_send(job).map_err(|err| match err {
+            mpsc::TrySendError::Full(j) => (j.id, "Native RPC worker queue full (backpressure)"),
+            mpsc::TrySendError::Disconnected(j) => (j.id, "Native RPC worker pool stopped"),
+        })
+    }
+}
+
+struct InlineOneshotSink<'a> {
+    writer: &'a RpcWriter,
+    pty: &'a PtyManager,
+    sandbox: &'a SandboxManager,
+    cancel_registry: &'a CancelRegistry,
+}
+
+impl RpcJobSink for InlineOneshotSink<'_> {
+    fn submit(&mut self, job: RpcJob) -> Result<(), (Value, &'static str)> {
+        let res = dispatch_request_with_cancel(
+            &job.method,
+            job.params,
+            self.pty,
+            self.sandbox,
+            self.cancel_registry,
+            job.cancel_flag,
+        );
+        respond_with_result(self.writer, job.id, res);
+        Ok(())
+    }
+}
+
+fn run_ndjson_loop<R: BufRead, S: RpcJobSink>(
     mut reader: R,
     writer: &RpcWriter,
-    job_tx: &mpsc::SyncSender<RpcJob>,
+    mut job_sink: S,
     pty: &PtyManager,
     sandbox: &SandboxManager,
     cancel_registry: &CancelRegistry,
@@ -373,28 +417,14 @@ fn run_ndjson_loop<R: BufRead>(
                 (None, None)
             };
 
-        match job_tx.try_send(RpcJob {
+        if let Err((job_id, err_msg)) = job_sink.submit(RpcJob {
             id: req.id,
             method: req.method,
             params: req.params,
             cancel_flag,
             _cancel_guard,
         }) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(job)) => {
-                respond_with_result(
-                    writer,
-                    job.id,
-                    Err("Native RPC worker queue full (backpressure)".to_string()),
-                );
-            }
-            Err(mpsc::TrySendError::Disconnected(job)) => {
-                respond_with_result(
-                    writer,
-                    job.id,
-                    Err("Native RPC worker pool stopped".to_string()),
-                );
-            }
+            respond_with_result(writer, job_id, Err(err_msg.to_string()));
         }
     }
 }
@@ -407,32 +437,75 @@ struct RpcJob {
     _cancel_guard: Option<CancelGuard>,
 }
 
-fn spawn_rpc_worker_pool(
+/// 按需惰性 RPC 线程池：启动时 0 额外 OS 线程，仅在收到慢路径请求且无空闲 worker 时按需扩容至 `max_workers`。
+struct LazyRpcPool {
+    tx: Option<mpsc::SyncSender<RpcJob>>,
+    shared_rx: Arc<Mutex<mpsc::Receiver<RpcJob>>>,
     writer: RpcWriter,
     pty: Arc<PtyManager>,
     sandbox: Arc<SandboxManager>,
     cancel_registry: CancelRegistry,
-) -> (mpsc::SyncSender<RpcJob>, Vec<std::thread::JoinHandle<()>>) {
-    let (tx, rx) = mpsc::sync_channel::<RpcJob>(MAX_RPC_QUEUE);
-    let shared_rx = Arc::new(Mutex::new(rx));
-    let mut handles = Vec::with_capacity(MAX_RPC_WORKERS);
+    idle_workers: Arc<AtomicUsize>,
+    spawned_workers: usize,
+    max_workers: usize,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
 
-    for idx in 0..MAX_RPC_WORKERS {
-        let rx_clone = Arc::clone(&shared_rx);
-        let writer_clone = writer.clone();
-        let pty_clone = Arc::clone(&pty);
-        let sandbox_clone = Arc::clone(&sandbox);
-        let cancel_clone = cancel_registry.clone();
+impl LazyRpcPool {
+    fn new(
+        writer: RpcWriter,
+        pty: Arc<PtyManager>,
+        sandbox: Arc<SandboxManager>,
+        cancel_registry: CancelRegistry,
+        max_workers: usize,
+    ) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<RpcJob>(MAX_RPC_QUEUE);
+        Self {
+            tx: Some(tx),
+            shared_rx: Arc::new(Mutex::new(rx)),
+            writer,
+            pty,
+            sandbox,
+            cancel_registry,
+            idle_workers: Arc::new(AtomicUsize::new(0)),
+            spawned_workers: 0,
+            max_workers: max_workers.max(1),
+            handles: Vec::new(),
+        }
+    }
+
+    fn ensure_worker_for_job(&mut self) {
+        if self.spawned_workers >= self.max_workers {
+            return;
+        }
+        if self.idle_workers.load(Ordering::Acquire) > 0 {
+            return;
+        }
+        let idx = self.spawned_workers;
+        let rx_clone = Arc::clone(&self.shared_rx);
+        let writer_clone = self.writer.clone();
+        let pty_clone = Arc::clone(&self.pty);
+        let sandbox_clone = Arc::clone(&self.sandbox);
+        let cancel_clone = self.cancel_registry.clone();
+        let idle_clone = Arc::clone(&self.idle_workers);
         if let Ok(handle) = std::thread::Builder::new()
             .name(format!("rpc-worker-{}", idx))
             .spawn(move || loop {
+                idle_clone.fetch_add(1, Ordering::AcqRel);
                 let job = {
                     let Ok(guard) = rx_clone.lock() else {
+                        idle_clone.fetch_sub(1, Ordering::AcqRel);
                         break;
                     };
                     match guard.recv() {
-                        Ok(j) => j,
-                        Err(_) => break,
+                        Ok(j) => {
+                            idle_clone.fetch_sub(1, Ordering::AcqRel);
+                            j
+                        }
+                        Err(_) => {
+                            idle_clone.fetch_sub(1, Ordering::AcqRel);
+                            break;
+                        }
                     }
                 };
                 let res = dispatch_request_with_cancel(
@@ -446,16 +519,37 @@ fn spawn_rpc_worker_pool(
                 respond_with_result(&writer_clone, job.id, res);
             })
         {
-            handles.push(handle);
+            self.spawned_workers += 1;
+            self.handles.push(handle);
         }
     }
 
-    (tx, handles)
+    fn shutdown(mut self) {
+        self.tx.take();
+        for handle in self.handles {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl RpcJobSink for &mut LazyRpcPool {
+    fn submit(&mut self, job: RpcJob) -> Result<(), (Value, &'static str)> {
+        self.ensure_worker_for_job();
+        match self.tx.as_ref() {
+            Some(tx) => tx.try_send(job).map_err(|err| match err {
+                mpsc::TrySendError::Full(j) => {
+                    (j.id, "Native RPC worker queue full (backpressure)")
+                }
+                mpsc::TrySendError::Disconnected(j) => (j.id, "Native RPC worker pool stopped"),
+            }),
+            None => Err((job.id, "Native RPC worker pool stopped")),
+        }
+    }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let suppress_tty_notice = match parse_cli_action(&args) {
+    let (suppress_tty_notice, oneshot) = match parse_cli_action(&args) {
         CliAction::ShowHelp => {
             print!("{}", format_help_text());
             return;
@@ -473,7 +567,8 @@ fn main() {
         }
         CliAction::Run {
             suppress_tty_notice,
-        } => suppress_tty_notice,
+            oneshot,
+        } => (suppress_tty_notice, oneshot),
     };
 
     if !suppress_tty_notice && io::stdin().is_terminal() && io::stdout().is_terminal() {
@@ -496,24 +591,40 @@ fn main() {
     let sandbox = Arc::new(SandboxManager::new(sbx_sink));
 
     let cancel_registry = CancelRegistry::default();
-    let (job_tx, workers) = spawn_rpc_worker_pool(
-        writer.clone(),
-        Arc::clone(&pty),
-        Arc::clone(&sandbox),
-        cancel_registry.clone(),
-    );
-
     let stdin = io::stdin();
     let reader = BufReader::new(stdin.lock());
-    run_ndjson_loop(reader, &writer, &job_tx, &pty, &sandbox, &cancel_registry);
 
-    // 父进程关闭 stdin 时先终止在途 PTY 与沙箱作业，再退出并等待有限线程池排空。
-    pty.kill_all();
-    sandbox.kill_all();
-    drop(job_tx);
-
-    for handle in workers {
-        let _ = handle.join();
+    if oneshot {
+        // 短命单次调用模式：零额外 OS 线程，主线程同步直通并在 EOF 立即退出。
+        let inline_sink = InlineOneshotSink {
+            writer: &writer,
+            pty: &pty,
+            sandbox: &sandbox,
+            cancel_registry: &cancel_registry,
+        };
+        run_ndjson_loop(
+            reader,
+            &writer,
+            inline_sink,
+            &pty,
+            &sandbox,
+            &cancel_registry,
+        );
+        pty.kill_all();
+        sandbox.kill_all();
+    } else {
+        let mut pool = LazyRpcPool::new(
+            writer.clone(),
+            Arc::clone(&pty),
+            Arc::clone(&sandbox),
+            cancel_registry.clone(),
+            MAX_RPC_WORKERS,
+        );
+        run_ndjson_loop(reader, &writer, &mut pool, &pty, &sandbox, &cancel_registry);
+        // 父进程关闭 stdin 时先终止在途 PTY 与沙箱作业，再退出并等待已派生线程池排空。
+        pty.kill_all();
+        sandbox.kill_all();
+        pool.shutdown();
     }
 }
 
@@ -729,13 +840,29 @@ mod tests {
         assert_eq!(
             parse_cli_action(&[]),
             CliAction::Run {
-                suppress_tty_notice: false
+                suppress_tty_notice: false,
+                oneshot: false,
             }
         );
         assert_eq!(
             parse_cli_action(&["--stdio".to_string()]),
             CliAction::Run {
-                suppress_tty_notice: true
+                suppress_tty_notice: true,
+                oneshot: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_action(&["--oneshot".to_string()]),
+            CliAction::Run {
+                suppress_tty_notice: true,
+                oneshot: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_action(&["--stdio".to_string(), "--oneshot".to_string()]),
+            CliAction::Run {
+                suppress_tty_notice: true,
+                oneshot: true,
             }
         );
         assert_eq!(parse_cli_action(&["-h".to_string()]), CliAction::ShowHelp);
@@ -948,5 +1075,85 @@ mod tests {
         drop(queued_job._cancel_guard);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lazy_pool_starts_with_zero_threads_and_oneshot_executes_inline() {
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1) LazyRpcPool 构造后不预派生任何 OS 线程；仅在收到慢路径请求时按需派生
+        let out_lazy = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer_lazy = RpcWriter::from_writer(SharedBuf(Arc::clone(&out_lazy)));
+        let pty = Arc::new(test_pty());
+        let sbx = Arc::new(test_sandbox());
+        let reg = CancelRegistry::default();
+        let mut pool = LazyRpcPool::new(
+            writer_lazy.clone(),
+            Arc::clone(&pty),
+            Arc::clone(&sbx),
+            reg.clone(),
+            MAX_RPC_WORKERS,
+        );
+        assert_eq!(pool.spawned_workers, 0);
+
+        let req_payload =
+            b"{\"id\":1,\"method\":\"health.ping\"}\n{\"id\":2,\"method\":\"sandbox.probe\"}\n";
+        run_ndjson_loop(
+            BufReader::new(std::io::Cursor::new(&req_payload[..])),
+            &writer_lazy,
+            &mut pool,
+            &pty,
+            &sbx,
+            &reg,
+        );
+        assert!(
+            pool.spawned_workers >= 1 && pool.spawned_workers <= 2,
+            "expected on-demand worker count 1..=2, got {}",
+            pool.spawned_workers
+        );
+        pool.shutdown();
+        let lazy_lines: Vec<Value> = String::from_utf8(out_lazy.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lazy_lines.len(), 2);
+        assert!(lazy_lines.iter().all(|v| v["ok"] == Value::Bool(true)));
+
+        // 2) InlineOneshotSink 同步在当前线程执行全部请求（零额外线程）
+        let out_one = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer_one = RpcWriter::from_writer(SharedBuf(Arc::clone(&out_one)));
+        let inline_sink = InlineOneshotSink {
+            writer: &writer_one,
+            pty: &pty,
+            sandbox: &sbx,
+            cancel_registry: &reg,
+        };
+        run_ndjson_loop(
+            BufReader::new(std::io::Cursor::new(&req_payload[..])),
+            &writer_one,
+            inline_sink,
+            &pty,
+            &sbx,
+            &reg,
+        );
+        let one_lines: Vec<Value> = String::from_utf8(out_one.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(one_lines.len(), 2);
+        assert_eq!(one_lines[0]["id"], Value::from(1));
+        assert_eq!(one_lines[1]["id"], Value::from(2));
+        assert_eq!(one_lines[1]["ok"], Value::Bool(true));
     }
 }

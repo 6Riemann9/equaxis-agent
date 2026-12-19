@@ -2,7 +2,7 @@
 
 /**
  * One-command Equaxis onboarding: checks the Node.js toolchain, installs missing
- * JS dependencies (root, vendored extensions, and Desktop), verifies the Desktop /
+ * JS dependencies (root and Desktop), verifies the Desktop /
  * Rust native status, validates the unified config, and runs the doctor.
  * Idempotent and non-destructive.
  *
@@ -14,7 +14,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSyncManaged } from "#sandbox/spawn-managed";
 import { loadEquaxisConfig } from "../src/equaxis-config.mjs";
-import { resolvePiEntry, resolvePiPackage } from "../src/extension-compat.mjs";
+import { resolvePiEntry } from "../src/extension-compat.mjs";
 import { formatDoctorReport, runDoctor } from "../src/runtime-doctor.mjs";
 
 const defaultProjectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -79,11 +79,6 @@ export function runSetup(options = {}) {
   };
 
   const hasNodeModules = Boolean(resolvePiEntry({ runtimeRoot: projectRoot, packageRoot: projectRoot }));
-  const vendorRoot = path.join(projectRoot, ".pi", "extensions", "vendor", "my-pi-setup");
-  const vendorInstalled =
-    fs.existsSync(path.join(vendorRoot, "node_modules")) ||
-    (Boolean(resolvePiPackage("effect", [projectRoot])) &&
-      Boolean(resolvePiPackage("typebox", [projectRoot])));
   const desktopDir = path.join(projectRoot, "desktop");
   const desktopDistBuilt = fs.existsSync(path.join(desktopDir, "dist", "main", "index.mjs"));
   const nativeExe = platform === "win32" ? "equaxis-native.exe" : "equaxis-native";
@@ -101,20 +96,6 @@ export function runSetup(options = {}) {
     step("npm install", install.ok, install.ok ? "installed" : install.stderr.slice(0, 300));
   } else {
     step("npm install", true, "already installed");
-  }
-
-  // 2a. Vendored extension tree (my-pi-setup)
-  if (fs.existsSync(path.join(vendorRoot, "package.json"))) {
-    if (!vendorInstalled) {
-      const vendorInstall = run("npm", ["install", "--no-audit", "--no-fund"], { cwd: vendorRoot });
-      step(
-        "Vendored extensions",
-        vendorInstall.ok,
-        vendorInstall.ok ? "installed" : (vendorInstall.stderr || "install failed").slice(0, 200)
-      );
-    } else {
-      step("Vendored extensions", true, "dependencies available");
-    }
   }
 
   // 2b. Desktop dependencies + Rust native status (optional GUI surface; CLI works independently)
