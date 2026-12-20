@@ -202,6 +202,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   let settingsWriteQueue = Promise.resolve();
   let latestSettingsWriteSeq = 0;
   let latestProjectRefresh = 0;
+  let latestSessionApprovalRulesSeq = 0;
 
   return {
   settings: DEFAULT_CLIENT_SETTINGS,
@@ -557,12 +558,15 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
       undefined,
       latestState.activeSessionId
     );
+    const sessionRulesMatch = (latestState.activeSessionId ?? undefined) === activeSessionId;
     set({
       harnessSnapshot,
       memoryStats,
       memoryGraph,
       approvals,
-      sessionApprovalRules: Array.isArray(sessionApprovalRules) ? sessionApprovalRules : [],
+      ...(sessionRulesMatch
+        ? { sessionApprovalRules: Array.isArray(sessionApprovalRules) ? sessionApprovalRules : [] }
+        : {}),
       companionOverview
     });
   },
@@ -599,6 +603,9 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   refreshSessionApprovalRules: async (targetCwd, sessionId) => {
     const cwd = targetCwd ?? get().cwd;
     if (!cwd) return;
+    const wEpoch = storeEpochs.workspace;
+    const sEpoch = storeEpochs.sessionSelect;
+    const reqSeq = ++latestSessionApprovalRulesSeq;
     const activeSid = sessionId ?? get().activeSessionId ?? undefined;
     const api = getDesktopClient();
     const sessionApprovalRules =
@@ -607,9 +614,17 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
             .sessionApprovalRulesList({ cwd, ...(activeSid ? { sessionId: activeSid } : {}) })
             .catch(() => [] as SessionApprovalRuleItem[])
         : [];
-    if (get().cwd === cwd) {
-      set({ sessionApprovalRules });
+    const latest = get();
+    if (
+      storeEpochs.workspace !== wEpoch ||
+      storeEpochs.sessionSelect !== sEpoch ||
+      latestSessionApprovalRulesSeq !== reqSeq ||
+      normalizeClientPath(latest.cwd) !== normalizeClientPath(cwd) ||
+      (latest.activeSessionId ?? undefined) !== activeSid
+    ) {
+      return;
     }
+    set({ sessionApprovalRules });
   },
 
   revokeSessionApprovalRule: async (params) => {
@@ -617,6 +632,9 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     if (!cwd) return;
     const api = getDesktopClient();
     if (typeof api.sessionApprovalRulesRevoke !== "function") return;
+    const wEpoch = storeEpochs.workspace;
+    const sEpoch = storeEpochs.sessionSelect;
+    const reqSeq = ++latestSessionApprovalRulesSeq;
     const activeSid = params?.sessionId ?? get().activeSessionId ?? undefined;
     const res = await api.sessionApprovalRulesRevoke({
       cwd,
@@ -624,9 +642,17 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
       ...(params?.id ? { id: params.id } : {}),
       ...(params?.signature ? { signature: params.signature } : {})
     });
-    if (get().cwd === cwd) {
-      set({ sessionApprovalRules: res.rules });
+    const latest = get();
+    if (
+      storeEpochs.workspace !== wEpoch ||
+      storeEpochs.sessionSelect !== sEpoch ||
+      latestSessionApprovalRulesSeq !== reqSeq ||
+      normalizeClientPath(latest.cwd) !== normalizeClientPath(cwd) ||
+      (latest.activeSessionId ?? undefined) !== activeSid
+    ) {
+      return;
     }
+    set({ sessionApprovalRules: res.rules });
   },
 
   refreshCompanion: async (targetCwd) => {

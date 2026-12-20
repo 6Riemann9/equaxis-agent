@@ -24,6 +24,7 @@ import {
   highlightActiveLine,
   highlightActiveLineGutter,
   keymap,
+  type KeyBinding,
   lineNumbers
 } from "@codemirror/view";
 import type { BrandThemeId } from "@shared/protocol";
@@ -62,6 +63,61 @@ export function resolveEditorQuoteFromState(
     filePath,
     lang
   });
+}
+
+/** 构造编辑器核心快捷键绑定（Mod-s 保存、Mod-l 引用到对话含防地址栏抢焦、Mod-e 旁路提问） */
+export function createEquaxisEditorKeymapBindings(params: {
+  getCallbacks: () => {
+    filePath: string;
+    displayPath?: string;
+    lang?: string;
+    readOnly: boolean;
+    onSaveRequest: () => void;
+    onQuoteSelection?: (quote: EditorSelectionQuote) => void;
+    onSideAskSelection?: (quote: EditorSelectionQuote) => void;
+  };
+  flushPendingDraft: () => string;
+  computeSelectionQuote: (view: EditorView) => EditorSelectionQuote | null;
+}): KeyBinding[] {
+  return [
+    {
+      key: "Mod-s",
+      preventDefault: true,
+      run: () => {
+        const cb = params.getCallbacks();
+        if (!cb.readOnly) {
+          params.flushPendingDraft();
+          cb.onSaveRequest();
+        }
+        return true;
+      }
+    },
+    {
+      key: "Mod-l",
+      preventDefault: true,
+      run: (view) => {
+        const cb = params.getCallbacks();
+        const quote = resolveEditorQuoteFromState(
+          view.state,
+          cb.displayPath || cb.filePath,
+          cb.lang
+        );
+        if (!quote || !cb.onQuoteSelection) return false;
+        cb.onQuoteSelection(quote);
+        return true;
+      }
+    },
+    {
+      key: "Mod-e",
+      run: (view) => {
+        const cb = params.getCallbacks();
+        const quote = params.computeSelectionQuote(view);
+        if (!quote || !cb.onSideAskSelection) return false;
+        cb.onSideAskSelection(quote);
+        return true;
+      }
+    }
+  ];
 }
 
 const setJumpHighlightLine = StateEffect.define<number | null>();
@@ -298,39 +354,11 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
       search({ top: true }),
       jumpHighlightField,
       keymap.of([
-        {
-          key: "Mod-s",
-          preventDefault: true,
-          run: () => {
-            if (!callbacksRef.current.readOnly) {
-              flushPendingDraft();
-              callbacksRef.current.onSaveRequest();
-            }
-            return true;
-          }
-        },
-        {
-          key: "Mod-l",
-          run: (view) => {
-            const quote = resolveEditorQuoteFromState(
-              view.state,
-              callbacksRef.current.displayPath || callbacksRef.current.filePath,
-              callbacksRef.current.lang
-            );
-            if (!quote || !callbacksRef.current.onQuoteSelection) return false;
-            callbacksRef.current.onQuoteSelection(quote);
-            return true;
-          }
-        },
-        {
-          key: "Mod-e",
-          run: (view) => {
-            const quote = computeSelectionQuote(view);
-            if (!quote || !callbacksRef.current.onSideAskSelection) return false;
-            callbacksRef.current.onSideAskSelection(quote);
-            return true;
-          }
-        },
+        ...createEquaxisEditorKeymapBindings({
+          getCallbacks: () => callbacksRef.current,
+          flushPendingDraft,
+          computeSelectionQuote
+        }),
         ...closeBracketsKeymap,
         ...defaultKeymap,
         ...searchKeymap,

@@ -427,7 +427,7 @@ test("buildDiffHunkQuote、resolveActiveScopedDiff 与 ChangesPane / DiffHunkHea
     null
   );
 
-  // resolveActiveScopedDiff 隔离不同工作区的旧 scopedDiff，并在 staged 模式过滤已暂存文件
+  // resolveActiveScopedDiff 隔离不同工作区的旧 scopedDiff，且在 staged 模式未拿到权威结果前绝不以混合 HEAD..worktree 冒充
   const baseDiff = {
     cwd: "D:/repo",
     added: 2,
@@ -452,20 +452,43 @@ test("buildDiffHunkQuote、resolveActiveScopedDiff 与 ChangesPane / DiffHunkHea
       { path: "src/unstaged.ts", status: "M", staged: false, added: 1, removed: 1 }
     ]
   };
-  const stagedFiltered = resolveActiveScopedDiff({
+  const stagedPending = resolveActiveScopedDiff({
     cwd: "D:/repo",
     diffScope: "staged",
     gitDiff: baseDiff,
     gitStatus: baseStatus,
     scopedDiff: { cwd: "D:/other-repo", scope: "staged", result: { cwd: "D:/other-repo", files: [], added: 0, removed: 0, elapsedMs: 1 } }
   });
-  assert.equal(stagedFiltered.hasMatchingScopedDiff, false);
+  assert.equal(stagedPending.hasMatchingScopedDiff, false);
+  assert.equal(stagedPending.pending, true);
+  assert.deepEqual(stagedPending.activeDiff?.files, []);
+
+  const stagedReady = resolveActiveScopedDiff({
+    cwd: "D:/repo",
+    diffScope: "staged",
+    gitDiff: baseDiff,
+    gitStatus: baseStatus,
+    scopedDiff: {
+      cwd: "D:/repo",
+      scope: "staged",
+      result: {
+        cwd: "D:/repo",
+        added: 1,
+        removed: 0,
+        elapsedMs: 1,
+        files: [baseDiff.files[0]]
+      }
+    },
+    scopeLoading: false
+  });
+  assert.equal(stagedReady.hasMatchingScopedDiff, true);
+  assert.equal(stagedReady.pending, false);
   assert.deepEqual(
-    stagedFiltered.activeDiff?.files.map((f) => f.path),
+    stagedReady.activeDiff?.files.map((f) => f.path),
     ["src/staged.ts"]
   );
 
-  // ChangesPane SSR: unstaged 视图展示「暂存此块」「引用到对话」「撤销此块」；staged 视图展示「取消暂存」
+  // ChangesPane SSR: unstaged 视图展示「暂存此块」「引用到对话」「撤销此块」；staged 视图在未拉取权威 staged Diff 前展示加载态而不泄露混合 Diff
   useDesktopStore.setState({
     locale: "zh",
     cwd: "D:/repo",
@@ -482,12 +505,35 @@ test("buildDiffHunkQuote、resolveActiveScopedDiff 与 ChangesPane / DiffHunkHea
   assert.match(unstagedHtml, /引用到对话/);
   assert.match(unstagedHtml, /data-testid="diff-hunk-discard-btn-0"/);
 
-  const stagedHtml = renderToStaticMarkup(React.createElement(ChangesPane, { initialDiffScope: "staged" }));
-  assert.match(stagedHtml, /data-testid="diff-hunk-stage-btn"[^>]*data-stage-mode="unstage"/);
-  assert.match(stagedHtml, /取消暂存/);
-  assert.match(stagedHtml, /data-testid="diff-hunk-quote-btn"/);
-  assert.ok(stagedHtml.includes("src/staged.ts"));
-  assert.equal(stagedHtml.includes("src/unstaged.ts"), false);
+  const stagedLoadingHtml = renderToStaticMarkup(React.createElement(ChangesPane, { initialDiffScope: "staged" }));
+  assert.match(stagedLoadingHtml, /data-testid="changes-scope-loading"/);
+  assert.equal(stagedLoadingHtml.includes("src/unstaged.ts"), false);
+  assert.equal(stagedLoadingHtml.includes("diff-hunk-discard-btn-0"), false);
+
+  // DiffHunkHeaderBar staged 视图仅保留「引用到对话」与「取消暂存」，绝不渲染误导性的红色「撤销此块」按钮
+  const stagedBarHtml = renderToStaticMarkup(
+    React.createElement(DiffHunkHeaderBar, {
+      filePath: "src/staged.ts",
+      fileStatus: "modified",
+      hunk: sampleHunk,
+      locale: "zh",
+      staged: true,
+      canStageHunk: true,
+      isStaging: false,
+      isConfirmingDiscard: true,
+      isDiscarding: false,
+      onStageHunk() {},
+      onQuoteHunk() {},
+      onRequestDiscard() {},
+      onConfirmDiscard() {},
+      onCancelDiscard() {}
+    })
+  );
+  assert.match(stagedBarHtml, /data-testid="diff-hunk-stage-btn"[^>]*data-stage-mode="unstage"/);
+  assert.match(stagedBarHtml, /取消暂存/);
+  assert.match(stagedBarHtml, /data-testid="diff-hunk-quote-btn"/);
+  assert.equal(stagedBarHtml.includes("diff-hunk-discard-btn-0"), false);
+  assert.equal(stagedBarHtml.includes("diff-hunk-confirm-btn-0"), false);
 
   // DiffHunkHeaderBar 加载态禁用按钮防双击竞态
   const busyHtml = renderToStaticMarkup(

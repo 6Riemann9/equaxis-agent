@@ -5,6 +5,7 @@ import { getDesktopClient } from "../../lib/client";
 import { canOpenInExternalIde, openTargetInExternalIde, useExternalIdes } from "../../lib/external-ide";
 import { useT } from "../../lib/i18n";
 import { inferLanguageFromPath } from "../../lib/shiki";
+import { storeEpochs } from "../../store/slices/types";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { usePaneHeaderSlot } from "../workspace/PaneHeaderSlotContext";
 import {
@@ -96,9 +97,14 @@ export function useFilesEditorController() {
   const [localDirtyPath, setLocalDirtyPath] = useState<string | null>(null);
   const [liveDocMetrics, setLiveDocMetrics] = useState<{ lineCount: number; charCount: number } | null>(null);
   const [viewModeByPath, setViewModeByPath] = useState<Record<string, "preview" | "source">>({});
-  const [browseRoot, setBrowseRoot] = useState<string | null>(null);
+  const [browseRootState, setBrowseRootState] = useState<{ cwd: string; root: string } | null>(null);
   const [showAllOverride, setShowAllOverride] = useState<boolean | null>(null);
-  const [customTree, setCustomTree] = useState<FileTreeNode[] | null>(null);
+  const [customTreeState, setCustomTreeState] = useState<{
+    cwd: string;
+    root: string;
+    showAll: boolean;
+    nodes: FileTreeNode[];
+  } | null>(null);
   const [customTreeLoading, setCustomTreeLoading] = useState(false);
   const [editorSelection, setEditorSelection] = useState<EditorSelectionQuote | null>(null);
   const [selectionPopoverPos, setSelectionPopoverPos] = useState<{ left: number; top: number } | null>(null);
@@ -110,64 +116,122 @@ export function useFilesEditorController() {
   const cmEditorRef = useRef<EquaxisCodeEditorHandle>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   const justSavedTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const treeOpSeqRef = useRef(0);
+  const expandSeqByPathRef = useRef<Map<string, number>>(new Map());
+
+  const browseRoot = browseRootState && browseRootState.cwd === cwd ? browseRootState.root : null;
+  const setBrowseRoot = (nextRoot: string | null) => {
+    setBrowseRootState(nextRoot ? { cwd, root: nextRoot } : null);
+  };
 
   useEffect(() => {
     writeFilesEditorPrefs({ showFileTree, fileTreePos, wordWrap, autoSave, tabSize });
   }, [showFileTree, fileTreePos, wordWrap, autoSave, tabSize]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    const expandSeqMap = expandSeqByPathRef.current;
+    return () => {
+      mountedRef.current = false;
+      treeOpSeqRef.current += 1;
+      expandSeqMap.clear();
       if (justSavedTimerRef.current !== null) {
         window.clearTimeout(justSavedTimerRef.current);
       }
-    },
-    []
-  );
+    };
+  }, []);
 
   const isZenMode = permissionMode === "zen";
   const effectiveShowAll = showAllOverride ?? isZenMode;
   const activeTreeRoot = browseRoot || cwd;
   const usingCustomTree = Boolean(browseRoot || effectiveShowAll);
+  const customTree =
+    customTreeState &&
+    customTreeState.cwd === cwd &&
+    customTreeState.root === activeTreeRoot &&
+    customTreeState.showAll === effectiveShowAll
+      ? customTreeState.nodes
+      : null;
   const displayedTreeNodes = usingCustomTree ? (customTree ?? fileTree) : fileTree;
   const parentTreeDir = useMemo(() => getParentDirectoryPath(activeTreeRoot), [activeTreeRoot]);
 
+  const activeTreeRootRef = useRef(activeTreeRoot);
+  activeTreeRootRef.current = activeTreeRoot;
+  const usingCustomTreeRef = useRef(usingCustomTree);
+  usingCustomTreeRef.current = usingCustomTree;
+  const effectiveShowAllRef = useRef(effectiveShowAll);
+  effectiveShowAllRef.current = effectiveShowAll;
+
   useEffect(() => {
-    setBrowseRoot(null);
-    setCustomTree(null);
+    treeOpSeqRef.current += 1;
+    expandSeqByPathRef.current.clear();
+    setBrowseRootState(null);
+    setCustomTreeState(null);
+    setCustomTreeLoading(false);
   }, [cwd]);
 
   useEffect(() => {
+    const reqSeq = ++treeOpSeqRef.current;
+    const expandSeqMap = expandSeqByPathRef.current;
+    expandSeqMap.clear();
     if (!usingCustomTree || !activeTreeRoot) {
-      setCustomTree(null);
+      setCustomTreeState(null);
       setCustomTreeLoading(false);
-      return;
+      return () => {
+        treeOpSeqRef.current += 1;
+        expandSeqMap.clear();
+      };
     }
     const api = getDesktopClient();
-    if (typeof api.fsTree !== "function") return;
-    let cancelled = false;
+    if (typeof api.fsTree !== "function") {
+      setCustomTreeLoading(false);
+      return () => {
+        treeOpSeqRef.current += 1;
+        expandSeqMap.clear();
+      };
+    }
+    const reqCwd = cwd;
+    const reqRoot = activeTreeRoot;
+    const reqShowAll = effectiveShowAll;
+    const reqWorkspaceEpoch = storeEpochs.workspace;
     setCustomTreeLoading(true);
     void api
       .fsTree({
-        root: activeTreeRoot,
+        root: reqRoot,
         depth: 3,
-        includeAll: effectiveShowAll
+        includeAll: reqShowAll
       })
       .then((nodes) => {
-        if (!cancelled) {
-          setCustomTree(nodes);
-          setCustomTreeLoading(false);
+        if (
+          !mountedRef.current ||
+          treeOpSeqRef.current !== reqSeq ||
+          storeEpochs.workspace !== reqWorkspaceEpoch ||
+          useDesktopStore.getState().cwd !== reqCwd ||
+          activeTreeRootRef.current !== reqRoot ||
+          effectiveShowAllRef.current !== reqShowAll
+        ) {
+          return;
         }
+        setCustomTreeState({
+          cwd: reqCwd,
+          root: reqRoot,
+          showAll: reqShowAll,
+          nodes
+        });
+        setCustomTreeLoading(false);
       })
       .catch(() => {
         // catch-ok: 全量或跨目录文件树枚举失败时恢复加载状态
-        if (!cancelled) {
+        if (mountedRef.current && treeOpSeqRef.current === reqSeq) {
           setCustomTreeLoading(false);
         }
       });
     return () => {
-      cancelled = true;
+      treeOpSeqRef.current += 1;
+      expandSeqMap.clear();
     };
-  }, [usingCustomTree, activeTreeRoot, effectiveShowAll]);
+  }, [usingCustomTree, activeTreeRoot, effectiveShowAll, cwd]);
 
   const currentRelPath = activeEditorPath;
   const treeVisible = narrow ? !currentRelPath || browseOnly : showFileTree;
@@ -418,15 +482,59 @@ export function useFilesEditorController() {
     if (!activeTreeRoot) return;
     const api = getDesktopClient();
     if (typeof api.fsTree !== "function") return;
+    const reqSeq = treeOpSeqRef.current;
+    const reqCwd = cwd;
+    const reqRoot = activeTreeRoot;
+    const reqUsingCustom = usingCustomTree;
+    const reqShowAll = effectiveShowAll;
+    const reqWorkspaceEpoch = storeEpochs.workspace;
+    const reqFileTreeEpoch = storeEpochs.fileTreeRefresh;
+    const normRelPath = relPath.replace(/\\/g, "/");
+    const pathSeq = (expandSeqByPathRef.current.get(normRelPath) ?? 0) + 1;
+    expandSeqByPathRef.current.set(normRelPath, pathSeq);
+
     void api
       .fsTree({
-        root: activeTreeRoot,
+        root: reqRoot,
         relPath,
         depth: 2,
-        includeAll: effectiveShowAll
+        includeAll: reqShowAll
       })
       .then((children) => {
-        setCustomTree((prev) => mergeTreeChildren(prev ?? displayedTreeNodes, relPath, children));
+        if (
+          !mountedRef.current ||
+          treeOpSeqRef.current !== reqSeq ||
+          expandSeqByPathRef.current.get(normRelPath) !== pathSeq ||
+          storeEpochs.workspace !== reqWorkspaceEpoch ||
+          (!reqUsingCustom && storeEpochs.fileTreeRefresh !== reqFileTreeEpoch) ||
+          useDesktopStore.getState().cwd !== reqCwd ||
+          activeTreeRootRef.current !== reqRoot ||
+          usingCustomTreeRef.current !== reqUsingCustom ||
+          effectiveShowAllRef.current !== reqShowAll
+        ) {
+          return;
+        }
+        if (reqUsingCustom) {
+          setCustomTreeState((prev) => {
+            const baseNodes =
+              prev && prev.cwd === reqCwd && prev.root === reqRoot && prev.showAll === reqShowAll
+                ? prev.nodes
+                : useDesktopStore.getState().fileTree;
+            return {
+              cwd: reqCwd,
+              root: reqRoot,
+              showAll: reqShowAll,
+              nodes: mergeTreeChildren(baseNodes, relPath, children)
+            };
+          });
+        } else {
+          useDesktopStore.setState((state) => {
+            if (state.cwd !== reqCwd) return state;
+            return {
+              fileTree: mergeTreeChildren(state.fileTree, relPath, children)
+            };
+          });
+        }
       })
       .catch(() => {
         // catch-ok: 懒展开子目录失败时保持原有树节点不变
@@ -443,17 +551,42 @@ export function useFilesEditorController() {
   };
 
   const handleRefreshTree = () => {
+    const reqSeq = ++treeOpSeqRef.current;
+    expandSeqByPathRef.current.clear();
     if (usingCustomTree && activeTreeRoot) {
+      const api = getDesktopClient();
+      if (typeof api.fsTree !== "function") return;
+      const reqCwd = cwd;
+      const reqRoot = activeTreeRoot;
+      const reqShowAll = effectiveShowAll;
+      const reqWorkspaceEpoch = storeEpochs.workspace;
       setCustomTreeLoading(true);
-      void getDesktopClient()
-        .fsTree?.({ root: activeTreeRoot, depth: 3, includeAll: effectiveShowAll })
+      void api
+        .fsTree({ root: reqRoot, depth: 3, includeAll: reqShowAll })
         .then((nodes) => {
-          setCustomTree(nodes);
+          if (
+            !mountedRef.current ||
+            treeOpSeqRef.current !== reqSeq ||
+            storeEpochs.workspace !== reqWorkspaceEpoch ||
+            useDesktopStore.getState().cwd !== reqCwd ||
+            activeTreeRootRef.current !== reqRoot ||
+            effectiveShowAllRef.current !== reqShowAll
+          ) {
+            return;
+          }
+          setCustomTreeState({
+            cwd: reqCwd,
+            root: reqRoot,
+            showAll: reqShowAll,
+            nodes
+          });
           setCustomTreeLoading(false);
         })
         .catch(() => {
           // catch-ok: 刷新目录失败时清除加载中状态
-          setCustomTreeLoading(false);
+          if (mountedRef.current && treeOpSeqRef.current === reqSeq) {
+            setCustomTreeLoading(false);
+          }
         });
     } else {
       void refreshFileTree();

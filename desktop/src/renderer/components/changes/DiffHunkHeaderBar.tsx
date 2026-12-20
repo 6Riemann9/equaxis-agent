@@ -282,7 +282,7 @@ export const DiffHunkHeaderBar: React.FC<DiffHunkHeaderBarProps> = ({
           </button>
         )}
 
-        {fileStatus === "modified" && (
+        {!staged && fileStatus === "modified" && (
           isConfirmingDiscard ? (
             <>
               <button

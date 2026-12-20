@@ -2,10 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { EqIcon } from "./EquaxisIcons";
 import {
-  Check,
-  ChevronsDownUp,
-  ChevronsUpDown,
-  Copy,
   FilePenLine,
   ListTree,
   MoreHorizontal,
@@ -34,7 +30,6 @@ import {
   collectInitialCollapsedFiles,
   collectUntrackedPathSet,
   filterProcessedDiffFiles,
-  formatFileListPosLabel,
   refreshPreviewFileAfterRestore,
   resolveActiveScopedDiff,
   resolveEffectiveFileListPosition,
@@ -47,10 +42,11 @@ import {
   type ProcessedDiffHunk
 } from "./changes/ChangesDiffHelpers";
 import { ChangesInlineComments } from "./changes/ChangesInlineComments";
+import { ChangesOptionsMenu } from "./changes/ChangesOptionsMenu";
 import { buildDiffHunkQuote, DiffHunkHeaderBar, DiffScopeEmptyState, DiffScopeSwitch } from "./changes/DiffHunkHeaderBar";
 import { ImageDiffViewer, isImageDiffFilePath } from "./changes/ImageDiffViewer";
 import { PierreDiffPoolProvider, PierreHunkDiffView } from "./changes/PierreDiffView";
-import { quoteToChatAndFocusComposer } from "./files/editor-chat-link";
+import { ensureChatPaneVisible, quoteToChatAndFocusComposer } from "./files/editor-chat-link";
 import { CheckpointTimelineBar } from "./CheckpointTimelineBar";
 import { ImageLightbox } from "./ImageLightbox";
 import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
@@ -84,8 +80,17 @@ export const ChangesPane: React.FC<{
   const t = useT(locale);
   const headerSlot = usePaneHeaderSlot();
   const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>(initialLayoutMode);
-  const [diffScope, setDiffScope] = useState<DiffScopeMode>(initialDiffScope);
+  const [scopedSelection, setScopedSelection] = useState<{ cwd: string; scope: DiffScopeMode }>(() => ({
+    cwd,
+    scope: initialDiffScope
+  }));
+  const diffScope: DiffScopeMode = scopedSelection.cwd === cwd ? scopedSelection.scope : "unstaged";
+  const setDiffScope = (nextScope: DiffScopeMode) => {
+    setScopedSelection({ cwd, scope: nextScope });
+  };
   const [scopedDiff, setScopedDiff] = useState<{ cwd: string; scope: DiffScopeMode; result: GitDiffResult } | null>(null);
+  const [scopeLoading, setScopeLoading] = useState<boolean>(() => initialDiffScope === "staged");
+  const [scopeReloadNonce, setScopeReloadNonce] = useState(0);
   const [filesOverride, setFilesOverride] = useState<boolean | null>(null);
   const [fileListPos, setFileListPos] = useState<FileListPosition>("auto");
   const [wordWrap, setWordWrap] = useState(false);
@@ -94,7 +99,6 @@ export const ChangesPane: React.FC<{
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
-  const [blindCopy, setBlindCopy] = useState<"idle" | "copied" | "manual">("idle");
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>(() =>
     collectInitialCollapsedFiles(gitDiff?.files ?? [])
@@ -120,34 +124,58 @@ export const ChangesPane: React.FC<{
   const findInputRef = useRef<HTMLInputElement>(null);
   const fileSectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const scopeReqSeqRef = useRef(0);
+  const prevCwdRef = useRef(cwd);
   const seenDiffPathsRef = useRef<Set<string>>(
     new Set((gitDiff?.files ?? []).map((file) => file.path))
   );
 
-  const loadScopedDiff = async (targetScope: DiffScopeMode, targetCwd: string) => {
-    if (!targetCwd || gitStatus?.isRepo === false) return;
-    const api = getDesktopClient();
-    if (typeof api.gitDiff !== "function") return;
-    const reqSeq = ++scopeReqSeqRef.current;
-    try {
-      const result = await api.gitDiff({ cwd: targetCwd, staged: targetScope === "staged" });
-      if (scopeReqSeqRef.current !== reqSeq || useDesktopStore.getState().cwd !== targetCwd) return;
-      setScopedDiff({ cwd: targetCwd, scope: targetScope, result });
-    } catch {
-      // catch-ok: 分区 Diff 拉取失败时回退使用主 Store gitDiff，不阻断视图渲染
-    }
-  };
+  useEffect(() => {
+    if (prevCwdRef.current === cwd) return;
+    prevCwdRef.current = cwd;
+    scopeReqSeqRef.current += 1;
+    setScopedSelection({ cwd, scope: "unstaged" });
+    setScopedDiff(null);
+    setScopeLoading(false);
+    setFindQuery("");
+    setConfirmDiscardPath(null);
+    setConfirmDiscardHunkKey(null);
+    setHunkDiscardError(null);
+  }, [cwd]);
 
   useEffect(() => {
-    if (!cwd || gitStatus?.isRepo === false) {
+    if (!cwd || gitStatus?.isRepo === false || gitDiff === null) {
       setScopedDiff(null);
+      setScopeLoading(false);
       return;
     }
-    void loadScopedDiff(diffScope, cwd);
+    const api = getDesktopClient();
+    if (typeof api.gitDiff !== "function") {
+      setScopeLoading(false);
+      return;
+    }
+    const reqSeq = ++scopeReqSeqRef.current;
+    const targetScope = diffScope;
+    const targetCwd = cwd;
+    if (targetScope === "staged") {
+      setScopeLoading(true);
+    }
+    void api
+      .gitDiff({ cwd: targetCwd, staged: targetScope === "staged" })
+      .then((result) => {
+        if (scopeReqSeqRef.current !== reqSeq || useDesktopStore.getState().cwd !== targetCwd) return;
+        setScopedDiff({ cwd: targetCwd, scope: targetScope, result });
+        setScopeLoading(false);
+      })
+      .catch(() => {
+        // catch-ok: 分区 Diff 拉取失败时结束加载态，不阻断视图渲染且不冒充 staged 内容
+        if (scopeReqSeqRef.current === reqSeq) {
+          setScopeLoading(false);
+        }
+      });
     return () => {
       scopeReqSeqRef.current += 1;
     };
-  }, [cwd, diffScope, gitDiff, gitStatus]);
+  }, [cwd, diffScope, gitDiff, gitStatus, scopeReloadNonce]);
 
   useEffect(() => {
     const el = rootRef.current;
@@ -167,7 +195,6 @@ export const ChangesPane: React.FC<{
 
   useEffect(() => {
     if (!menuOpen) return;
-    setBlindCopy("idle");
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (!menuRef.current?.contains(target) && !menuPopoverRef.current?.contains(target)) {
@@ -202,9 +229,9 @@ export const ChangesPane: React.FC<{
     () => (gitStatus?.files ?? []).filter((f) => f.staged).length,
     [gitStatus]
   );
-  const { activeDiff, hasMatchingScopedDiff } = useMemo(
-    () => resolveActiveScopedDiff({ cwd, diffScope, gitDiff, gitStatus, scopedDiff }),
-    [cwd, diffScope, gitDiff, gitStatus, scopedDiff]
+  const { activeDiff, hasMatchingScopedDiff, pending: isScopePending } = useMemo(
+    () => resolveActiveScopedDiff({ cwd, diffScope, gitDiff, gitStatus, scopedDiff, scopeLoading }),
+    [cwd, diffScope, gitDiff, gitStatus, scopedDiff, scopeLoading]
   );
   const allDiffFiles = useMemo(() => activeDiff?.files ?? [], [activeDiff]);
   const untrackedPaths = useMemo(() => collectUntrackedPathSet(gitStatus), [gitStatus]);
@@ -308,12 +335,48 @@ export const ChangesPane: React.FC<{
     setCommentBody("");
   };
 
+  const handleSwitchScope = (nextScope: DiffScopeMode) => {
+    setHunkDiscardError(null);
+    if (nextScope === diffScope) return;
+    setConfirmDiscardHunkKey(null);
+    const alreadyMatched = Boolean(
+      scopedDiff && scopedDiff.cwd === cwd && scopedDiff.scope === nextScope
+    );
+    if (nextScope === "staged" && !alreadyMatched) {
+      setScopeLoading(true);
+    } else if (nextScope === "unstaged") {
+      setScopeLoading(false);
+    }
+    setDiffScope(nextScope);
+  };
+
+  const dispatchReviewPrompt = (promptText: string) => {
+    ensureChatPaneVisible();
+    void sendPrompt(
+      promptText,
+      undefined,
+      activeSessionId ? { targetSessionId: activeSessionId } : undefined
+    );
+  };
+
   const handleRefresh = async () => {
     setRefreshing(true);
     setHunkDiscardError(null);
+    const prevState = useDesktopStore.getState();
+    const prevGitDiff = prevState.gitDiff;
+    const prevGitStatus = prevState.gitStatus;
     try {
       await refreshGit();
-      if (cwd) await loadScopedDiff(diffScope, cwd);
+      const after = useDesktopStore.getState();
+      if (
+        cwd &&
+        after.cwd === cwd &&
+        after.gitDiff !== null &&
+        after.gitDiff === prevGitDiff &&
+        after.gitStatus === prevGitStatus
+      ) {
+        setScopeReloadNonce((n) => n + 1);
+      }
     } finally {
       setRefreshing(false);
     }
@@ -360,20 +423,32 @@ export const ChangesPane: React.FC<{
   };
 
   const handleConfirmDiscardHunk = async (filePath: string, hunk: ProcessedDiffHunk) => {
-    if (discardingHunkKey || stagingHunkKey) return;
+    if (diffScope === "staged" || discardingHunkKey || stagingHunkKey) return;
     const hunkKey = `${filePath}::${hunk.rawHunkIndex}`;
     setConfirmDiscardHunkKey(null);
     setHunkDiscardError(null);
     setDiscardingHunkKey(hunkKey);
+    const prevState = useDesktopStore.getState();
+    const prevGitDiff = prevState.gitDiff;
+    const prevGitStatus = prevState.gitStatus;
     try {
       await discardGitHunk({
         filePath,
         hunkIndex: hunk.rawHunkIndex,
         oldStart: hunk.oldStart,
         newStart: hunk.newStart,
-        staged: hasMatchingScopedDiff ? diffScope === "staged" : diffScope === "staged" ? true : undefined
+        staged: hasMatchingScopedDiff ? false : undefined
       });
-      if (cwd) await loadScopedDiff(diffScope, cwd);
+      const after = useDesktopStore.getState();
+      if (
+        cwd &&
+        after.cwd === cwd &&
+        after.gitDiff !== null &&
+        after.gitDiff === prevGitDiff &&
+        after.gitStatus === prevGitStatus
+      ) {
+        setScopeReloadNonce((n) => n + 1);
+      }
     } catch (err) {
       setHunkDiscardError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -387,6 +462,9 @@ export const ChangesPane: React.FC<{
     setConfirmDiscardHunkKey(null);
     setHunkDiscardError(null);
     setStagingHunkKey(hunkKey);
+    const prevState = useDesktopStore.getState();
+    const prevGitDiff = prevState.gitDiff;
+    const prevGitStatus = prevState.gitStatus;
     try {
       await stageGitHunk({
         filePath,
@@ -395,7 +473,16 @@ export const ChangesPane: React.FC<{
         newStart: hunk.newStart,
         staged: diffScope === "staged"
       });
-      if (cwd) await loadScopedDiff(diffScope, cwd);
+      const after = useDesktopStore.getState();
+      if (
+        cwd &&
+        after.cwd === cwd &&
+        after.gitDiff !== null &&
+        after.gitDiff === prevGitDiff &&
+        after.gitStatus === prevGitStatus
+      ) {
+        setScopeReloadNonce((n) => n + 1);
+      }
     } catch (err) {
       setHunkDiscardError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -586,10 +673,7 @@ export const ChangesPane: React.FC<{
             diffScope={diffScope}
             stagedFileCount={stagedFileCount}
             locale={locale}
-            onChange={(nextScope) => {
-              setHunkDiscardError(null);
-              setDiffScope(nextScope);
-            }}
+            onChange={handleSwitchScope}
           />
           <span className="tabular-nums font-mono text-[11px]">
             <span className="text-[var(--diff-add-text)]">+{visibleTotals.added}</span>{" "}
@@ -638,7 +722,7 @@ export const ChangesPane: React.FC<{
           <button
             type="button"
             title="/code-review" aria-label="/code-review"
-            onClick={() => void sendPrompt(t("ccs.changes.codeReviewPrompt"))}
+            onClick={() => dispatchReviewPrompt(t("ccs.changes.codeReviewPrompt"))}
             className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]"
           >
             <Sparkles className="h-3 w-3 text-[var(--accent-primary)]" />
@@ -648,7 +732,7 @@ export const ChangesPane: React.FC<{
           <button
             type="button"
             title="/ultrareview" aria-label="/ultrareview"
-            onClick={() => void sendPrompt(t("ccs.changes.ultraReviewPrompt"))}
+            onClick={() => dispatchReviewPrompt(t("ccs.changes.ultraReviewPrompt"))}
             className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]/50"
           >
             <Zap className="h-3 w-3 text-[var(--status-warn)]" />
@@ -686,184 +770,45 @@ export const ChangesPane: React.FC<{
             <MoreHorizontal className="h-3.5 w-3.5" />
           </button>
 
-          {menuOpen && (() => {
-            const menuNode = (
-            <div
-              ref={menuPopoverRef}
-              role="menu"
-              aria-label={t("ccs.changes.optionsAria")}
-              className={
-                menuPos && typeof document !== "undefined"
-                  ? "fixed z-[60] max-h-[calc(100vh-24px)] w-60 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
-                  : "absolute right-0 top-full z-[60] mt-1.5 max-h-[calc(100vh-80px)] w-60 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
-              }
-              style={
-                menuPos && typeof document !== "undefined"
-                  ? { top: menuPos.top, left: menuPos.left, boxShadow: "var(--shadow-popover)" }
-                  : { boxShadow: "var(--shadow-popover)" }
-              }
-            >
-              <button
-                type="button"
-                role="menuitem"
-                title={t("ccs.changes.blindPrompt")}
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(t("ccs.changes.blindPrompt"));
-                    setBlindCopy("copied");
-                  } catch {
-                    setBlindCopy("manual");
-                  }
-                }}
-                className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-              >
-                <span aria-live="polite">{t(blindCopy === "copied" ? "ccs.changes.blindCopied" : "ccs.changes.blindCopy")}</span>
-                {blindCopy === "copied" ? <Check className="h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]" /> : <Copy className="h-3.5 w-3.5 shrink-0" />}
-              </button>
-              {blindCopy === "manual" && (
-                <p role="status" className="select-all break-words px-2.5 py-1.5 text-xs text-[var(--text-secondary)]">{t("ccs.changes.blindPrompt")}</p>
-              )}
-              <div className="my-1 border-t border-[var(--border-subtle)]" />
-
-              <button
-                type="button"
-                role="menuitemcheckbox"
-                aria-checked={showFiles}
-                onClick={() => setFilesOverride(!showFiles)}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("ccs.changes.showFiles")}</span>
-                {showFiles && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
-              </button>
-
-              <button
-                type="button"
-                role="menuitem"
-                onClick={cycleFileListPosition}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("ccs.changes.fileListPosition")}</span>
-                <span className="font-mono text-[11px] capitalize text-[var(--text-muted)]">
-                  {formatFileListPosLabel(fileListPos, locale === "zh")}
-                </span>
-              </button>
-
-              <div className="my-1 border-t border-[var(--border-subtle)]" />
-
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setFindOpen(true);
-                  setMenuOpen(false);
-                  window.requestAnimationFrame(() => findInputRef.current?.focus());
-                }}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("ccs.changes.findInChanges")}</span>
-                <Search className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              </button>
-
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  handleCollapseAll();
-                  setMenuOpen(false);
-                }}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("ccs.changes.collapseAll")}</span>
-                <ChevronsDownUp className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              </button>
-
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  handleExpandAll();
-                  setMenuOpen(false);
-                }}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("ccs.changes.expandAll")}</span>
-                <ChevronsUpDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              </button>
-
-              <div className="my-1 border-t border-[var(--border-subtle)]" />
-
-              <button
-                type="button"
-                role="menuitemcheckbox"
-                aria-checked={layoutMode === "split"}
-                onClick={() => setLayoutMode((m) => (m === "split" ? "unified" : "split"))}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("ccs.changes.sideBySide")}</span>
-                {layoutMode === "split" && (
-                  <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                role="menuitemcheckbox"
-                aria-checked={wordWrap}
-                onClick={() => setWordWrap((w) => !w)}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("ccs.changes.wordWrap")}</span>
-                {wordWrap && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
-              </button>
-
-              <button
-                type="button"
-                role="menuitemcheckbox"
-                aria-checked={hideWhitespace}
-                onClick={() => setHideWhitespace((v) => !v)}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("ccs.changes.hideWhitespace")}</span>
-                {hideWhitespace && (
-                  <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                )}
-              </button>
-
-              <div className="my-1 border-t border-[var(--border-subtle)]" />
-
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setMenuOpen(false);
-                  openSettingsAt("code");
-                }}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("ccs.changes.moreSettings")}</span>
-                <NerdChevronIcon direction="right" className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-              </button>
-
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setMenuOpen(false);
-                  void handleRefresh();
-                }}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("ccs.changes.refreshDiff")}</span>
-                <EqIcon
-                  name="refresh-cw"
-                  size={14}
-                  className={`h-3.5 w-3.5 text-[var(--text-muted)] ${refreshing ? "animate-spin" : ""}`}
-                />
-              </button>
-            </div>
-            );
-            return typeof document !== "undefined" ? createPortal(menuNode, document.body) : menuNode;
-          })()}
+          {menuOpen && (
+            <ChangesOptionsMenu
+              locale={locale}
+              menuPopoverRef={menuPopoverRef}
+              menuPos={menuPos}
+              showFiles={showFiles}
+              fileListPos={fileListPos}
+              layoutMode={layoutMode}
+              wordWrap={wordWrap}
+              hideWhitespace={hideWhitespace}
+              refreshing={refreshing}
+              onToggleShowFiles={() => setFilesOverride(!showFiles)}
+              onCycleFileListPosition={cycleFileListPosition}
+              onOpenFind={() => {
+                setFindOpen(true);
+                setMenuOpen(false);
+                window.requestAnimationFrame(() => findInputRef.current?.focus());
+              }}
+              onCollapseAll={() => {
+                handleCollapseAll();
+                setMenuOpen(false);
+              }}
+              onExpandAll={() => {
+                handleExpandAll();
+                setMenuOpen(false);
+              }}
+              onToggleLayoutMode={() => setLayoutMode((m) => (m === "split" ? "unified" : "split"))}
+              onToggleWordWrap={() => setWordWrap((w) => !w)}
+              onToggleHideWhitespace={() => setHideWhitespace((v) => !v)}
+              onOpenSettings={() => {
+                setMenuOpen(false);
+                openSettingsAt("code");
+              }}
+              onRefresh={() => {
+                setMenuOpen(false);
+                void handleRefresh();
+              }}
+            />
+          )}
         </div>
     </>
   );
@@ -918,7 +863,7 @@ export const ChangesPane: React.FC<{
           </span>
           <button
             type="button"
-            onClick={() => void sendPrompt(t("ccs.changes.reviewPrompt"), undefined, activeSessionId ? { targetSessionId: activeSessionId } : undefined)}
+            onClick={() => dispatchReviewPrompt(t("ccs.changes.reviewPrompt"))}
             className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
           >
             <Send className="h-3 w-3" />
@@ -954,13 +899,27 @@ export const ChangesPane: React.FC<{
         {fileSidebarNode}
 
         <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-[var(--bg-input)]/40 font-mono text-[11.5px] leading-[1.58]">
-          {rawFiles.length === 0 ? (
+          {isScopePending ? (
+            <div
+              data-testid="changes-scope-loading"
+              className="flex h-full flex-col items-center justify-center gap-2.5 p-6 text-center font-sans"
+            >
+              <EqIcon
+                name="refresh-cw"
+                size={20}
+                className="h-5 w-5 animate-spin text-[var(--accent-primary)]/85"
+              />
+              <p className="text-[12px] font-medium text-[var(--text-secondary)]">
+                {t("ccs.changes.scanning")}
+              </p>
+            </div>
+          ) : rawFiles.length === 0 ? (
             <DiffScopeEmptyState
               diffScope={diffScope}
               stagedFileCount={stagedFileCount}
               refreshing={refreshing}
               locale={locale}
-              onSwitchScope={setDiffScope}
+              onSwitchScope={handleSwitchScope}
               onRefresh={() => void handleRefresh()}
             />
           ) : processedFiles.length === 0 ? (

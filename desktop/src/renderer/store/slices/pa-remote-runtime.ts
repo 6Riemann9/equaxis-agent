@@ -46,14 +46,22 @@ export interface PaRuntimeContext {
 
 interface PaRuntimeScope {
   sessionsEpochByNode: Map<string, number>;
+  modelsEpochByNode: Map<string, number>;
   historyEpochByKey: Map<string, number>;
   diffEpochByKey: Map<string, number>;
+  diffFileEpochByKey: Map<string, number>;
+  threadsAccessOrder: string[];
+  diffAccessOrder: string[];
+  filesAccessOrder: string[];
   syncedNodeOnConnect: Set<string>;
   localSessionsDebounceTimer: ReturnType<typeof setTimeout> | null;
   pendingNewDispatchByNode: Map<string, { userMsg: PaRemoteChatMessage; cwd: string }>;
 }
 
 const LOCAL_SESSION_REFRESH_DEBOUNCE_MS = 300;
+export const MAX_PA_THREADS_CACHE_ENTRIES = 16;
+export const MAX_PA_DIFF_CACHE_ENTRIES = 8;
+export const MAX_PA_FILES_CACHE_ENTRIES = 8;
 const scopeByStore = new WeakMap<() => DesktopStoreState, PaRuntimeScope>();
 
 function getScope(get: () => DesktopStoreState): PaRuntimeScope {
@@ -61,8 +69,13 @@ function getScope(get: () => DesktopStoreState): PaRuntimeScope {
   if (!scope) {
     scope = {
       sessionsEpochByNode: new Map(),
+      modelsEpochByNode: new Map(),
       historyEpochByKey: new Map(),
       diffEpochByKey: new Map(),
+      diffFileEpochByKey: new Map(),
+      threadsAccessOrder: [],
+      diffAccessOrder: [],
+      filesAccessOrder: [],
       syncedNodeOnConnect: new Set(),
       localSessionsDebounceTimer: null,
       pendingNewDispatchByNode: new Map()
@@ -70,6 +83,129 @@ function getScope(get: () => DesktopStoreState): PaRuntimeScope {
     scopeByStore.set(get, scope);
   }
   return scope;
+}
+
+function pruneBoundedRecord<T>(
+  record: Record<string, T>,
+  accessOrder: string[],
+  touchedKeys: readonly string[],
+  maxEntries: number,
+  pinnedKeys: ReadonlySet<string>,
+  onEvict?: (key: string) => void
+): Record<string, T> {
+  const presentKeys = Object.keys(record);
+  const presentSet = new Set(presentKeys);
+  for (let i = accessOrder.length - 1; i >= 0; i -= 1) {
+    if (!presentSet.has(accessOrder[i])) accessOrder.splice(i, 1);
+  }
+  const tracked = new Set(accessOrder);
+  for (const k of presentKeys) {
+    if (!tracked.has(k)) {
+      accessOrder.push(k);
+      tracked.add(k);
+    }
+  }
+  for (const k of touchedKeys) {
+    if (!presentSet.has(k)) continue;
+    const idx = accessOrder.indexOf(k);
+    if (idx >= 0) accessOrder.splice(idx, 1);
+    accessOrder.push(k);
+  }
+  if (presentKeys.length <= maxEntries) return record;
+  let excess = presentKeys.length - maxEntries;
+  const evicted = new Set<string>();
+  for (let i = 0; i < accessOrder.length && excess > 0; i += 1) {
+    const candidate = accessOrder[i];
+    if (pinnedKeys.has(candidate)) continue;
+    evicted.add(candidate);
+    excess -= 1;
+  }
+  if (evicted.size === 0) return record;
+  for (let i = accessOrder.length - 1; i >= 0; i -= 1) {
+    if (evicted.has(accessOrder[i])) accessOrder.splice(i, 1);
+  }
+  const next: Record<string, T> = {};
+  for (const [k, v] of Object.entries(record)) {
+    if (evicted.has(k)) onEvict?.(k);
+    else next[k] = v;
+  }
+  return next;
+}
+
+function collectPinnedPaWorkspaceKeys(state: DesktopStoreState, touchedKeys: readonly string[]): Set<string> {
+  const pinned = new Set<string>(touchedKeys);
+  const activeNode = state.paActiveNodeId;
+  if (activeNode && activeNode !== "local") {
+    pinned.add(makePaDiffKey(activeNode, state.paSelectedProjectByNode[activeNode] ?? ""));
+    const sessionCwd = state.paActiveSessionByNode[activeNode]?.cwd;
+    if (sessionCwd) pinned.add(makePaDiffKey(activeNode, sessionCwd));
+  }
+  return pinned;
+}
+
+function boundPaThreads(
+  scope: PaRuntimeScope,
+  state: DesktopStoreState,
+  threads: Record<string, PaRemoteThreadState>,
+  touchedKeys: readonly string[]
+): Record<string, PaRemoteThreadState> {
+  const pinned = new Set<string>(touchedKeys);
+  const activeNode = state.paActiveNodeId;
+  if (activeNode && activeNode !== "local") {
+    const activeSid = state.paActiveSessionByNode[activeNode]?.sessionId;
+    if (activeSid) pinned.add(makePaThreadKey(activeNode, activeSid));
+  }
+  for (const [k, th] of Object.entries(threads)) {
+    if (th.isRunning || th.streaming) pinned.add(k);
+  }
+  return pruneBoundedRecord(threads, scope.threadsAccessOrder, touchedKeys, MAX_PA_THREADS_CACHE_ENTRIES, pinned, (k) =>
+    scope.historyEpochByKey.delete(k)
+  );
+}
+
+const putPaThread = (scope: PaRuntimeScope, state: DesktopStoreState, key: string, value: PaRemoteThreadState) =>
+  boundPaThreads(scope, state, { ...state.paThreadsByKey, [key]: value }, [key]);
+
+function putPaDiff(
+  scope: PaRuntimeScope,
+  state: DesktopStoreState,
+  key: string,
+  value: DesktopStoreState["paDiffByKey"][string]
+): DesktopStoreState["paDiffByKey"] {
+  const diffs = { ...state.paDiffByKey, [key]: value };
+  const pinned = collectPinnedPaWorkspaceKeys(state, [key]);
+  for (const [k, d] of Object.entries(diffs)) {
+    if (d.loading) pinned.add(k);
+  }
+  return pruneBoundedRecord(diffs, scope.diffAccessOrder, [key], MAX_PA_DIFF_CACHE_ENTRIES, pinned, (evictedKey) => {
+    scope.diffEpochByKey.delete(evictedKey);
+    const prefix = `${evictedKey}::`;
+    for (const fk of scope.diffFileEpochByKey.keys()) {
+      if (fk.startsWith(prefix)) scope.diffFileEpochByKey.delete(fk);
+    }
+  });
+}
+
+function withBoundedPaFilesCtx(ctx: PaRuntimeContext): PaRuntimeContext {
+  const scope = getScope(ctx.get);
+  return {
+    get: ctx.get,
+    set: (partial) => {
+      ctx.set((state) => {
+        const patch = typeof partial === "function" ? partial(state) : partial;
+        if (!patch || !patch.paFilesByKey) return patch;
+        const touchedKeys = Object.entries(patch.paFilesByKey)
+          .filter(([k, v]) => state.paFilesByKey[k] !== v)
+          .map(([k]) => k);
+        const pinned = collectPinnedPaWorkspaceKeys({ ...state, ...patch }, touchedKeys);
+        for (const [k, entry] of Object.entries(patch.paFilesByKey)) {
+          if (entry.loading || entry.loadingFile) pinned.add(k);
+        }
+        const pruned = pruneBoundedRecord(patch.paFilesByKey, scope.filesAccessOrder, touchedKeys, MAX_PA_FILES_CACHE_ENTRIES, pinned);
+        return pruned === patch.paFilesByKey ? patch : { ...patch, paFilesByKey: pruned };
+      });
+    }
+  };
 }
 
 export function scheduleLocalSessionsRefresh(
@@ -276,6 +412,9 @@ export async function paSelectRemoteProject(
   cwd: string
 ): Promise<void> {
   const { set, get } = ctx;
+  const scope = getScope(get);
+  scope.sessionsEpochByNode.set(nodeId, (scope.sessionsEpochByNode.get(nodeId) ?? 0) + 1);
+  scope.modelsEpochByNode.set(nodeId, (scope.modelsEpochByNode.get(nodeId) ?? 0) + 1);
   set((cur) => ({
     paSelectedProjectByNode: { ...cur.paSelectedProjectByNode, [nodeId]: cwd },
     paActiveSessionByNode: { ...cur.paActiveSessionByNode, [nodeId]: null },
@@ -291,12 +430,27 @@ export async function paSelectRemoteProject(
     void paLoadRemoteDiff(ctx, nodeId, cwd || undefined);
   }
   if (get().paFilesOpen && get().paActiveNodeId === nodeId) {
-    void paLoadRemoteFilesOp(ctx, nodeId, cwd || undefined);
+    void paLoadRemoteFiles(ctx, nodeId, cwd || undefined);
   }
 }
 
-export const paLoadRemoteFiles = paLoadRemoteFilesOp;
-export const paOpenRemoteFile = paOpenRemoteFileOp;
+export async function paLoadRemoteFiles(
+  ctx: PaRuntimeContext,
+  nodeId: string,
+  cwd?: string,
+  dirPath?: string
+): Promise<void> {
+  await paLoadRemoteFilesOp(withBoundedPaFilesCtx(ctx), nodeId, cwd, dirPath);
+}
+
+export async function paOpenRemoteFile(
+  ctx: PaRuntimeContext,
+  nodeId: string,
+  filePath: string,
+  opts?: { cwd?: string; line?: number }
+): Promise<void> {
+  await paOpenRemoteFileOp(withBoundedPaFilesCtx(ctx), nodeId, filePath, opts);
+}
 
 export async function paLoadRemoteSessions(
   { set, get }: PaRuntimeContext,
@@ -367,7 +521,10 @@ export async function paLoadRemoteModels(
 ): Promise<void> {
   const api = getDesktopClient();
   if (typeof api.paRemoteGetModels !== "function") return;
+  const scope = getScope(get);
   const effectiveCwd = cwd ?? get().paSelectedProjectByNode[nodeId] ?? "";
+  const epoch = (scope.modelsEpochByNode.get(nodeId) ?? 0) + 1;
+  scope.modelsEpochByNode.set(nodeId, epoch);
   set((state) => {
     const prev = state.paModelsByNode[nodeId] ?? emptyModelsCache();
     return {
@@ -382,6 +539,7 @@ export async function paLoadRemoteModels(
       nodeId,
       ...(effectiveCwd ? { cwd: effectiveCwd } : {})
     });
+    if (scope.modelsEpochByNode.get(nodeId) !== epoch) return;
     set((state) => {
       const currentSelected = state.paSelectedModelByNode[nodeId];
       const nextDefault =
@@ -406,6 +564,7 @@ export async function paLoadRemoteModels(
       };
     });
   } catch (err) {
+    if (scope.modelsEpochByNode.get(nodeId) !== epoch) return;
     const msg = sanitizeUserFacingError(err);
     set((state) => {
       const prev = state.paModelsByNode[nodeId] ?? emptyModelsCache();
@@ -428,6 +587,13 @@ export async function paSelectRemoteSession(
   const sessionId = session.sessionId;
   const sessionFile = session.sessionFile ?? "";
   const cwd = session.cwd || get().paSelectedProjectByNode[nodeId] || "";
+  if (sessionId) {
+    const scope = getScope(get);
+    const key = makePaThreadKey(nodeId, sessionId);
+    const idx = scope.threadsAccessOrder.indexOf(key);
+    if (idx >= 0) scope.threadsAccessOrder.splice(idx, 1);
+    scope.threadsAccessOrder.push(key);
+  }
   set((state) => ({
     paActiveSessionByNode: {
       ...state.paActiveSessionByNode,
@@ -469,15 +635,7 @@ export async function paLoadRemoteHistory(
   set((state) => {
     const cur = state.paThreadsByKey[key] ?? existing;
     return {
-      paThreadsByKey: {
-        ...state.paThreadsByKey,
-        [key]: {
-          ...cur,
-          loadingHistory: !older,
-          loadingOlder: older,
-          error: null
-        }
-      }
+      paThreadsByKey: putPaThread(scope, state, key, { ...cur, loadingHistory: !older, loadingOlder: older, error: null })
     };
   });
 
@@ -542,10 +700,7 @@ export async function paLoadRemoteHistory(
       const isActiveThread =
         state.paActiveSessionByNode[nodeId]?.sessionId === resolvedSid;
       return {
-        paThreadsByKey: {
-          ...state.paThreadsByKey,
-          [resolvedKey]: nextThread
-        },
+        paThreadsByKey: putPaThread(scope, state, resolvedKey, nextThread),
         ...(isActiveThread && res.permissionMode
           ? {
               paPermissionModeByNode: {
@@ -578,15 +733,7 @@ export async function paLoadRemoteHistory(
     set((state) => {
       const cur = state.paThreadsByKey[key] ?? existing;
       return {
-        paThreadsByKey: {
-          ...state.paThreadsByKey,
-          [key]: {
-            ...cur,
-            loadingHistory: false,
-            loadingOlder: false,
-            error: msg
-          }
-        }
+        paThreadsByKey: putPaThread(scope, state, key, { ...cur, loadingHistory: false, loadingOlder: false, error: msg })
       };
     });
   }
@@ -629,16 +776,13 @@ export async function paDispatchRemotePrompt(
       const prev =
         state.paThreadsByKey[key] ?? emptyThread(nodeId, sessionId, targetCwd, sessionFile ?? "");
       return {
-        paThreadsByKey: {
-          ...state.paThreadsByKey,
-          [key]: {
-            ...prev,
-            isRunning: true,
-            streaming: true,
-            error: null,
-            messages: [...prev.messages, userMsg]
-          }
-        },
+        paThreadsByKey: putPaThread(scope, state, key, {
+          ...prev,
+          isRunning: true,
+          streaming: true,
+          error: null,
+          messages: [...prev.messages, userMsg]
+        }),
         paDraftByKey: { ...state.paDraftByKey, [draftKey]: "" }
       };
     });
@@ -670,10 +814,7 @@ export async function paDispatchRemotePrompt(
           const prev = state.paThreadsByKey[key];
           if (!prev) return {};
           return {
-            paThreadsByKey: {
-              ...state.paThreadsByKey,
-              [key]: { ...prev, isRunning: false, streaming: false }
-            }
+            paThreadsByKey: putPaThread(scope, state, key, { ...prev, isRunning: false, streaming: false })
           };
         });
       }
@@ -714,17 +855,14 @@ export async function paDispatchRemotePrompt(
                 }
               }
             : {}),
-          paThreadsByKey: {
-            ...state.paThreadsByKey,
-            [key]: {
-              ...existing,
-              sessionFile: resolvedFile || existing.sessionFile,
-              cwd: resolvedCwd || existing.cwd,
-              isRunning: true,
-              streaming: true,
-              messages: nextMessages
-            }
-          }
+          paThreadsByKey: putPaThread(scope, state, key, {
+            ...existing,
+            sessionFile: resolvedFile || existing.sessionFile,
+            cwd: resolvedCwd || existing.cwd,
+            isRunning: true,
+            streaming: true,
+            messages: nextMessages
+          })
         };
       });
       void paLoadRemoteSessions(ctx, nodeId, { cwd: resolvedCwd || undefined });
@@ -740,15 +878,12 @@ export async function paDispatchRemotePrompt(
         if (!prev) return { paError: msg };
         return {
           paError: msg,
-          paThreadsByKey: {
-            ...state.paThreadsByKey,
-            [key]: {
-              ...prev,
-              isRunning: false,
-              streaming: false,
-              messages: appendDeduplicatedRemoteSystemMessage(prev.messages, msg, "pa-disp-err")
-            }
-          }
+          paThreadsByKey: putPaThread(scope, state, key, {
+            ...prev,
+            isRunning: false,
+            streaming: false,
+            messages: appendDeduplicatedRemoteSystemMessage(prev.messages, msg, "pa-disp-err")
+          })
         };
       });
     } else {
@@ -759,12 +894,13 @@ export async function paDispatchRemotePrompt(
 }
 
 export async function paAbortRemoteSession(
-  { set }: PaRuntimeContext,
+  { set, get }: PaRuntimeContext,
   nodeId: string,
   sessionId: string
 ): Promise<void> {
   const api = getDesktopClient();
   if (typeof api.paRemoteAbort !== "function" || !sessionId) return;
+  const scope = getScope(get);
   try {
     await api.paRemoteAbort({ nodeId, sessionId });
     const key = makePaThreadKey(nodeId, sessionId);
@@ -772,15 +908,12 @@ export async function paAbortRemoteSession(
       const prev = state.paThreadsByKey[key];
       if (!prev) return {};
       return {
-        paThreadsByKey: {
-          ...state.paThreadsByKey,
-          [key]: {
-            ...prev,
-            isRunning: false,
-            streaming: false,
-            messages: settleThreadStreaming(prev.messages, true)
-          }
-        }
+        paThreadsByKey: putPaThread(scope, state, key, {
+          ...prev,
+          isRunning: false,
+          streaming: false,
+          messages: settleThreadStreaming(prev.messages, true)
+        })
       };
     });
   } catch (err) {
@@ -789,11 +922,12 @@ export async function paAbortRemoteSession(
 }
 
 export async function paSetRemoteControl(
-  { set }: PaRuntimeContext,
+  { set, get }: PaRuntimeContext,
   input: Parameters<PaSlice["paSetRemoteControl"]>[0]
 ): Promise<boolean> {
   const api = getDesktopClient();
   if (typeof api.paRemoteSetControl !== "function") return false;
+  const scope = getScope(get);
   try {
     const res = await api.paRemoteSetControl(input);
     if (!res.ok) return false;
@@ -810,46 +944,24 @@ export async function paSetRemoteControl(
       const nextThinking = res.thinkingLevel ?? input.thinkingLevel;
       return {
         ...(input.action === "set_mode" && nextMode
-          ? {
-              paPermissionModeByNode: {
-                ...state.paPermissionModeByNode,
-                [input.nodeId]: nextMode
-              }
-            }
+          ? { paPermissionModeByNode: { ...state.paPermissionModeByNode, [input.nodeId]: nextMode } }
           : {}),
         ...(input.action === "set_model" && nextModel
-          ? {
-              paSelectedModelByNode: {
-                ...state.paSelectedModelByNode,
-                [input.nodeId]: nextModel
-              }
-            }
+          ? { paSelectedModelByNode: { ...state.paSelectedModelByNode, [input.nodeId]: nextModel } }
           : {}),
         ...(input.action === "set_thinking" && nextThinking
-          ? {
-              paThinkingLevelByNode: {
-                ...state.paThinkingLevelByNode,
-                [input.nodeId]: nextThinking
-              }
-            }
+          ? { paThinkingLevelByNode: { ...state.paThinkingLevelByNode, [input.nodeId]: nextThinking } }
           : {}),
         ...(prevThread
           ? {
-              paThreadsByKey: {
-                ...state.paThreadsByKey,
-                [key]: {
-                  ...prevThread,
-                  ...(input.action === "set_mode" && nextMode
-                    ? { permissionMode: nextMode }
-                    : {}),
-                  ...(input.action === "set_model" && nextModel
-                    ? { model: { provider: nextModel.provider, id: nextModel.modelId } }
-                    : {}),
-                  ...(input.action === "set_thinking" && nextThinking
-                    ? { thinkingLevel: nextThinking }
-                    : {})
-                }
-              }
+              paThreadsByKey: putPaThread(scope, state, key, {
+                ...prevThread,
+                ...(input.action === "set_mode" && nextMode ? { permissionMode: nextMode } : {}),
+                ...(input.action === "set_model" && nextModel
+                  ? { model: { provider: nextModel.provider, id: nextModel.modelId } }
+                  : {}),
+                ...(input.action === "set_thinking" && nextThinking ? { thinkingLevel: nextThinking } : {})
+              })
             }
           : {})
       };
@@ -908,12 +1020,7 @@ export async function paResolveRemoteApproval(
             }
           : {}),
         ...(thread && nextMsgs && nextMsgs !== thread.messages
-          ? {
-              paThreadsByKey: {
-                ...state.paThreadsByKey,
-                [key]: { ...thread, messages: nextMsgs }
-              }
-            }
+          ? { paThreadsByKey: putPaThread(getScope(get), state, key, { ...thread, messages: nextMsgs }) }
           : {})
       };
     });
@@ -947,12 +1054,7 @@ export async function paLoadRemoteDiff(
 
   set((state) => {
     const prev = state.paDiffByKey[key] ?? emptyDiffState();
-    return {
-      paDiffByKey: {
-        ...state.paDiffByKey,
-        [key]: { ...prev, loading: true, error: null }
-      }
-    };
+    return { paDiffByKey: putPaDiff(scope, state, key, { ...prev, loading: true, error: null }) };
   });
 
   try {
@@ -963,16 +1065,13 @@ export async function paLoadRemoteDiff(
     if (scope.diffEpochByKey.get(key) !== epoch) return;
     const firstFile = overview.files?.[0]?.path ?? null;
     set((state) => ({
-      paDiffByKey: {
-        ...state.paDiffByKey,
-        [key]: {
-          overview,
-          loading: false,
-          selectedFile: firstFile,
-          patches: {},
-          error: overview.ok ? null : overview.error ?? null
-        }
-      }
+      paDiffByKey: putPaDiff(scope, state, key, {
+        overview,
+        loading: false,
+        selectedFile: firstFile,
+        patches: {},
+        error: overview.ok ? null : overview.error ?? null
+      })
     }));
     if (overview.ok && firstFile) {
       void paLoadRemoteDiffFile(ctx, nodeId, effectiveCwd, firstFile);
@@ -982,18 +1081,13 @@ export async function paLoadRemoteDiff(
     const msg = sanitizeUserFacingError(err);
     set((state) => {
       const prev = state.paDiffByKey[key] ?? emptyDiffState();
-      return {
-        paDiffByKey: {
-          ...state.paDiffByKey,
-          [key]: { ...prev, loading: false, error: msg }
-        }
-      };
+      return { paDiffByKey: putPaDiff(scope, state, key, { ...prev, loading: false, error: msg }) };
     });
   }
 }
 
 export async function paLoadRemoteDiffFile(
-  { set }: PaRuntimeContext,
+  { set, get }: PaRuntimeContext,
   nodeId: string,
   cwd: string,
   filePath: string,
@@ -1001,27 +1095,24 @@ export async function paLoadRemoteDiffFile(
 ): Promise<void> {
   const api = getDesktopClient();
   if (typeof api.paRemoteGetDiffFile !== "function" || !filePath) return;
+  const scope = getScope(get);
   const key = makePaDiffKey(nodeId, cwd);
+  const diffEpoch = scope.diffEpochByKey.get(key) ?? 0;
+  const fileEpochKey = `${key}::${filePath}`;
+  const fileEpoch = (scope.diffFileEpochByKey.get(fileEpochKey) ?? 0) + 1;
+  scope.diffFileEpochByKey.set(fileEpochKey, fileEpoch);
 
   set((state) => {
     const prev = state.paDiffByKey[key] ?? emptyDiffState();
     return {
-      paDiffByKey: {
-        ...state.paDiffByKey,
-        [key]: {
-          ...prev,
-          selectedFile: filePath,
-          patches: {
-            ...prev.patches,
-            [filePath]: {
-              patch: prev.patches[filePath]?.patch ?? "",
-              truncated: false,
-              totalBytes: 0,
-              loading: true
-            }
-          }
+      paDiffByKey: putPaDiff(scope, state, key, {
+        ...prev,
+        selectedFile: filePath,
+        patches: {
+          ...prev.patches,
+          [filePath]: { patch: prev.patches[filePath]?.patch ?? "", truncated: false, totalBytes: 0, loading: true }
         }
-      }
+      })
     };
   });
 
@@ -1032,48 +1123,42 @@ export async function paLoadRemoteDiffFile(
       filePath,
       ...(staged !== undefined ? { staged } : {})
     });
+    if ((scope.diffEpochByKey.get(key) ?? 0) !== diffEpoch || scope.diffFileEpochByKey.get(fileEpochKey) !== fileEpoch) {
+      return;
+    }
     set((state) => {
       const prev = state.paDiffByKey[key] ?? emptyDiffState();
       return {
-        paDiffByKey: {
-          ...state.paDiffByKey,
-          [key]: {
-            ...prev,
-            patches: {
-              ...prev.patches,
-              [filePath]: {
-                patch: res.patch ?? "",
-                truncated: Boolean(res.truncated),
-                totalBytes: Number(res.totalBytes ?? 0),
-                loading: false,
-                ...(res.ok ? {} : { error: res.error || "Failed to load diff file" })
-              }
+        paDiffByKey: putPaDiff(scope, state, key, {
+          ...prev,
+          patches: {
+            ...prev.patches,
+            [filePath]: {
+              patch: res.patch ?? "",
+              truncated: Boolean(res.truncated),
+              totalBytes: Number(res.totalBytes ?? 0),
+              loading: false,
+              ...(res.ok ? {} : { error: res.error || "Failed to load diff file" })
             }
           }
-        }
+        })
       };
     });
   } catch (err) {
+    if ((scope.diffEpochByKey.get(key) ?? 0) !== diffEpoch || scope.diffFileEpochByKey.get(fileEpochKey) !== fileEpoch) {
+      return;
+    }
     const msg = sanitizeUserFacingError(err);
     set((state) => {
       const prev = state.paDiffByKey[key] ?? emptyDiffState();
       return {
-        paDiffByKey: {
-          ...state.paDiffByKey,
-          [key]: {
-            ...prev,
-            patches: {
-              ...prev.patches,
-              [filePath]: {
-                patch: "",
-                truncated: false,
-                totalBytes: 0,
-                loading: false,
-                error: msg
-              }
-            }
+        paDiffByKey: putPaDiff(scope, state, key, {
+          ...prev,
+          patches: {
+            ...prev.patches,
+            [filePath]: { patch: "", truncated: false, totalBytes: 0, loading: false, error: msg }
           }
-        }
+        })
       };
     });
   }
@@ -1153,7 +1238,9 @@ export function handleFleetStateEvent(
       ...(Array.isArray(event.fleet.pendingPairs) ? { paPendingPairs: event.fleet.pendingPairs } : {}),
       ...(Array.isArray(event.fleet.devices) ? { paAuthorizedDevices: event.fleet.devices } : {}),
       paLiveApprovalsByNode: nextLive,
-      ...(nextThreads !== state.paThreadsByKey ? { paThreadsByKey: nextThreads } : {})
+      ...(nextThreads !== state.paThreadsByKey
+        ? { paThreadsByKey: boundPaThreads(scope, state, nextThreads, []) }
+        : {})
     };
   });
 
@@ -1177,11 +1264,21 @@ export function handleNodeEvents(
   event: Extract<PaEventPayload, { type: "node_events" }>
 ): void {
   const { set, get } = ctx;
+  const scope = getScope(get);
   let endedSessions: string[] = [];
   set((state) => {
     const reduced = reduceNodeEventsToState(state, event.nodeId, event.events);
     endedSessions = reduced.endedSessions;
-    return reduced.patch;
+    if (!reduced.patch.paThreadsByKey) return reduced.patch;
+    const touched: string[] = [];
+    for (const [k, v] of Object.entries(reduced.patch.paThreadsByKey)) {
+      if (state.paThreadsByKey[k] !== v) touched.push(k);
+    }
+    const mergedState: DesktopStoreState = { ...state, ...reduced.patch };
+    return {
+      ...reduced.patch,
+      paThreadsByKey: boundPaThreads(scope, mergedState, reduced.patch.paThreadsByKey, touched)
+    };
   });
   if (endedSessions.length > 0 && event.nodeId === get().paActiveNodeId) {
     void paLoadRemoteSessions(ctx, event.nodeId);
@@ -1239,17 +1336,14 @@ export function handleTurnBoundEvent(
             }
           }
         : {}),
-      paThreadsByKey: {
-        ...state.paThreadsByKey,
-        [key]: {
-          ...existing,
-          sessionFile: bound.sessionFile || existing.sessionFile,
-          cwd: bound.cwd || existing.cwd,
-          isRunning: true,
-          streaming: true,
-          messages: nextMessages
-        }
-      }
+      paThreadsByKey: putPaThread(scope, state, key, {
+        ...existing,
+        sessionFile: bound.sessionFile || existing.sessionFile,
+        cwd: bound.cwd || existing.cwd,
+        isRunning: true,
+        streaming: true,
+        messages: nextMessages
+      })
     };
   });
   scope.pendingNewDispatchByNode.delete(bound.nodeId);

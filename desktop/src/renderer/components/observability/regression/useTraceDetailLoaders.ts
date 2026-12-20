@@ -8,6 +8,30 @@ import type {
 import { getDesktopClient } from "../../../lib/client";
 import { traceKeyOf } from "../trace-regression-helpers";
 
+export const TRACE_TRANSCRIPT_CACHE_MAX = 24;
+export const TRACE_PAYLOADS_CACHE_MAX = 16;
+export const TRACE_ANALYSIS_CACHE_MAX = 24;
+
+function getLruCacheEntry<T>(cache: Map<string, T>, key: string): T | undefined {
+  if (!cache.has(key)) return undefined;
+  const value = cache.get(key)!;
+  cache.delete(key);
+  cache.set(key, value);
+  return value;
+}
+
+function setLruCacheEntry<T>(cache: Map<string, T>, key: string, value: T, maxSize: number): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  }
+  cache.set(key, value);
+  while (cache.size > maxSize) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+}
+
 export interface UseTraceDetailLoadersParams {
   cwd: string;
   generatedAt: string | undefined;
@@ -44,8 +68,19 @@ export function useTraceDetailLoaders({
   const [deepAiError, setDeepAiError] = useState<string | null>(null);
   const analysisCacheRef = useRef<Map<string, TraceAnalysisResult>>(new Map());
   const activeAnalysisKeyRef = useRef<string>("");
+  const inFlightAnalysisKeysRef = useRef<Set<string>>(new Set());
+  const cacheEpochRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    cacheEpochRef.current += 1;
     transcriptCacheRef.current.clear();
     payloadsCacheRef.current.clear();
     analysisCacheRef.current.clear();
@@ -73,13 +108,14 @@ export function useTraceDetailLoaders({
       return;
     }
     const cacheKey = `${traceCwd}::${traceKeyOf(activeTrace)}::${activeTrace.sessionId}`;
-    const cached = transcriptCacheRef.current.get(cacheKey);
+    const cached = getLruCacheEntry(transcriptCacheRef.current, cacheKey);
     if (cached) {
       setTranscript(cached);
       setTranscriptLoading(false);
       return;
     }
     let cancelled = false;
+    const reqCacheEpoch = cacheEpochRef.current;
     setTranscriptLoading(true);
     setTranscript(null);
     const api = getDesktopClient();
@@ -99,8 +135,8 @@ export function useTraceDetailLoaders({
           : {})
       })
       .then((res) => {
-        if (cancelled) return;
-        transcriptCacheRef.current.set(cacheKey, res);
+        if (cancelled || !mountedRef.current || cacheEpochRef.current !== reqCacheEpoch) return;
+        setLruCacheEntry(transcriptCacheRef.current, cacheKey, res, TRACE_TRANSCRIPT_CACHE_MAX);
         setTranscript(res);
       })
       .catch(() => {
@@ -137,7 +173,7 @@ export function useTraceDetailLoaders({
       return;
     }
     const cacheKey = `${traceCwd}::${traceKeyOf(activeTrace)}::${activeTrace.sessionId ?? ""}::${activeTrace.startedAt}::${activeTrace.endedAt}`;
-    const cached = payloadsCacheRef.current.get(cacheKey);
+    const cached = getLruCacheEntry(payloadsCacheRef.current, cacheKey);
     if (cached) {
       setPayloads(cached);
       setPayloadsLoading(false);
@@ -149,6 +185,7 @@ export function useTraceDetailLoaders({
       return;
     }
     let cancelled = false;
+    const reqCacheEpoch = cacheEpochRef.current;
     setPayloadsLoading(true);
     setPayloads(null);
     void api
@@ -160,8 +197,8 @@ export function useTraceDetailLoaders({
         endedAt: activeTrace.endedAt
       })
       .then((res) => {
-        if (cancelled) return;
-        payloadsCacheRef.current.set(cacheKey, res);
+        if (cancelled || !mountedRef.current || cacheEpochRef.current !== reqCacheEpoch) return;
+        setLruCacheEntry(payloadsCacheRef.current, cacheKey, res, TRACE_PAYLOADS_CACHE_MAX);
         setPayloads(res);
       })
       .catch(() => {
@@ -183,10 +220,10 @@ export function useTraceDetailLoaders({
   }, [activeTrace, cwd, generatedAt]);
 
   useEffect(() => {
-    setDeepAiLoading(false);
     setDeepAiError(null);
     if (!activeTrace) {
       activeAnalysisKeyRef.current = "";
+      setDeepAiLoading(false);
       setAnalysis(null);
       setAnalysisLoading(false);
       setAnalysisError(null);
@@ -195,6 +232,7 @@ export function useTraceDetailLoaders({
     const traceCwd = activeTrace.projectCwd || cwd;
     if (!traceCwd) {
       activeAnalysisKeyRef.current = "";
+      setDeepAiLoading(false);
       setAnalysis(null);
       setAnalysisLoading(false);
       setAnalysisError(null);
@@ -203,7 +241,8 @@ export function useTraceDetailLoaders({
     const traceId = traceKeyOf(activeTrace);
     const cacheKey = `${traceCwd}::${traceId}`;
     activeAnalysisKeyRef.current = cacheKey;
-    const cached = analysisCacheRef.current.get(cacheKey);
+    setDeepAiLoading(inFlightAnalysisKeysRef.current.has(cacheKey));
+    const cached = getLruCacheEntry(analysisCacheRef.current, cacheKey);
     if (cached) {
       setAnalysis(cached);
       setAnalysisLoading(false);
@@ -218,6 +257,7 @@ export function useTraceDetailLoaders({
       return;
     }
     let cancelled = false;
+    const reqCacheEpoch = cacheEpochRef.current;
     setAnalysisLoading(true);
     setAnalysisError(null);
     setAnalysis(null);
@@ -228,17 +268,19 @@ export function useTraceDetailLoaders({
         deepAi: false
       })
       .then((res) => {
-        if (cancelled) return;
-        analysisCacheRef.current.set(cacheKey, res);
-        setAnalysis(res);
+        if (cancelled || !mountedRef.current || cacheEpochRef.current !== reqCacheEpoch) return;
+        if (!analysisCacheRef.current.has(cacheKey)) {
+          setLruCacheEntry(analysisCacheRef.current, cacheKey, res, TRACE_ANALYSIS_CACHE_MAX);
+          setAnalysis(res);
+        }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && mountedRef.current) {
           setAnalysisError(err instanceof Error ? err.message : String(err));
         }
       })
       .finally(() => {
-        if (!cancelled) setAnalysisLoading(false);
+        if (!cancelled && mountedRef.current) setAnalysisLoading(false);
       });
     return () => {
       cancelled = true;
@@ -246,13 +288,16 @@ export function useTraceDetailLoaders({
   }, [activeTrace, cwd, generatedAt]);
 
   const handleRunDeepAiAnalysis = async () => {
-    if (!activeTrace || deepAiLoading) return;
+    if (!activeTrace) return;
     const traceCwd = activeTrace.projectCwd || cwd;
     if (!traceCwd) return;
     const api = getDesktopClient();
     if (typeof api.observabilityTraceAnalyze !== "function") return;
     const traceId = traceKeyOf(activeTrace);
     const targetKey = `${traceCwd}::${traceId}`;
+    if (deepAiLoading || inFlightAnalysisKeysRef.current.has(targetKey)) return;
+    const reqCacheEpoch = cacheEpochRef.current;
+    inFlightAnalysisKeysRef.current.add(targetKey);
     setDeepAiLoading(true);
     setDeepAiError(null);
     try {
@@ -261,16 +306,27 @@ export function useTraceDetailLoaders({
         traceId,
         deepAi: true
       });
-      analysisCacheRef.current.set(targetKey, res);
-      if (activeAnalysisKeyRef.current === targetKey) {
+      if (cacheEpochRef.current === reqCacheEpoch) {
+        setLruCacheEntry(analysisCacheRef.current, targetKey, res, TRACE_ANALYSIS_CACHE_MAX);
+      }
+      if (
+        mountedRef.current &&
+        cacheEpochRef.current === reqCacheEpoch &&
+        activeAnalysisKeyRef.current === targetKey
+      ) {
         setAnalysis(res);
       }
     } catch (err) {
-      if (activeAnalysisKeyRef.current === targetKey) {
+      if (
+        mountedRef.current &&
+        cacheEpochRef.current === reqCacheEpoch &&
+        activeAnalysisKeyRef.current === targetKey
+      ) {
         setDeepAiError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (activeAnalysisKeyRef.current === targetKey) {
+      inFlightAnalysisKeysRef.current.delete(targetKey);
+      if (mountedRef.current && activeAnalysisKeyRef.current === targetKey) {
         setDeepAiLoading(false);
       }
     }

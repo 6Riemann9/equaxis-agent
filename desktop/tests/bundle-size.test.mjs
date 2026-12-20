@@ -340,10 +340,17 @@ test("产物门禁：主包 gzip < 250KB、SettingsModal < 120KB、无 shiki-was
   );
 
   // 确认独立拆分的 shiki / settings / preview / vendor 及其他按需 chunk 均已生成
-  assert.ok(
-    jsChunks.some((name) => /^shiki-[^/\\]+\.js$/i.test(name)),
-    "必须生成独立的 shiki-*.js chunk"
-  );
+  const shikiChunks = jsChunks.filter((name) => /^shiki-[^/\\]+\.js$/i.test(name));
+  assert.ok(shikiChunks.length > 0, "必须生成独立的 shiki-*.js chunk");
+  // P0-7 防回归：shiki-*.js 不得静态导入或预加载 vendor-pierre-diffs，杜绝循环分包拖带 400KB+ Diff 引擎
+  for (const shikiChunk of shikiChunks) {
+    const shikiCode = fs.readFileSync(path.join(assetsDir, shikiChunk), "utf8");
+    assert.equal(
+      shikiCode.includes("vendor-pierre-diffs"),
+      false,
+      `${shikiChunk} 不得静态导入或预加载 vendor-pierre-diffs（存在循环分包回归）`
+    );
+  }
   assert.ok(
     jsChunks.some((name) => /^(?:app)?preview(?:pane)?-[^/\\]+\.js$/i.test(name)),
     "必须生成独立的 preview chunk（AppPreviewPane-*.js）"
@@ -380,7 +387,7 @@ test("产物门禁：主包 gzip < 250KB、SettingsModal < 120KB、无 shiki-was
   );
   for (const href of preloads) {
     assert.equal(
-      /(shiki|SettingsModal|AppPreviewPane|vendor-xterm|McpAppSandboxView|CodeWorkspace|CoworkModeView|CustomizeView|ScheduledTasksView)/i.test(
+      /(shiki|vendor-pierre-diffs|SettingsModal|AppPreviewPane|vendor-xterm|McpAppSandboxView|CodeWorkspace|CoworkModeView|CustomizeView|ScheduledTasksView)/i.test(
         href
       ),
       false,

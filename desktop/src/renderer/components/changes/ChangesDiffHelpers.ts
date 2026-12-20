@@ -260,38 +260,44 @@ export type DiffLayoutMode = "unified" | "split";
 export type DiffScopeMode = "unstaged" | "staged";
 export type FileListPosition = "auto" | "left" | "right";
 
-/** 按当前作用域（未暂存 / 已暂存）解析应展示的权威 Diff 快照（优先匹配分区实测结果，SSR/加载期安全回退） */
+/** 按当前作用域（未暂存 / 已暂存）解析应展示的权威 Diff 快照（staged 视图在权威结果返回前返回空列表并标记 pending，绝不以混合 HEAD..worktree 冒充已暂存变更） */
 export function resolveActiveScopedDiff(params: {
   cwd: string;
   diffScope: DiffScopeMode;
   gitDiff: GitDiffResult | null;
   gitStatus: GitStatusResult | null;
   scopedDiff: { cwd: string; scope: DiffScopeMode; result: GitDiffResult } | null;
-}): { activeDiff: GitDiffResult | null; hasMatchingScopedDiff: boolean } {
-  const { cwd, diffScope, gitDiff, gitStatus, scopedDiff } = params;
+  scopeLoading?: boolean;
+}): { activeDiff: GitDiffResult | null; hasMatchingScopedDiff: boolean; pending: boolean } {
+  const { cwd, diffScope, gitDiff, gitStatus, scopedDiff, scopeLoading } = params;
   const hasMatchingScopedDiff = Boolean(
     scopedDiff && scopedDiff.cwd === cwd && scopedDiff.scope === diffScope
   );
   if (hasMatchingScopedDiff && scopedDiff) {
-    return { activeDiff: scopedDiff.result, hasMatchingScopedDiff: true };
+    return { activeDiff: scopedDiff.result, hasMatchingScopedDiff: true, pending: false };
   }
-  if (!gitDiff) return { activeDiff: null, hasMatchingScopedDiff: false };
+  if (!gitDiff) {
+    return {
+      activeDiff: null,
+      hasMatchingScopedDiff: false,
+      pending: Boolean(scopeLoading)
+    };
+  }
   if (diffScope === "staged") {
-    const stagedSet = new Set(
-      (gitStatus?.files ?? []).filter((f) => f.staged).map((f) => f.path.replace(/\\/g, "/"))
-    );
-    const stagedFiles = gitDiff.files.filter((f) => stagedSet.has(f.path.replace(/\\/g, "/")));
+    const hasStagedFiles = (gitStatus?.files ?? []).some((f) => f.staged);
+    const pending = scopeLoading !== undefined ? Boolean(scopeLoading) : hasStagedFiles;
     return {
       hasMatchingScopedDiff: false,
+      pending,
       activeDiff: {
         ...gitDiff,
-        files: stagedFiles,
-        added: stagedFiles.reduce((sum, f) => sum + f.added, 0),
-        removed: stagedFiles.reduce((sum, f) => sum + f.removed, 0)
+        files: [],
+        added: 0,
+        removed: 0
       }
     };
   }
-  return { activeDiff: gitDiff, hasMatchingScopedDiff: false };
+  return { activeDiff: gitDiff, hasMatchingScopedDiff: false, pending: false };
 }
 
 export interface SplitRow {
