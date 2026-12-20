@@ -1,6 +1,14 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
+import { findEquaxisProjectRoot } from "#protocol/equaxis-paths";
 import { loadEquaxisConfig } from "../equaxis-config.mjs";
-import { resolveEffectiveExtensionSelection } from "../runtime-profiles.mjs";
+import {
+  resolveEffectiveExtensionSelection,
+  resolveEffectiveProfile,
+  resolveRequiredExtensionsFromEnv,
+  resolveSlimExtensionsState
+} from "../runtime-profiles.mjs";
 import { normalizeFsPathForCompare, nowIso } from "./security-utils.mjs";
 import { extractBackendPid, isBackendAlive } from "./session-approvals.mjs";
 
@@ -9,21 +17,50 @@ const DEFAULT_MAX_IDLE_MS = 15 * 60_000;
 export function computeExtensionConfigFingerprint(cwd, options = {}) {
   try {
     const env = options?.env ?? process.env;
+    const resolvedCwd = path.resolve(cwd || process.cwd());
+    const projectRoot = findEquaxisProjectRoot(resolvedCwd, {
+      fallbackRoot: resolvedCwd,
+      env
+    });
     const cfg = loadEquaxisConfig(
-      cwd,
+      projectRoot,
       options?.globalConfigPath ? { globalConfigPath: options.globalConfigPath } : undefined
     );
-    const profile = String(cfg?.runtime?.profile ?? "full");
+    const profile = resolveEffectiveProfile(cfg?.runtime?.profile ?? "full", env);
+    const slimState = resolveSlimExtensionsState(cfg?.extensions ?? {}, env);
     const selection = resolveEffectiveExtensionSelection(profile, cfg?.extensions ?? {}, env);
+    const required = profile === "raw" ? [] : resolveRequiredExtensionsFromEnv(env).sort();
+    const manifest = String(cfg?.extensions?.manifest ?? ".pi/extensions/contracts.json");
+    const manifestAbs = path.isAbsolute(manifest) ? manifest : path.resolve(projectRoot, manifest);
+    let manifestDigest = "missing";
+    try {
+      if (fs.existsSync(manifestAbs) && fs.statSync(manifestAbs).isFile()) {
+        manifestDigest = crypto.createHash("sha256").update(fs.readFileSync(manifestAbs)).digest("hex");
+      }
+    } catch {
+      // catch-ok: 清单文件无法读取时以缺失摘要兜底，仍通过 manifest 路径参与指纹比较
+      manifestDigest = "unreadable";
+    }
     return JSON.stringify({
+      projectRoot,
       profile,
-      slim: Boolean(cfg?.extensions?.slim),
+      envProfile: typeof env?.EQUAXIS_PROFILE === "string" ? env.EQUAXIS_PROFILE.trim() : "",
+      slim: slimState.enabled,
+      slimConfigured: slimState.configured,
+      slimSource: slimState.source,
+      envSlim: typeof env?.EQUAXIS_SLIM_EXTENSIONS === "string" ? env.EQUAXIS_SLIM_EXTENSIONS.trim() : "",
+      envRequired:
+        typeof env?.EQUAXIS_REQUIRED_EXTENSIONS === "string" ? env.EQUAXIS_REQUIRED_EXTENSIONS.trim() : "",
+      envSwarmAgent: typeof env?.EQUAXIS_SWARM_AGENT === "string" ? env.EQUAXIS_SWARM_AGENT.trim() : "",
+      required,
+      manifest,
+      manifestDigest,
       enabled: selection?.enabled ?? null,
       disabled: selection?.disabled ?? null
     });
   } catch {
-    // catch-ok: 读取配置失败时不阻断预热池，按空指纹保守回退
-    return "";
+    // catch-ok: 配置读取或校验异常时返回 null，由热池保守拒绝复用而非跳过指纹校验
+    return null;
   }
 }
 
@@ -75,6 +112,9 @@ export function createWarmStandbyPool({
     if (disposed || typeof createBackend !== "function") return false;
     const resolvedCwd = path.resolve(cwd || process.cwd());
     const extFingerprint = computeExtensionConfigFingerprint(resolvedCwd);
+    if (!extFingerprint) {
+      return false;
+    }
 
     if (
       slot &&
@@ -82,6 +122,7 @@ export function createWarmStandbyPool({
       normalizeFsPathForCompare(slot.cwd, platform) === normalizeFsPathForCompare(resolvedCwd, platform) &&
       slot.executionEnv === executionEnv &&
       slot.permissionMode === permissionMode &&
+      Boolean(slot.extensionFingerprint) &&
       slot.extensionFingerprint === extFingerprint
     ) {
       return true;
@@ -94,6 +135,7 @@ export function createWarmStandbyPool({
         normalizeFsPathForCompare(warmingCwd, platform) === normalizeFsPathForCompare(resolvedCwd, platform) &&
         warmingExecutionEnv === executionEnv &&
         warmingPermissionMode === permissionMode &&
+        Boolean(warmingExtFingerprint) &&
         warmingExtFingerprint === extFingerprint
       ) {
         return warmingPromise;
@@ -106,6 +148,7 @@ export function createWarmStandbyPool({
         normalizeFsPathForCompare(slot.cwd, platform) === normalizeFsPathForCompare(resolvedCwd, platform) &&
         slot.executionEnv === executionEnv &&
         slot.permissionMode === permissionMode &&
+        Boolean(slot.extensionFingerprint) &&
         slot.extensionFingerprint === extFingerprint
       ) {
         return true;
@@ -241,7 +284,12 @@ export function createWarmStandbyPool({
 
     const resolvedCwd = path.resolve(cwd || process.cwd());
     const expectedExtFingerprint = computeExtensionConfigFingerprint(resolvedCwd);
-    const extMatches = !slot?.extensionFingerprint || slot.extensionFingerprint === expectedExtFingerprint;
+    const extMatches =
+      typeof slot?.extensionFingerprint === "string" &&
+      slot.extensionFingerprint.length > 0 &&
+      typeof expectedExtFingerprint === "string" &&
+      expectedExtFingerprint.length > 0 &&
+      slot.extensionFingerprint === expectedExtFingerprint;
     if (
       !slot ||
       !isSlotAlive(slot) ||

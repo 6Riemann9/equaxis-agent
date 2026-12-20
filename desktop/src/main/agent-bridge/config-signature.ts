@@ -1,7 +1,17 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { resolveExplicitAgentDir } from "#protocol/equaxis-paths";
+import * as equaxisPaths from "#protocol/equaxis-paths";
+
+const { resolveExplicitAgentDir } = equaxisPaths;
+const findEquaxisProjectRoot = (
+  equaxisPaths as typeof equaxisPaths & {
+    findEquaxisProjectRoot: (
+      startDir: string,
+      opts?: { fallbackRoot?: string; homeDir?: string; env?: NodeJS.ProcessEnv; platform?: string }
+    ) => string;
+  }
+).findEquaxisProjectRoot;
 import type { DesktopSettings, ExecutionEnv } from "../../shared/protocol.js";
 import { isSameFsPath } from "../../shared/path-utils.js";
 import { readConnectorPolicies } from "../desktop-extras.js";
@@ -201,8 +211,21 @@ function resolveGlobalEquaxisConfigFile(
   return path.join(resolveEquaxisUserHomeDir(piAgentHomeDir), ".equaxis", "config.json");
 }
 
+function readConfiguredExtensionsManifest(filePath: string | undefined): string {
+  if (!filePath || !filePath.trim()) return "";
+  try {
+    if (!fs.existsSync(filePath)) return "";
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
+    const raw = parsed?.extensions?.manifest;
+    return typeof raw === "string" ? raw.trim() : "";
+  } catch {
+    // catch-ok: 配置 JSON 暂不合法时已通过原始文件内容参与哈希，此处安全回退默认清单路径
+    return "";
+  }
+}
+
 /**
- * 计算工作区与全局运行时配置（MCP / Equaxis 全局与项目级 / Hooks / Skills）的确定性 SHA-256 签名，
+ * 计算工作区与全局运行时配置（MCP / Equaxis 全局与项目级 / Hooks / Skills / 扩展环境指纹）的确定性 SHA-256 签名，
  * 供 AgentBridge 在配置变更时感知并触发安全的按需热重启。
  */
 export function computeRuntimeConfigSignature(params: {
@@ -213,8 +236,13 @@ export function computeRuntimeConfigSignature(params: {
   userSkillsDir?: string;
   piAgentHomeDir?: string;
   globalEquaxisConfigFile?: string;
+  env?: NodeJS.ProcessEnv;
 }): string {
+  const env = params.env ?? process.env;
   const resolvedCwd = params.cwd ? path.resolve(params.cwd) : "";
+  const projectRoot = resolvedCwd
+    ? findEquaxisProjectRoot(resolvedCwd, { fallbackRoot: resolvedCwd, env })
+    : "";
   const resolvedAgentDir = resolvePiAgentDir(params.piAgentHomeDir);
   const hash = crypto.createHash("sha256");
   const globalEquaxisPath = resolveGlobalEquaxisConfigFile(
@@ -222,6 +250,12 @@ export function computeRuntimeConfigSignature(params: {
     params.globalEquaxisConfigFile,
     params.piAgentHomeDir
   );
+
+  hash.update(`ENV:EQUAXIS_SLIM_EXTENSIONS=${String(env.EQUAXIS_SLIM_EXTENSIONS ?? "").trim()}\0`);
+  hash.update(`ENV:EQUAXIS_PROFILE=${String(env.EQUAXIS_PROFILE ?? "").trim()}\0`);
+  hash.update(`ENV:EQUAXIS_REQUIRED_EXTENSIONS=${String(env.EQUAXIS_REQUIRED_EXTENSIONS ?? "").trim()}\0`);
+  hash.update(`ENV:EQUAXIS_SWARM_AGENT=${String(env.EQUAXIS_SWARM_AGENT ?? "").trim()}\0`);
+  hash.update(`PROJECT_ROOT:${projectRoot}\0`);
 
   appendConfigFileToHash(hash, "user_pi_auth", path.join(resolvedAgentDir, "auth.json"));
   appendConfigFileToHash(hash, "user_pi_models", path.join(resolvedAgentDir, "models.json"));
@@ -236,7 +270,7 @@ export function computeRuntimeConfigSignature(params: {
     appendConfigFileToHash(hash, "direct_pi_auth", path.join(directPiHome, "auth.json"));
     appendConfigFileToHash(hash, "direct_pi_models", path.join(directPiHome, "models.json"));
   }
-  const resolvedEnvAgentDir = resolveExplicitAgentDir(process.env, params.piAgentHomeDir);
+  const resolvedEnvAgentDir = resolveExplicitAgentDir(env, params.piAgentHomeDir);
   if (resolvedEnvAgentDir && !isSameFsPath(resolvedEnvAgentDir, resolvedAgentDir)) {
     appendConfigFileToHash(hash, "env_pi_auth", path.join(resolvedEnvAgentDir, "auth.json"));
     appendConfigFileToHash(hash, "env_pi_models", path.join(resolvedEnvAgentDir, "models.json"));
@@ -246,64 +280,87 @@ export function computeRuntimeConfigSignature(params: {
     "user_equaxis_magpie",
     path.join(path.dirname(globalEquaxisPath), "magpie.json")
   );
+  const effectiveProjectBase = projectRoot || resolvedCwd;
   appendConfigFileToHash(
     hash,
     "project_equaxis_auth",
-    resolvedCwd ? path.join(resolvedCwd, ".equaxis", "auth.json") : undefined
+    effectiveProjectBase ? path.join(effectiveProjectBase, ".equaxis", "auth.json") : undefined
   );
   appendConfigFileToHash(
     hash,
     "project_pi_auth",
-    resolvedCwd ? path.join(resolvedCwd, ".pi", "auth.json") : undefined
+    effectiveProjectBase ? path.join(effectiveProjectBase, ".pi", "auth.json") : undefined
   );
   appendConfigFileToHash(hash, "global_mcp", params.mcpServersFile);
   appendConfigFileToHash(
     hash,
     "project_mcp_root",
-    resolvedCwd ? path.join(resolvedCwd, ".mcp.json") : undefined
+    effectiveProjectBase ? path.join(effectiveProjectBase, ".mcp.json") : undefined
   );
   appendConfigFileToHash(
     hash,
     "project_mcp_equaxis",
-    resolvedCwd ? path.join(resolvedCwd, ".equaxis", "mcp.json") : undefined
+    effectiveProjectBase ? path.join(effectiveProjectBase, ".equaxis", "mcp.json") : undefined
   );
   appendConfigFileToHash(
     hash,
     "project_mcp_pi",
-    resolvedCwd ? path.join(resolvedCwd, ".pi", "mcp.json") : undefined
+    effectiveProjectBase ? path.join(effectiveProjectBase, ".pi", "mcp.json") : undefined
   );
   appendConfigFileToHash(hash, "global_equaxis", globalEquaxisPath);
-  appendConfigFileToHash(
-    hash,
-    "project_equaxis_modern",
-    resolvedCwd ? path.join(resolvedCwd, ".equaxis", "equaxis.json") : undefined
-  );
-  appendConfigFileToHash(
-    hash,
-    "project_equaxis",
-    resolvedCwd ? path.join(resolvedCwd, ".pi", "equaxis.json") : undefined
-  );
+  const projectEquaxisModern = effectiveProjectBase
+    ? path.join(effectiveProjectBase, ".equaxis", "equaxis.json")
+    : undefined;
+  const projectEquaxisLegacy = effectiveProjectBase
+    ? path.join(effectiveProjectBase, ".pi", "equaxis.json")
+    : undefined;
+  appendConfigFileToHash(hash, "project_equaxis_modern", projectEquaxisModern);
+  appendConfigFileToHash(hash, "project_equaxis", projectEquaxisLegacy);
+  if (resolvedCwd && effectiveProjectBase && !isSameFsPath(resolvedCwd, effectiveProjectBase)) {
+    appendConfigFileToHash(
+      hash,
+      "cwd_equaxis_modern",
+      path.join(resolvedCwd, ".equaxis", "equaxis.json")
+    );
+    appendConfigFileToHash(
+      hash,
+      "cwd_equaxis",
+      path.join(resolvedCwd, ".pi", "equaxis.json")
+    );
+  }
+  const configuredManifest =
+    readConfiguredExtensionsManifest(projectEquaxisModern) ||
+    readConfiguredExtensionsManifest(projectEquaxisLegacy) ||
+    readConfiguredExtensionsManifest(globalEquaxisPath) ||
+    ".pi/extensions/contracts.json";
+  hash.update(`EXTENSIONS_MANIFEST_REF:${configuredManifest}\0`);
+  if (effectiveProjectBase) {
+    const manifestAbs = path.isAbsolute(configuredManifest)
+      ? configuredManifest
+      : path.resolve(effectiveProjectBase, configuredManifest);
+    appendConfigFileToHash(hash, "extensions_manifest_file", manifestAbs);
+  }
   appendConfigFileToHash(hash, "global_hooks", params.hooksGlobalFile);
   appendConfigFileToHash(
     hash,
     "project_hooks_modern",
-    resolvedCwd ? path.join(resolvedCwd, ".equaxis", "hooks.json") : undefined
+    effectiveProjectBase ? path.join(effectiveProjectBase, ".equaxis", "hooks.json") : undefined
   );
   appendConfigFileToHash(
     hash,
     "project_hooks",
-    resolvedCwd ? path.join(resolvedCwd, ".pi", "hooks.json") : undefined
+    effectiveProjectBase ? path.join(effectiveProjectBase, ".pi", "hooks.json") : undefined
   );
   appendSkillsDirToHash(hash, "user_skills", params.userSkillsDir);
   appendSkillsDirToHash(
     hash,
     "project_skills_modern",
-    resolvedCwd ? path.join(resolvedCwd, ".equaxis", "skills") : undefined
+    effectiveProjectBase ? path.join(effectiveProjectBase, ".equaxis", "skills") : undefined
   );
   appendSkillsDirToHash(
     hash,
     "project_skills",
-    resolvedCwd ? path.join(resolvedCwd, ".pi", "skills") : undefined
+    effectiveProjectBase ? path.join(effectiveProjectBase, ".pi", "skills") : undefined
   );
 
   return hash.digest("hex");

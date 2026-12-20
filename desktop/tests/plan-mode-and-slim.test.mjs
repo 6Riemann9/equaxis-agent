@@ -42,6 +42,8 @@ async function loadTestModules() {
       const protocolAlias = getProtocolEsbuildAlias(repoRoot);
       const piRpcOut = path.join(cacheDir, "pi-rpc-event-handler.mjs");
       const acpOut = path.join(cacheDir, "acp-adapter.mjs");
+      const sigOut = path.join(cacheDir, "config-signature.mjs");
+      const prewarmOut = path.join(cacheDir, "desktop-prewarm.mjs");
       const uiOut = path.join(cacheDir, "plugins-tab-bundle.mjs");
 
       const zustandWrapperPlugin = {
@@ -94,6 +96,30 @@ async function loadTestModules() {
           logLevel: "silent"
         }),
         build({
+          entryPoints: [path.join(desktopRoot, "src", "main", "agent-bridge", "config-signature.ts")],
+          outfile: sigOut,
+          bundle: true,
+          platform: "node",
+          format: "esm",
+          target: "node22",
+          tsconfig: path.join(desktopRoot, "tsconfig.json"),
+          alias: protocolAlias,
+          external: ["electron", "ws", "@earendil-works/*", "fsevents"],
+          logLevel: "silent"
+        }),
+        build({
+          entryPoints: [path.join(desktopRoot, "src", "main", "pa-fleet", "desktop-prewarm.ts")],
+          outfile: prewarmOut,
+          bundle: true,
+          platform: "node",
+          format: "esm",
+          target: "node22",
+          tsconfig: path.join(desktopRoot, "tsconfig.json"),
+          alias: protocolAlias,
+          external: ["electron", "ws", "@earendil-works/*", "fsevents"],
+          logLevel: "silent"
+        }),
+        build({
           stdin: {
             contents: [
               'export { PluginsTab } from "./src/renderer/components/settings/customize/PluginsTab.tsx";',
@@ -117,14 +143,16 @@ async function loadTestModules() {
         })
       ]);
 
-      const [piRpcMod, acpMod, uiMod, settingsMod, servicesMod, catalogMod, permMod] = await Promise.all([
+      const [piRpcMod, acpMod, uiMod, settingsMod, servicesMod, catalogMod, permMod, sigMod, prewarmMod] = await Promise.all([
         import(pathToFileURL(piRpcOut).href),
         import(pathToFileURL(acpOut).href),
         import(pathToFileURL(uiOut).href),
         loadMainModule("desktop-settings"),
         loadMainModule("equaxis-services"),
         loadMainModule("agent-bridge/catalog-helpers"),
-        loadMainModule("permission-modes")
+        loadMainModule("permission-modes"),
+        import(pathToFileURL(sigOut).href),
+        import(pathToFileURL(prewarmOut).href)
       ]);
       return {
         ...piRpcMod,
@@ -133,7 +161,9 @@ async function loadTestModules() {
         ...settingsMod,
         ...servicesMod,
         ...catalogMod,
-        ...permMod
+        ...permMod,
+        ...sigMod,
+        ...prewarmMod
       };
     })();
   }
@@ -391,12 +421,84 @@ test("OBS-002 Desktop Direct Pi RPC (handlePiRpcEvent): 纯问答不置 planPend
   });
   handlePiRpcEvent(ctx, { type: "agent_settled" });
 
+  // 回合 5：跨助手消息累加 turnAssistantText（消息 1 输出计划并 toolUse -> 工具结束 -> 消息 2 简短收尾 -> 仍置 planPending）
+  handlePiRpcEvent(ctx, { type: "agent_start" });
+  handlePiRpcEvent(ctx, {
+    type: "message_start",
+    message: { role: "user", content: [{ type: "text", text: "看看这个模块" }] }
+  });
+  handlePiRpcEvent(ctx, { type: "message_start", message: { role: "assistant" } });
+  handlePiRpcEvent(ctx, {
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", delta: "## Implementation Plan\n1. Update `src/a.mjs`" }
+  });
+  handlePiRpcEvent(ctx, {
+    type: "message_end",
+    message: { role: "assistant", stopReason: "toolUse" }
+  });
+  handlePiRpcEvent(ctx, {
+    type: "tool_execution_start",
+    toolCallId: "tc-read-1",
+    toolName: "read",
+    args: { path: "src/a.mjs" }
+  });
+  handlePiRpcEvent(ctx, {
+    type: "tool_execution_end",
+    toolCallId: "tc-read-1",
+    toolName: "read",
+    result: { content: [{ type: "text", text: "ok" }] },
+    isError: false
+  });
+  handlePiRpcEvent(ctx, { type: "message_start", message: { role: "assistant" } });
+  handlePiRpcEvent(ctx, {
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", delta: "核对完成。" }
+  });
+  handlePiRpcEvent(ctx, {
+    type: "message_end",
+    message: { role: "assistant", stopReason: "endTurn" }
+  });
+  handlePiRpcEvent(ctx, { type: "agent_settled" });
+
+  // 回合 6：todo_write 执行失败（isError: true）不得提前置 planPending
+  handlePiRpcEvent(ctx, { type: "agent_start" });
+  handlePiRpcEvent(ctx, {
+    type: "message_start",
+    message: { role: "user", content: [{ type: "text", text: "把这段代码的实现逻辑讲一下" }] }
+  });
+  handlePiRpcEvent(ctx, { type: "message_start", message: { role: "assistant" } });
+  handlePiRpcEvent(ctx, {
+    type: "tool_execution_start",
+    toolCallId: "tc-todo-err",
+    toolName: "todo_write",
+    args: { items: [] }
+  });
+  handlePiRpcEvent(ctx, {
+    type: "tool_execution_end",
+    toolCallId: "tc-todo-err",
+    toolName: "todo_write",
+    result: { content: [{ type: "text", text: "validation error" }] },
+    isError: true
+  });
+  handlePiRpcEvent(ctx, {
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", delta: "这段代码仅读取配置并做校验。" }
+  });
+  handlePiRpcEvent(ctx, {
+    type: "message_end",
+    message: { role: "assistant", stopReason: "endTurn" }
+  });
+  handlePiRpcEvent(ctx, { type: "agent_settled" });
+
   const msgEnds = emitted.filter((e) => e.type === "message_end");
-  assert.equal(msgEnds.length, 4);
+  assert.equal(msgEnds.length, 7);
   assert.equal(msgEnds[0].planPending, undefined, "turn 1 read-only Q&A must not trigger planPending");
   assert.equal(msgEnds[1].planPending, true, "turn 2 todo_write must trigger planPending");
   assert.equal(msgEnds[2].planPending, undefined, "turn 3 read-only Q&A must not inherit previous turnHasTodoPlan");
   assert.equal(msgEnds[3].planPending, undefined, "turn 4 aborted plan must not trigger planPending");
+  assert.equal(msgEnds[4].planPending, undefined, "turn 5 intermediate toolUse message must not trigger planPending");
+  assert.equal(msgEnds[5].planPending, true, "turn 5 final message must accumulate turnAssistantText across assistant messages");
+  assert.equal(msgEnds[6].planPending, undefined, "turn 6 failed todo_write must NOT trigger planPending");
 });
 
 test("OBS-002 Desktop ACP (AcpAdapter) + buildPlanModeSystemConstraint: 剥离控制标签后区分纯问答与实施计划", async (t) => {
@@ -422,6 +524,12 @@ runAcpStdioServer({
     async runPrompt({ text, emit }) {
       if (text.includes("[QA-EXPLAIN]")) {
         emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "It delegates rules to #protocol/permission." } });
+        return { stopReason: "end_turn" };
+      }
+      if (text.includes("[TODO-FAIL]")) {
+        emit({ sessionUpdate: "tool_call", toolCallId: "tc-acp-todo-fail", title: "todo_write", status: "in_progress" });
+        emit({ sessionUpdate: "tool_call_update", toolCallId: "tc-acp-todo-fail", title: "todo_write", status: "failed" });
+        emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "It only reads config." } });
         return { stopReason: "end_turn" };
       }
       if (text.includes("[TODO-PLAN]")) {
@@ -471,13 +579,18 @@ runAcpStdioServer({
   await adapter.prompt({
     message: `${constraint}\n\nUser request:\nWhat does warm-pool.mjs do? [QA-EXPLAIN]`
   });
+  // 5) todo_write 失败 -> planPending 必须为 undefined（不得在 tool_call 开始时提前置位）
+  await adapter.prompt({
+    message: `${constraint}\n\nUser request:\nExplain config defaults [TODO-FAIL]`
+  });
 
   const msgEnds = events.filter((e) => e.type === "message_end");
-  assert.equal(msgEnds.length, 4);
+  assert.equal(msgEnds.length, 5);
   assert.equal(msgEnds[0].planPending, undefined, "ACP wrapped read-only Q&A must not set planPending");
   assert.equal(msgEnds[1].planPending, true, "ACP structured implementation plan must set planPending");
   assert.equal(msgEnds[2].planPending, true, "ACP todo_write must set planPending");
   assert.equal(msgEnds[3].planPending, undefined, "ACP subsequent read-only Q&A must reset turn state");
+  assert.equal(msgEnds[4].planPending, undefined, "ACP failed todo_write must NOT set planPending");
 });
 
 test("extensions.slim 桌面端全栈（settings/extensions + catalog-helpers + EquaxisServices）持久化、命令过滤与 env 覆写", async (t) => {
@@ -711,4 +824,179 @@ test("PluginsTab 真实 Hook 挂载与状态流转：展示 5 项瘦身扩展、
   const wsBToggle = findReactNode(wsBToggleWrap, (node) => node.type === ToggleSwitch);
   assert.equal(wsBToggle.props.checked, true, "stale /ws-a update must NOT overwrite /ws-b slim=true state");
   assert.equal(wsBToggle.props.disabled, false, "ws-b toggle must stay interactive after stale /ws-a settles");
+});
+
+test("P1-2: raw/minimal/fatal 一致性、未受信任项目 scope=auto 写全局不回弹、config-signature 与 DesktopPrewarmManager 指纹对齐", async (t) => {
+  const {
+    EquaxisServices,
+    listExtensionsAndProfile,
+    updateExtensionsOrProfile,
+    commandsListOperation,
+    computeRuntimeConfigSignature,
+    DesktopPrewarmManager,
+    computePrewarmExtensionFingerprint
+  } = await loadTestModules();
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-p12-desktop-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const services = new EquaxisServices({ repoRoot });
+  const trustedWs = path.join(tmpDir, "trusted-ws");
+  const subDir = path.join(trustedWs, "apps", "web");
+  const globalCfg = path.join(tmpDir, "global-config.json");
+  fs.mkdirSync(path.join(trustedWs, ".equaxis"), { recursive: true });
+  fs.mkdirSync(subDir, { recursive: true });
+  trustWorkspace(trustedWs);
+
+  const prevSlim = process.env.EQUAXIS_SLIM_EXTENSIONS;
+  const prevProfile = process.env.EQUAXIS_PROFILE;
+  const prevReq = process.env.EQUAXIS_REQUIRED_EXTENSIONS;
+  delete process.env.EQUAXIS_SLIM_EXTENSIONS;
+  delete process.env.EQUAXIS_PROFILE;
+  delete process.env.EQUAXIS_REQUIRED_EXTENSIONS;
+  t.after(() => {
+    if (prevSlim === undefined) delete process.env.EQUAXIS_SLIM_EXTENSIONS;
+    else process.env.EQUAXIS_SLIM_EXTENSIONS = prevSlim;
+    if (prevProfile === undefined) delete process.env.EQUAXIS_PROFILE;
+    else process.env.EQUAXIS_PROFILE = prevProfile;
+    if (prevReq === undefined) delete process.env.EQUAXIS_REQUIRED_EXTENSIONS;
+    else process.env.EQUAXIS_REQUIRED_EXTENSIONS = prevReq;
+  });
+
+  // 1) profile === "raw": 0 active 扩展（连 fatal 也不 active），commandsListOperation 不返回任何 extension 命令
+  fs.writeFileSync(
+    path.join(trustedWs, ".equaxis", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, runtime: { profile: "raw" } }),
+    "utf8"
+  );
+  const rawList = await listExtensionsAndProfile(trustedWs, services, { repoRoot, globalConfigPath: globalCfg });
+  assert.equal(rawList.profile, "raw");
+  assert.equal(rawList.extensions.filter((e) => e.active).length, 0, "raw profile must have 0 active extensions");
+  const rawCmds = await commandsListOperation({ repoRoot, services, runtimes: new Map() }, { cwd: trustedWs });
+  assert.equal(rawCmds.filter((c) => c.source === "extension").length, 0, "raw profile must expose 0 extension commands");
+
+  // 2) minimal + 禁用默认扩展导致 enabledSet 为空 -> 仅保留 fatal，绝不退化放行全部扩展
+  fs.writeFileSync(
+    path.join(trustedWs, ".equaxis", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      runtime: { profile: "minimal" },
+      extensions: { disabled: ["harness-panel", "dashboard-command", "reliability"] }
+    }),
+    "utf8"
+  );
+  const minEmptyList = await listExtensionsAndProfile(trustedWs, services, { repoRoot, globalConfigPath: globalCfg });
+  const activeIds = minEmptyList.extensions.filter((e) => e.active).map((e) => e.id).sort();
+  const fatalIds = minEmptyList.extensions.filter((e) => e.failureMode === "fatal").map((e) => e.id).sort();
+  assert.deepEqual(activeIds, fatalIds, "minimal with empty enabledSet must keep only fatal extensions and never hide fatal");
+  const minCmds = await commandsListOperation({ repoRoot, services, runtimes: new Map() }, { cwd: trustedWs });
+  const minExtCmdNames = new Set(minCmds.filter((c) => c.source === "extension").map((c) => c.name));
+  assert.equal(minExtCmdNames.has("companion"), false, "minimal empty enabledSet must NOT leak companion command");
+  assert.equal(minExtCmdNames.has("mode"), true, "disabled list must NOT hide fatal reliability /mode command");
+
+  // 3) 未受信任项目下 scope="auto" 切换 extensions.slim 直接写用户级配置，不写脏项目文件且不回弹
+  const untrustedWs = path.join(tmpDir, "untrusted-ws");
+  const untrustedGlobalCfg = path.join(tmpDir, "untrusted-global.json");
+  fs.mkdirSync(path.join(untrustedWs, ".equaxis"), { recursive: true });
+  const untrustedProjPath = path.join(untrustedWs, ".equaxis", "equaxis.json");
+  const originalUntrustedProj = JSON.stringify({
+    schemaVersion: 1,
+    runtime: { profile: "full" },
+    extensions: { slim: false }
+  });
+  fs.writeFileSync(untrustedProjPath, originalUntrustedProj, "utf8");
+
+  const untrustedUpdated = await updateExtensionsOrProfile(
+    untrustedWs,
+    { slim: true },
+    services,
+    { repoRoot, globalConfigPath: untrustedGlobalCfg }
+  );
+  assert.equal(untrustedUpdated.slim, true, "untrusted project auto scope must persist slim=true without bouncing back");
+  assert.equal(JSON.parse(fs.readFileSync(untrustedGlobalCfg, "utf8")).extensions.slim, true);
+  assert.equal(fs.readFileSync(untrustedProjPath, "utf8"), originalUntrustedProj, "untrusted project file must remain untouched");
+
+  // 4) config-signature 与 DesktopPrewarmManager 统一使用 findEquaxisProjectRoot 并追踪 env & manifest
+  fs.writeFileSync(
+    path.join(trustedWs, ".equaxis", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, runtime: { profile: "full" }, extensions: { slim: false } }),
+    "utf8"
+  );
+  const sigBase = computeRuntimeConfigSignature({ cwd: subDir, globalEquaxisConfigFile: globalCfg, env: {} });
+  const sigEnvSlim = computeRuntimeConfigSignature({
+    cwd: subDir,
+    globalEquaxisConfigFile: globalCfg,
+    env: { EQUAXIS_SLIM_EXTENSIONS: "1" }
+  });
+  const sigEnvProf = computeRuntimeConfigSignature({
+    cwd: subDir,
+    globalEquaxisConfigFile: globalCfg,
+    env: { EQUAXIS_PROFILE: "minimal" }
+  });
+  const sigEnvReq = computeRuntimeConfigSignature({
+    cwd: subDir,
+    globalEquaxisConfigFile: globalCfg,
+    env: { EQUAXIS_REQUIRED_EXTENSIONS: "swarm" }
+  });
+  assert.notEqual(sigEnvSlim, sigBase);
+  assert.notEqual(sigEnvProf, sigBase);
+  assert.notEqual(sigEnvReq, sigBase);
+
+  const customManifestPath = path.join(trustedWs, "alt-manifest.json");
+  fs.writeFileSync(customManifestPath, JSON.stringify({ schemaVersion: 1, extensions: [] }), "utf8");
+  fs.writeFileSync(
+    path.join(trustedWs, ".equaxis", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      runtime: { profile: "full" },
+      extensions: { slim: false, manifest: "alt-manifest.json" }
+    }),
+    "utf8"
+  );
+  const sigManifestA = computeRuntimeConfigSignature({ cwd: subDir, globalEquaxisConfigFile: globalCfg, env: {} });
+  assert.notEqual(sigManifestA, sigBase);
+  fs.writeFileSync(customManifestPath, JSON.stringify({ schemaVersion: 1, extensions: [{ id: "x" }] }), "utf8");
+  const sigManifestB = computeRuntimeConfigSignature({ cwd: subDir, globalEquaxisConfigFile: globalCfg, env: {} });
+  assert.notEqual(sigManifestB, sigManifestA, "editing extensions.manifest file must invalidate runtime signature");
+
+  // DesktopPrewarmManager 子目录预热 + 修改父项目配置后 claim 必须失效
+  const envBox = {};
+  let createSeq = 0;
+  const prewarmMgr = new DesktopPrewarmManager({
+    host: {
+      sessionsCreate: async ({ cwd, permissionMode }) => {
+        createSeq += 1;
+        return {
+          session: {
+            id: `warm-s-${createSeq}`,
+            path: path.join(tmpDir, `warm-${createSeq}.jsonl`),
+            cwd,
+            permissionMode: permissionMode ?? "default"
+          }
+        };
+      }
+    },
+    globalConfigPath: globalCfg,
+    env: envBox,
+    refillDelayMs: 60_000
+  });
+  t.after(() => prewarmMgr.dispose());
+
+  const preRes = await prewarmMgr.prewarm({ cwd: subDir, permissionMode: "default" });
+  assert.equal(preRes.ok, true);
+  const fpPreA = computePrewarmExtensionFingerprint(subDir, { globalConfigPath: globalCfg, env: envBox });
+  // 父项目开启 slim -> 子目录预热槽位指纹失配，claim 拒绝复用
+  fs.writeFileSync(
+    path.join(trustedWs, ".equaxis", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, runtime: { profile: "full" }, extensions: { slim: true } }),
+    "utf8"
+  );
+  const fpPreB = computePrewarmExtensionFingerprint(subDir, { globalConfigPath: globalCfg, env: envBox });
+  assert.notEqual(fpPreB, fpPreA);
+  assert.equal(prewarmMgr.claim({ cwd: subDir, permissionMode: "default" }), null);
+
+  // 重新预热后切换 EQUAXIS_PROFILE -> 再次失效
+  await prewarmMgr.prewarm({ cwd: subDir, permissionMode: "default" });
+  envBox.EQUAXIS_PROFILE = "minimal";
+  assert.equal(prewarmMgr.claim({ cwd: subDir, permissionMode: "default" }), null);
 });

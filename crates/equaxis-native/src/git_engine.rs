@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -294,8 +294,47 @@ fn run_git_exec(
     })
 }
 
+fn ensure_git_output_untruncated_and_ok(
+    out: GitOutput,
+    args: &[&str],
+    max_stdout_bytes: usize,
+) -> Result<Output, String> {
+    if out.stdout_truncated {
+        return Err(format!(
+            "DIFF_TOO_LARGE_TRUNCATED: git {:?} output exceeded {} bytes limit",
+            args, max_stdout_bytes
+        ));
+    }
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!("git {:?} failed: {}", args, detail));
+    }
+    Ok(Output {
+        status: out.status,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
+}
+
+fn run_git_checked_bounded(
+    cwd: &Path,
+    args: &[&str],
+    max_stdout_bytes: usize,
+) -> Result<Output, String> {
+    let out = run_git_exec(cwd, args, None, max_stdout_bytes)?;
+    ensure_git_output_untruncated_and_ok(out, args, max_stdout_bytes)
+}
+
 fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, String> {
     let out = run_git_exec(cwd, args, None, MAX_GIT_OUTPUT_BYTES)?;
+    if out.stdout_truncated {
+        return Err(format!(
+            "DIFF_TOO_LARGE_TRUNCATED: git {:?} output exceeded {} bytes limit",
+            args, MAX_GIT_OUTPUT_BYTES
+        ));
+    }
     Ok(Output {
         status: out.status,
         stdout: out.stdout,
@@ -304,14 +343,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, String> {
 }
 
 fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<Output, String> {
-    let out = run_git(cwd, args)?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(format!("git {:?} failed: {}", args, detail));
-    }
-    Ok(out)
+    run_git_checked_bounded(cwd, args, MAX_GIT_OUTPUT_BYTES)
 }
 
 fn run_git_with_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Result<Output, String> {
@@ -934,9 +966,30 @@ fn sanitize_branch_for_dir(branch: &str) -> String {
 }
 
 static WORKTREE_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static REPO_WRITE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 
 fn worktree_mutation_lock() -> &'static Mutex<()> {
     WORKTREE_MUTATION_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn normalize_repo_lock_key(repo_root: &Path) -> PathBuf {
+    let canon = path_guard::canonical_path(repo_root)
+        .unwrap_or_else(|_| path_guard::strip_windows_verbatim(repo_root));
+    #[cfg(windows)]
+    {
+        PathBuf::from(canon.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        canon
+    }
+}
+
+fn repo_write_lock(repo_root: &Path) -> Arc<Mutex<()>> {
+    let key = normalize_repo_lock_key(repo_root);
+    let table = REPO_WRITE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
 /// Create a new git worktree and optionally sync `.worktreeinclude` files.
@@ -1075,6 +1128,8 @@ pub fn git_worktree_remove(params: GitWorktreeRemoveParams) -> Result<OkResult, 
 pub fn git_discard(params: GitDiscardParams) -> Result<OkResult, String> {
     let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
     let resolved = resolve_git_target_paths(&canon_cwd, &params.file_path)?;
+    let repo_lock = repo_write_lock(&resolved.repo_root);
+    let _write_guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     let head_spec = format!("HEAD:{}", resolved.repo_rel_slash);
     let in_head = run_git(&resolved.repo_root, &["cat-file", "-e", &head_spec])
@@ -1214,6 +1269,14 @@ fn ensure_tracked_in_index(
     Ok(())
 }
 
+fn is_symlink_index_header_line(line: &[u8]) -> bool {
+    if !line.starts_with(b"index ") {
+        return false;
+    }
+    let trimmed = line.trim_ascii_end();
+    trimmed.ends_with(b" 120000")
+}
+
 fn validate_hunk_diff_header(raw_diff: &[u8], op_label: &str) -> Result<(), String> {
     if raw_diff.is_empty() {
         return Err("No diff hunks available for this file".to_string());
@@ -1233,6 +1296,7 @@ fn validate_hunk_diff_header(raw_diff: &[u8], op_label: &str) -> Result<(), Stri
             || line.starts_with(b"rename from ")
             || line.starts_with(b"old mode 120000")
             || line.starts_with(b"new mode 120000")
+            || is_symlink_index_header_line(line)
         {
             return Err(format!(
                 "Hunk-level {} is only supported for modified tracked text files",
@@ -1247,6 +1311,8 @@ fn validate_hunk_diff_header(raw_diff: &[u8], op_label: &str) -> Result<(), Stri
 pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String> {
     let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
     let resolved = resolve_git_target_paths(&canon_cwd, &params.file_path)?;
+    let repo_lock = repo_write_lock(&resolved.repo_root);
+    let _write_guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
     reject_if_symlink_leaf(&resolved.safe_leaf_path, "discard")?;
     let repo_root = &resolved.repo_root;
     let rel_slash = &resolved.repo_rel_slash;
@@ -1263,6 +1329,7 @@ pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String
     diff_args.push(rel_slash);
 
     let diff_out = run_git_checked(repo_root, &diff_args)?;
+    validate_hunk_diff_header(&diff_out.stdout, "discard")?;
     let patch = extract_single_hunk_patch(
         &diff_out.stdout,
         params.hunk_index,
@@ -1296,6 +1363,8 @@ pub fn git_stage_hunk(params: GitStageHunkParams) -> Result<OkResult, String> {
     let op_label = if unstage { "unstage" } else { "stage" };
     let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
     let resolved = resolve_git_target_paths(&canon_cwd, &params.file_path)?;
+    let repo_lock = repo_write_lock(&resolved.repo_root);
+    let _write_guard = repo_lock.lock().unwrap_or_else(|e| e.into_inner());
     reject_if_symlink_leaf(&resolved.safe_leaf_path, op_label)?;
     let repo_root = &resolved.repo_root;
     let rel_slash = &resolved.repo_rel_slash;
@@ -2406,5 +2475,292 @@ diff --git a/single.txt b/single.txt
         )
         .unwrap();
         assert!(other_staged.stdout.is_empty());
+    }
+
+    #[test]
+    fn git_stage_hunk_serializes_concurrent_calls_without_index_corruption() {
+        let guard = init_temp_git_repo("equaxis-hunk-concurrent");
+        let repo = &guard.path;
+        let cwd_str = repo.to_string_lossy().into_owned();
+
+        let base_lines: Vec<String> = (1..=30).map(|n| format!("line {}", n)).collect();
+        let base = format!("{}\n", base_lines.join("\n"));
+
+        let file_count = 6usize;
+        for idx in 0..file_count {
+            let name = format!("file_{}.txt", idx);
+            fs::write(repo.join(&name), &base).unwrap();
+        }
+        run_git_checked(repo, &["add", "."]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init concurrent files"]).unwrap();
+
+        for idx in 0..file_count {
+            let name = format!("file_{}.txt", idx);
+            let mut mod_lines = base_lines.clone();
+            mod_lines[1] = format!("line 2 file {}", idx);
+            mod_lines[27] = format!("line 28 file {}", idx);
+            fs::write(repo.join(&name), format!("{}\n", mod_lines.join("\n"))).unwrap();
+        }
+
+        let barrier = Arc::new(std::sync::Barrier::new(file_count));
+        let handles: Vec<_> = (0..file_count)
+            .map(|idx| {
+                let cwd = cwd_str.clone();
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    git_stage_hunk(GitStageHunkParams {
+                        cwd,
+                        file_path: format!("file_{}.txt", idx),
+                        hunk_index: 0,
+                        old_start: None,
+                        new_start: None,
+                        staged: Some(false),
+                    })
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            let res = handle.join().unwrap().expect(
+                "serialized concurrent git_stage_hunk must succeed without index.lock failure",
+            );
+            assert!(res.ok);
+        }
+
+        assert!(!repo.join(".git").join("index.lock").exists());
+        for idx in 0..file_count {
+            let name = format!("file_{}.txt", idx);
+            let staged_diff = git_diff(GitDiffParams {
+                cwd: cwd_str.clone(),
+                file_path: Some(name.clone()),
+                staged: Some(true),
+            })
+            .unwrap();
+            assert_eq!(staged_diff.files.len(), 1);
+            assert_eq!(staged_diff.files[0].hunks.len(), 1);
+            assert!(staged_diff.files[0].hunks[0]
+                .lines
+                .iter()
+                .any(|l| l.line_type == "add" && l.content == format!("line 2 file {}", idx)));
+
+            let unstaged_diff = git_diff(GitDiffParams {
+                cwd: cwd_str.clone(),
+                file_path: Some(name),
+                staged: Some(false),
+            })
+            .unwrap();
+            assert_eq!(unstaged_diff.files.len(), 1);
+            assert_eq!(unstaged_diff.files[0].hunks.len(), 1);
+            assert!(unstaged_diff.files[0].hunks[0]
+                .lines
+                .iter()
+                .any(|l| l.line_type == "add" && l.content == format!("line 28 file {}", idx)));
+        }
+    }
+
+    #[test]
+    fn single_hunk_patch_strips_mode_headers_and_preserves_executable_bit() {
+        let synthetic_diff = b"\
+diff --git a/run.sh b/run.sh
+old mode 100644
+new mode 100755
+index 1111111..2222222
+--- a/run.sh
++++ b/run.sh
+@@ -1,3 +1,3 @@
+ #!/bin/sh
+-echo old
++echo new
+ exit 0
+";
+        let patch = extract_single_hunk_patch(synthetic_diff, 0, Some(1), Some(1)).unwrap();
+        let patch_str = String::from_utf8(patch).unwrap();
+        assert!(!patch_str.contains("old mode "));
+        assert!(!patch_str.contains("new mode "));
+        assert!(patch_str.contains("+echo new"));
+
+        // Real repo verification: unstaging/discarding one text hunk preserves index 100755 mode
+        let guard = init_temp_git_repo("equaxis-hunk-mode");
+        let repo = &guard.path;
+        let cwd_str = repo.to_string_lossy().into_owned();
+
+        let base_lines: Vec<String> = (1..=30).map(|n| format!("line {}", n)).collect();
+        let base = format!("{}\n", base_lines.join("\n"));
+        fs::write(repo.join("run.sh"), &base).unwrap();
+        run_git_checked(repo, &["add", "run.sh"]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init script"]).unwrap();
+
+        let mut mod_lines = base_lines.clone();
+        mod_lines[1] = "line 2 edited".to_string();
+        mod_lines[27] = "line 28 edited".to_string();
+        fs::write(repo.join("run.sh"), format!("{}\n", mod_lines.join("\n"))).unwrap();
+        run_git_checked(repo, &["add", "run.sh"]).unwrap();
+        run_git_checked(repo, &["update-index", "--chmod=+x", "run.sh"]).unwrap();
+
+        // Unstage hunk 0 while executable mode change is staged
+        git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "run.sh".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: Some(true),
+        })
+        .unwrap();
+
+        let mode_after_unstage = String::from_utf8(
+            run_git_checked(repo, &["ls-files", "-s", "--", "run.sh"])
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            mode_after_unstage.starts_with("100755 "),
+            "unstaging a single text hunk must not strip executable mode bit: {}",
+            mode_after_unstage
+        );
+
+        // Discard remaining staged hunk 0 via git_discard_hunk(staged=true) and verify mode still 100755
+        git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str,
+            file_path: "run.sh".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: Some(true),
+        })
+        .unwrap();
+
+        let mode_after_discard = String::from_utf8(
+            run_git_checked(repo, &["ls-files", "-s", "--", "run.sh"])
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(
+            mode_after_discard.starts_with("100755 "),
+            "discarding a single text hunk must not strip executable mode bit: {}",
+            mode_after_discard
+        );
+    }
+
+    #[test]
+    fn git_discard_hunk_rejects_symlink_mode_and_deleted_file() {
+        let guard = init_temp_git_repo("equaxis-hunk-discard-symlink");
+        let repo = &guard.path;
+        let cwd_str = repo.to_string_lossy().into_owned();
+
+        fs::write(repo.join("target.txt"), "plain content\n").unwrap();
+        fs::write(repo.join("gone.txt"), "will be deleted\n").unwrap();
+        run_git_checked(repo, &["add", "target.txt", "gone.txt"]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init"]).unwrap();
+
+        // Replace target.txt in git index with symlink mode 120000 (works cross-platform without symlink privilege)
+        let blob_out =
+            run_git_with_stdin(repo, &["hash-object", "-w", "--stdin"], b"../outside").unwrap();
+        assert!(blob_out.status.success());
+        let oid = String::from_utf8(blob_out.stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        let cacheinfo = format!("120000,{},target.txt", oid);
+        run_git_checked(repo, &["update-index", "--cacheinfo", &cacheinfo]).unwrap();
+
+        let symlink_err = git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "target.txt".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: Some(true),
+        })
+        .unwrap_err();
+        assert!(
+            symlink_err.contains("only supported for modified tracked text files"),
+            "expected symlink mode rejection, got: {}",
+            symlink_err
+        );
+
+        // Deleted tracked file must also be rejected symmetrically by validate_hunk_diff_header
+        fs::remove_file(repo.join("gone.txt")).unwrap();
+        let deleted_err = git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str,
+            file_path: "gone.txt".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: Some(false),
+        })
+        .unwrap_err();
+        assert!(
+            deleted_err.contains("only supported for modified tracked text files"),
+            "expected deleted file rejection, got: {}",
+            deleted_err
+        );
+    }
+
+    #[test]
+    fn pre_write_git_diff_rejects_truncated_output_with_error_code() {
+        let guard = init_temp_git_repo("equaxis-hunk-truncated");
+        let repo = &guard.path;
+        let cwd_str = repo.to_string_lossy().into_owned();
+
+        fs::write(repo.join("big.txt"), "seed\n").unwrap();
+        run_git_checked(repo, &["add", "big.txt"]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init big"]).unwrap();
+
+        // 1) Direct bounded helper verification with small byte cap
+        fs::write(repo.join("big.txt"), "a".repeat(256) + "\n").unwrap();
+        let helper_err = run_git_checked_bounded(repo, &["diff", "--", "big.txt"], 64).unwrap_err();
+        assert!(
+            helper_err.contains("DIFF_TOO_LARGE_TRUNCATED"),
+            "expected DIFF_TOO_LARGE_TRUNCATED from bounded helper, got: {}",
+            helper_err
+        );
+
+        // 2) Real >8 MiB diff verification through git_stage_hunk and git_discard_hunk
+        let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+        let payload = line.repeat(140_000); // ~9.1 MiB > MAX_GIT_OUTPUT_BYTES
+        assert!(payload.len() > MAX_GIT_OUTPUT_BYTES);
+        fs::write(repo.join("big.txt"), &payload).unwrap();
+
+        let stage_err = git_stage_hunk(GitStageHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "big.txt".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: Some(false),
+        })
+        .unwrap_err();
+        assert!(
+            stage_err.contains("DIFF_TOO_LARGE_TRUNCATED"),
+            "git_stage_hunk must reject truncated >8 MiB diff, got: {}",
+            stage_err
+        );
+
+        let discard_err = git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str,
+            file_path: "big.txt".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: Some(false),
+        })
+        .unwrap_err();
+        assert!(
+            discard_err.contains("DIFF_TOO_LARGE_TRUNCATED"),
+            "git_discard_hunk must reject truncated >8 MiB diff, got: {}",
+            discard_err
+        );
+
+        // Index and working tree must remain uncorrupted after truncation rejection
+        let staged_blob = run_git_checked(repo, &["show", ":big.txt"]).unwrap().stdout;
+        assert_eq!(staged_blob, b"seed\n");
+        assert_eq!(
+            fs::read_to_string(repo.join("big.txt")).unwrap().len(),
+            payload.len()
+        );
     }
 }

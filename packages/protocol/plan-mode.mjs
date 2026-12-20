@@ -3,10 +3,9 @@
  * 供 CLI Harness、Desktop Direct Pi RPC、Desktop ACP 与 Hub Daemon 四条出口共享。
  */
 
-const EQUAXIS_CONTROL_TAG_RE = /<equaxis_[a-z0-9_]+>[\s\S]*?<\/equaxis_[a-z0-9_]+>/gi;
+const EQUAXIS_CONTROL_TAG_RE = /<equaxis_([a-z0-9_]+)>[\s\S]*?<\/equaxis_\1>/gi;
 const USER_REQUEST_PREFIX_RE = /^\s*User request:\s*/i;
-const FENCED_CODE_RE = /```[\s\S]*?(?:```|$)/g;
-const INLINE_CODE_RE = /`[^`\r\n]*`/g;
+const INLINE_CODE_RE = /(`+)([^`\r\n]*?)\1/g;
 
 /**
  * 生成统一的 Plan Mode 系统约束块（明确区分纯只读问答与需要改动的实施规划）。
@@ -53,12 +52,56 @@ export function stripPlanModePromptWrapper(raw) {
 }
 
 /**
- * 去除 Markdown 代码块与行内代码片段，避免标识符中的 `plan` / `update` / `delete` 等子串误触发意图判定。
+ * 仅剥离成对闭合的 Markdown 围栏代码块（支持 ``` 与 ~~~），未闭合围栏不吞到文末。
+ * @param {string} text
+ * @returns {string}
+ */
+function stripFencedCodeBlocks(text) {
+  const lines = text.split(/\r?\n/);
+  const fenceMeta = lines.map((line) => {
+    const openMatch = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/.exec(line);
+    if (!openMatch) return null;
+    const marker = openMatch[1];
+    const ch = marker[0];
+    const len = marker.length;
+    const rest = openMatch[2];
+    const isClosing = /^[ \t]*$/.test(rest);
+    const isValidOpen = ch === "~" || !rest.includes("`");
+    return { ch, len, isClosing, isValidOpen };
+  });
+
+  const kept = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const meta = fenceMeta[i];
+    if (meta && meta.isValidOpen) {
+      let closeIdx = -1;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const candidate = fenceMeta[j];
+        if (candidate && candidate.isClosing && candidate.ch === meta.ch && candidate.len >= meta.len) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx !== -1) {
+        kept.push("");
+        i = closeIdx;
+        continue;
+      }
+      // 未闭合围栏仅跳过起始围栏行本身，避免将后续正文全部吞噬
+      continue;
+    }
+    kept.push(lines[i]);
+  }
+  return kept.join("\n");
+}
+
+/**
+ * 去除 Markdown 代码块与行内代码片段，避免标识符或示例代码中的关键词误触发判定。
  * @param {string} text
  * @returns {string}
  */
 function stripCodeSpansForIntent(text) {
-  return text.replace(FENCED_CODE_RE, " ").replace(INLINE_CODE_RE, " ");
+  return stripFencedCodeBlocks(text).replace(INLINE_CODE_RE, " ");
 }
 
 /**
@@ -85,15 +128,18 @@ export function hasStructuredImplementationPlan(assistantText) {
   if (typeof assistantText !== "string") return false;
   const text = assistantText.trim();
   if (!text) return false;
-  if (PLAN_SECTION_HEADING_RE.test(text)) return true;
-  if (PLAN_CONFIRMATION_PROMPT_RE.test(text)) return true;
+  const withoutFences = stripFencedCodeBlocks(text);
+  const prose = withoutFences.replace(INLINE_CODE_RE, " ").trim();
+  if (!prose) return false;
+  if (PLAN_SECTION_HEADING_RE.test(prose)) return true;
+  if (PLAN_CONFIRMATION_PROMPT_RE.test(prose)) return true;
 
-  const lines = text.split(/\r?\n/);
+  const lines = prose.split(/\r?\n/);
   let mutationSteps = 0;
   for (const line of lines) {
     if (MUTATION_STEP_LINE_RE.test(line)) {
       mutationSteps += 1;
-      if (mutationSteps >= 2 && FILE_OR_VERIFY_SIGNAL_RE.test(text)) {
+      if (mutationSteps >= 2 && FILE_OR_VERIFY_SIGNAL_RE.test(withoutFences)) {
         return true;
       }
     }
@@ -108,16 +154,29 @@ const EN_READONLY_LEAD_RE =
   /^\s*(?:what|why|how\s+(?:does|do|is|are|did|was|were|has|have)|where|when|who|which|does|do|is|are|can\s+you\s+(?:explain|describe|show|list|summarize|summarise|check|tell|help\s+me\s+understand)|could\s+you\s+(?:explain|describe|show|list|summarize|summarise|check|tell)|please\s+(?:explain|describe|show|list|summarize|summarise|check|inspect|walk\s+me\s+through)|explain|describe|summarize|summarise|show|list|inspect|check|find|search|trace|walk\s+me\s+through|tell\s+me|help\s+me\s+understand|compare|difference\s+between|git\s+(?:status|log|diff|show|blame))\b/i;
 
 const ZH_READONLY_RE =
-  /(?:解释|说明一下|介绍一下|讲一下|讲讲|是什么|啥意思|有什么用|起什么作用|为什么|为何|怎么工作|如何工作|怎么实现(?:的|了)|如何实现(?:的|了)|工作原理|原理是什么|机制是什么|流程是什么|逻辑是什么|在哪|哪里|哪个文件|哪一行|总结|概括|梳理一下|查看|看看|看一下|列出|列举|查一下|帮我看|帮我查|解读|分析一下.{0,12}(?:原理|逻辑|结构|架构|流程|原因)|有哪些|区别是什么|有什么区别|对比一下|当前状态|现在是什么状态)/;
+  /(?:解释|说明一下|介绍一下|讲一下|讲讲|是什么|发生什么|会怎么样|有什么影响|有什么后果|想知道|想了解|啥意思|有什么用|起什么作用|为什么|为何|怎么工作|如何工作|怎么实现(?:的|了)|如何实现(?:的|了)|工作原理|原理是什么|机制是什么|流程是什么|逻辑是什么|在哪|哪里|哪个文件|哪一行|总结|概括|梳理一下|查看|看看|看一下|列出|列举|查一下|帮我看|帮我查|解读|分析一下.{0,12}(?:原理|逻辑|结构|架构|流程|原因)|有哪些|区别是什么|有什么区别|对比一下|当前状态|现在是什么状态)/;
 
 const EN_EXPLICIT_CHANGE_OR_PLAN_RE =
   /(?:^\s*(?:please\s+)?(?:plan|implement|refactor|rewrite|migrate|fix|repair|patch|modify|edit|update|change|add|create|write|remove|delete|rename|extract|split|upgrade|integrate|replace|optimize|build|wire)\b|\b(?:give|make|draft|produce|write|generate|create|provide|prepare|outline|come\s+up\s+with)\s+(?:me\s+)?(?:an?\s+)?(?:implementation|execution|migration|refactor(?:ing)?|action|change)?\s*plan\b|\bplan\s+(?:out|the|a|how\s+to|changes?|refactor|migration|implementation|fix|feature)\b|\b(?:help\s+me|let['’]s|we\s+(?:need|want|should)|i\s+(?:want|need)\s+to|can\s+you|could\s+you)\s+(?:plan|implement|refactor|rewrite|migrate|fix|repair|patch|modify|edit|update|change|add|create|write|remove|delete|rename|extract|split|upgrade|integrate|replace|optimize)\b|\bhow\s+(?:should|can|do)\s+(?:we|i)\s+(?:implement|refactor|fix|migrate|add|change|redesign|restructure|split)\b)/i;
 
-const ZH_EXPLICIT_CHANGE_OR_PLAN_RE =
-  /(?:(?:制定|给出|写一份|写个|生成|规划|设计|出一下|出一个|出一份)(?:一个|一份)?(?:实施|执行|改动|修改|变更|重构|修复|迁移|优化)?(?:计划|方案)|^\s*(?:修改|改动|改一下|改写|实现|新增|新建|添加|加上|加一个|加个|重构|修复|修一下|迁移|删除|移除|拆出|拆分|替换|升级|接入|接通|补充(?:测试|单测|功能|开关|配置))|(?:请|帮我|帮忙|我想|我要|需要|准备|打算|麻烦|把|给|为|在)(?:(?!怎么|如何|为什么|为何|什么|哪些|是否|有没有|看看|看一下|查看|查一下|解释|说明|分析|总结|列出|了解|梳理)[^？?吗呢\n]){0,48}(?:修改|改动|改一下|改写|实现|新增|新建|添加|加上|加一个|加个|重构|修复|修一下|解决.{0,10}(?:bug|问题|报错|缺陷)|迁移|删除|移除|拆出|拆分|替换|升级|接入|接通|补充(?:测试|单测|功能|开关|配置))|(?:并|顺便|然后)(?:帮我)?(?:修改|修复|重构|实现|改一下|新增|删除|迁移|补测试)|(?:改代码|写代码|加功能|修\s*bug|写单测|补测试|提\s*pr))/i;
+const ZH_PLAN_REQUEST_RE =
+  /(?:制定|给出|写一份|写个|生成|规划|设计|出一下|出一个|出一份)(?:一个|一份)?(?:实施|执行|改动|修改|变更|重构|修复|迁移|优化)?(?:计划|方案)/;
 
-const ZH_PAST_CONTEXT_EXPLAIN_RE =
-  /^\s*(?:请|帮我|帮忙|能|可以)?\s*(?:解释|说明|看看|分析|查一下|告诉我|梳理).{0,10}(?:为什么|为何|怎么|如何|是什么|哪)/;
+const ZH_CHANGE_ACTION_VERBS =
+  "(?:修改|改动|改一下|改成|改为|改掉|改回|改用|改写|调整(?:一下|为|成)?|调成|优化(?:一下)?|实现(?!(?:的|了|逻辑|原理|方式|细节|机制|流程|思路|代码|过程))|新增|新建|添加|加上|加一个|加个|重构|修复|修一下|解决.{0,10}(?:bug|问题|报错|缺陷)|迁移|删除|删掉|移除|拆出|拆分|替换|升级|接入|接通|补充(?:测试|单测|功能|开关|配置))(?!(?:后|前|时|之后|之前|的时候|的原因|的过程|的逻辑|的影响))";
+
+const ZH_COMPOUND_CHANGE_FOLLOWUP_RE = new RegExp(
+  `(?:并|顺便|然后|顺手)(?:帮我|帮忙|请|把|给)?(?:(?!怎么|如何|为什么|为何|什么|哪些|是否|有没有|看看|看一下|查看|查一下|解释|说明|讲一下|讲讲|介绍|分析|总结|列出|了解|知道|梳理)[^？?吗呢\\n]){0,24}(?:${ZH_CHANGE_ACTION_VERBS}|补测试|补单测|写单测)`,
+  "i"
+);
+
+const ZH_EXPLICIT_CHANGE_OR_PLAN_RE = new RegExp(
+  `(?:${ZH_PLAN_REQUEST_RE.source}|^\\s*${ZH_CHANGE_ACTION_VERBS}|(?:请|帮我|帮忙|我想|我要|需要|准备|打算|麻烦|把|给|为|在)(?:(?!怎么|如何|为什么|为何|什么|哪些|是否|有没有|看看|看一下|查看|查一下|解释|说明|讲一下|讲讲|介绍|分析|总结|列出|了解|知道|问一下|问问|梳理)[^？?吗呢\\n]){0,48}${ZH_CHANGE_ACTION_VERBS}|${ZH_COMPOUND_CHANGE_FOLLOWUP_RE.source}|(?:改代码|写代码|加功能|修\\s*bug|写单测|补测试|提\\s*pr))`,
+  "i"
+);
+
+const ZH_READONLY_QUERY_GUARD_RE =
+  /(?:^\s*(?:请|帮我|帮忙|能|可以)?\s*(?:解释|说明|看看|看一下|查看|分析|查一下|告诉我|梳理|讲一下|讲讲|介绍).{0,16}(?:为什么|为何|怎么|如何|是什么|发生什么|哪|原理|逻辑|机制|流程)|^\s*(?:我想(?:知道|了解|问一下|问问|确认一下)|想知道|想了解)|(?:(?:的)?(?:逻辑|原理|机制|流程|原因|作用|影响|区别|结果|行为)?是什么|(?:会|将)?发生什么|会怎么样|有什么(?:影响|后果|区别|作用)|(?:怎么|如何)(?:实现|工作|运行|处理)(?:的|了)?|(?:的)?(?:实现|代码|模块|函数)?(?:的)?(?:逻辑|原理|机制|流程|细节)(?:讲一下|讲讲|解释一下|说明一下|介绍一下|梳理一下|总结一下))\s*[？?吗呢吧呀。！!]*$)/;
 
 /**
  * 判断用户提问是否带有明确改动/规划意图。
@@ -127,11 +186,10 @@ const ZH_PAST_CONTEXT_EXPLAIN_RE =
 export function hasPlanOrChangeIntent(userPrompt) {
   const cleaned = stripCodeSpansForIntent(stripPlanModePromptWrapper(userPrompt)).trim();
   if (!cleaned) return false;
-  if (ZH_PAST_CONTEXT_EXPLAIN_RE.test(cleaned)) {
-    // 类似「帮我解释一下为什么重构后会报错」属于纯原因解释，除非同时显式要求制定方案或修复
-    return /(?:制定|给出|生成|规划|设计).{0,8}(?:计划|方案)|(?:并|顺便|帮我|然后)(?:修复|修改|重构|实现|改一下)/.test(
-      cleaned
-    );
+  if (ZH_READONLY_QUERY_GUARD_RE.test(cleaned)) {
+    // 类似「帮我解释一下为什么重构后会报错」「在 X 里实现 Y 的逻辑是什么？」属于纯问答，
+    // 除非同时显式要求制定方案或通过连词追加了改动要求
+    return ZH_PLAN_REQUEST_RE.test(cleaned) || ZH_COMPOUND_CHANGE_FOLLOWUP_RE.test(cleaned);
   }
   return EN_EXPLICIT_CHANGE_OR_PLAN_RE.test(cleaned) || ZH_EXPLICIT_CHANGE_OR_PLAN_RE.test(cleaned);
 }
@@ -179,9 +237,7 @@ export function shouldRequestPlanConfirmation(params = {}) {
   if (!reply) return false;
   if (hasTodoPlan === true) return true;
   if (hasStructuredImplementationPlan(reply)) return true;
-  if (isReadOnlyQuestionPrompt(userPrompt)) return false;
-  if (hasPlanOrChangeIntent(userPrompt)) return true;
-  return false;
+  return hasPlanOrChangeIntent(userPrompt);
 }
 
 function extractTextBlocks(content) {
@@ -197,9 +253,8 @@ function extractTextBlocks(content) {
     .join("\n");
 }
 
-function messageHasTodoWrite(message) {
+function messageHasTodoWriteCall(message) {
   if (!message || typeof message !== "object") return false;
-  if (message.role === "toolResult" && message.toolName === "todo_write") return true;
   if (Array.isArray(message.content)) {
     for (const block of message.content) {
       if (
@@ -213,6 +268,16 @@ function messageHasTodoWrite(message) {
     }
   }
   return false;
+}
+
+function inspectTodoWriteResult(message) {
+  if (!message || typeof message !== "object") return null;
+  if (message.role !== "toolResult" || message.toolName !== "todo_write") return null;
+  const failed =
+    message.isError === true ||
+    message.aborted === true ||
+    String(message.stopReason ?? "") === "aborted";
+  return failed ? "failed" : "ok";
 }
 
 /**
@@ -251,12 +316,18 @@ export function extractPlanConfirmationContextFromMessages(rawMessages) {
   const userPrompt = lastUserIdx >= 0 ? extractTextBlocks(normalized[lastUserIdx].content) : "";
 
   const assistantTexts = [];
-  let hasTodoPlan = false;
+  let sawSuccessfulTodoResult = false;
+  let sawAnyTodoResult = false;
+  let sawAssistantTodoCall = false;
   let aborted = false;
   let lastAssistant = null;
   for (const msg of turnSlice) {
-    if (messageHasTodoWrite(msg)) {
-      hasTodoPlan = true;
+    const todoResultStatus = inspectTodoWriteResult(msg);
+    if (todoResultStatus !== null) {
+      sawAnyTodoResult = true;
+      if (todoResultStatus === "ok") sawSuccessfulTodoResult = true;
+    } else if (messageHasTodoWriteCall(msg)) {
+      sawAssistantTodoCall = true;
     }
     if (msg.role === "assistant") {
       lastAssistant = msg;
@@ -271,6 +342,8 @@ export function extractPlanConfirmationContextFromMessages(rawMessages) {
       aborted = true;
     }
   }
+  // 存在 todo_write toolResult 时仅以成功结果为准；无 toolResult 的精简单测消息片段则兼容 assistant toolCall
+  const hasTodoPlan = sawSuccessfulTodoResult || (!sawAnyTodoResult && sawAssistantTodoCall && !aborted);
 
   return { userPrompt, assistantText, hasTodoPlan, aborted };
 }

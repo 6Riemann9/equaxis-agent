@@ -392,6 +392,11 @@ pub(crate) fn extract_single_hunk_patch(
         }
 
         if !seen_hunk {
+            // Strip file-level mode changes so staging/discarding a single text hunk
+            // never mutates the file's executable mode bit as a side effect.
+            if line.starts_with(b"old mode ") || line.starts_with(b"new mode ") {
+                continue;
+            }
             header_bytes.extend_from_slice(line);
         } else if let Some((buf, _)) = hunks.last_mut() {
             buf.extend_from_slice(line);
