@@ -393,7 +393,7 @@ test("TraceRegressionPanel 拆分辅助函数与 KPI/列表子视图 SSR 渲染�
           totalEvents: 40,
           prefixStability: { avgRatio: 0.95, samples: 8 }
         },
-        otlp: { active: true, tracesOrigin: "https://otlp.local" }
+        otlp: { active: true, tracesOrigin: "otlp-collector:4318" }
       },
       activeTrace: enriched[0],
       cacheRatePct: 60,
@@ -403,7 +403,7 @@ test("TraceRegressionPanel 拆分辅助函数与 KPI/列表子视图 SSR 渲染�
   );
   assert.ok(kpiHtml.includes("90%"));
   assert.ok(kpiHtml.includes("95%"));
-  assert.ok(kpiHtml.includes("https://otlp.local"));
+  assert.ok(kpiHtml.includes(">otlp-collector:4318</div>"));
 
   const sidebarHtml = renderToStaticMarkup(
     React.createElement(TraceListSidebar, {
