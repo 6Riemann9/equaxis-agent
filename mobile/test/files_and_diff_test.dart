@@ -3,6 +3,7 @@ import 'package:equaxis_mobile/main.dart';
 import 'package:equaxis_mobile/models/pa_protocol.dart';
 import 'package:equaxis_mobile/state/pa_controller.dart';
 import 'package:equaxis_mobile/storage/local_store.dart';
+import 'package:equaxis_mobile/theme/equaxis_theme.dart';
 import 'package:equaxis_mobile/ui/diff_screen.dart';
 import 'package:equaxis_mobile/ui/files_screen.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -720,6 +721,268 @@ void main() {
       expect(ctrl.filesOverview.error, contains('超时'));
       expect(ctrl.fileContent.loading, isFalse);
       expect(ctrl.fileContent.error, contains('超时'));
+    });
+
+    test('isDeletedDiffStatus 兼容大小写与短/全称状态且不误判 added / modified / renamed / untracked', () {
+      for (final deleted in ['D', 'd', 'AD', 'MD', ' D ', 'deleted', 'DELETED']) {
+        expect(isDeletedDiffStatus(deleted), isTrue, reason: '"$deleted" 应识别为删除态');
+      }
+      for (final other in ['A', 'M', 'R', '??', 'added', 'modified', 'renamed', 'untracked', '']) {
+        expect(isDeletedDiffStatus(other), isFalse, reason: '"$other" 不得误判为删除态');
+      }
+    });
+
+    testWidgets('DiffScreen 使用 ListView.builder 虚拟化渲染 5000 行大补丁，避免一次性全量构建', (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final store = PaLocalStore(MemoryKvBackend());
+      await store.saveRelayUrl('https://relay.local');
+      await store.saveToken('eqdv_big_diff');
+
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(store: store, transport: transport);
+      addTearDown(ctrl.dispose);
+
+      _emitMultiNodeFleet(transport);
+      await tester.pump();
+
+      await tester.pumpWidget(
+        EquaxisMobileApp(
+          controller: ctrl,
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('chat_open_diff_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      final diffReq = transport.sentFrames.lastWhere((f) => f['action'] == 'get_diff');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': diffReq['cmdId'],
+        'nodeId': 'win-1',
+        'action': 'get_diff',
+        'ok': true,
+        'data': {
+          'ok': true,
+          'cwd': 'C:/work/equaxis',
+          'files': [
+            {'path': 'lib/huge.dart', 'status': 'modified', 'added': 5000, 'removed': 0},
+          ],
+        },
+      });
+      await tester.pump();
+      await tester.pump();
+
+      final patchReq = transport.sentFrames.lastWhere((f) => f['action'] == 'get_diff_file');
+      final bigPatch = List.generate(5000, (i) => '+final line_$i = $i;').join('\n');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': patchReq['cmdId'],
+        'nodeId': 'win-1',
+        'action': 'get_diff_file',
+        'ok': true,
+        'data': {
+          'ok': true,
+          'filePath': 'lib/huge.dart',
+          'patch': bigPatch,
+          'truncated': false,
+        },
+      });
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byKey(const Key('diff_patch_list')), findsOneWidget);
+      expect(find.text('+final line_0 = 0;'), findsOneWidget);
+      // 确认第 4999 行未在首屏被全量构建，证明 ListView.builder 虚拟化生效
+      expect(find.text('+final line_4999 = 4999;'), findsNothing);
+    });
+
+    testWidgets('FilesScreen 记忆化防 35ms 流式重复解码/拆分、超长行宽度封顶且自动切节点后自动重载目录', (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final store = PaLocalStore(MemoryKvBackend());
+      await store.saveRelayUrl('https://relay.local');
+      await store.saveToken('eqdv_files_memo');
+
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(store: store, transport: transport);
+      addTearDown(ctrl.dispose);
+
+      _emitMultiNodeFleet(transport);
+      await tester.pump();
+
+      final cache = FilesPreviewMemoCache();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildEquaxisTheme(ctrl.themeMode),
+          home: FilesScreen(controller: ctrl, previewCache: cache),
+        ),
+      );
+      await tester.pump();
+
+      final listWin1 = transport.sentFrames.lastWhere((f) => f['action'] == 'list_files');
+      expect(listWin1['nodeId'], 'win-1');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': listWin1['cmdId'],
+        'nodeId': 'win-1',
+        'action': 'list_files',
+        'ok': true,
+        'data': {
+          'ok': true,
+          'root': 'C:/work/equaxis',
+          'dirPath': '',
+          'nodes': [
+            {'name': 'logo.png', 'relPath': 'logo.png', 'kind': 'file', 'size': 68},
+            {'name': 'minified.js', 'relPath': 'minified.js', 'kind': 'file', 'size': 200000},
+          ],
+        },
+      });
+      await tester.pump();
+      await tester.pump();
+
+      // 1) 打开图片并持续注入 8 次后台流式 node_events -> 图片仅 Base64 解码 1 次
+      await tester.tap(find.text('logo.png'));
+      await tester.pump();
+      final readImgReq = transport.sentFrames.lastWhere((f) => f['action'] == 'read_file');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': readImgReq['cmdId'],
+        'nodeId': 'win-1',
+        'action': 'read_file',
+        'ok': true,
+        'data': {
+          'ok': true,
+          'file': {
+            'relPath': 'logo.png',
+            'content': '',
+            'bytes': 68,
+            'lines': 0,
+            'truncated': false,
+            'binary': true,
+            'mediaKind': 'image',
+            'mimeType': 'image/png',
+            'dataUrl': _kValid1x1PngDataUrl,
+          },
+        },
+      });
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(const Key('file_image_preview')), findsOneWidget);
+      expect(cache.imageDecodeCount, 1);
+
+      for (var i = 0; i < 8; i++) {
+        transport.emitFrame({
+          'type': 'node_events',
+          'nodeId': 'win-1',
+          'events': [
+            {'type': 'text_delta', 'sessionId': 'bg_sess', 'delta': 'chunk-$i'},
+          ],
+        });
+        await tester.pump();
+      }
+      expect(cache.imageDecodeCount, 1, reason: '后台流式刷新不得重复 Base64 解码同一张图片');
+
+      // 2) 打开 200,000 字符超长单行文件 -> 仅 split 1 次且横向视口宽被封顶 <= kMaxCodeViewportWidth
+      await tester.tap(find.byKey(const Key('files_back_to_tree_btn')));
+      await tester.pump();
+      await tester.tap(find.text('minified.js'));
+      await tester.pump();
+      final readMinReq = transport.sentFrames.lastWhere((f) => f['action'] == 'read_file');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': readMinReq['cmdId'],
+        'nodeId': 'win-1',
+        'action': 'read_file',
+        'ok': true,
+        'data': {
+          'ok': true,
+          'file': {
+            'relPath': 'minified.js',
+            'content': 'x' * 200000,
+            'bytes': 200000,
+            'lines': 1,
+            'truncated': false,
+            'binary': false,
+          },
+        },
+      });
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(const Key('file_code_list')), findsOneWidget);
+      expect(cache.codeSplitCount, 1);
+
+      for (var i = 0; i < 6; i++) {
+        transport.emitFrame({
+          'type': 'node_events',
+          'nodeId': 'win-1',
+          'events': [
+            {'type': 'text_delta', 'sessionId': 'bg_sess', 'delta': 'more-$i'},
+          ],
+        });
+        await tester.pump();
+      }
+      expect(cache.codeSplitCount, 1, reason: '后台流式刷新不得重复拆分同一份代码文件');
+
+      final codeListSize = tester.getSize(find.byKey(const Key('file_code_list')));
+      expect(codeListSize.width, lessThanOrEqualTo(kMaxCodeViewportWidth));
+
+      // 3) win-1 下线导致自动切至 mac-2 -> FilesScreen 自动退出旧文件态并向 mac-2 发起 list_files，绝不留空白
+      transport.sentFrames.clear();
+      transport.emitFrame({
+        'type': 'fleet_state',
+        'nodes': [
+          {
+            'nodeId': 'win-1',
+            'name': '主力台式机',
+            'platform': 'win32',
+            'online': false,
+            'projects': [
+              {'name': 'equaxis', 'path': 'C:/work/equaxis'},
+            ],
+          },
+          {
+            'nodeId': 'mac-2',
+            'name': 'Mac Studio',
+            'platform': 'darwin',
+            'online': true,
+            'projects': [
+              {'name': 'mac-proj', 'path': '/Users/dev/mac-proj'},
+            ],
+          },
+        ],
+        'offlineQueue': [],
+      });
+      await tester.pump();
+      await tester.pump();
+
+      expect(ctrl.activeNodeId, 'mac-2');
+      final listMac2 = transport.sentFrames.lastWhere(
+        (f) => f['action'] == 'list_files' && f['nodeId'] == 'mac-2',
+      );
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': listMac2['cmdId'],
+        'nodeId': 'mac-2',
+        'action': 'list_files',
+        'ok': true,
+        'data': {
+          'ok': true,
+          'root': '/Users/dev/mac-proj',
+          'dirPath': '',
+          'nodes': [
+            {'name': 'mac_only.swift', 'relPath': 'mac_only.swift', 'kind': 'file', 'size': 42},
+          ],
+        },
+      });
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('mac_only.swift'), findsOneWidget);
     });
   });
 

@@ -3545,3 +3545,697 @@ test("F05: pairClaim 审批在途被 updateConfig 抢先覆写后，迟到审批
   assert.equal(diskCfg.relayUrl, "http://127.0.0.1:19529");
   assert.equal(sockets.length, 0, "被取代的配对审批不得建连");
 });
+
+test("P0-3 & P1-3(Desktop): X-Equaxis-Token 请求头、desktop 双角色配对与 remoteResolveApproval 并发 cmdId 精确匹配", async (t) => {
+  const http = await import("node:http");
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pa-p03-hdr-"));
+  const workDir = path.join(tmpDir, "work");
+  const paHomeDir = path.join(tmpDir, "pa-home");
+  const piAgentHomeDir = path.join(tmpDir, "pi-home");
+  for (const d of [workDir, paHomeDir, piAgentHomeDir]) fs.mkdirSync(d, { recursive: true });
+
+  // 1) 真实 HTTP 间谍服务：校验 pairing.ts 管理接口发送 X-Equaxis-Token + Authorization 且绝不发送旧 X-PA-Token，
+  //    并校验桌面端配对认领申请 role === "desktop"
+  const capturedReqs = [];
+  const spySrv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      capturedReqs.push({
+        url: req.url,
+        method: req.method,
+        headers: { ...req.headers },
+        body: rawBody ? JSON.parse(rawBody) : null
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.url?.includes("/api/pair/create")) {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            pairId: "pr-hdr-1",
+            pairCode: "123456",
+            pairUrl: "http://127.0.0.1/#pair=pr-hdr-1",
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            maxAttempts: 5
+          })
+        );
+        return;
+      }
+      if (req.url?.includes("/api/devices")) {
+        res.end(JSON.stringify({ ok: true, devices: [], pendingPairs: [] }));
+        return;
+      }
+      if (req.url?.includes("/api/pair/claim")) {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            pairId: "pr-hdr-1",
+            status: "pending_approval",
+            verifyCode: "4321",
+            expiresAt: new Date(Date.now() + 60_000).toISOString()
+          })
+        );
+        return;
+      }
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise((resolve) => spySrv.listen(0, "127.0.0.1", resolve));
+  const spyPort = spySrv.address().port;
+  t.after(
+    () =>
+      new Promise((resolve) => {
+        spySrv.closeAllConnections?.();
+        spySrv.close(resolve);
+      })
+  );
+
+  const sockets = [];
+  const harness = makeStep2WsHarness({ workDir, paHomeDir, piAgentHomeDir, sockets });
+  const manager = new PaFleetManager({
+    repoRoot,
+    paHomeDir,
+    piAgentHomeDir,
+    wsFactory: (url) => new harness.FakeStep2Ws(url),
+    host: harness.host
+  });
+  t.after(async () => {
+    await manager.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await manager.updateConfig({
+    relayUrl: `http://127.0.0.1:${spyPort}`,
+    token: "eqdv_hdr_check_tok",
+    nodeId: "desk-hdr-1",
+    autoConnectNode: false,
+    autoConnectClient: true,
+    reconnect: false
+  });
+
+  await manager.pairCreate();
+  await manager.listDevices();
+  await manager.pairClaim({
+    relayUrl: `http://127.0.0.1:${spyPort}`,
+    pairCode: "123456",
+    deviceName: "Desk Claimer",
+    waitForApproval: false
+  });
+
+  const createReq = capturedReqs.find((r) => r.url?.includes("/api/pair/create"));
+  const listReq = capturedReqs.find((r) => r.url?.includes("/api/devices"));
+  const claimReq = capturedReqs.find((r) => r.url?.includes("/api/pair/claim"));
+  assert.ok(createReq && listReq && claimReq);
+  for (const r of [createReq, listReq]) {
+    assert.equal(r.headers["x-equaxis-token"], "eqdv_hdr_check_tok");
+    assert.equal(r.headers.authorization, "Bearer eqdv_hdr_check_tok");
+    assert.equal("x-pa-token" in r.headers, false, "must not send deprecated X-PA-Token header");
+  }
+  assert.equal(claimReq.body.role, "desktop", "desktop pairing must request desktop dual-role");
+
+  // 2) remoteResolveApproval 并发精确 cmdId 匹配 + 乱序/陈旧回执隔离 + 旧版 app_* 兼容
+  const connPromise = manager.connectFleet({});
+  await waitFor(() => sockets.some((s) => s.url.includes("/ws/client")), 1000);
+  const clientWs = sockets.find((s) => s.url.includes("/ws/client"));
+  clientWs.emitOpen();
+  await connPromise;
+
+  const p1 = manager.remoteResolveApproval({
+    nodeId: "win-concurrent",
+    sessionId: "s-1",
+    approvalId: "apr-1",
+    decision: "approve"
+  });
+  const p2 = manager.remoteResolveApproval({
+    nodeId: "win-concurrent",
+    sessionId: "s-1",
+    approvalId: "apr-2",
+    decision: "reject"
+  });
+  const appFrames = clientWs.sent.filter((f) => f.type === "approve_action");
+  assert.equal(appFrames.length, 2);
+  const cmdId1 = appFrames[0].cmdId;
+  const cmdId2 = appFrames[1].cmdId;
+  assert.ok(cmdId1 && cmdId2 && cmdId1 !== cmdId2);
+
+  let p1Settled = false;
+  p1.then(
+    () => { p1Settled = true; },
+    () => { p1Settled = true; }
+  );
+
+  // 先返回第 2 条的 cmdId -> 仅 p2 完成，p1 仍保持 pending
+  clientWs.emitJson({
+    type: "cmd_result",
+    cmdId: cmdId2,
+    nodeId: "win-concurrent",
+    action: "resolve_approval",
+    ok: true,
+    data: { ok: true, id: "apr-2" }
+  });
+  const res2 = await p2;
+  assert.equal(res2.ok, true);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(p1Settled, false, "p1 must not be resolved by p2 cmd_result");
+
+  // 伪造无关 pa_stale_999 的 cmd_result 不得误结算 p1
+  clientWs.emitJson({
+    type: "cmd_result",
+    cmdId: "pa_stale_999",
+    nodeId: "win-concurrent",
+    action: "resolve_approval",
+    ok: true,
+    data: { ok: true }
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(p1Settled, false, "unrelated pa_* cmdId must not hijack pending approval");
+
+  // 精确返回 cmdId1 失败 -> p1 返回 ok: false 且透传错误文案
+  clientWs.emitJson({
+    type: "cmd_result",
+    cmdId: cmdId1,
+    nodeId: "win-concurrent",
+    action: "resolve_approval",
+    ok: false,
+    error: "approval expired"
+  });
+  const res1 = await p1;
+  assert.equal(res1.ok, false);
+  assert.match(String(res1.error ?? ""), /approval expired/);
+
+  // 兼容旧版 Relay 覆写为 app_* 的降级匹配
+  const pLegacy = manager.remoteResolveApproval({
+    nodeId: "win-concurrent",
+    sessionId: "s-1",
+    approvalId: "apr-legacy",
+    decision: "approve"
+  });
+  clientWs.emitJson({
+    type: "cmd_result",
+    cmdId: "app_legacy_fallback_1",
+    nodeId: "win-concurrent",
+    action: "resolve_approval",
+    ok: true,
+    data: { ok: true }
+  });
+  const resLegacy = await pLegacy;
+  assert.equal(resLegacy.ok, true);
+});
+
+test("P1-6(PA Downlink): node-downlink 支持中文文件名非转义、合并暂存/未暂存 diffStat 与路径安全守卫", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pa-cn-diff-"));
+  const repoDir = path.join(tmpDir, "repo");
+  const paHomeDir = path.join(tmpDir, "pa-home");
+  fs.mkdirSync(paHomeDir, { recursive: true });
+  initTempGitRepo(repoDir);
+
+  // 创建并提交含中文目录与文件名的受控文件，以及待删除文件
+  const cnDir = path.join(repoDir, "中文目录");
+  fs.mkdirSync(cnDir, { recursive: true });
+  fs.writeFileSync(path.join(cnDir, "已提交文件.txt"), "第一行\n第二行\n", "utf8");
+  fs.writeFileSync(path.join(cnDir, "将被删除.txt"), "bye\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "add chinese files"], { cwd: repoDir, stdio: "ignore" });
+
+  // 构造 4 种工作树状态：未暂存修改 (M)、已暂存新增 (A)、未跟踪 (??)、已删除 (D)
+  fs.writeFileSync(path.join(cnDir, "已提交文件.txt"), "第一行\n第二行已修改\n新增第三行\n", "utf8");
+  fs.writeFileSync(path.join(cnDir, "已暂存新增.txt"), "暂存行1\n暂存行2\n", "utf8");
+  execFileSync("git", ["add", "中文目录/已暂存新增.txt"], { cwd: repoDir, stdio: "ignore" });
+  fs.writeFileSync(path.join(cnDir, "未跟踪文档.txt"), "草稿1\n草稿2\n", "utf8");
+  fs.unlinkSync(path.join(cnDir, "将被删除.txt"));
+
+  const relayToken = generateRelayToken();
+  const relay = await startLocalPaRelay({
+    host: "127.0.0.1",
+    port: 0,
+    token: relayToken,
+    stateFile: path.join(tmpDir, "relay.json")
+  });
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+  const manager = new PaFleetManager({
+    repoRoot,
+    paHomeDir,
+    piAgentHomeDir: paHomeDir,
+    snapshotIntervalMs: 60_000,
+    host: {
+      defaultCwd: repoDir,
+      repoRoot,
+      paHomeDir,
+      piAgentHomeDir: paHomeDir,
+      assertAuthorizedWorkspace: (cwd) => path.resolve(cwd || repoDir),
+      getAuthorizedWorkspaceRoots: () => [repoDir],
+      projectsList: async () => [{ id: "p1", name: "repo", path: repoDir, exists: true }],
+      sessionsList: async () => [],
+      sessionsListAll: async () => [],
+      sessionsRead: async () => { throw new Error("unused"); },
+      sessionsReadRange: async () => ({
+        sessionId: "", sessionPath: "", totalMessages: 0, startIndex: 0, endIndex: 0, hasMoreBefore: false, messages: []
+      }),
+      sessionsCreate: async () => { throw new Error("unused"); },
+      agentSend: async () => ({ accepted: true }),
+      agentAbort: async () => {},
+      agentSetModel: async () => {},
+      agentSetThinkingLevel: async () => {},
+      setPermissionMode: async ({ mode }) => ({ ok: true, mode, requestedMode: mode }),
+      modelsList: async () => [],
+      approvalsList: async () => [],
+      approvalsResolve: async () => ({ ok: true }),
+      backgroundTasksSnapshot: async () => ({
+        managedByHub: false, sessions: [], pendingApprovals: [], pendingApprovalCount: 0,
+        totalRunning: 0, totalPendingApprovals: 0, latestCursor: 0, updatedAt: new Date().toISOString()
+      }),
+      onAgentEvent: () => () => {}
+    }
+  });
+  t.after(async () => {
+    await manager.dispose();
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await manager.updateConfig({
+    relayUrl: relay.baseUrl,
+    token: relayToken,
+    nodeId: "cn-diff-node",
+    autoConnectNode: true,
+    autoConnectClient: true,
+    reconnect: true
+  });
+  await waitFor(async () => {
+    const st = await manager.getState();
+    return st.localStatus.nodeConnected && st.localStatus.clientConnected && st.fleet.nodes.some((n) => n.nodeId === "cn-diff-node" && n.online);
+  });
+
+  const diff = await manager.remoteGetDiff({ nodeId: "cn-diff-node", cwd: repoDir });
+  assert.equal(diff.ok, true);
+
+  const byPath = new Map(diff.files.map((f) => [f.path, f]));
+  assert.equal(byPath.get("中文目录/已提交文件.txt")?.status, "M");
+  assert.equal(byPath.get("中文目录/已暂存新增.txt")?.status, "A");
+  assert.equal(byPath.get("中文目录/未跟踪文档.txt")?.status, "??");
+  assert.equal(byPath.get("中文目录/未跟踪文档.txt")?.added, 2);
+  assert.equal(byPath.get("中文目录/将被删除.txt")?.status, "D");
+  assert.equal(
+    diff.files.some((f) => /\\[0-7]{3}/.test(f.path)),
+    false,
+    "git status/diff paths must not contain octal escape sequences"
+  );
+  assert.ok(diff.diffStat.includes("已提交文件.txt"), "diffStat must include unstaged changes");
+  assert.ok(diff.diffStat.includes("已暂存新增.txt"), "diffStat must include staged (--cached) changes");
+
+  // 读取中文路径补丁（未暂存 + 已暂存）
+  const workingPatch = await manager.remoteGetDiffFile({
+    nodeId: "cn-diff-node",
+    cwd: repoDir,
+    filePath: "中文目录/已提交文件.txt",
+    staged: false
+  });
+  assert.equal(workingPatch.ok, true);
+  assert.ok(workingPatch.patch.includes("+第二行已修改"));
+
+  const stagedPatch = await manager.remoteGetDiffFile({
+    nodeId: "cn-diff-node",
+    cwd: repoDir,
+    filePath: "中文目录/已暂存新增.txt",
+    staged: true
+  });
+  assert.equal(stagedPatch.ok, true);
+  assert.ok(stagedPatch.patch.includes("+暂存行1"));
+
+  // get_diff_file 路径守卫拦截 NTFS ADS、Windows 保留设备名与跨目录穿越
+  for (const unsafe of ["../outside.txt", "tracked.txt:hidden", "CON"]) {
+    const blocked = await manager.remoteGetDiffFile({
+      nodeId: "cn-diff-node",
+      cwd: repoDir,
+      filePath: unsafe
+    });
+    assert.equal(blocked.ok, false, `get_diff_file must block ${unsafe}`);
+  }
+});
+
+test("P0-3 & P1-7(Cloud DO 实机行为): FleetRelayDO 角色隔离、64KiB 限流、快照白名单、cmdId 透传、离线队列上限与安全头", async (t) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { build } = await import("esbuild");
+  const { pathToFileURL } = await import("node:url");
+  const { verifyApprovalAction } = await import("../../src/pa-relay/protocol.mjs");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-cloud-do-test-"));
+  const outFile = path.join(tmpDir, "cloud-relay.mjs");
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  await build({
+    entryPoints: [path.join(repoRoot, "relay", "src", "index.ts")],
+    outfile: outFile,
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    target: "node22",
+    logLevel: "silent",
+    plugins: [
+      {
+        name: "mock-cloudflare-workers",
+        setup(b) {
+          b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({
+            path: "cloudflare:workers",
+            namespace: "cf-mock"
+          }));
+          b.onLoad({ filter: /.*/, namespace: "cf-mock" }, () => ({
+            contents: `export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }`,
+            loader: "js"
+          }));
+        }
+      }
+    ]
+  });
+
+  const cloudMod = await import(pathToFileURL(outFile).href);
+  const { FleetRelayDO } = cloudMod;
+  const workerDefault = cloudMod.default;
+
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+
+  const accepted = new Map();
+  const makeFakeDoWs = () => {
+    const ws = {
+      sent: [],
+      closed: null,
+      send(raw) { ws.sent.push(JSON.parse(String(raw))); },
+      close(code, reason) { ws.closed = { code, reason }; }
+    };
+    return ws;
+  };
+
+  const prevWebSocketPair = globalThis.WebSocketPair;
+  let lastAcceptedPair = null;
+  globalThis.WebSocketPair = class FakeWebSocketPair {
+    constructor() {
+      const client = makeFakeDoWs();
+      const server = makeFakeDoWs();
+      lastAcceptedPair = { client, server };
+      return [client, server];
+    }
+  };
+  t.after(() => {
+    if (prevWebSocketPair === undefined) delete globalThis.WebSocketPair;
+    else globalThis.WebSocketPair = prevWebSocketPair;
+  });
+
+  const sql = {
+    exec(query, ...params) {
+      const trimmed = String(query).trim();
+      if (params.length === 0 && /^(CREATE|PRAGMA|ALTER|BEGIN|COMMIT|ROLLBACK)/i.test(trimmed)) {
+        db.exec(trimmed);
+        return { toArray: () => [], one: () => undefined };
+      }
+      const stmt = db.prepare(trimmed);
+      if (/^(SELECT|WITH)\b/i.test(trimmed)) {
+        const rows = stmt.all(...params);
+        return { toArray: () => rows, one: () => rows[0] };
+      }
+      stmt.run(...params);
+      return { toArray: () => [], one: () => undefined };
+    }
+  };
+
+  const ctx = {
+    storage: { sql },
+    blockConcurrencyWhile(fn) { return fn(); },
+    acceptWebSocket(ws, tags = []) { accepted.set(ws, [...tags]); },
+    getWebSockets(tag) {
+      const out = [];
+      for (const [ws, tags] of accepted.entries()) {
+        if (!tag || tags.includes(tag)) out.push(ws);
+      }
+      return out;
+    },
+    getTags(ws) { return accepted.get(ws) ?? []; }
+  };
+
+  const masterToken = generateRelayToken();
+  const env = {
+    RELAY_TOKEN: masterToken,
+    ASSETS: {
+      async fetch() {
+        return new Response("<html>pa-web</html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" }
+        });
+      }
+    }
+  };
+  const doInst = new FleetRelayDO(ctx, env);
+  env.FLEET_RELAY = {
+    idFromName: () => "singleton",
+    get: () => ({ fetch: (req) => doInst.fetch(req) })
+  };
+
+  // 1) 所有静态资产、PWA 路由、ASSETS 代理与 404 均带安全响应头
+  for (const urlPath of ["/", "/manifest.webmanifest", "/sw.js", "/app.css", "/app.js", "/unknown-404"]) {
+    const res = await workerDefault.fetch(new Request(`https://relay.example.com${urlPath}`), env);
+    assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff", `nosniff missing on ${urlPath}`);
+    assert.equal(res.headers.get("X-Frame-Options"), "DENY", `DENY missing on ${urlPath}`);
+    assert.equal(res.headers.get("Referrer-Policy"), "no-referrer", `no-referrer missing on ${urlPath}`);
+  }
+  const do401 = await doInst.fetch(new Request("https://relay.example.com/nonexistent-do-route"));
+  assert.equal(do401.status, 401);
+  assert.equal(do401.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(do401.headers.get("X-Frame-Options"), "DENY");
+  const do426 = await doInst.fetch(
+    new Request("https://relay.example.com/nonexistent-do-route", {
+      headers: { Authorization: `Bearer ${masterToken}` }
+    })
+  );
+  assert.equal(do426.status, 426);
+  assert.equal(do426.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(do426.headers.get("X-Frame-Options"), "DENY");
+  assert.equal(do426.headers.get("Referrer-Policy"), "no-referrer");
+  const do404 = await doInst.fetch(
+    new Request("https://relay.example.com/ws/unknown", {
+      headers: { Authorization: `Bearer ${masterToken}`, Upgrade: "websocket" }
+    })
+  );
+  assert.equal(do404.status, 404);
+  assert.equal(do404.headers.get("X-Content-Type-Options"), "nosniff");
+  assert.equal(do404.headers.get("X-Frame-Options"), "DENY");
+  assert.equal(do404.headers.get("Referrer-Policy"), "no-referrer");
+
+  // 2) readJsonRequest 64 KiB 上限（含 Content-Length 与无 Content-Length 流式读取两种路径）-> 413 payload_too_large
+  const bigBody = JSON.stringify({ deviceId: "dev-big", role: "client", pairCode: "123456", deviceName: "z".repeat(70 * 1024) });
+  const bigRes = await doInst.fetch(
+    new Request("https://relay.example.com/api/pair/claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Content-Length": String(Buffer.byteLength(bigBody)) },
+      body: bigBody
+    })
+  );
+  assert.equal(bigRes.status, 413);
+  assert.equal((await bigRes.json()).error, "payload_too_large");
+
+  const streamBigRes = await doInst.fetch(
+    new Request("https://relay.example.com/api/pair/claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: new ReadableStream({
+        start(controller) {
+          const enc = new TextEncoder();
+          controller.enqueue(enc.encode('{"deviceId":"d","role":"client","pairCode":"123456","deviceName":"'));
+          controller.enqueue(enc.encode("q".repeat(70 * 1024)));
+          controller.enqueue(enc.encode('"}'));
+          controller.close();
+        }
+      }),
+      duplex: "half"
+    })
+  );
+  assert.equal(streamBigRes.status, 413);
+  assert.equal((await streamBigRes.json()).error, "payload_too_large");
+
+  // 3) 云端配对 node 与 desktop 角色，校验角色矩阵与 /ws/client 403 阻断
+  const pairDevice = async (deviceId, role) => {
+    const createRes = await doInst.fetch(
+      new Request("https://relay.example.com/api/pair/create", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+        body: "{}"
+      })
+    );
+    const ticket = await createRes.json();
+    const claimRes = await doInst.fetch(
+      new Request("https://relay.example.com/api/pair/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pairCode: ticket.pairCode, deviceId, deviceName: deviceId, role, platform: "win32" })
+      })
+    );
+    const claim = await claimRes.json();
+    await doInst.fetch(
+      new Request("https://relay.example.com/api/pair/approve", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ pairId: ticket.pairId })
+      })
+    );
+    const stRes = await doInst.fetch(
+      new Request(
+        `https://relay.example.com/api/pair/status?pairId=${encodeURIComponent(ticket.pairId)}&deviceId=${encodeURIComponent(deviceId)}`,
+        { headers: { "X-Equaxis-Claim-Secret": claim.claimSecret } }
+      )
+    );
+    return stRes.json();
+  };
+
+  const nodeCred = await pairDevice("cloud-node-1", "node");
+  const deskCred = await pairDevice("cloud-desk-1", "desktop");
+  assert.match(nodeCred.deviceToken, /^eqdv_/);
+  assert.match(deskCred.deviceToken, /^eqdv_/);
+  assert.match(deskCred.approvalSecret, /^eqdv_/);
+
+  // role=node 升级 /ws/client 必须 403 forbidden_node_role
+  const nodeToClient = await doInst.fetch(
+    new Request(`https://relay.example.com/ws/client?token=${encodeURIComponent(nodeCred.deviceToken)}`, {
+      headers: { Upgrade: "websocket" }
+    })
+  );
+  assert.equal(nodeToClient.status, 403);
+  assert.equal((await nodeToClient.json()).error, "forbidden_node_role");
+
+  // role=desktop 冒充其他 nodeId 必须 403
+  const deskSpoof = await doInst.fetch(
+    new Request(`https://relay.example.com/ws/node?nodeId=cloud-node-1&token=${encodeURIComponent(deskCred.deviceToken)}`, {
+      headers: { Upgrade: "websocket" }
+    })
+  );
+  assert.equal(deskSpoof.status, 403);
+
+  // 辅助：调用 DO fetch 注册真实 tag 集合（Node 标准 Response 不允许 101，忽略 101 RangeError 即可拿到 acceptWebSocket 注册的 server WS）
+  const attachViaUpgrade = async (urlPath) => {
+    lastAcceptedPair = null;
+    try {
+      await doInst.fetch(new Request(`https://relay.example.com${urlPath}`, { headers: { Upgrade: "websocket" } }));
+    } catch (err) {
+      // catch-ok: Node Undici Response 拒绝 status 101，acceptWebSocket 已在构造 Response 前完成
+      if (!(err instanceof RangeError)) throw err;
+    }
+    assert.ok(lastAcceptedPair?.server, `upgrade ${urlPath} should have called acceptWebSocket`);
+    return lastAcceptedPair.server;
+  };
+
+  const nodeWs = await attachViaUpgrade(`/ws/node?nodeId=cloud-node-1&token=${encodeURIComponent(nodeCred.deviceToken)}`);
+  const deskNodeWs = await attachViaUpgrade(`/ws/node?nodeId=cloud-desk-1&token=${encodeURIComponent(deskCred.deviceToken)}`);
+  const deskClientWs = await attachViaUpgrade(`/ws/client?token=${encodeURIComponent(deskCred.deviceToken)}`);
+
+  assert.ok(ctx.getTags(deskClientWs).includes("auth:desktop"));
+  assert.ok(ctx.getTags(nodeWs).includes("auth:node"));
+
+  // 4) 二次防御：node WS 发送客户端特权帧一律返回 forbidden_node_role
+  for (const frame of [
+    { type: "approve_action", cmdId: "cf-forbid-1", nodeId: "cloud-desk-1", sessionId: "s", approvalId: "a", decision: "approve" },
+    { type: "client_cmd", cmdId: "cf-forbid-2", nodeId: "cloud-desk-1", action: "get_status", payload: {} },
+    { type: "flush_offline_item", cmdId: "cf-forbid-3", id: "q1" },
+    { type: "drop_offline_item", cmdId: "cf-forbid-4", id: "q1" }
+  ]) {
+    await doInst.webSocketMessage(nodeWs, JSON.stringify(frame));
+    const reply = nodeWs.sent.find((m) => m.cmdId === frame.cmdId);
+    assert.equal(reply?.ok, false, `${frame.cmdId} must fail on cloud DO`);
+    assert.equal(reply?.error, "forbidden_node_role");
+  }
+  assert.equal(deskNodeWs.sent.some((m) => m.type === "cmd_dispatch"), false);
+
+  // 5) node_snapshot 白名单清洗与 50 条上限写入 DO SQLite
+  await doInst.webSocketMessage(
+    deskNodeWs,
+    JSON.stringify({
+      type: "node_snapshot",
+      extraLeak: "should-strip",
+      sessions: Array.from({ length: 70 }, (_, i) => ({
+        sessionId: `cs-${i}`,
+        cwd: "/work",
+        isRunning: i === 0,
+        evilField: "drop"
+      })),
+      pendingApprovals: Array.from({ length: 70 }, (_, i) => ({
+        id: `ca-${i}`,
+        sessionId: `cs-${i}`,
+        toolName: "bash",
+        summary: "s".repeat(500),
+        evilApproval: "drop"
+      }))
+    })
+  );
+  const storedSnapRow = db.prepare("SELECT snapshot_json FROM nodes WHERE node_id = ?").get("cloud-desk-1");
+  const storedSnap = JSON.parse(storedSnapRow.snapshot_json);
+  assert.equal("extraLeak" in storedSnap, false);
+  assert.equal(storedSnap.sessions.length, 50);
+  assert.equal("evilField" in storedSnap.sessions[0], false);
+  assert.equal(storedSnap.pendingApprovals.length, 50);
+  assert.equal(storedSnap.pendingApprovals[0].summary.length, 320);
+  assert.equal("evilApproval" in storedSnap.pendingApprovals[0], false);
+
+  // 6) approve_action 透传 cmdId + HMAC 验签 + 缺省防碰撞
+  await doInst.webSocketMessage(
+    deskClientWs,
+    JSON.stringify({
+      type: "approve_action",
+      cmdId: "pa_cloud_exact_7",
+      nodeId: "cloud-desk-1",
+      sessionId: "cs-0",
+      approvalId: "ca-0",
+      decision: "approve"
+    })
+  );
+  const cloudAppDispatch = deskNodeWs.sent.find(
+    (m) => m.type === "cmd_dispatch" && m.cmdId === "pa_cloud_exact_7"
+  );
+  assert.ok(cloudAppDispatch, "cloud DO must preserve client approve_action cmdId");
+  assert.equal(
+    verifyApprovalAction(deskCred.approvalSecret, {
+      nodeId: "cloud-desk-1",
+      sessionId: "cs-0",
+      approvalId: "ca-0",
+      decision: "approve",
+      exp: cloudAppDispatch.payload.exp,
+      sig: cloudAppDispatch.payload.sig
+    }).ok,
+    true
+  );
+
+  // 7) 离线入队校验：未注册节点拒收；已注册离线节点满 50 条后第 51 条返回 offline_queue_full
+  accepted.delete(deskNodeWs); // 模拟 cloud-desk-1 离线
+  await doInst.webSocketMessage(
+    deskClientWs,
+    JSON.stringify({
+      type: "client_cmd",
+      cmdId: "cloud-ghost",
+      nodeId: "ghost-node-99",
+      action: "dispatch_task",
+      payload: { prompt: "nope" }
+    })
+  );
+  const ghostReply = deskClientWs.sent.find((m) => m.cmdId === "cloud-ghost");
+  assert.equal(ghostReply?.ok, false);
+  assert.match(String(ghostReply?.error ?? ""), /not registered/i);
+
+  for (let i = 1; i <= 51; i += 1) {
+    await doInst.webSocketMessage(
+      deskClientWs,
+      JSON.stringify({
+        type: "client_cmd",
+        cmdId: `cloud-oq-${i}`,
+        nodeId: "cloud-desk-1",
+        action: "dispatch_task",
+        payload: { prompt: `msg ${i}` }
+      })
+    );
+  }
+  const cloudOk50 = deskClientWs.sent.find((m) => m.type === "cmd_result" && m.cmdId === "cloud-oq-50");
+  const cloudReject51 = deskClientWs.sent.find((m) => m.type === "cmd_result" && m.cmdId === "cloud-oq-51");
+  assert.equal(cloudOk50?.ok, true);
+  assert.equal(cloudOk50?.queuedOffline, true);
+  assert.equal(cloudReject51?.ok, false);
+  assert.equal(cloudReject51?.error, "offline_queue_full");
+  const oqCount = db.prepare("SELECT COUNT(*) AS cnt FROM offline_queue WHERE node_id = ?").get("cloud-desk-1").cnt;
+  assert.equal(oqCount, 50);
+});

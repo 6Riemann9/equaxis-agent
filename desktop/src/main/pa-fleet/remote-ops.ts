@@ -375,10 +375,15 @@ export function handleClientCmdResultOp(
   pendingCommands: Map<string, PendingCommandEntry>,
   frame: Record<string, unknown>
 ): void {
-  const cmdId = typeof frame.cmdId === "string" ? frame.cmdId : "";
+  const cmdId = typeof frame.cmdId === "string" ? frame.cmdId.trim() : "";
   let entry = cmdId ? pendingCommands.get(cmdId) : undefined;
   let resolvedKey = cmdId;
-  if (!entry && frame.action === "resolve_approval") {
+  // 优先按精确 cmdId 匹配；仅当兼容旧版中继重写为 app_*（或空 cmdId）时才按 nodeId 回退匹配 resolve_approval
+  if (
+    !entry &&
+    frame.action === "resolve_approval" &&
+    (!cmdId || cmdId.startsWith("app_"))
+  ) {
     const nodeId = String(frame.nodeId ?? "");
     for (const [key, cand] of pendingCommands.entries()) {
       if (cand.action === "resolve_approval" && cand.nodeId === nodeId) {

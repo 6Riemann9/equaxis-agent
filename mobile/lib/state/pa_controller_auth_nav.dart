@@ -312,9 +312,10 @@ extension PaControllerAuthNav on PaController {
   }
 
   void setPermissionMode(String nextMode) {
-    _permissionMode = nextMode;
+    final normalized = normalizePermissionMode(nextMode);
+    _permissionMode = normalized;
     if (activeSessionId.isNotEmpty) {
-      _sendCommand('set_mode', {'sessionId': activeSessionId, 'permissionMode': nextMode});
+      _sendCommand('set_mode', {'sessionId': activeSessionId, 'permissionMode': normalized});
     }
     _safeNotify();
   }

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { assertPathInsideBase } from "#protocol/path-safety";
 import { redactSecretText } from "#protocol/secrets";
 import { isSameFsPath, normalizeFsPath } from "../../shared/path-utils.js";
 import type {
@@ -687,46 +688,78 @@ async function handleNodeResolveApproval(
   return { ok: true };
 }
 
+function normalizeGitShortStatus(xy: string): string {
+  const clean = xy.trim().toUpperCase();
+  if (clean === "??") return "??";
+  if (clean.includes("D")) return "D";
+  if (clean.includes("R")) return "R";
+  if (clean.includes("A") || clean.includes("C")) return "A";
+  return "M";
+}
+
+function countUntrackedFileLinesSafe(cwd: string, relPosix: string): number {
+  try {
+    const checked = assertPathInsideBase(relPosix, cwd, { allowAbsolute: false });
+    const st = fs.statSync(checked.realPath);
+    if (!st.isFile() || st.size > 256 * 1024) return 0;
+    const buf = fs.readFileSync(checked.realPath);
+    if (buf.subarray(0, 8192).includes(0)) return 0;
+    const txt = buf.toString("utf8").replace(/\r?\n$/, "");
+    return txt.length === 0 ? 0 : txt.split(/\r?\n/).length;
+  } catch {
+    // catch-ok: 未跟踪文件行数统计失败时回退 0，不阻断 Diff 概览返回
+    return 0;
+  }
+}
+
 async function handleNodeGetDiff(
   ctx: NodeDownlinkContext,
   payload: Record<string, unknown>
 ): Promise<PaRemoteDiffOverview> {
   const targetCwd = await validateAuthorizedCwd(ctx.host, payload.cwd);
   try {
-    const [branchOut, statusOut, unstagedNum, stagedNum, diffStatOut] = await Promise.all([
-      execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-        cwd: targetCwd,
-        timeout: 4000,
-        windowsHide: true
-      }).catch(() => ({ stdout: "" })),
-      execFileAsync("git", ["status", "--short"], {
-        cwd: targetCwd,
-        timeout: 4000,
-        windowsHide: true
-      }),
-      execFileAsync("git", ["diff", "--numstat"], {
-        cwd: targetCwd,
-        timeout: 4000,
-        windowsHide: true
-      }).catch(() => ({ stdout: "" })),
-      execFileAsync("git", ["diff", "--cached", "--numstat"], {
-        cwd: targetCwd,
-        timeout: 4000,
-        windowsHide: true
-      }).catch(() => ({ stdout: "" })),
-      execFileAsync("git", ["diff", "--stat"], {
-        cwd: targetCwd,
-        timeout: 4000,
-        windowsHide: true
-      }).catch(() => ({ stdout: "" }))
-    ]);
+    const gitOpts = {
+      cwd: targetCwd,
+      timeout: 4000,
+      windowsHide: true,
+      maxBuffer: 4 * 1024 * 1024
+    };
+    const [branchOut, statusOut, unstagedNum, stagedNum, diffStatOut, cachedDiffStatOut] =
+      await Promise.all([
+        execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], gitOpts).catch(() => ({
+          stdout: ""
+        })),
+        execFileAsync("git", ["-c", "core.quotepath=false", "status", "--short"], gitOpts),
+        execFileAsync("git", ["-c", "core.quotepath=false", "diff", "--numstat"], gitOpts).catch(
+          () => ({ stdout: "" })
+        ),
+        execFileAsync(
+          "git",
+          ["-c", "core.quotepath=false", "diff", "--cached", "--numstat"],
+          gitOpts
+        ).catch(() => ({ stdout: "" })),
+        execFileAsync("git", ["-c", "core.quotepath=false", "diff", "--stat"], gitOpts).catch(
+          () => ({ stdout: "" })
+        ),
+        execFileAsync(
+          "git",
+          ["-c", "core.quotepath=false", "diff", "--cached", "--stat"],
+          gitOpts
+        ).catch(() => ({ stdout: "" }))
+      ]);
 
     const statsByPath = new Map<string, { added: number; removed: number }>();
     const parseNumstat = (raw: string) => {
       for (const line of raw.split(/\r?\n/)) {
         const parts = line.split("\t");
         if (parts.length < 3) continue;
-        const filePath = parts.slice(2).join("\t").trim();
+        const filePath = parts
+          .slice(2)
+          .join("\t")
+          .replace(/^"|"$/g, "")
+          .replace(/\\/g, "/")
+          .trim();
+        if (!filePath) continue;
         const add = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
         const del = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
         const prev = statsByPath.get(filePath) ?? { added: 0, removed: 0 };
@@ -737,23 +770,39 @@ async function handleNodeGetDiff(
     parseNumstat(stagedNum.stdout);
 
     const files: PaRemoteDiffFileEntry[] = [];
+    const seen = new Set<string>();
     for (const line of statusOut.stdout.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const code = line.slice(0, 2).trim() || "M";
+      if (line.length < 4 || !line.trim()) continue;
+      const status = normalizeGitShortStatus(line.slice(0, 2));
       let filePath = line.slice(3).trim();
       if (filePath.includes(" -> ")) filePath = filePath.split(" -> ").pop()!.trim();
-      filePath = filePath.replace(/^"|"$/g, "");
-      const counts = statsByPath.get(filePath) ?? { added: 0, removed: 0 };
-      files.push({ path: filePath, status: code, added: counts.added, removed: counts.removed });
+      filePath = filePath.replace(/^"|"$/g, "").replace(/\\/g, "/");
+      if (!filePath || seen.has(filePath)) continue;
+      seen.add(filePath);
+      const counts = statsByPath.get(filePath);
+      const added =
+        counts?.added ?? (status === "??" ? countUntrackedFileLinesSafe(targetCwd, filePath) : 0);
+      const removed = counts?.removed ?? 0;
+      files.push({ path: filePath, status, added, removed });
       if (files.length >= 200) break;
     }
 
+    for (const [filePath, counts] of statsByPath.entries()) {
+      if (files.length >= 200) break;
+      if (seen.has(filePath)) continue;
+      seen.add(filePath);
+      files.push({ path: filePath, status: "M", added: counts.added, removed: counts.removed });
+    }
+
+    const combinedDiffStat = [diffStatOut.stdout.trim(), cachedDiffStatOut.stdout.trim()]
+      .filter(Boolean)
+      .join("\n");
     const branch = branchOut.stdout.trim();
     return {
       ok: true,
       ...(branch && branch !== "HEAD" ? { branch } : {}),
-      status: redactSecretText(statusOut.stdout.trim(), { mode: "full" }).slice(0, 64_000),
-      diffStat: redactSecretText(diffStatOut.stdout.trim(), { mode: "full" }).slice(0, 64_000),
+      status: redactSecretText(statusOut.stdout.trimEnd(), { mode: "full" }).slice(0, 64_000),
+      diffStat: redactSecretText(combinedDiffStat, { mode: "full" }).slice(0, 64_000),
       files
     };
   } catch (err) {
@@ -776,17 +825,32 @@ async function handleNodeGetDiffFile(
   if (!rawFilePath || rawFilePath.includes("\0")) throw new Error("filePath is required");
 
   const realRoot = resolveNearestCanonicalPath(targetCwd);
-  const realTarget = resolveNearestCanonicalPath(path.resolve(realRoot, rawFilePath));
+  let checked: { realPath: string; relPath: string };
+  try {
+    checked = assertPathInsideBase(rawFilePath, realRoot, { allowAbsolute: true });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Refusing filePath outside workspace root: ${rawFilePath} (${msg})`);
+  }
+  const realTarget = checked.realPath;
   if (!isPathWithinRoot(realRoot, realTarget) || isSameFsPath(realRoot, realTarget)) {
     throw new Error(`Refusing filePath outside workspace root: ${rawFilePath}`);
   }
-  const relPosix = path.relative(realRoot, realTarget).replace(/\\/g, "/");
-  if (!relPosix || relPosix === ".." || relPosix.startsWith("../")) {
+  const relPosix = checked.relPath.replace(/\\/g, "/");
+  if (!relPosix || relPosix === "." || relPosix === ".." || relPosix.startsWith("../")) {
     throw new Error(`Invalid relative filePath: ${rawFilePath}`);
   }
 
   const staged = Boolean(payload.staged);
-  const args = ["diff", "--no-color", ...(staged ? ["--cached"] : []), "--", relPosix];
+  const args = [
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--no-color",
+    ...(staged ? ["--cached"] : []),
+    "--",
+    relPosix
+  ];
   const { stdout } = await execFileAsync("git", args, {
     cwd: realRoot,
     timeout: 5000,
@@ -798,11 +862,15 @@ async function handleNodeGetDiffFile(
   if (!rawPatch && !staged && fs.existsSync(realTarget)) {
     const stat = fs.statSync(realTarget);
     if (stat.isFile() && stat.size <= MAX_DIFF_FILE_BYTES * 2) {
-      const statusRes = await execFileAsync("git", ["status", "--porcelain", "--", relPosix], {
-        cwd: realRoot,
-        timeout: 3000,
-        windowsHide: true
-      }).catch(() => ({ stdout: "" }));
+      const statusRes = await execFileAsync(
+        "git",
+        ["-c", "core.quotepath=false", "status", "--porcelain", "--", relPosix],
+        {
+          cwd: realRoot,
+          timeout: 3000,
+          windowsHide: true
+        }
+      ).catch(() => ({ stdout: "" }));
       if (statusRes.stdout.trim().startsWith("??")) {
         const contentBuf = fs.readFileSync(realTarget);
         if (!contentBuf.includes(0)) {

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import {
+  canActAsPaNodeRole,
   createPairClaimRateLimiter,
   normalizePairClaimInput
 } from "#protocol/pa-relay-security";
@@ -241,7 +242,7 @@ export function createLocalPairingStore({
 
     const deviceToken = generateDeviceToken();
     const tokenHash = sha256Hex(deviceToken);
-    const approvalSecret = target.claim.role === "node" ? generateDeviceToken() : null;
+    const approvalSecret = canActAsPaNodeRole(target.claim.role) ? generateDeviceToken() : null;
     const nowIso = new Date().toISOString();
     const devRecord = {
       deviceId: target.claim.deviceId,

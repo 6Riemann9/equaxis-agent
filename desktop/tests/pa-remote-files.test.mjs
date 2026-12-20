@@ -147,3 +147,88 @@ test("PA remote files (desktop + CLI uplink): 目录过滤、懒展开、越界�
     fx.cleanup();
   }
 });
+
+test("PA remote files (desktop node-files + CLI files-ops): 统一拦截 Windows 保留设备名、NTFS ADS、尾部点空、控制字符与符号链接逃逸", async () => {
+  const { listWorkspaceFilesSafe, readWorkspaceFileSafe } = await loadNodeFilesModule();
+  const fx = createFixtureWorkspace();
+  let symlinkCreated = false;
+  try {
+    try {
+      fs.symlinkSync(
+        fx.outside,
+        path.join(fx.root, "escape-link"),
+        process.platform === "win32" ? "junction" : "dir"
+      );
+      symlinkCreated = true;
+    } catch {
+      // catch-ok: 受限环境无符号链接/联接创建权限时仅跳过符号链接子断言
+      symlinkCreated = false;
+    }
+
+    const forbiddenPaths = [
+      "CON",
+      "NUL",
+      "COM1.txt",
+      "src/LPT1.log",
+      "README.md:hidden",
+      "src:ads/app.ts",
+      "README.md.",
+      "src /nested/deep/app.ts",
+      "README\u0000.md",
+      ...(symlinkCreated ? ["escape-link/secret.txt"] : [])
+    ];
+
+    for (const badPath of forbiddenPaths) {
+      const deskRead = readWorkspaceFileSafe(fx.root, badPath);
+      assert.equal(deskRead.ok, false, `desktop node-files read must block "${badPath}"`);
+      assert.equal(deskRead.file, undefined);
+      assert.ok(deskRead.error, `desktop node-files should return error for "${badPath}"`);
+
+      if (badPath.includes("\0")) {
+        const cliRes = readNodeWorkspaceFile(fx.root, badPath);
+        assert.equal(cliRes.ok, false, `cli files-ops read must block NUL path`);
+      } else {
+        assert.throws(
+          () => readNodeWorkspaceFile(fx.root, badPath),
+          /.*/,
+          `cli files-ops read must block "${badPath}"`
+        );
+      }
+    }
+
+    const forbiddenDirs = [
+      "CON",
+      "src:ads",
+      "src.",
+      "src\u0000",
+      ...(symlinkCreated ? ["escape-link"] : [])
+    ];
+    for (const badDir of forbiddenDirs) {
+      const deskList = listWorkspaceFilesSafe(fx.root, { dirPath: badDir });
+      assert.equal(deskList.ok, false, `desktop node-files list must block "${badDir}"`);
+      if (badDir.includes("\0")) {
+        const cliList = listNodeWorkspaceFiles(fx.root, { dirPath: badDir });
+        assert.equal(cliList.ok, false, `cli files-ops list must block NUL dir`);
+      } else {
+        assert.throws(
+          () => listNodeWorkspaceFiles(fx.root, { dirPath: badDir }),
+          /.*/,
+          `cli files-ops list must block "${badDir}"`
+        );
+      }
+    }
+
+    // 根目录扫描不得将指向工作区外的符号链接/目录联接泄露为可浏览子节点
+    if (symlinkCreated) {
+      const rootTree = listWorkspaceFilesSafe(fx.root, { maxDepth: 2 });
+      assert.equal(rootTree.ok, true);
+      assert.equal(
+        rootTree.nodes.some((n) => n.name === "escape-link"),
+        false,
+        "escape-link pointing outside workspace must not be listed"
+      );
+    }
+  } finally {
+    fx.cleanup();
+  }
+});

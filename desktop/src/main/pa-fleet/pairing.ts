@@ -41,7 +41,7 @@ function buildAuthHeaders(token: string, jsonBody = false): Record<string, strin
   const clean = String(token ?? "").trim();
   if (clean) {
     headers.Authorization = `Bearer ${clean}`;
-    headers["X-PA-Token"] = clean;
+    headers["X-Equaxis-Token"] = clean;
   }
   return headers;
 }
@@ -95,7 +95,7 @@ export async function claimPairingCodeHttp(params: {
   pairCode: string;
   deviceId: string;
   deviceName: string;
-  role: PaDeviceRole;
+  role: PaDeviceRole | "desktop";
   platform: string;
   publicKey?: string;
 }): Promise<{
@@ -140,7 +140,7 @@ export interface PairStatusPollResult {
   status: "pending" | "claimed" | "approved" | "rejected" | "expired" | "consumed";
   deviceId?: string;
   name?: string;
-  role?: PaDeviceRole;
+  role?: PaDeviceRole | "desktop";
   deviceToken?: string;
   approvalSecret?: string;
   relayCapabilities?: string[];
@@ -362,7 +362,7 @@ export async function executeNodePairClaim(params: {
     pairCode: params.pairCode,
     deviceId,
     deviceName: nodeName,
-    role: "node",
+    role: "desktop",
     platform: process.platform
   });
 

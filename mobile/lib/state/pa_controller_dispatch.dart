@@ -353,16 +353,62 @@ extension PaControllerDispatch on PaController {
     required String decision,
     String? responseValue,
   }) {
-    _busyApprovalIds.add(approvalId);
+    final cleanNodeId = nodeId.trim();
+    final cleanApprovalId = approvalId.trim();
+    if (cleanNodeId.isEmpty || cleanApprovalId.isEmpty) return;
+    if (transport.currentStatus.phase != PaConnectionPhase.open) {
+      _showNotice('连接未就绪，审批操作未发送', isError: true);
+      return;
+    }
+
+    final cmdId = _nextCmdId();
+    final myAuthGen = _authGen;
+    _busyApprovalIds.add(cleanApprovalId);
     _safeNotify();
-    transport.sendFrame({
+
+    final tmr = Timer(commandTimeout, () {
+      final p = _pendingCmds.remove(cmdId);
+      if (p == null || p.authGen != _authGen) return;
+      final stillPending = _pendingCmds.values.any(
+        (other) => other.action == 'resolve_approval' && other.approvalId == cleanApprovalId,
+      );
+      if (!stillPending) {
+        _busyApprovalIds.remove(cleanApprovalId);
+      }
+      _showNotice('审批响应超时，请重试', isError: true);
+      _safeNotify();
+    });
+
+    _pendingCmds[cmdId] = _PendingCommand(
+      cmdId: cmdId,
+      action: 'resolve_approval',
+      nodeId: cleanNodeId,
+      authGen: myAuthGen,
+      sessionId: sessionId,
+      approvalId: cleanApprovalId,
+      timer: tmr,
+    );
+
+    final sent = transport.sendFrame({
       'type': 'approve_action',
-      'nodeId': nodeId,
+      'cmdId': cmdId,
+      'nodeId': cleanNodeId,
       'sessionId': sessionId,
-      'approvalId': approvalId,
+      'approvalId': cleanApprovalId,
       'decision': decision,
       'responseValue': ?responseValue,
     });
+    if (!sent) {
+      _pendingCmds.remove(cmdId)?.timer?.cancel();
+      final stillPending = _pendingCmds.values.any(
+        (other) => other.action == 'resolve_approval' && other.approvalId == cleanApprovalId,
+      );
+      if (!stillPending) {
+        _busyApprovalIds.remove(cleanApprovalId);
+      }
+      _showNotice('审批发送失败，请检查网络连接后重试', isError: true);
+      _safeNotify();
+    }
   }
 
   void flushOfflineItem(String id) {

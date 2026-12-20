@@ -40,6 +40,33 @@ class ThrowingSaveOutboxStore extends PaLocalStore {
   }
 }
 
+class _SlowClaimTransport extends FakePaTransportClient {
+  int claimCalls = 0;
+  final Completer<({String pairId, String verifyCode, String expiresAt})> claimCompleter =
+      Completer<({String pairId, String verifyCode, String expiresAt})>();
+
+  @override
+  Future<({String pairId, String verifyCode, String expiresAt})> claimPair({
+    required String relayUrl,
+    required String deviceId,
+    required String deviceName,
+    String? pairId,
+    String? pairCode,
+  }) {
+    claimCalls += 1;
+    return claimCompleter.future;
+  }
+
+  @override
+  Future<({String status, String? deviceToken, String? deviceId})> readPairStatus({
+    required String relayUrl,
+    required String pairId,
+    required String deviceId,
+  }) async {
+    return (status: 'pending_approval', deviceToken: null, deviceId: deviceId);
+  }
+}
+
 class QueuedOutboxKvBackend extends MemoryKvBackend {
   final List<Completer<bool>> _gateQueue = [];
   int failNextOutboxWrites = 0;
@@ -1441,6 +1468,257 @@ void main() {
       await ctrl.restoreRecoverableUnsent();
       expect(ctrl.outbox.length, PaLocalStore.maxOutboxItems);
       expect(ctrl.hasRecoverableUnsent, isFalse);
+    });
+  });
+
+  group('P1 移动端防回归：bypass 下拉、审批全路径解锁与配对防双击', () {
+    testWidgets('ChatScreen 支持 bypass 权限模式不崩溃，且对未知模式安全归一化为 default', (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final store = PaLocalStore(MemoryKvBackend());
+      await store.saveRelayUrl('https://relay.local');
+      await store.saveToken('eqdv_bypass_ui');
+
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(store: store, transport: transport);
+      addTearDown(ctrl.dispose);
+
+      emitTwoProjectFleet(transport);
+      await tester.pump();
+
+      await tester.pumpWidget(EquaxisMobileApp(controller: ctrl));
+      await tester.pump();
+
+      // 切换到返回 permissionMode: 'bypass' 的远端历史会话 -> 不得抛出 DropdownButton AssertionError
+      await ctrl.selectSession(
+        const PaSessionSummary(
+          sessionId: 'sess_bypass',
+          sessionFile: 'sess_bypass.jsonl',
+          cwd: 'C:/work/projA',
+          title: 'Bypass 会话',
+          preview: '',
+          updatedAt: '2026-12-20T00:00:00Z',
+          isRunning: false,
+          status: 'idle',
+          pendingApprovalCount: 0,
+        ),
+      );
+      final histReq1 = transport.sentFrames.lastWhere((f) => f['action'] == 'get_session_history');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': histReq1['cmdId'],
+        'nodeId': 'win-1',
+        'action': 'get_session_history',
+        'ok': true,
+        'data': {
+          'sessionId': 'sess_bypass',
+          'cwd': 'C:/work/projA',
+          'permissionMode': 'bypass',
+          'messages': [],
+          'total': 0,
+        },
+      });
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(ctrl.permissionMode, 'bypass');
+
+      final dropdown = tester.widget<DropdownButton<String>>(
+        find.byKey(const Key('chat_permission_mode_dropdown')),
+      );
+      expect(dropdown.value, 'bypass');
+      expect(find.text('沙箱直通'), findsAtLeastNWidgets(1));
+
+      // 服务端下发未知模式时安全归一化为 default，渲染不崩溃
+      await ctrl.selectSession(
+        const PaSessionSummary(
+          sessionId: 'sess_unknown_mode',
+          sessionFile: 'sess_unknown_mode.jsonl',
+          cwd: 'C:/work/projA',
+          title: '未知模式会话',
+          preview: '',
+          updatedAt: '2026-12-20T00:00:00Z',
+          isRunning: false,
+          status: 'idle',
+          pendingApprovalCount: 0,
+        ),
+      );
+      final histReq2 = transport.sentFrames.lastWhere((f) => f['action'] == 'get_session_history');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': histReq2['cmdId'],
+        'nodeId': 'win-1',
+        'action': 'get_session_history',
+        'ok': true,
+        'data': {
+          'sessionId': 'sess_unknown_mode',
+          'cwd': 'C:/work/projA',
+          'permissionMode': 'future_unrecognized_mode',
+          'messages': [],
+          'total': 0,
+        },
+      });
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(ctrl.permissionMode, 'default');
+    });
+
+    test('resolveApproval 透传 cmdId，并在失败/断连/sendFrame 失败/超时四条路径均立即释放 _busyApprovalIds', () async {
+      final store = PaLocalStore(MemoryKvBackend());
+      await store.saveRelayUrl('https://relay.local');
+      await store.saveToken('eqdv_approval_unlock');
+
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(
+        store: store,
+        transport: transport,
+        commandTimeout: const Duration(milliseconds: 35),
+      );
+      addTearDown(ctrl.dispose);
+
+      transport.emitFrame({
+        'type': 'fleet_state',
+        'nodes': [
+          {
+            'nodeId': 'win-1',
+            'name': '主机1',
+            'platform': 'win32',
+            'online': true,
+            'projects': [],
+            'pendingApprovals': [
+              {
+                'id': 'apr_fail',
+                'sessionId': 's1',
+                'toolName': 'shell',
+                'risk': 'high',
+                'summary': 'cmd fail',
+              },
+              {
+                'id': 'apr_timeout',
+                'sessionId': 's1',
+                'toolName': 'shell',
+                'risk': 'high',
+                'summary': 'cmd timeout',
+              },
+              {
+                'id': 'apr_disc',
+                'sessionId': 's1',
+                'toolName': 'shell',
+                'risk': 'high',
+                'summary': 'cmd disconnect',
+              },
+              {
+                'id': 'apr_ok',
+                'sessionId': 's1',
+                'toolName': 'shell',
+                'risk': 'low',
+                'summary': 'cmd ok',
+              },
+            ],
+          },
+        ],
+        'offlineQueue': [],
+      });
+      await pumpEventQueue();
+
+      // 1) cmd_result ok: false -> 立刻释放 busy 并展示错误提示
+      ctrl.resolveApproval(nodeId: 'win-1', sessionId: 's1', approvalId: 'apr_fail', decision: 'approve');
+      expect(ctrl.isApprovalBusy('apr_fail'), isTrue);
+      final frameFail = transport.sentFrames.lastWhere((f) => f['type'] == 'approve_action');
+      expect(frameFail['cmdId'], isA<String>());
+      expect((frameFail['cmdId'] as String).isNotEmpty, isTrue);
+
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': frameFail['cmdId'],
+        'nodeId': 'win-1',
+        'action': 'resolve_approval',
+        'ok': false,
+        'error': 'HMAC expired',
+      });
+      await pumpEventQueue();
+      expect(ctrl.isApprovalBusy('apr_fail'), isFalse);
+      expect(ctrl.noticeIsError, isTrue);
+      expect(ctrl.noticeText, contains('HMAC expired'));
+
+      // 2) 超时无响应 -> commandTimeout 自动释放 busy 并提示超时
+      ctrl.resolveApproval(nodeId: 'win-1', sessionId: 's1', approvalId: 'apr_timeout', decision: 'approve');
+      expect(ctrl.isApprovalBusy('apr_timeout'), isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 65));
+      expect(ctrl.isApprovalBusy('apr_timeout'), isFalse);
+      expect(ctrl.noticeIsError, isTrue);
+      expect(ctrl.noticeText, contains('超时'));
+
+      // 3) 审批在途断连 -> _clearPendingRemoteQueriesOnDisconnect 同步释放 busy
+      ctrl.resolveApproval(nodeId: 'win-1', sessionId: 's1', approvalId: 'apr_disc', decision: 'reject');
+      expect(ctrl.isApprovalBusy('apr_disc'), isTrue);
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.closed, error: 'drop'));
+      await pumpEventQueue();
+      expect(ctrl.isApprovalBusy('apr_disc'), isFalse);
+
+      // 4) 断连态调用 resolveApproval（sendFrame 返回 false）-> 立即释放 busy 且提示错误
+      ctrl.resolveApproval(nodeId: 'win-1', sessionId: 's1', approvalId: 'apr_ok', decision: 'approve');
+      expect(ctrl.isApprovalBusy('apr_ok'), isFalse);
+      expect(ctrl.noticeIsError, isTrue);
+
+      // 5) 恢复连接后成功审批 -> 精确按 cmdId 释放并移出列表
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.open));
+      await pumpEventQueue();
+      ctrl.resolveApproval(nodeId: 'win-1', sessionId: 's1', approvalId: 'apr_ok', decision: 'approve');
+      expect(ctrl.isApprovalBusy('apr_ok'), isTrue);
+      final frameOk = transport.sentFrames.lastWhere((f) => f['type'] == 'approve_action');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': frameOk['cmdId'],
+        'nodeId': 'win-1',
+        'action': 'resolve_approval',
+        'ok': true,
+        'data': {'ok': true},
+      });
+      await pumpEventQueue();
+      expect(ctrl.isApprovalBusy('apr_ok'), isFalse);
+      expect(ctrl.currentApprovals.any((a) => a.id == 'apr_ok'), isFalse);
+    });
+
+    testWidgets('PairingScreen 提交中禁用按钮防止双击作废一次性配对码', (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final store = PaLocalStore(MemoryKvBackend());
+      final transport = _SlowClaimTransport();
+      final ctrl = PaController(store: store, transport: transport);
+      addTearDown(ctrl.dispose);
+
+      await tester.pumpWidget(EquaxisMobileApp(controller: ctrl));
+      await tester.pump();
+
+      await tester.enterText(find.byKey(const Key('pair_code_input')), '654321');
+      await tester.pump();
+
+      // 连续点击两次提交按钮
+      await tester.tap(find.byKey(const Key('pair_submit_btn')));
+      await tester.pump();
+      expect(find.text('正在配对…'), findsOneWidget);
+      final btnWhileSubmitting = tester.widget<FilledButton>(find.byKey(const Key('pair_submit_btn')));
+      expect(btnWhileSubmitting.onPressed, isNull);
+
+      await tester.tap(find.byKey(const Key('pair_submit_btn')), warnIfMissed: false);
+      await tester.pump();
+      expect(transport.claimCalls, 1, reason: '提交中再次点击不得重复调用 claimPair');
+
+      transport.claimCompleter.complete((
+        pairId: 'pr_once',
+        verifyCode: '8899',
+        expiresAt: '2099-01-01T00:00:00Z',
+      ));
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(const Key('pair_verify_code')), findsOneWidget);
+      expect(find.text('8899'), findsOneWidget);
+      ctrl.cancelPendingPair();
+      await tester.pump();
     });
   });
 }

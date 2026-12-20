@@ -85,16 +85,24 @@ abstract class PaTransportClient {
   void dispose();
 }
 
-/// 默认基于 HTTP + 加密 WebSocket (WSS) 的 PA Relay 客户端（含 15s 前台保活与抖动退避重连）
+/// 默认基于 HTTP + 加密 WebSocket (WSS) 的 PA Relay 客户端（含 15s 前台保活、握手/HTTP 超时与抖动退避重连）
 class DefaultPaTransportClient implements PaTransportClient {
   DefaultPaTransportClient({
     http.Client? httpClient,
     PaWebSocketConnector? wsConnector,
+    this.wsConnectTimeout = const Duration(seconds: 10),
+    this.httpTimeout = const Duration(seconds: 15),
+    this.foregroundPingTimeout = const Duration(seconds: 3),
+    this.connectingStallThreshold = const Duration(seconds: 8),
   })  : _http = httpClient ?? http.Client(),
         _wsConnector = wsConnector ?? WebSocketChannel.connect;
 
   final http.Client _http;
   final PaWebSocketConnector _wsConnector;
+  final Duration wsConnectTimeout;
+  final Duration httpTimeout;
+  final Duration foregroundPingTimeout;
+  final Duration connectingStallThreshold;
   final _framesCtrl = StreamController<Map<String, dynamic>>.broadcast();
   final _statusCtrl = StreamController<PaTransportStatus>.broadcast();
   final _rng = Random();
@@ -104,6 +112,8 @@ class DefaultPaTransportClient implements PaTransportClient {
   StreamSubscription<dynamic>? _sub;
   Timer? _pingTimer;
   Timer? _reconnectTimer;
+  Timer? _foregroundPongTimer;
+  DateTime? _connectingStartedAt;
 
   int _connGen = 0;
   int _missedPongs = 0;
@@ -200,6 +210,7 @@ class DefaultPaTransportClient implements PaTransportClient {
     await _closeCurrentSocket();
     if (_disposed || _stopped || _revoked || myGen != _connGen) return;
 
+    _connectingStartedAt = DateTime.now();
     _emitStatus(
       PaTransportStatus(
         phase: PaConnectionPhase.connecting,
@@ -212,7 +223,7 @@ class DefaultPaTransportClient implements PaTransportClient {
       final uri = buildWsUri(_relayUrl, _token);
       channel = _wsConnector(uri);
       _channel = channel;
-      await channel.ready;
+      await channel.ready.timeout(wsConnectTimeout);
       if (_disposed || _stopped || _revoked || myGen != _connGen) {
         try {
           await channel.sink.close(1000, 'superseded');
@@ -225,6 +236,7 @@ class DefaultPaTransportClient implements PaTransportClient {
         return;
       }
 
+      _connectingStartedAt = null;
       _retryDelayMs = 500;
       _missedPongs = 0;
       _emitStatus(
@@ -239,6 +251,8 @@ class DefaultPaTransportClient implements PaTransportClient {
         (raw) {
           if (myGen != _connGen || _disposed) return;
           _missedPongs = 0;
+          _foregroundPongTimer?.cancel();
+          _foregroundPongTimer = null;
           try {
             final parsed = jsonDecode(raw.toString());
             if (parsed is Map) {
@@ -262,9 +276,12 @@ class DefaultPaTransportClient implements PaTransportClient {
         cancelOnError: true,
       );
     } catch (err) {
-      if (channel != null && !identical(_channel, channel)) {
+      if (channel != null) {
         try {
-          await channel.sink.close(1000, 'superseded');
+          await channel.sink.close(
+            1000,
+            identical(_channel, channel) ? 'connect failed' : 'superseded',
+          );
         } catch (_) {
           // 忽略已被新连接取代或已关闭的通道异常
         }
@@ -276,6 +293,7 @@ class DefaultPaTransportClient implements PaTransportClient {
 
   void _handleDisconnect(int myGen, {int? closeCode, String? error}) {
     if (myGen != _connGen || _disposed) return;
+    _connectingStartedAt = null;
     _stopKeepalive();
     final sub = _sub;
     _sub = null;
@@ -354,6 +372,8 @@ class DefaultPaTransportClient implements PaTransportClient {
   void _stopKeepalive() {
     _pingTimer?.cancel();
     _pingTimer = null;
+    _foregroundPongTimer?.cancel();
+    _foregroundPongTimer = null;
     _missedPongs = 0;
   }
 
@@ -377,6 +397,7 @@ class DefaultPaTransportClient implements PaTransportClient {
     _stopped = true;
     _token = '';
     _connGen += 1;
+    _connectingStartedAt = null;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _retryDelayMs = 500;
@@ -404,14 +425,35 @@ class DefaultPaTransportClient implements PaTransportClient {
     _foreground = visible;
     if (_disposed) return;
     if (!visible) {
-      // 切入后台后暂停退避重连定时器，切回前台时立即唤醒重连
+      // 切入后台后暂停退避重连与前台探测定时器，切回前台时立即唤醒重连
       _reconnectTimer?.cancel();
       _reconnectTimer = null;
+      _foregroundPongTimer?.cancel();
+      _foregroundPongTimer = null;
       return;
     }
     if (_stopped || _revoked || _relayUrl.isEmpty || _token.isEmpty) return;
     if (_status.phase == PaConnectionPhase.open) {
-      sendFrame({'type': 'ping', 'ts': DateTime.now().millisecondsSinceEpoch});
+      final probeGen = _connGen;
+      _foregroundPongTimer?.cancel();
+      final sent = sendFrame({'type': 'ping', 'ts': DateTime.now().millisecondsSinceEpoch});
+      if (!sent) {
+        unawaited(reconnectNow());
+        return;
+      }
+      _foregroundPongTimer = Timer(foregroundPingTimeout, () {
+        _foregroundPongTimer = null;
+        if (_disposed || !_foreground || _stopped || _revoked) return;
+        if (probeGen != _connGen || _status.phase != PaConnectionPhase.open) return;
+        unawaited(reconnectNow());
+      });
+      return;
+    }
+    if (_status.phase == PaConnectionPhase.connecting) {
+      final startedAt = _connectingStartedAt;
+      if (startedAt != null && DateTime.now().difference(startedAt) >= connectingStallThreshold) {
+        unawaited(reconnectNow());
+      }
       return;
     }
     if (_reconnectTimer != null ||
@@ -437,9 +479,10 @@ class DefaultPaTransportClient implements PaTransportClient {
       if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
       ...?extraHeaders,
     };
-    final res = method == 'POST'
-        ? await _http.post(uri, headers: headers, body: jsonEncode(body ?? const {}))
-        : await _http.get(uri, headers: headers);
+    final res = await (method == 'POST'
+            ? _http.post(uri, headers: headers, body: jsonEncode(body ?? const {}))
+            : _http.get(uri, headers: headers))
+        .timeout(httpTimeout);
     final decoded = res.body.isNotEmpty ? jsonDecode(res.body) : <String, dynamic>{};
     final map = decoded is Map
         ? decoded.map((k, v) => MapEntry(k.toString(), v))

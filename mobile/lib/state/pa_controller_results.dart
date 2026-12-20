@@ -4,16 +4,59 @@ part of 'pa_controller.dart';
 extension PaControllerResults on PaController {
   void _onCmdResult(Map<String, dynamic> frame) {
     final cmdId = frame['cmdId']?.toString() ?? '';
-    final req = cmdId.isNotEmpty ? _pendingCmds.remove(cmdId) : null;
+    _PendingCommand? req = cmdId.isNotEmpty ? _pendingCmds.remove(cmdId) : null;
+    final rawAction = frame['action']?.toString() ?? '';
+    // 兼容旧版中继将 approve_action 的 cmdId 重写为 app_* 时按 nodeId 回退匹配
+    if (req == null &&
+        rawAction == 'resolve_approval' &&
+        (cmdId.isEmpty || cmdId.startsWith('app_'))) {
+      final frameNodeId = frame['nodeId']?.toString() ?? '';
+      String? matchedKey;
+      for (final entry in _pendingCmds.entries) {
+        if (entry.value.action == 'resolve_approval' &&
+            (frameNodeId.isEmpty || entry.value.nodeId == frameNodeId)) {
+          matchedKey = entry.key;
+          break;
+        }
+      }
+      if (matchedKey != null) {
+        req = _pendingCmds.remove(matchedKey);
+      }
+    }
     req?.timer?.cancel();
     if (req != null && req.authGen != _authGen) return;
 
     final ok = frame['ok'] == true;
-    final action = frame['action']?.toString() ?? req?.action ?? '';
+    final action = rawAction.isNotEmpty ? rawAction : (req?.action ?? '');
     final nodeId = frame['nodeId']?.toString() ?? req?.nodeId ?? _activeNodeId;
     final data = frame['data'] is Map
         ? (frame['data'] as Map).map((k, v) => MapEntry(k.toString(), v))
         : <String, dynamic>{};
+
+    if (action == 'resolve_approval') {
+      final targetApprovalId = (req?.approvalId.isNotEmpty == true)
+          ? req!.approvalId
+          : (data['approvalId']?.toString() ?? frame['approvalId']?.toString() ?? '');
+      if (targetApprovalId.isNotEmpty) {
+        final stillPending = _pendingCmds.values.any(
+          (other) => other.action == 'resolve_approval' && other.approvalId == targetApprovalId,
+        );
+        if (!stillPending) {
+          _busyApprovalIds.remove(targetApprovalId);
+        }
+      }
+      if (ok) {
+        if (targetApprovalId.isNotEmpty) {
+          _liveApprovals[nodeId]?.remove(targetApprovalId);
+          _resolvedApprovalAt[targetApprovalId] = DateTime.now().millisecondsSinceEpoch;
+        }
+      } else {
+        final err = frame['error']?.toString().trim() ?? '';
+        _showNotice(err.isNotEmpty ? '审批处理失败：$err' : '审批处理失败，请重试', isError: true);
+      }
+      _safeNotify();
+      return;
+    }
 
     if (action == 'get_status') {
       _isSyncing = false;
@@ -310,7 +353,7 @@ extension PaControllerResults on PaController {
           sid == activeSessionId &&
           req != null &&
           req.navGen == _navGen) {
-        _permissionMode = data['permissionMode'].toString();
+        _permissionMode = normalizePermissionMode(data['permissionMode'].toString());
       }
       final inc = (data['messages'] is List ? data['messages'] as List : const [])
           .whereType<Map>()

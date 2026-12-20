@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { assertPathInsideBase, isSameOrInside } from "#protocol/path-safety";
 import { redactSecretText } from "#protocol/secrets";
 import type {
   FileReadResult,
@@ -7,7 +8,7 @@ import type {
   PaRemoteFilesListResult,
   PaRemoteReadFileResult
 } from "../../shared/protocol.js";
-import { isPathWithinRoot, isSameFsPath, resolveNearestCanonicalPath } from "./shared.js";
+import { resolveNearestCanonicalPath } from "./shared.js";
 
 const IGNORE_TREE_DIRS = new Set([
   ".git",
@@ -94,7 +95,7 @@ function walkWorkspaceDir(
         // catch-ok: 悬空符号链接忽略
         continue;
       }
-      if (!isPathWithinRoot(realRoot, realLink)) continue;
+      if (!isSameOrInside(realRoot, realLink)) continue;
       try {
         const st = fs.statSync(realLink);
         isDir = st.isDirectory();
@@ -176,17 +177,20 @@ export function listWorkspaceFilesSafe(
     return { ok: false, root: realRoot, dirPath: "", nodes: [], error: "Invalid dirPath" };
   }
 
-  const candidateDir = cleanDir
-    ? resolveNearestCanonicalPath(path.resolve(realRoot, cleanDir))
-    : realRoot;
-  if (!isPathWithinRoot(realRoot, candidateDir)) {
-    return {
-      ok: false,
-      root: realRoot,
-      dirPath: cleanDir,
-      nodes: [],
-      error: `Refusing dirPath outside workspace root: ${cleanDir}`
-    };
+  let candidateDir = realRoot;
+  if (cleanDir) {
+    try {
+      const checked = assertPathInsideBase(cleanDir, realRoot, { allowAbsolute: false });
+      candidateDir = checked.realPath;
+    } catch (err) {
+      return {
+        ok: false,
+        root: realRoot,
+        dirPath: cleanDir,
+        nodes: [],
+        error: err instanceof Error ? err.message : `Invalid dirPath: ${cleanDir}`
+      };
+    }
   }
   if (!fs.existsSync(candidateDir) || !fs.statSync(candidateDir).isDirectory()) {
     return {
@@ -222,14 +226,20 @@ export function readWorkspaceFileSafe(
   }
 
   const realRoot = resolveNearestCanonicalPath(rootDir);
-  const normalizedTarget =
-    path.isAbsolute(cleanInput) || /^[A-Za-z]:[/\\]/.test(cleanInput)
-      ? resolveNearestCanonicalPath(cleanInput)
-      : resolveNearestCanonicalPath(path.resolve(realRoot, cleanInput));
-
-  if (!isPathWithinRoot(realRoot, normalizedTarget) || isSameFsPath(realRoot, normalizedTarget)) {
-    return { ok: false, error: `Refusing filePath outside workspace root: ${cleanInput}` };
+  let checked: { realPath: string; relPath: string };
+  try {
+    checked = assertPathInsideBase(cleanInput, realRoot, { allowAbsolute: true });
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : `Invalid filePath: ${cleanInput}`
+    };
   }
+  const relPosix = checked.relPath.replace(/\\/g, "/");
+  if (!relPosix || relPosix === ".") {
+    return { ok: false, error: "filePath must reference a file inside workspace" };
+  }
+  const normalizedTarget = checked.realPath;
   if (!fs.existsSync(normalizedTarget)) {
     return { ok: false, error: `File not found: ${cleanInput}` };
   }
@@ -238,7 +248,6 @@ export function readWorkspaceFileSafe(
     return { ok: false, error: `Target is not a regular file: ${cleanInput}` };
   }
 
-  const relPosix = path.relative(realRoot, normalizedTarget).replace(/\\/g, "/");
   const mediaSpec = resolveMediaSpec(relPosix);
   if (mediaSpec) {
     if (stat.size > MEDIA_MAX_BYTES) {

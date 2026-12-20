@@ -174,6 +174,14 @@ extension PaControllerTransport on PaController {
 
   void _clearPendingRemoteQueriesOnDisconnect() {
     _cancelPendingReadOnlyQueries();
+    _pendingCmds.removeWhere((_, p) {
+      if (p.action == 'resolve_approval') {
+        p.timer?.cancel();
+        return true;
+      }
+      return false;
+    });
+    _busyApprovalIds.clear();
     _isSyncing = false;
 
     if (_diffLoading) {

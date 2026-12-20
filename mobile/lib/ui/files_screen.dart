@@ -6,16 +6,100 @@ import '../models/pa_protocol.dart';
 import '../state/pa_controller.dart';
 import '../theme/equaxis_theme.dart';
 
+const double kMaxCodeViewportWidth = 4096.0;
+
+/// 文件预览解码与按行拆分记忆化缓存，防止后台 35ms 流式事件导致重复 Base64 解码与全文 split
+class FilesPreviewMemoCache {
+  String _imgRelPath = '';
+  int _imgDataLen = -1;
+  int _imgDataHash = 0;
+  String? _imgDataRef;
+  Uint8List? _imgBytes;
+  int imageDecodeCount = 0;
+
+  String _codeRelPath = '';
+  int _codeLen = -1;
+  int _codeHash = 0;
+  String? _codeRef;
+  List<String> _codeLines = const [''];
+  int _codeMaxChars = 0;
+  double _codeGutterWidth = 38.0;
+  int codeSplitCount = 0;
+
+  Uint8List? resolveImageBytes(PaRemoteFileReadState file) {
+    final raw = file.dataUrl;
+    if (file.mediaKind != 'image' || raw == null || raw.isEmpty) {
+      return null;
+    }
+    final same = _imgRelPath == file.relPath &&
+        (identical(_imgDataRef, raw) ||
+            (_imgDataLen == raw.length && _imgDataHash == raw.hashCode));
+    if (!same) {
+      _imgRelPath = file.relPath;
+      _imgDataLen = raw.length;
+      _imgDataHash = raw.hashCode;
+      _imgDataRef = raw;
+      _imgBytes = file.decodeImageBytes();
+      imageDecodeCount += 1;
+    }
+    return _imgBytes;
+  }
+
+  ({List<String> lines, int maxChars, double gutterWidth}) resolveCodeLayout(
+    PaRemoteFileReadState file,
+  ) {
+    final content = file.content;
+    final same = _codeRelPath == file.relPath &&
+        (identical(_codeRef, content) ||
+            (_codeLen == content.length && _codeHash == content.hashCode));
+    if (!same) {
+      final lines = content.isEmpty ? const [''] : content.split('\n');
+      final lineDigits = math.max(2, lines.length.toString().length);
+      final gutterWidth = (lineDigits * 8.0 + 18.0).clamp(38.0, 68.0);
+      var maxChars = 0;
+      for (final line in lines) {
+        if (line.length > maxChars) maxChars = line.length;
+      }
+      _codeRelPath = file.relPath;
+      _codeLen = content.length;
+      _codeHash = content.hashCode;
+      _codeRef = content;
+      _codeLines = lines;
+      _codeMaxChars = maxChars;
+      _codeGutterWidth = gutterWidth;
+      codeSplitCount += 1;
+    }
+    return (lines: _codeLines, maxChars: _codeMaxChars, gutterWidth: _codeGutterWidth);
+  }
+
+  void clear() {
+    _imgRelPath = '';
+    _imgDataLen = -1;
+    _imgDataHash = 0;
+    _imgDataRef = null;
+    _imgBytes = null;
+    _codeRelPath = '';
+    _codeLen = -1;
+    _codeHash = 0;
+    _codeRef = null;
+    _codeLines = const [''];
+    _codeMaxChars = 0;
+    _codeGutterWidth = 38.0;
+  }
+}
+
 /// 远端工作区只读文件树浏览器与文件查看页（严格对齐 node-files.ts 协议）
 class FilesScreen extends StatefulWidget {
   const FilesScreen({
     super.key,
     required this.controller,
     this.initialFilePath,
+    this.previewCache,
   });
 
   final PaController controller;
   final String? initialFilePath;
+  final FilesPreviewMemoCache? previewCache;
 
   @override
   State<FilesScreen> createState() => _FilesScreenState();
@@ -24,13 +108,20 @@ class FilesScreen extends StatefulWidget {
 class _FilesScreenState extends State<FilesScreen> {
   final _filterCtrl = TextEditingController();
   final Set<String> _expandedDirs = {};
+  late final FilesPreviewMemoCache _previewCache;
   String _filterQuery = '';
   bool _viewingFile = false;
   bool _openedDirectlyToFile = false;
+  String _lastObservedNodeId = '';
+  String _lastObservedCwd = '';
+  bool _pendingContextReload = false;
 
   @override
   void initState() {
     super.initState();
+    _previewCache = widget.previewCache ?? FilesPreviewMemoCache();
+    _lastObservedNodeId = widget.controller.activeNodeId;
+    _lastObservedCwd = widget.controller.currentCwd;
     final initial = _cleanRelPath(widget.initialFilePath ?? '');
     if (initial.isNotEmpty) {
       _viewingFile = true;
@@ -49,6 +140,29 @@ class _FilesScreenState extends State<FilesScreen> {
         widget.controller.loadFiles();
       });
     }
+  }
+
+  void _syncContextIfChanged(PaController c) {
+    final nodeId = c.activeNodeId;
+    final cwd = c.currentCwd;
+    if (nodeId == _lastObservedNodeId && cwd == _lastObservedCwd) return;
+    _lastObservedNodeId = nodeId;
+    _lastObservedCwd = cwd;
+    _previewCache.clear();
+    if (nodeId.isEmpty || _pendingContextReload) return;
+    _pendingContextReload = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pendingContextReload = false;
+      if (!mounted) return;
+      if (_viewingFile || _openedDirectlyToFile || _expandedDirs.isNotEmpty) {
+        setState(() {
+          _viewingFile = false;
+          _openedDirectlyToFile = false;
+          _expandedDirs.clear();
+        });
+      }
+      widget.controller.loadFiles();
+    });
   }
 
   @override
@@ -142,6 +256,7 @@ class _FilesScreenState extends State<FilesScreen> {
       animation: widget.controller,
       builder: (context, _) {
         final c = widget.controller;
+        _syncContextIfChanged(c);
         final cwdName = _basename(c.currentCwd);
         final selectedPath = c.selectedFilePath;
 
@@ -627,7 +742,7 @@ class _FilesScreenState extends State<FilesScreen> {
       );
     }
 
-    final imageBytes = file.decodeImageBytes();
+    final imageBytes = _previewCache.resolveImageBytes(file);
     if (imageBytes != null) {
       return InteractiveViewer(
         minScale: 0.5,
@@ -650,20 +765,19 @@ class _FilesScreenState extends State<FilesScreen> {
       return _buildBinaryMetaCard(file, p);
     }
 
-    final lines = file.content.isEmpty ? const [''] : file.content.split('\n');
-    final lineDigits = math.max(2, lines.length.toString().length);
-    final gutterWidth = (lineDigits * 8.0 + 18.0).clamp(38.0, 68.0);
-    var maxChars = 0;
-    for (final line in lines) {
-      if (line.length > maxChars) maxChars = line.length;
-    }
+    final layout = _previewCache.resolveCodeLayout(file);
+    final lines = layout.lines;
+    final gutterWidth = layout.gutterWidth;
+    final maxChars = layout.maxChars;
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final minViewportWidth =
             constraints.maxWidth.isFinite ? constraints.maxWidth : 360.0;
-        final contentWidth =
-            math.max(minViewportWidth, gutterWidth + maxChars * 7.8 + 32.0);
+        final maxViewportWidth = math.max(minViewportWidth, kMaxCodeViewportWidth);
+        final contentWidth = math
+            .max(minViewportWidth, gutterWidth + maxChars * 7.8 + 32.0)
+            .clamp(minViewportWidth, maxViewportWidth);
         return SingleChildScrollView(
           scrollDirection: Axis.horizontal,
           child: SizedBox(

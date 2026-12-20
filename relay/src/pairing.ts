@@ -2,6 +2,7 @@ import {
   PA_MAX_PAIR_ATTEMPTS as MAX_PAIR_ATTEMPTS,
   PA_PAIR_TTL_MS as PAIR_TTL_MS,
   PA_RELAY_CAPABILITIES,
+  canActAsPaNodeRole,
   createPairClaimRateLimiter,
   normalizePairClaimInput
 } from "../../packages/protocol/pa-relay-security.mjs";
@@ -364,7 +365,7 @@ export async function approveCloudPairTicket(sql: SqlStorage, pairId: string) {
   }
 
   const deviceToken = `eqdv_${randomBase64Url(24)}`;
-  const approvalSecret = target.claimed_role === "node" ? `eqdv_${randomBase64Url(24)}` : null;
+  const approvalSecret = canActAsPaNodeRole(target.claimed_role) ? `eqdv_${randomBase64Url(24)}` : null;
   const tokenHash = await sha256Hex(deviceToken);
   const nowIso = new Date().toISOString();
   const devName = target.claimed_name || target.claimed_device_id;

@@ -1,9 +1,20 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 import '../models/pa_protocol.dart';
 import '../state/pa_controller.dart';
 import '../theme/equaxis_theme.dart';
 import 'files_screen.dart';
+
+const double _kMaxDiffViewportWidth = 4096.0;
+
+/// 兼容桌面端短码（D/AD/MD）与 CLI 全称（deleted，忽略大小写）的删除状态判定，避免误伤 added/modified
+bool isDeletedDiffStatus(String raw) {
+  final lower = raw.trim().toLowerCase();
+  if (lower == 'deleted') return true;
+  if (lower.length <= 2 && lower.contains('d')) return true;
+  return false;
+}
 
 class DiffScreen extends StatefulWidget {
   const DiffScreen({super.key, required this.controller});
@@ -16,11 +27,65 @@ class DiffScreen extends StatefulWidget {
 class _DiffScreenState extends State<DiffScreen> {
   final _filterCtrl = TextEditingController();
   String _filterQuery = '';
+  String _lastObservedNodeId = '';
+  String _lastObservedCwd = '';
+  bool _pendingContextReload = false;
+
+  String _cachedPatchPath = '';
+  bool _cachedPatchStaged = false;
+  int _cachedPatchLen = -1;
+  int _cachedPatchHash = 0;
+  String? _cachedPatchRef;
+  List<String> _cachedPatchLines = const [];
+  int _cachedPatchMaxChars = 0;
 
   @override
   void initState() {
     super.initState();
+    _lastObservedNodeId = widget.controller.activeNodeId;
+    _lastObservedCwd = widget.controller.currentCwd;
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.controller.loadDiff();
+    });
+  }
+
+  ({List<String> lines, int maxChars}) _memoizedPatchLines(
+    String filePath,
+    bool staged,
+    String patch,
+  ) {
+    final same = _cachedPatchPath == filePath &&
+        _cachedPatchStaged == staged &&
+        (identical(_cachedPatchRef, patch) ||
+            (_cachedPatchLen == patch.length && _cachedPatchHash == patch.hashCode));
+    if (!same) {
+      final lines = patch.split('\n');
+      var maxChars = 0;
+      for (final line in lines) {
+        if (line.length > maxChars) maxChars = line.length;
+      }
+      _cachedPatchPath = filePath;
+      _cachedPatchStaged = staged;
+      _cachedPatchLen = patch.length;
+      _cachedPatchHash = patch.hashCode;
+      _cachedPatchRef = patch;
+      _cachedPatchLines = lines;
+      _cachedPatchMaxChars = maxChars;
+    }
+    return (lines: _cachedPatchLines, maxChars: _cachedPatchMaxChars);
+  }
+
+  void _syncContextIfChanged(PaController c) {
+    final nodeId = c.activeNodeId;
+    final cwd = c.currentCwd;
+    if (nodeId == _lastObservedNodeId && cwd == _lastObservedCwd) return;
+    _lastObservedNodeId = nodeId;
+    _lastObservedCwd = cwd;
+    if (nodeId.isEmpty || _pendingContextReload) return;
+    _pendingContextReload = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pendingContextReload = false;
       if (!mounted) return;
       widget.controller.loadDiff();
     });
@@ -56,6 +121,7 @@ class _DiffScreenState extends State<DiffScreen> {
       animation: widget.controller,
       builder: (context, _) {
         final c = widget.controller;
+        _syncContextIfChanged(c);
         final ov = c.diffOverview;
         final sf = c.selectedDiffPath;
         final staged = c.diffStaged;
@@ -355,29 +421,11 @@ class _DiffScreenState extends State<DiffScreen> {
                                           style: TextStyle(color: p.textMuted, fontSize: 12.5),
                                         ),
                                       )
-                                    : SingleChildScrollView(
-                                        padding: const EdgeInsets.symmetric(vertical: 8),
-                                        child: SingleChildScrollView(
-                                          scrollDirection: Axis.horizontal,
-                                          child: Column(
-                                            crossAxisAlignment: CrossAxisAlignment.start,
-                                            children: [
-                                              if (patchInfo.truncated)
-                                                Padding(
-                                                  padding: const EdgeInsets.symmetric(
-                                                    horizontal: 12,
-                                                    vertical: 4,
-                                                  ),
-                                                  child: Text(
-                                                    '补丁过大，已按 384 KiB 预算截断',
-                                                    style: TextStyle(color: p.warn, fontSize: 11.5),
-                                                  ),
-                                                ),
-                                              for (final line in patchInfo.patch.split('\n'))
-                                                _buildDiffLine(line, p),
-                                            ],
-                                          ),
-                                        ),
+                                    : _buildVirtualizedPatchView(
+                                        filePath: sf,
+                                        staged: staged,
+                                        patchInfo: patchInfo,
+                                        p: p,
                                       ),
                   ),
                 ),
@@ -452,7 +500,7 @@ class _DiffScreenState extends State<DiffScreen> {
                 style: TextStyle(
                   fontSize: 10.5,
                   fontFamily: 'monospace',
-                  color: f.status.contains('D') ? p.danger : p.ok,
+                  color: isDeletedDiffStatus(f.status) ? p.danger : p.ok,
                 ),
               ),
             ),
@@ -501,6 +549,58 @@ class _DiffScreenState extends State<DiffScreen> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildVirtualizedPatchView({
+    required String filePath,
+    required bool staged,
+    required ({bool loading, String patch, bool truncated, String error}) patchInfo,
+    required EquaxisPalette p,
+  }) {
+    final parsed = _memoizedPatchLines(filePath, staged, patchInfo.patch);
+    final lines = parsed.lines;
+    final maxChars = parsed.maxChars;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (patchInfo.truncated)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            color: p.warn.withValues(alpha: 0.14),
+            child: Text(
+              '补丁过大，已按 384 KiB 预算截断',
+              style: TextStyle(color: p.warn, fontSize: 11.5),
+            ),
+          ),
+        Expanded(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final minViewportWidth =
+                  constraints.maxWidth.isFinite ? constraints.maxWidth : 360.0;
+              final maxViewportWidth = math.max(minViewportWidth, _kMaxDiffViewportWidth);
+              final contentWidth = math
+                  .max(minViewportWidth, maxChars * 7.8 + 32.0)
+                  .clamp(minViewportWidth, maxViewportWidth);
+              return SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SizedBox(
+                  width: contentWidth,
+                  height: constraints.maxHeight,
+                  child: ListView.builder(
+                    key: const Key('diff_patch_list'),
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    itemCount: lines.length,
+                    itemBuilder: (context, idx) => _buildDiffLine(lines[idx], p),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 

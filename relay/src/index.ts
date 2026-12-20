@@ -1,10 +1,18 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   PA_APPROVAL_TTL_MS as APPROVAL_TTL_MS,
+  PA_MAX_JSON_BODY_BYTES as MAX_JSON_BODY_BYTES,
+  PA_MAX_OFFLINE_QUEUE_GLOBAL as MAX_OFFLINE_QUEUE_GLOBAL,
+  PA_MAX_OFFLINE_QUEUE_PER_NODE as MAX_OFFLINE_QUEUE_PER_NODE,
   PA_SAFE_NODE_ID_RE as SAFE_NODE_ID_RE,
   PA_SECURITY_HEADERS as SECURITY_HEADERS,
+  canActAsPaNodeRole,
   canManagePaFleet as canManageFleetDevices,
+  normalizePaCmdId,
+  normalizePaNodeSnapshot,
+  normalizePaProjects,
   toPublicPaRelayError as toPublicRelayError,
+  validateClientWsAuthorization,
   validateNodeWsAuthorization
 } from "../../packages/protocol/pa-relay-security.mjs";
 import {
@@ -112,11 +120,89 @@ function jsonNoStore(data: unknown, status = 200): Response {
   });
 }
 
+const CLIENT_ONLY_FRAME_TYPES = new Set([
+  "client_cmd",
+  "approve_action",
+  "flush_offline_item",
+  "drop_offline_item"
+]);
+
+class PayloadTooLargeError extends Error {
+  readonly statusCode = 413;
+  constructor() {
+    super("payload_too_large");
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+function withSecurityHeaders(res: Response): Response {
+  const headers = new Headers(res.headers);
+  for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
+    headers.set(key, value);
+  }
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers
+  });
+}
+
+function jsonErrorResponse(err: unknown): Response {
+  if (err instanceof PayloadTooLargeError) {
+    return jsonNoStore({ ok: false, error: "payload_too_large" }, 413);
+  }
+  return jsonNoStore({ ok: false, error: toPublicRelayError(err) }, 400);
+}
+
 async function readJsonRequest(request: Request): Promise<Record<string, unknown>> {
-  const text = await request.text();
+  const contentLengthRaw = request.headers.get("Content-Length");
+  if (contentLengthRaw !== null) {
+    const declared = Number.parseInt(contentLengthRaw.trim(), 10);
+    if (Number.isFinite(declared) && declared > MAX_JSON_BODY_BYTES) {
+      throw new PayloadTooLargeError();
+    }
+  }
+  let text: string;
+  if (request.body) {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_JSON_BODY_BYTES) {
+          await reader.cancel().catch(() => {
+            // catch-ok: 超限中止读取流时忽略底层取消异常
+          });
+          throw new PayloadTooLargeError();
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    text = new TextDecoder().decode(merged);
+  } else {
+    const buf = await request.arrayBuffer();
+    if (buf.byteLength > MAX_JSON_BODY_BYTES) {
+      throw new PayloadTooLargeError();
+    }
+    text = new TextDecoder().decode(buf);
+  }
   if (!text.trim()) return {};
   const parsed = JSON.parse(text);
-  return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {};
 }
 
 /**
@@ -416,7 +502,10 @@ export class FleetRelayDO extends DurableObject<Env> {
     };
 
     const tags = this.ctx.getTags(ws);
-    const canManage = tags.includes("auth:master") || tags.includes("auth:client");
+    const canManage =
+      tags.includes("auth:master") ||
+      tags.includes("auth:client") ||
+      tags.includes("auth:desktop");
     const requireManager = (): boolean => {
       if (canManage) return true;
       replyCtl(false, undefined, "forbidden_node_role");
@@ -436,7 +525,7 @@ export class FleetRelayDO extends DurableObject<Env> {
     if (frame.type === "pair_approve") {
       if (!requireManager()) return true;
       const res = await approveCloudPairTicket(this.ctx.storage.sql, String(frame.pairId ?? ""));
-      if (res.ok && res.device?.role === "node") {
+      if (res.ok && res.device && canActAsPaNodeRole(res.device.role)) {
         this.ensureNodePlaceholder(res.device);
       }
       this.broadcastClients(this.buildFleetState());
@@ -513,7 +602,7 @@ export class FleetRelayDO extends DurableObject<Env> {
           expiresAt: claimed.expiresAt
         });
       } catch (err) {
-        return jsonNoStore({ ok: false, error: toPublicRelayError(err) }, 400);
+        return jsonErrorResponse(err);
       }
     }
 
@@ -548,7 +637,7 @@ export class FleetRelayDO extends DurableObject<Env> {
         });
         return jsonNoStore({ ok: true, ...ticket });
       } catch (err) {
-        return jsonNoStore({ ok: false, error: toPublicRelayError(err) }, 400);
+        return jsonErrorResponse(err);
       }
     }
 
@@ -562,13 +651,13 @@ export class FleetRelayDO extends DurableObject<Env> {
         if (!approved.ok) {
           return jsonNoStore({ ok: false, error: approved.error }, approved.statusCode || 400);
         }
-        if (approved.device?.role === "node") {
+        if (approved.device && canActAsPaNodeRole(approved.device.role)) {
           this.ensureNodePlaceholder(approved.device);
         }
         this.broadcastClients(this.buildFleetState());
         return jsonNoStore(approved);
       } catch (err) {
-        return jsonNoStore({ ok: false, error: toPublicRelayError(err) }, 400);
+        return jsonErrorResponse(err);
       }
     }
 
@@ -582,7 +671,7 @@ export class FleetRelayDO extends DurableObject<Env> {
         this.broadcastClients(this.buildFleetState());
         return jsonNoStore(rejected, rejected.ok ? 200 : rejected.statusCode || 400);
       } catch (err) {
-        return jsonNoStore({ ok: false, error: toPublicRelayError(err) }, 400);
+        return jsonErrorResponse(err);
       }
     }
 
@@ -608,7 +697,7 @@ export class FleetRelayDO extends DurableObject<Env> {
         this.broadcastClients(this.buildFleetState());
         return jsonNoStore(revoked);
       } catch (err) {
-        return jsonNoStore({ ok: false, error: toPublicRelayError(err) }, 400);
+        return jsonErrorResponse(err);
       }
     }
 
@@ -621,7 +710,9 @@ export class FleetRelayDO extends DurableObject<Env> {
         ? "auth:master"
         : auth.device?.role === "client"
           ? "auth:client"
-          : "auth:node";
+          : auth.device?.role === "desktop"
+            ? "auth:desktop"
+            : "auth:node";
 
     if (url.pathname === "/ws/node") {
       const nodeCheck = validateNodeWsAuthorization(auth, url.searchParams.get("nodeId"));
@@ -666,6 +757,10 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
 
     if (url.pathname === "/ws/client") {
+      const clientCheck = validateClientWsAuthorization(auth);
+      if (!clientCheck.ok) {
+        return jsonNoStore({ ok: false, error: clientCheck.error }, clientCheck.statusCode);
+      }
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       const clientId = crypto.randomUUID();
@@ -675,7 +770,7 @@ export class FleetRelayDO extends DurableObject<Env> {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    return new Response("Not Found", { status: 404 });
+    return new Response("Not Found", { status: 404, headers: SECURITY_HEADERS });
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
@@ -708,15 +803,30 @@ export class FleetRelayDO extends DurableObject<Env> {
       const nodeId = nodeTag.slice(5);
       const now = new Date().toISOString();
 
+      // 二次防御：禁止节点通道发送任何客户端控制/审批/离线队列帧
+      if (CLIENT_ONLY_FRAME_TYPES.has(String(frame.type ?? ""))) {
+        const cmdId = typeof frame.cmdId === "string" ? frame.cmdId.trim() : "";
+        ws.send(
+          JSON.stringify({
+            type: "cmd_result",
+            ...(cmdId ? { cmdId } : {}),
+            action: frame.type === "approve_action" ? "resolve_approval" : String(frame.action ?? frame.type ?? ""),
+            ok: false,
+            error: "forbidden_node_role"
+          })
+        );
+        return;
+      }
+
       if (frame.type === "node_hello") {
         const name = String(frame.name ?? nodeId).slice(0, 64);
         const platform = String(frame.platform ?? "unknown").slice(0, 32);
-        const projectsJson = JSON.stringify(Array.isArray(frame.projects) ? frame.projects.slice(0, 64) : []);
+        const projectsJson = JSON.stringify(normalizePaProjects(frame.projects));
         const capabilitiesJson = JSON.stringify(
           Array.isArray(frame.capabilities) ? frame.capabilities.slice(0, 32).map(String) : []
         );
-        // 已鉴权单设备节点锁定其真实 deviceId，禁止通过 node_hello 伪造其他设备身份
-        const deviceId = tags.includes("auth:node")
+        // 已鉴权单设备节点（含 node / desktop）锁定其真实 deviceId，禁止通过 node_hello 伪造其他设备身份
+        const deviceId = !tags.includes("auth:master")
           ? senderDeviceId || nodeId
           : typeof frame.deviceId === "string" && frame.deviceId.trim()
             ? frame.deviceId.trim()
@@ -745,9 +855,10 @@ export class FleetRelayDO extends DurableObject<Env> {
       }
 
       if (frame.type === "node_snapshot") {
+        const sanitizedSnapshot = normalizePaNodeSnapshot(frame, nodeId);
         this.ctx.storage.sql.exec(
           `UPDATE nodes SET snapshot_json = ?, last_seen_at = ? WHERE node_id = ?`,
-          JSON.stringify(frame),
+          JSON.stringify(sanitizedSnapshot),
           now,
           nodeId
         );
@@ -788,13 +899,38 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
 
     if (!tags.includes("client")) return;
+    const hasClientControlAuth =
+      tags.includes("auth:master") ||
+      tags.includes("auth:client") ||
+      tags.includes("auth:desktop");
+    if (!hasClientControlAuth) {
+      if (CLIENT_ONLY_FRAME_TYPES.has(String(frame.type ?? ""))) {
+        const cmdId = typeof frame.cmdId === "string" ? frame.cmdId.trim() : "";
+        ws.send(
+          JSON.stringify({
+            type: "cmd_result",
+            ...(cmdId ? { cmdId } : {}),
+            action: frame.type === "approve_action" ? "resolve_approval" : String(frame.action ?? frame.type ?? ""),
+            ok: false,
+            error: "forbidden_node_role"
+          })
+        );
+      }
+      return;
+    }
     const requestClientId = clientTag ? clientTag.slice(7) : "";
 
     if (frame.type === "client_cmd") {
-      const nodeId = String(frame.nodeId ?? "");
-      const cmdId = String(frame.cmdId ?? `c_${Date.now().toString(36)}`);
+      const nodeId = String(frame.nodeId ?? "").trim();
+      const cmdId = normalizePaCmdId(frame.cmdId, {
+        prefix: "c",
+        randomSuffix: crypto.randomUUID().replace(/-/g, "").slice(0, 8)
+      });
       const action = String(frame.action ?? "");
-      const payload = frame.payload && typeof frame.payload === "object" ? frame.payload : {};
+      const payload =
+        frame.payload && typeof frame.payload === "object" && !Array.isArray(frame.payload)
+          ? (frame.payload as Record<string, unknown>)
+          : {};
 
       if (
         this.sendToNode(nodeId, {
@@ -809,17 +945,83 @@ export class FleetRelayDO extends DurableObject<Env> {
       }
 
       if (action === "dispatch_task" && SAFE_NODE_ID_RE.test(nodeId)) {
-        this.ctx.storage.sql.exec(
-          `INSERT OR IGNORE INTO offline_queue (id, node_id, action, payload_json, status, request_client_id, queued_at)
-           VALUES (?, ?, ?, ?, 'queued', ?, ?)`,
-          cmdId,
-          nodeId,
-          action,
-          JSON.stringify(payload),
-          requestClientId,
-          new Date().toISOString()
-        );
-        this.broadcastClients(this.buildFleetState());
+        const registeredNode = this.ctx.storage.sql
+          .exec<{ node_id: string }>("SELECT node_id FROM nodes WHERE node_id = ?", nodeId)
+          .toArray()[0];
+        if (!registeredNode) {
+          ws.send(
+            JSON.stringify({
+              type: "cmd_result",
+              nodeId,
+              cmdId,
+              action,
+              ...(requestClientId ? { requestClientId } : {}),
+              ok: false,
+              error: `Node ${nodeId} is not registered`
+            })
+          );
+          return;
+        }
+        const payloadJson = JSON.stringify(payload);
+        if (new TextEncoder().encode(payloadJson).byteLength > MAX_JSON_BODY_BYTES) {
+          ws.send(
+            JSON.stringify({
+              type: "cmd_result",
+              nodeId,
+              cmdId,
+              action,
+              ...(requestClientId ? { requestClientId } : {}),
+              ok: false,
+              error: "payload_too_large"
+            })
+          );
+          return;
+        }
+        const existingQueueRow = this.ctx.storage.sql
+          .exec<{ id: string }>(
+            "SELECT id FROM offline_queue WHERE id = ? AND node_id = ?",
+            cmdId,
+            nodeId
+          )
+          .toArray()[0];
+        if (!existingQueueRow) {
+          const totalCount =
+            this.ctx.storage.sql
+              .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM offline_queue")
+              .toArray()[0]?.cnt ?? 0;
+          const nodeCount =
+            this.ctx.storage.sql
+              .exec<{ cnt: number }>(
+                "SELECT COUNT(*) AS cnt FROM offline_queue WHERE node_id = ?",
+                nodeId
+              )
+              .toArray()[0]?.cnt ?? 0;
+          if (totalCount >= MAX_OFFLINE_QUEUE_GLOBAL || nodeCount >= MAX_OFFLINE_QUEUE_PER_NODE) {
+            ws.send(
+              JSON.stringify({
+                type: "cmd_result",
+                nodeId,
+                cmdId,
+                action,
+                ...(requestClientId ? { requestClientId } : {}),
+                ok: false,
+                error: "offline_queue_full"
+              })
+            );
+            return;
+          }
+          this.ctx.storage.sql.exec(
+            `INSERT OR IGNORE INTO offline_queue (id, node_id, action, payload_json, status, request_client_id, queued_at)
+             VALUES (?, ?, ?, ?, 'queued', ?, ?)`,
+            cmdId,
+            nodeId,
+            action,
+            payloadJson,
+            requestClientId,
+            new Date().toISOString()
+          );
+          this.broadcastClients(this.buildFleetState());
+        }
         ws.send(
           JSON.stringify({
             type: "dispatch_ack",
@@ -881,7 +1083,10 @@ export class FleetRelayDO extends DurableObject<Env> {
         exp,
         responseValue
       });
-      const cmdId = `app_${Date.now().toString(36)}`;
+      const cmdId = normalizePaCmdId(frame.cmdId, {
+        prefix: "app",
+        randomSuffix: crypto.randomUUID().replace(/-/g, "").slice(0, 8)
+      });
       const payload = {
         sessionId,
         approvalId,
@@ -984,14 +1189,18 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/manifest.webmanifest") {
       return new Response(buildPaManifestJson(), {
-        headers: { "Content-Type": "application/manifest+json; charset=utf-8" }
+        headers: {
+          "Content-Type": "application/manifest+json; charset=utf-8",
+          ...SECURITY_HEADERS
+        }
       });
     }
     if (url.pathname === "/sw.js") {
       return new Response(buildPaServiceWorkerJs(), {
         headers: {
           "Content-Type": "application/javascript; charset=utf-8",
-          "Cache-Control": "no-cache"
+          "Cache-Control": "no-cache",
+          ...SECURITY_HEADERS
         }
       });
     }
@@ -1000,7 +1209,8 @@ export default {
       return new Response(buildPaPwaCss(), {
         headers: {
           "Content-Type": "text/css; charset=utf-8",
-          "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "public, max-age=300"
+          "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "public, max-age=300",
+          ...SECURITY_HEADERS
         }
       });
     }
@@ -1009,7 +1219,8 @@ export default {
       return new Response(buildPaPwaJs(), {
         headers: {
           "Content-Type": "application/javascript; charset=utf-8",
-          "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "public, max-age=300"
+          "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "public, max-age=300",
+          ...SECURITY_HEADERS
         }
       });
     }
@@ -1025,7 +1236,7 @@ export default {
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {
       if (env.ASSETS) {
-        return env.ASSETS.fetch(request);
+        return withSecurityHeaders(await env.ASSETS.fetch(request));
       }
       return new Response(buildPaPwaHtml(), {
         headers: {
