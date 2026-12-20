@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Pencil, Play, Search, Sparkles, Terminal, Trash2, X } from "lucide-react";
 import type { SkillItem, SlashCommandItem } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
 import { useT } from "../../../lib/i18n";
 import { useDesktopStore } from "../../../store/useDesktopStore";
+import { ensureChatPaneVisible } from "../../files/editor-chat-link";
 import { SegmentedControl } from "../SettingsPrimitives";
 import { getCustomizeNextMessageNotice, SavedNoticeBanner } from "./SavedNoticeBanner";
 
@@ -48,21 +49,43 @@ export const SkillsTab: React.FC<SkillsTabProps> = ({
   const [formTriggers, setFormTriggers] = useState("");
   const [formBody, setFormBody] = useState("");
 
+  const mountedRef = useRef(true);
+  const commandsReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      commandsReqSeqRef.current += 1;
+    };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
+    const reqCwd = cwd;
     void api
-      .skillsList({ cwd: cwd || "" })
+      .skillsList({ cwd: reqCwd || "" })
       .then((list) => {
-        if (!cancelled) setSkills(list);
+        if (!cancelled && mountedRef.current && useDesktopStore.getState().cwd === reqCwd) {
+          setSkills(list);
+        }
       })
       .catch(() => {
         // catch-ok: 桥接未就绪或读取技能列表失败时保留当前列表
       });
-    if (refreshNonce > 0 && cwd) {
+    if (refreshNonce > 0 && reqCwd) {
+      const reqSeq = ++commandsReqSeqRef.current;
       void api
-        .commandsList({ cwd })
+        .commandsList({ cwd: reqCwd })
         .then((nextCommands) => {
-          if (!cancelled) useDesktopStore.setState({ slashCommands: nextCommands });
+          if (
+            !cancelled &&
+            mountedRef.current &&
+            commandsReqSeqRef.current === reqSeq &&
+            useDesktopStore.getState().cwd === reqCwd
+          ) {
+            useDesktopStore.setState({ slashCommands: nextCommands });
+          }
         })
         .catch(() => {
           // catch-ok: 刷新斜杠命令失败时保留现有命令缓存
@@ -122,20 +145,27 @@ export const SkillsTab: React.FC<SkillsTabProps> = ({
   const runImmediately = (cmd: SlashCommandItem) => {
     const before = useDesktopStore.getState();
     before.setSettingsOpen(false);
-    before.setSidebarView("sessions");
-    before.setTopMode("code");
-    before.openPane("chat");
+    ensureChatPaneVisible();
     const state = useDesktopStore.getState();
     void state.sendPrompt(`/${cmd.name}`, [], {
       targetSessionId: state.activeSessionId ?? undefined
     });
   };
 
-  const refreshSlashCommands = () => {
-    if (!cwd) return;
+  const refreshSlashCommands = (targetCwd = cwd) => {
+    const reqCwd = targetCwd;
+    if (!reqCwd) return;
+    const reqSeq = ++commandsReqSeqRef.current;
     void api
-      .commandsList({ cwd })
+      .commandsList({ cwd: reqCwd })
       .then((nextCommands) => {
+        if (
+          !mountedRef.current ||
+          commandsReqSeqRef.current !== reqSeq ||
+          useDesktopStore.getState().cwd !== reqCwd
+        ) {
+          return;
+        }
         useDesktopStore.setState({ slashCommands: nextCommands });
       })
       .catch(() => {
@@ -177,13 +207,14 @@ export const SkillsTab: React.FC<SkillsTabProps> = ({
     const targetName = formName.trim();
     const targetScope = formScope;
     const prevPath = editingSkillPath;
+    const reqCwd = cwd;
 
     setSaving(true);
     setErrorMsg(null);
     setSavedNotice(null);
     try {
       let nextList = await api.skillsUpsert({
-        cwd: cwd || "",
+        cwd: reqCwd || "",
         skill: {
           name: targetName,
           scope: targetScope,
@@ -200,25 +231,32 @@ export const SkillsTab: React.FC<SkillsTabProps> = ({
         (item) => item.name === targetName && item.scope === targetScope
       );
       if (prevPath && savedItem && savedItem.filePath !== prevPath) {
-        nextList = await api.skillsDelete({ cwd: cwd || "", filePath: prevPath });
+        nextList = await api.skillsDelete({ cwd: reqCwd || "", filePath: prevPath });
       }
+      if (!mountedRef.current || useDesktopStore.getState().cwd !== reqCwd) return;
       setSkills(nextList);
       setSavedNotice(nextMessageNotice);
       setEditingSkillPath(null);
       setEditorOpen(false);
-      refreshSlashCommands();
+      refreshSlashCommands(reqCwd);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && useDesktopStore.getState().cwd === reqCwd) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
   const handleDeleteSkill = async (filePath: string) => {
+    const reqCwd = cwd;
     setErrorMsg(null);
     setSavedNotice(null);
     try {
-      const nextList = await api.skillsDelete({ cwd: cwd || "", filePath });
+      const nextList = await api.skillsDelete({ cwd: reqCwd || "", filePath });
+      if (!mountedRef.current || useDesktopStore.getState().cwd !== reqCwd) return;
       setSkills(nextList);
       if (editingSkillPath === filePath) {
         setEditingSkillPath(null);
@@ -226,9 +264,11 @@ export const SkillsTab: React.FC<SkillsTabProps> = ({
       }
       setSavedNotice(nextMessageNotice);
       setConfirmDeletePath(null);
-      refreshSlashCommands();
+      refreshSlashCommands(reqCwd);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && useDesktopStore.getState().cwd === reqCwd) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
     }
   };
 

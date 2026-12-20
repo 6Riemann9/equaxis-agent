@@ -1,4 +1,5 @@
 import type { GitWorktreeInfo, PermissionMode } from "@shared/protocol";
+import type { ComposerAttachment } from "../../lib/composer-attachments";
 import { sanitizeRunnableCommand } from "../../lib/chat-interactions";
 import { encodeUtf8ToBase64, getDesktopClient } from "../../lib/client";
 import { resolveEffectiveProjectDefault } from "../../lib/model-identity";
@@ -35,6 +36,11 @@ import {
 } from "./types";
 
 const MAX_TERMINAL_RECENT_OUTPUT = 12_000;
+export const MAX_SAVED_EDITOR_WORKSPACES = 12;
+
+function isWorkspaceScopedAttachment(att: ComposerAttachment): boolean {
+  return att.kind === "quote" || att.kind === "mention";
+}
 
 function stripAnsi(input: string): string {
   return input
@@ -102,23 +108,52 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     storeEpochs.sessionSelect += 1;
 
     const prevState = get();
+    const hasTextDraft = Boolean((prevState.composerDraft ?? "").trim());
+    const remainingUnsignedAttachments = !prevState.activeSessionId
+      ? hasTextDraft
+        ? (prevState.composerAttachments ?? []).filter((att) => !isWorkspaceScopedAttachment(att))
+        : []
+      : [];
     // Selecting a project for an unsent first prompt must not load an old chat over it.
     const keepDraft = !prevState.activeSessionId && prevState.topMode === "code" &&
-      Boolean(prevState.composerDraft || prevState.composerAttachments?.length);
+      Boolean(hasTextDraft || remainingUnsignedAttachments.length > 0);
     const prevNorm = normalizeClientPath(prevState.cwd);
     const nextNorm = normalizeClientPath(trimmed);
     const isProjectChanged = nextNorm !== prevNorm;
     const preserveChatSession = prevState.topMode === "chat";
     if (isProjectChanged && prevNorm) {
-      const hasDirtyDrafts = Object.values(prevState.editorDirty).some(Boolean);
-      if (hasDirtyDrafts) {
+      const dirtyPaths = Object.keys(prevState.editorDirty).filter(
+        (relPath) =>
+          Boolean(prevState.editorDirty[relPath]) && typeof prevState.editorDrafts[relPath] === "string"
+      );
+      if (dirtyPaths.length > 0) {
+        const nextDrafts: Record<string, string> = {};
+        const nextDirty: Record<string, boolean> = {};
+        const nextBaseHashes: Record<string, string> = {};
+        const nextConflicts: Record<string, boolean> = {};
+        for (const relPath of dirtyPaths) {
+          nextDrafts[relPath] = prevState.editorDrafts[relPath];
+          nextDirty[relPath] = true;
+          if (prevState.editorBaseHashes[relPath] !== undefined) {
+            nextBaseHashes[relPath] = prevState.editorBaseHashes[relPath];
+          }
+          if (prevState.editorConflicts[relPath]) {
+            nextConflicts[relPath] = true;
+          }
+        }
+        savedEditorByWorkspace.delete(prevNorm);
         savedEditorByWorkspace.set(prevNorm, {
-          editorDrafts: { ...prevState.editorDrafts },
-          editorDirty: { ...prevState.editorDirty },
-          editorBaseHashes: { ...prevState.editorBaseHashes },
-          editorConflicts: { ...prevState.editorConflicts },
+          editorDrafts: nextDrafts,
+          editorDirty: nextDirty,
+          editorBaseHashes: nextBaseHashes,
+          editorConflicts: nextConflicts,
           activeEditorPath: prevState.activeEditorPath
         });
+        while (savedEditorByWorkspace.size > MAX_SAVED_EDITOR_WORKSPACES) {
+          const oldestWorkspace = savedEditorByWorkspace.keys().next().value;
+          if (oldestWorkspace === undefined) break;
+          savedEditorByWorkspace.delete(oldestWorkspace);
+        }
       } else {
         savedEditorByWorkspace.delete(prevNorm);
       }
@@ -179,23 +214,29 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
                       : prevState.splitSessionId
                 }
               : {}),
-            ...(!preserveChatSession && prevState.activeSessionId ? {
-              composerDraftsBySession: {
-                ...prevState.composerDraftsBySession,
-                [prevState.activeSessionId]: prevState.composerDraft
-              },
-              composerAttachmentsBySession: {
-                ...prevState.composerAttachmentsBySession,
-                [prevState.activeSessionId]: prevState.composerAttachments
-              },
-              reviewCommentsBySession: syncSessionReviewComments(
-                prevState.reviewCommentsBySession,
-                prevState.activeSessionId,
-                prevState.reviewComments
-              ),
-              composerDraft: "",
-              composerAttachments: []
-            } : {}),
+            ...(!preserveChatSession
+              ? prevState.activeSessionId
+                ? {
+                    composerDraftsBySession: {
+                      ...prevState.composerDraftsBySession,
+                      [prevState.activeSessionId]: prevState.composerDraft
+                    },
+                    composerAttachmentsBySession: {
+                      ...prevState.composerAttachmentsBySession,
+                      [prevState.activeSessionId]: prevState.composerAttachments
+                    },
+                    reviewCommentsBySession: syncSessionReviewComments(
+                      prevState.reviewCommentsBySession,
+                      prevState.activeSessionId,
+                      prevState.reviewComments
+                    ),
+                    composerDraft: "",
+                    composerAttachments: []
+                  }
+                : remainingUnsignedAttachments.length !== (prevState.composerAttachments?.length ?? 0)
+                  ? { composerAttachments: remainingUnsignedAttachments }
+                  : {}
+              : {}),
             ...(!preserveChatSession
               ? {
                   activeSessionId: null,

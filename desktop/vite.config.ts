@@ -445,8 +445,7 @@ function resolveManualChunk(id: string): string | undefined {
   if (
     normalized.includes("/node_modules/@pierre/") ||
     normalized.includes("/node_modules/diff/") ||
-    normalized.includes("/node_modules/lru_map/") ||
-    normalized.includes("/node_modules/hast-util-to-html/")
+    normalized.includes("/node_modules/lru_map/")
   ) {
     return "vendor-pierre-diffs";
   }
@@ -516,9 +515,9 @@ function resolveManualChunk(id: string): string | undefined {
     return lucideIconSplitter.classify(normalized);
   }
 
-  // Markdown 与 GFM 解析栈单独分包
+  // Markdown 与 GFM 解析栈单独分包（含 shiki 与 @pierre/diffs 共享的 hast-util-to-html，彻底消除 vendor-pierre-diffs <-> shiki 循环分包）
   if (
-    /\/node_modules\/(react-markdown|remark-[^/]+|rehype-[^/]+|unified|bail|trough|vfile[^/]*|micromark[^/]*|mdast-[^/]+|hast-util-to-jsx-runtime|hast-util-whitespace|unist-[^/]+|zwitch|devlop|ccount|markdown-table|character-entities[^/]*|decode-named-character-reference|stringify-entities|parse-entities|property-information|html-url-attributes|space-separated-tokens|comma-separated-tokens|trim-lines|longest-streak|style-to-[^/]+|inline-style-parser|is-plain-obj|escape-string-regexp|estree-util-is-identifier-name)\//.test(
+    /\/node_modules\/(react-markdown|remark-[^/]+|rehype-[^/]+|unified|bail|trough|vfile[^/]*|micromark[^/]*|mdast-[^/]+|hast-util-to-html|hast-util-to-jsx-runtime|hast-util-whitespace|unist-[^/]+|zwitch|devlop|ccount|markdown-table|character-entities[^/]*|decode-named-character-reference|stringify-entities|parse-entities|property-information|html-url-attributes|space-separated-tokens|comma-separated-tokens|trim-lines|longest-streak|style-to-[^/]+|inline-style-parser|is-plain-obj|escape-string-regexp|estree-util-is-identifier-name)\//.test(
       normalized
     )
   ) {

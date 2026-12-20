@@ -51,14 +51,25 @@ export function dispatchFocusComposer(detail: FocusComposerDetail = {}): void {
   window.dispatchEvent(event);
 }
 
-/** 确保对话面板处于可见状态（切回 sessions 视图并在 Code 模式下打开 chat 窗格） */
+/** 确保对话面板处于可见状态（切回 sessions 视图，Chat 模式下解除遮挡最大化窗格，Code 模式下打开 chat 窗格） */
 export function ensureChatPaneVisible(): void {
   const state = useDesktopStore.getState();
   if (state.sidebarView !== "sessions") {
     state.setSidebarView?.("sessions");
   }
-  if (state.topMode !== "chat") {
-    state.openPane?.("chat");
+  if (state.topMode === "chat") {
+    if (state.chatMaximizedPane && state.chatMaximizedPane !== "chat") {
+      state.setChatMaximizedPane?.(null);
+    }
+    return;
+  }
+  if (state.topMode !== "code") {
+    state.setTopMode?.("code");
+  }
+  state.openPane?.("chat");
+  const latest = useDesktopStore.getState();
+  if (latest.maximizedPane && latest.maximizedPane !== "chat") {
+    latest.setMaximizedPane?.(null);
   }
 }
 

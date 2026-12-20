@@ -73,11 +73,43 @@ export function useModelsTabController() {
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
   const loadSeqRef = useRef(0);
+  const testConnSeqRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
   const presetMenuRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+      testConnSeqRef.current += 1;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const isCurrentLoad = useCallback(
+    (seq: number, reqCwd: string) =>
+      mountedRef.current && loadSeqRef.current === seq && useDesktopStore.getState().cwd === reqCwd,
+    []
+  );
+  const isCurrentTestConn = (seq: number, targetProviderId: string) =>
+    mountedRef.current && testConnSeqRef.current === seq && selectedIdRef.current === targetProviderId;
+
   const showToast = (text: string) => {
+    if (!mountedRef.current) return;
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
     setSavedToast(text);
-    window.setTimeout(() => setSavedToast(null), 1800);
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      if (mountedRef.current) setSavedToast(null);
+    }, 1800);
   };
 
   useEffect(() => {
@@ -103,12 +135,13 @@ export function useModelsTabController() {
 
   const loadSnapshot = useCallback(
     async (preferredProviderId?: string) => {
+      const reqCwd = cwd;
       const seq = ++loadSeqRef.current;
       setLoading(true);
       setErrorMsg(null);
       try {
-        const res = await getDesktopClient().modelsConfigGet({ cwd: cwd || "" });
-        if (loadSeqRef.current !== seq) return;
+        const res = await getDesktopClient().modelsConfigGet({ cwd: reqCwd || "" });
+        if (!isCurrentLoad(seq, reqCwd)) return;
         setSnapshot(res);
         const targetId = resolveNextProviderId(
           res.providers,
@@ -120,25 +153,27 @@ export function useModelsTabController() {
           setSelectedId(targetId);
           selectedIdRef.current = targetId;
           const match = res.providers.find((p) => p.id === targetId);
-          if (match) {
-            setDraft(providerToDraft(match));
-          }
+          if (match) setDraft(providerToDraft(match));
         }
       } catch (err) {
-        if (loadSeqRef.current === seq) {
+        if (isCurrentLoad(seq, reqCwd)) {
           setErrorMsg(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (loadSeqRef.current === seq) {
-          setLoading(false);
-        }
+        if (mountedRef.current && loadSeqRef.current === seq) setLoading(false);
       }
     },
-    [cwd]
+    [cwd, isCurrentLoad]
   );
 
   useEffect(() => {
+    testConnSeqRef.current += 1;
     setPreviewId(null);
+    setSavingSlotId(null);
+    setApplyingPresetId(null);
+    setSavingProvider(false);
+    setTestingConn(false);
+    setTestResult(null);
     void loadSnapshot();
   }, [loadSnapshot]);
 
@@ -212,6 +247,8 @@ export function useModelsTabController() {
   );
 
   const handleSelectProvider = (provider: ModelProviderSummary) => {
+    testConnSeqRef.current += 1;
+    setTestingConn(false);
     setSelectedId(provider.id);
     selectedIdRef.current = provider.id;
     setDraft(providerToDraft(provider));
@@ -231,6 +268,8 @@ export function useModelsTabController() {
         return;
       }
     }
+    testConnSeqRef.current += 1;
+    setTestingConn(false);
     const nextDraft = buildPresetProviderDraft(preset, existingIds);
     setSelectedId(nextDraft.id);
     selectedIdRef.current = nextDraft.id;
@@ -247,6 +286,8 @@ export function useModelsTabController() {
     reviewRule?: DynamicReviewRule | null
   ) => {
     if (savingSlotId || applyingPresetId || (!cwd && slotId !== "main" && !personalReviewSlot(slotId))) return;
+    const reqCwd = cwd;
+    const seq = ++loadSeqRef.current;
     setPreviewId(null);
     const scope = slotId === "main" ? mainScope : personalReviewSlot(slotId) ? "user" : "project";
     setSavingSlotId(slotId);
@@ -255,17 +296,19 @@ export function useModelsTabController() {
       const api = getDesktopClient();
       let next: ModelsConfigSnapshot;
       if (reviewRule !== undefined) {
-        next = await api.modelsSlotUpdate({ cwd: cwd || "", slotId, scope: "user", reviewRule });
+        next = await api.modelsSlotUpdate({ cwd: reqCwd || "", slotId, scope: "user", reviewRule });
       } else if (!combinedValue) {
-        next = await api.modelsSlotUpdate({ cwd: cwd || "", slotId, scope, clear: true });
+        next = await api.modelsSlotUpdate({ cwd: reqCwd || "", slotId, scope, clear: true });
       } else {
         const slashIdx = combinedValue.indexOf("/");
         const provider = combinedValue.slice(0, slashIdx);
         const model = combinedValue.slice(slashIdx + 1);
-        next = await api.modelsSlotUpdate({ cwd: cwd || "", slotId, scope, provider, model });
+        next = await api.modelsSlotUpdate({ cwd: reqCwd || "", slotId, scope, provider, model });
       }
+      if (!isCurrentLoad(seq, reqCwd)) return;
       setSnapshot(next);
       await refreshModels();
+      if (!isCurrentLoad(seq, reqCwd)) return;
       if (slotId === "main") {
         if (scope === "user" && (next.mainSource === "project" || next.mainSource === "magpie")) {
           showToast(t("sx.models.personalSaved"));
@@ -281,6 +324,7 @@ export function useModelsTabController() {
             { provider: updatedMainSlot.provider, id: updatedMainSlot.model },
             { applyToActive: true }
           );
+          if (!isCurrentLoad(seq, reqCwd)) return;
           const selected = useDesktopStore.getState().activeModel;
           if (selected?.provider !== updatedMainSlot.provider || selected.id !== updatedMainSlot.model) {
             setErrorMsg(t("sx.models.notSwitched"));
@@ -288,6 +332,7 @@ export function useModelsTabController() {
           }
         } else {
           await syncProjectDefaultModel(null, { applyToActive: false });
+          if (!isCurrentLoad(seq, reqCwd)) return;
         }
       }
       showToast(
@@ -296,9 +341,9 @@ export function useModelsTabController() {
           : t("sx.models.toastSlotUpdated")
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isCurrentLoad(seq, reqCwd)) setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingSlotId(null);
+      if (mountedRef.current && loadSeqRef.current === seq) setSavingSlotId(null);
     }
   };
 
@@ -311,6 +356,8 @@ export function useModelsTabController() {
 
   const handleApplySlotPreset = async (presetId: SlotScenePresetId) => {
     if (!snapshot || applyingPresetId || savingSlotId) return;
+    const reqCwd = cwd;
+    const seq = ++loadSeqRef.current;
     setPreviewId(null);
     const currentMainSlot = snapshot.slots.find((s) => s.slot === "main");
     const currentMain =
@@ -318,7 +365,7 @@ export function useModelsTabController() {
         ? `${currentMainSlot.provider}/${currentMainSlot.model}`
         : undefined;
     const resolved = resolveSlotScenePreset(presetId, snapshot.availableModels ?? [], {
-      hasWorkspace: Boolean(cwd),
+      hasWorkspace: Boolean(reqCwd),
       currentMain
     });
     if (resolved.assignments.length === 0) {
@@ -329,10 +376,11 @@ export function useModelsTabController() {
     setErrorMsg(null);
     try {
       const latest = await getDesktopClient().modelsSlotUpdate(
-        cwd
-          ? { cwd, slotId: "main", scope: "project", preset: resolved.assignments }
+        reqCwd
+          ? { cwd: reqCwd, slotId: "main", scope: "project", preset: resolved.assignments }
           : { cwd: "", ...resolved.assignments[0] }
       );
+      if (!isCurrentLoad(seq, reqCwd)) return;
       if (
         resolved.assignments.some(
           (item) =>
@@ -346,21 +394,21 @@ export function useModelsTabController() {
       setSnapshot(latest);
       setEditScope(null);
       await refreshModels();
+      if (!isCurrentLoad(seq, reqCwd)) return;
       const updatedMain = latest.slots.find((s) => s.slot === "main");
       if (updatedMain?.configured && updatedMain.provider && updatedMain.model) {
         await syncProjectDefaultModel(
           { provider: updatedMain.provider, id: updatedMain.model },
           { applyToActive: true }
         );
+        if (!isCurrentLoad(seq, reqCwd)) return;
         const selected = useDesktopStore.getState().activeModel;
         if (selected?.provider !== updatedMain.provider || selected.id !== updatedMain.model) {
           setErrorMsg(t("sx.models.notSwitched"));
           return;
         }
       }
-      if (resolved.assignments.length > 1) {
-        setAdvancedSlotsExpanded(true);
-      }
+      if (resolved.assignments.length > 1) setAdvancedSlotsExpanded(true);
       const meta = SLOT_SCENE_PRESETS.find((p) => p.id === presetId);
       showToast(
         t("sx.models.toastPresetApplied", {
@@ -369,10 +417,12 @@ export function useModelsTabController() {
         })
       );
     } catch (err) {
-      await loadSnapshot();
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isCurrentLoad(seq, reqCwd)) {
+        await loadSnapshot();
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setApplyingPresetId(null);
+      if (mountedRef.current && loadSeqRef.current === seq) setApplyingPresetId(null);
     }
   };
 
@@ -407,12 +457,14 @@ export function useModelsTabController() {
       setErrorMsg(t("sx.models.invalidProviderId"));
       return;
     }
+    const reqCwd = cwd;
+    const seq = ++loadSeqRef.current;
     setSavingProvider(true);
     setErrorMsg(null);
     const headersObj = collectTrimmedHeaders(draft.headers);
     try {
       const next = await getDesktopClient().modelsProviderUpsert({
-        cwd: cwd || "",
+        cwd: reqCwd || "",
         provider: {
           id: updatedId,
           name: draft.name.trim(),
@@ -424,31 +476,40 @@ export function useModelsTabController() {
           models: draft.models
         }
       });
+      if (!isCurrentLoad(seq, reqCwd)) return;
       setSnapshot(next);
       setSelectedId(updatedId);
       selectedIdRef.current = updatedId;
       const refreshedProvider = next.providers.find((p) => p.id === updatedId);
-      if (refreshedProvider) {
-        setDraft(providerToDraft(refreshedProvider));
-      }
+      if (refreshedProvider) setDraft(providerToDraft(refreshedProvider));
       await refreshModels();
+      if (!isCurrentLoad(seq, reqCwd)) return;
       showToast(t("sx.models.toastProviderSaved"));
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isCurrentLoad(seq, reqCwd)) setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingProvider(false);
+      if (mountedRef.current && loadSeqRef.current === seq) setSavingProvider(false);
     }
   };
 
   const handleDeleteProvider = async () => {
     if (!draft || savingProvider) return;
+    const reqCwd = cwd;
+    const deletingId = draft.id;
+    const seq = ++loadSeqRef.current;
+    testConnSeqRef.current += 1;
+    setTestingConn(false);
     setSavingProvider(true);
     setErrorMsg(null);
     try {
-      const next = await getDesktopClient().modelsProviderDelete({ cwd: cwd || "", providerId: draft.id });
+      const next = await getDesktopClient().modelsProviderDelete({
+        cwd: reqCwd || "",
+        providerId: deletingId
+      });
+      if (!isCurrentLoad(seq, reqCwd)) return;
       setSnapshot(next);
       const nextSelected =
-        next.providers.find((p) => p.id === draft.id) ?? next.providers[0] ?? null;
+        next.providers.find((p) => p.id === deletingId) ?? next.providers[0] ?? null;
       if (nextSelected) {
         setSelectedId(nextSelected.id);
         selectedIdRef.current = nextSelected.id;
@@ -458,16 +519,19 @@ export function useModelsTabController() {
       }
       setTestResult(null);
       await refreshModels();
+      if (!isCurrentLoad(seq, reqCwd)) return;
       showToast(t("sx.models.toastProviderRemoved"));
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isCurrentLoad(seq, reqCwd)) setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingProvider(false);
+      if (mountedRef.current && loadSeqRef.current === seq) setSavingProvider(false);
     }
   };
 
   const handleTestConnection = async () => {
     if (!draft || testingConn) return;
+    const reqSeq = ++testConnSeqRef.current;
+    const targetProviderId = draft.id;
     setTestingConn(true);
     setTestResult(null);
     setErrorMsg(null);
@@ -480,11 +544,14 @@ export function useModelsTabController() {
         ...(draft.apiKeyInput.trim() ? { apiKey: draft.apiKeyInput.trim() } : {}),
         headers: headersObj
       });
+      if (!isCurrentTestConn(reqSeq, targetProviderId)) return;
       setTestResult(result);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isCurrentTestConn(reqSeq, targetProviderId)) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setTestingConn(false);
+      if (mountedRef.current && testConnSeqRef.current === reqSeq) setTestingConn(false);
     }
   };
 
