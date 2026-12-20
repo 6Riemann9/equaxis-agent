@@ -435,10 +435,10 @@ jobs:
       - name: Install root Node dependencies
         run: npm ci --prefer-offline --no-audit --no-fund
 
-      - name: PA & Relay protocol tests
+      - name: PA & Relay protocol and security tests
         env:
           EQUAXIS_HUB_PORT: "0"
-        run: node --test tests/pa-pairing-and-protocol-v1.test.mjs tests/pa-relay-and-warm-pool.test.mjs
+        run: node --test tests/pa-pairing-and-protocol-v1.test.mjs tests/pa-relay-and-warm-pool.test.mjs tests/pa-relay-security-hardening.test.mjs tests/pa-relay-security-kernel.test.mjs
 
   mobile-flutter:
     name: Verify Mobile (Flutter)

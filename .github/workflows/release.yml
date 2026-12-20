@@ -115,7 +115,7 @@ jobs:
         run: |
           npm run check
           npm test
-          npm run eval:bench -- --json
+          npm run eval:bench -- --baseline --json
           npm run test:protocols
           RELEASE_TAG="${INPUT_TAG:-}"
           if [ -z "$RELEASE_TAG" ] && [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
@@ -412,6 +412,15 @@ jobs:
           npm --prefix desktop ci --prefer-offline --no-audit --no-fund
           npm --prefix desktop run typecheck
           npm --prefix desktop run build
+
+      - name: Run headless desktop test suite (native-arch runners)
+        if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') && (matrix.targetArch == 'universal' || (runner.arch == 'X64' && matrix.targetArch == 'x64') || (runner.arch == 'ARM64' && matrix.targetArch == 'arm64')) }}
+        env:
+          EQUAXIS_HUB_PORT: "0"
+          EQUAXIS_BUNDLE_DIST_DIR: dist/renderer
+        run: |
+          npm ci --prefer-offline --no-audit --no-fund
+          npm --prefix desktop test
 
       - name: Install Linux RPM packaging dependency
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') && runner.os == 'Linux' }}
@@ -964,7 +973,7 @@ jobs:
             ""
           ).trim();
           const version = rawTag.replace(/^v/, "") || String(pkg.version || "0.0.0-dev");
-          const isStableTag = /^v?\d+\.\d+\.\d+$/.test(rawTag);
+          const isStableTag = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(rawTag);
           const out = process.env.GITHUB_OUTPUT;
           fs.appendFileSync(out, `version=${version}\n`);
           fs.appendFileSync(out, `is_stable_tag=${isStableTag ? "true" : "false"}\n`);
@@ -1003,6 +1012,8 @@ jobs:
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ghcr.io/6riemann9/equaxis-hub
+          flavor: |
+            latest=false
           tags: |
             type=raw,value=${{ steps.meta-version.outputs.version }}
             type=raw,value=latest,enable=${{ steps.meta-version.outputs.is_stable_tag == 'true' }}

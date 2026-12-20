@@ -297,7 +297,7 @@ M5 需要为本轮显式设置模型 ID。检查真实工具调用和返回结�
 
 ### PA Relay、PA Web、Flutter 与 Desktop Bridge
 
-先跑 G9、G10，再用独立测试 Relay、两台桌面节点、两个测试身份、真实浏览器和 Android 真机。参照 [PA 历史验收](../pa/PA_ACCEPTANCE_REPORT.md)（含 §3.1 WSS / WebRTC / Relay 实测边界：Dart 单测使用 `FakePaTransportClient` 与 `_FakeRtcAdapter`、`mobile/` 暂未集成 `flutter_webrtc` 而默认 `NoopPaRtcPeerAdapter`、`relay/src/index.ts` 仅本地 `typecheck`，自动化测试针对 `src/pa-relay/local-relay.mjs`）和 [协议表](../engineering/PROTOCOLS_MAP.md)，每次重新核实传输层，不能把老报告直接沿用到新制品。
+先跑 G9、G10，再用独立测试 Relay、两台桌面节点、两个测试身份、真实浏览器和 Android 真机。参照 [PA 历史验收](../pa/PA_ACCEPTANCE_REPORT.md)（含 §3.1 WSS / WebRTC / Relay 实测边界：PR #277 已移除 Flutter 移动端 WebRTC 空壳实现，当前 `mobile/` 聚焦加密 WSS 中继通道，Dart/Widget 单测覆盖 `FakePaTransportClient` 与 `DefaultPaTransportClient` 重连状态机、`StreamSeqDeduplicator` 断线流序号去重及 `FilesScreen`/`DiffScreen` 只读文件树与 Diff 交互，尚未覆盖真机公网 TLS `wss://`；桌面端 `PaRtcBridge` / `pa-rtc-host.ts` 面向 PA Web 仅验证模拟 IPC 信令；`relay/src/index.ts` 本地仅执行 `typecheck`，Node 集成与安全测试针对 `src/pa-relay/local-relay.mjs` 与 `#protocol/pa-relay-security`）和 [协议表](../engineering/PROTOCOLS_MAP.md)，每次重新核实传输层，不能把老报告直接沿用到新制品。
 
 | ID | 级别 | 最低环境 | 入口 | 操作与故障 | 通过判据与证据 |
 |---|---|---|---|---|---|

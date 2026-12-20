@@ -63,6 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ startsWith(inputs.tag, 'v') && format('refs/tags/{0}', inputs.tag) || '' }}
           persist-credentials: false
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
@@ -88,10 +89,10 @@ jobs:
             (String(process.env.GITHUB_REF || "").startsWith("refs/tags/") ? process.env.GITHUB_REF_NAME : "") ||
             ""
           ).trim();
-          const stripped = rawTag.replace(/^v/, "");
+          const hasVersionTag = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(rawTag);
+          const isStableTag = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(rawTag);
+          const stripped = hasVersionTag ? rawTag.replace(/^v/, "") : "";
           const version = stripped || String(pkg.version || "0.0.0-dev");
-          const hasVersionTag = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(rawTag);
-          const isStableTag = /^v?\d+\.\d+\.\d+$/.test(rawTag);
           const out = process.env.GITHUB_OUTPUT;
           fs.appendFileSync(out, `version=${version}\n`);
           fs.appendFileSync(out, `has_version_tag=${hasVersionTag ? "true" : "false"}\n`);
@@ -132,11 +133,13 @@ jobs:
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ghcr.io/6riemann9/equaxis-hub
+          flavor: |
+            latest=false
           tags: |
-            type=ref,event=branch
             type=ref,event=pr
+            type=raw,value=edge,enable=${{ github.event_name != 'pull_request' && steps.meta-version.outputs.has_version_tag != 'true' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') }}
             type=raw,value=${{ steps.meta-version.outputs.version }},enable=${{ steps.meta-version.outputs.has_version_tag == 'true' }}
-            type=raw,value=latest,enable=${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || steps.meta-version.outputs.is_stable_tag == 'true') }}
+            type=raw,value=latest,enable=${{ github.event_name != 'pull_request' && steps.meta-version.outputs.is_stable_tag == 'true' }}
             type=sha,prefix=sha-
 
       - name: Build and push Hub container image (amd64 + arm64)

@@ -221,6 +221,155 @@ test("M18-1: .github/workflows/docker-hub.yml 与 release.yml 配置 GHCR 多架
   assert.ok(releaseYaml.includes("publish-docker-hub:"));
 });
 
+test("M18-1b: docker-hub.yml 仅对稳定 v* Tag 推送 :latest，push main 仅推 :edge 与 :sha-<short>", (t) => {
+  const dockerYaml = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "docker-hub.yml"), "utf8");
+  const releaseYaml = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
+
+  // 1. 禁止在 docker-hub.yml 的 :latest 规则中绑定 refs/heads/main，并显式关闭 metadata-action 隐式 latest
+  assert.ok(dockerYaml.includes("latest=false"), "docker-hub.yml must set flavor latest=false");
+  assert.ok(releaseYaml.includes("latest=false"), "release.yml publish-docker-hub must set flavor latest=false");
+  const latestTagLine = dockerYaml
+    .split(/\r?\n/)
+    .find((line) => line.includes("type=raw,value=latest,"));
+  assert.ok(latestTagLine, "docker-hub.yml must declare explicit type=raw,value=latest rule");
+  assert.equal(
+    latestTagLine.includes("refs/heads/main"),
+    false,
+    "docker-hub.yml :latest rule must never fire on push main"
+  );
+  assert.ok(
+    latestTagLine.includes("steps.meta-version.outputs.is_stable_tag == 'true'") &&
+      latestTagLine.includes("github.event_name != 'pull_request'"),
+    "docker-hub.yml :latest rule must require non-PR and is_stable_tag == 'true'"
+  );
+
+  const edgeTagLine = dockerYaml
+    .split(/\r?\n/)
+    .find((line) => line.includes("type=raw,value=edge,"));
+  assert.ok(edgeTagLine, "docker-hub.yml must push :edge on main/master");
+  assert.ok(
+    edgeTagLine.includes("refs/heads/main") && edgeTagLine.includes("has_version_tag != 'true'"),
+    "docker-hub.yml :edge rule must target main/master non-version pushes"
+  );
+  assert.ok(dockerYaml.includes("type=sha,prefix=sha-"), "docker-hub.yml must push :sha-<short>");
+
+  // 2. 提取并真实执行 docker-hub.yml 中内嵌的 meta-version Node 脚本验证边界矩阵
+  const scriptMatch = /id:\s*meta-version[\s\S]*?node --input-type=module <<'EOF'\r?\n([\s\S]*?)\r?\n\s*EOF/.exec(
+    dockerYaml
+  );
+  assert.ok(scriptMatch, "docker-hub.yml must contain inline meta-version Node script");
+  const inlineScript = scriptMatch[1].replace(/^\s{10}/gm, "");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-docker-meta-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const runMetaVersion = (envOverrides) => {
+    const outFile = path.join(tmpDir, `gh-out-${Math.random().toString(16).slice(2)}.txt`);
+    fs.writeFileSync(outFile, "", "utf8");
+    execFileSync(process.execPath, ["--input-type=module", "-e", inlineScript], {
+      cwd: repoRoot,
+      env: {
+        PATH: process.env.PATH ?? "",
+        GITHUB_OUTPUT: outFile,
+        INPUT_TAG: "",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_REF_NAME: "main",
+        ...envOverrides
+      },
+      encoding: "utf8",
+      windowsHide: true
+    });
+    return Object.fromEntries(
+      fs
+        .readFileSync(outFile, "utf8")
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => line.split("="))
+    );
+  };
+
+  // push main：绝不标记为稳定 tag
+  const mainPush = runMetaVersion({ GITHUB_REF: "refs/heads/main", GITHUB_REF_NAME: "main", INPUT_TAG: "" });
+  assert.equal(mainPush.has_version_tag, "false");
+  assert.equal(mainPush.is_stable_tag, "false");
+
+  // 稳定 v* tag（含 tag ref 与 workflow_dispatch）
+  const stableTagRef = runMetaVersion({ GITHUB_REF: "refs/tags/v1.5.0", GITHUB_REF_NAME: "v1.5.0", INPUT_TAG: "" });
+  assert.equal(stableTagRef.version, "1.5.0");
+  assert.equal(stableTagRef.has_version_tag, "true");
+  assert.equal(stableTagRef.is_stable_tag, "true");
+
+  const stableDispatch = runMetaVersion({ INPUT_TAG: "v2.0.1" });
+  assert.equal(stableDispatch.version, "2.0.1");
+  assert.equal(stableDispatch.has_version_tag, "true");
+  assert.equal(stableDispatch.is_stable_tag, "true");
+
+  // 预发布 tag（-rc / -alpha / -beta）与非 v 前缀 / 前导零 tag 严禁触发 :latest
+  for (const preTag of ["v1.5.0-rc.1", "v1.5.0-alpha.1", "v1.5.0-beta.2"]) {
+    const res = runMetaVersion({ INPUT_TAG: preTag });
+    assert.equal(res.has_version_tag, "true", `${preTag} should be recognized as version tag`);
+    assert.equal(res.is_stable_tag, "false", `${preTag} must not trigger :latest`);
+    assert.equal(res.version, preTag.slice(1));
+  }
+  for (const invalidTag of ["1.5.0", "v01.5.0", "latest", "main"]) {
+    const res = runMetaVersion({ INPUT_TAG: invalidTag });
+    assert.equal(res.is_stable_tag, "false", `${invalidTag} must never trigger :latest`);
+  }
+});
+
+test("CI 安全/评估门禁：verify.yml pa-relay 覆盖双边安全测试，release.yml 启用 --baseline 与发版前无头桌面单测", () => {
+  const verifyYaml = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "verify.yml"), "utf8");
+  const releaseYaml = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
+
+  // 1. verify.yml pa-relay job 必须包含全部 4 组 PA 协议与安全测试
+  const paJobMatch = /^  pa-relay:\r?\n([\s\S]*?)^  mobile-flutter:/m.exec(verifyYaml);
+  assert.ok(paJobMatch, "verify.yml must define pa-relay job");
+  const paJobBlock = paJobMatch[1];
+  for (const testFile of [
+    "tests/pa-pairing-and-protocol-v1.test.mjs",
+    "tests/pa-relay-and-warm-pool.test.mjs",
+    "tests/pa-relay-security-hardening.test.mjs",
+    "tests/pa-relay-security-kernel.test.mjs"
+  ]) {
+    assert.ok(paJobBlock.includes(testFile), `verify.yml pa-relay missing required test: ${testFile}`);
+  }
+
+  // 2. release.yml verify-and-pack 必须跑 --baseline --json，不得退化为裸 --json
+  assert.ok(
+    releaseYaml.includes("npm run eval:bench -- --baseline --json"),
+    "release.yml must enforce eval:bench --baseline --json"
+  );
+  assert.equal(
+    /npm run eval:bench -- --json\b/.test(releaseYaml),
+    false,
+    "release.yml must not run eval:bench -- --json without --baseline"
+  );
+
+  // 3. release.yml build-desktop 必须在打包安装器前执行无头 npm --prefix desktop test
+  const buildDesktopMatch = /^  build-desktop:\r?\n([\s\S]*?)^  publish-release:/m.exec(releaseYaml);
+  assert.ok(buildDesktopMatch, "release.yml must define build-desktop job");
+  const buildDesktopBlock = buildDesktopMatch[1];
+  const buildIdx = buildDesktopBlock.indexOf("npm --prefix desktop run build");
+  const testIdx = buildDesktopBlock.indexOf("npm --prefix desktop test");
+  const packageIdx = buildDesktopBlock.indexOf("Package Equaxis Desktop installer");
+  assert.ok(
+    buildIdx !== -1 && testIdx !== -1 && packageIdx !== -1 && buildIdx < testIdx && testIdx < packageIdx,
+    "release.yml build-desktop must run npm --prefix desktop test after build and before packaging"
+  );
+  assert.ok(
+    buildDesktopBlock.includes("EQUAXIS_BUNDLE_DIST_DIR: dist/renderer") &&
+      buildDesktopBlock.includes('EQUAXIS_HUB_PORT: "0"') &&
+      buildDesktopBlock.includes("npm ci --prefer-offline --no-audit --no-fund"),
+    "release.yml build-desktop headless test step must install root deps and set headless env guards"
+  );
+  assert.equal(
+    buildDesktopBlock.includes("test:e2e"),
+    false,
+    "release.yml build-desktop must run headless desktop unit tests, not GUI Playwright E2E"
+  );
+});
+
 test("M18-2: desktop/package.json、package-arch.mjs 与 release.yml 覆盖 Linux ARM64 (.deb/.rpm/AppImage) 与原生 Win11 ARM64 测试", () => {
   const desktopPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "desktop", "package.json"), "utf8"));
   const rootPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
