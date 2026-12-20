@@ -655,8 +655,13 @@ export async function handlePlanModeAgentEnd({
         ? ctx.sessionManager.getBranch()
         : [];
   const extracted = extractPlanConfirmationContextFromMessages(rawMessages);
+  // steer / followUp 后 rawMessages 末条 user 消息才是当前回合真实输入，优先于可能过时的 lastUserPrompt
   const effectiveUserPrompt =
-    typeof userPrompt === "string" && userPrompt.trim() ? userPrompt : extracted.userPrompt;
+    typeof extracted.userPrompt === "string" && extracted.userPrompt.trim()
+      ? extracted.userPrompt
+      : typeof userPrompt === "string"
+        ? userPrompt
+        : "";
   const effectiveAssistantText =
     typeof assistantText === "string" && assistantText.trim()
       ? assistantText

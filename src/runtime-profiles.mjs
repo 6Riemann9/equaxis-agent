@@ -147,3 +147,109 @@ export function resolveRequiredExtensionsFromEnv(env = process.env) {
   }
   return [...required];
 }
+
+/**
+ * 解析当前生效的运行时 Profile（优先环境变量 `EQUAXIS_PROFILE`，否则回退配置值与默认 `full`）。
+ */
+export function resolveEffectiveProfile(configProfile = "full", env = process.env) {
+  const sourceEnv = env && typeof env === "object" ? env : {};
+  const envProfile =
+    typeof sourceEnv.EQUAXIS_PROFILE === "string" ? sourceEnv.EQUAXIS_PROFILE.trim() : "";
+  if (isRuntimeProfile(envProfile)) return envProfile;
+  return isRuntimeProfile(configProfile) ? configProfile : "full";
+}
+
+/**
+ * 统一计算契约清单中各扩展在指定 Profile、`extensions` 配置与环境变量下的生效状态（单一事实源）。
+ *
+ * 强制不变量：
+ * 1. `profile === "raw"` 时严格为 0 扩展（连 `fatal` / `required` 扩展也不标 `active`）；
+ * 2. `profile === "minimal"` 即使默认扩展被禁用导致 `enabledSet` 为空，也绝不退化放行全部扩展，仅保留 `fatal` 与 `required`；
+ * 3. `disabled` 永远不得隐藏 `fatal` 或 `required` 扩展；
+ * 4. `extensions.slim` / `EQUAXIS_SLIM_EXTENSIONS` 尊重显式 `extensions.enabled` 豁免。
+ */
+export function evaluateExtensionContractStates({
+  profile = "full",
+  extensionsConfig = {},
+  contracts = [],
+  env = process.env
+} = {}) {
+  const normalizedProfile = resolveEffectiveProfile(profile, env);
+  const safeExtCfg =
+    extensionsConfig && typeof extensionsConfig === "object" ? extensionsConfig : {};
+  const slimState = resolveSlimExtensionsState(safeExtCfg, env);
+  const slimExtensionIds = [...SLIM_ENGINEERING_DISABLED_EXTENSIONS];
+  const slimIdsSet = new Set(slimExtensionIds);
+  const selection = resolveEffectiveExtensionSelection(normalizedProfile, safeExtCfg, env);
+  const requiredSet = new Set(
+    normalizedProfile === "raw" ? [] : resolveRequiredExtensionsFromEnv(env)
+  );
+  const explicitEnabledSet = new Set(
+    Array.isArray(safeExtCfg.enabled)
+      ? safeExtCfg.enabled.filter((id) => typeof id === "string" && id.trim().length > 0)
+      : []
+  );
+  const explicitDisabledSet = new Set(
+    Array.isArray(safeExtCfg.disabled)
+      ? safeExtCfg.disabled.filter((id) => typeof id === "string" && id.trim().length > 0)
+      : []
+  );
+  const effectiveDisabledSet = new Set(
+    Array.isArray(selection?.disabled)
+      ? selection.disabled.map(String)
+      : [...explicitDisabledSet]
+  );
+  const enabledSet = selection ? new Set(selection.enabled.map(String)) : null;
+
+  const items = (Array.isArray(contracts) ? contracts : [])
+    .filter((ext) => Boolean(ext && typeof ext === "object" && typeof ext.id === "string" && ext.id.trim()))
+    .map((ext) => {
+      const id = ext.id.trim();
+      const fatal = ext.failureMode === "fatal";
+      const required = requiredSet.has(id);
+      const slimPresetManaged = slimIdsSet.has(id);
+      const disabledBySlim =
+        !fatal &&
+        !required &&
+        normalizedProfile !== "raw" &&
+        slimState.enabled &&
+        slimPresetManaged &&
+        !explicitEnabledSet.has(id) &&
+        !explicitDisabledSet.has(id);
+      const effectivelyDisabled = !fatal && !required && effectiveDisabledSet.has(id);
+
+      let active = false;
+      if (normalizedProfile === "raw") {
+        active = false;
+      } else if (fatal || required) {
+        active = true;
+      } else if (effectivelyDisabled) {
+        active = false;
+      } else if (normalizedProfile === "full") {
+        active = true;
+      } else {
+        active = enabledSet !== null && enabledSet.has(id);
+      }
+
+      return {
+        contract: ext,
+        id,
+        fatal,
+        required,
+        slimPresetManaged,
+        disabledBySlim,
+        effectivelyDisabled,
+        enabled: normalizedProfile === "raw" ? false : !effectivelyDisabled,
+        active
+      };
+    });
+
+  return {
+    profile: normalizedProfile,
+    slimState,
+    slimExtensionIds,
+    selection,
+    requiredIds: [...requiredSet],
+    items
+  };
+}

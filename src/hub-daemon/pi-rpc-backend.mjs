@@ -106,6 +106,7 @@ export function createDefaultPiRpcSessionBackend({
   let turnHadTools = false;
   let lastUserPrompt = "";
   let turnAssistantText = "";
+  let currentAssistantMessageText = "";
   let turnHasTodoPlan = false;
   let isCompacting = false;
   let isAutoRetrying = false;
@@ -131,7 +132,10 @@ export function createDefaultPiRpcSessionBackend({
       try {
         listener(payload);
       } catch (err) {
-        console.warn(`[hub-daemon] ${label} listener error:`, err instanceof Error ? err.message : String(err));
+        console.warn("[hub-daemon] listener error:", {
+          label,
+          error: err instanceof Error ? err.message : String(err)
+        });
       }
     }
   };
@@ -450,6 +454,7 @@ export function createDefaultPiRpcSessionBackend({
       isCompacting = false;
       isAutoRetrying = false;
       turnAssistantText = "";
+      currentAssistantMessageText = "";
       turnHasTodoPlan = false;
       stallWatchdog?.startTurn();
       syncWatchdogHold();
@@ -506,13 +511,14 @@ export function createDefaultPiRpcSessionBackend({
         const userText = extractTextFromContent(msg.content);
         if (userText) lastUserPrompt = userText;
         turnAssistantText = "";
+        currentAssistantMessageText = "";
         turnHasTodoPlan = false;
         traceCtl.onUserMessageStart();
       } else if (msg?.role === "assistant") {
         const messageId = `msg_${Date.now()}_${randomUUID().slice(0, 8)}`;
         currentMessageId = messageId;
         lastAssistantMessageId = messageId;
-        turnAssistantText = "";
+        currentAssistantMessageText = "";
         currentModelLabel = msg.provider && msg.model ? `${msg.provider}/${msg.model}` : currentModelLabel;
         emit({ sessionId, type: "message_start", messageId, ...(currentModelLabel ? { modelLabel: currentModelLabel } : {}) });
       }
@@ -530,7 +536,7 @@ export function createDefaultPiRpcSessionBackend({
       }
       if ((ev.type === "text_delta" || ev.type === "thinking_delta") && typeof ev.delta === "string") {
         if (ev.delta.length > 0) stallWatchdog?.noteProgress();
-        if (ev.type === "text_delta") turnAssistantText += ev.delta;
+        if (ev.type === "text_delta") currentAssistantMessageText += ev.delta;
         if (!review.isChecking()) emit({ sessionId, type: ev.type, messageId, delta: ev.delta });
       }
       return;
@@ -543,7 +549,6 @@ export function createDefaultPiRpcSessionBackend({
       if (!currentMessageId && !lastAssistantMessageId) currentMessageId = messageId;
       lastAssistantMessageId = messageId;
       const toolName = String(raw.toolName ?? "tool");
-      if (toolName === "todo_write") turnHasTodoPlan = true;
       const isCheck = review.isCheckTool(toolName, raw.args);
       const filePath = isCheck ? undefined : extractToolFilePath(raw.args);
       const writeAdded = isCheck ? undefined : extractWriteAddedLines(toolName, raw.args);
@@ -583,18 +588,21 @@ export function createDefaultPiRpcSessionBackend({
       activeTools.delete(toolId);
       toolMessageByCallId.delete(toolId);
       syncWatchdogHold();
+      const toolEndEvent = buildToolEndEventPayload({
+        sessionId,
+        messageId: messageId ?? "",
+        toolId,
+        raw,
+        activeTool,
+        isCheck,
+        abortRequested
+      });
+      const endedToolName = activeTool?.name ?? (typeof raw.toolName === "string" ? raw.toolName : "");
+      if (endedToolName === "todo_write" && toolEndEvent.status === "done") {
+        turnHasTodoPlan = true;
+      }
       if (!messageId) return;
-      emit(
-        buildToolEndEventPayload({
-          sessionId,
-          messageId,
-          toolId,
-          raw,
-          activeTool,
-          isCheck,
-          abortRequested
-        })
-      );
+      emit(toolEndEvent);
       return;
     }
 
@@ -618,6 +626,15 @@ export function createDefaultPiRpcSessionBackend({
         if (stopReason === "error") {
           emit({ sessionId, type: "error", message: review.redactCheckText(String(msg.errorMessage || "")) || "Model response failed" });
         }
+        const msgText = (
+          extractTextFromContent(msg?.content) ||
+          currentAssistantMessageText ||
+          ""
+        ).trim();
+        if (msgText) {
+          turnAssistantText = turnAssistantText ? `${turnAssistantText}\n\n${msgText}` : msgText;
+        }
+        currentAssistantMessageText = "";
         const { modelLabel, event } = buildMessageEndEventPayload({
           sessionId,
           messageId,
@@ -630,7 +647,6 @@ export function createDefaultPiRpcSessionBackend({
         if (modelLabel) currentModelLabel = modelLabel;
         emit(event);
         currentMessageId = null;
-        turnAssistantText = "";
       }
       return;
     }
@@ -664,6 +680,7 @@ export function createDefaultPiRpcSessionBackend({
       currentMessageId = null;
       lastUserPrompt = "";
       turnAssistantText = "";
+      currentAssistantMessageText = "";
       turnHasTodoPlan = false;
       traceCtl.clearQueue();
       reviewToolIds.clear();
@@ -689,7 +706,10 @@ export function createDefaultPiRpcSessionBackend({
     Number.isFinite(exitDrainTimeoutMs) && exitDrainTimeoutMs >= 0 ? Math.floor(exitDrainTimeoutMs) : 30;
   const onOversizedLineDropped = (totalBytes) => {
     const summary = `Dropped oversized Pi RPC stdout line (${totalBytes} chars > ${effectiveMaxLineBytes})`;
-    console.warn(`[hub-daemon] ${summary}`);
+    console.warn("[hub-daemon] dropped oversized Pi RPC stdout line:", {
+      totalBytes,
+      maxBytes: effectiveMaxLineBytes
+    });
     emit({ sessionId, type: "system_notice", level: "warn", message: summary });
     if (pendingRequests.size > 0) rejectAllRequests(new Error(summary));
     if (activeTools.size > 0) {
@@ -799,6 +819,7 @@ export function createDefaultPiRpcSessionBackend({
       turnHadTools = false;
       lastUserPrompt = "";
       turnAssistantText = "";
+      currentAssistantMessageText = "";
       turnHasTodoPlan = false;
       isCompacting = false;
       isAutoRetrying = false;
@@ -1029,6 +1050,7 @@ export function createDefaultPiRpcSessionBackend({
       isRunning = false;
       lastUserPrompt = "";
       turnAssistantText = "";
+      currentAssistantMessageText = "";
       turnHasTodoPlan = false;
 
       destroyStreamSafe(target?.stdin);
@@ -1054,6 +1076,7 @@ export function createDefaultPiRpcSessionBackend({
           stallRetryCount = 0;
           turnHadTools = false;
           turnAssistantText = "";
+          currentAssistantMessageText = "";
           turnHasTodoPlan = false;
         }
         if (!isMidRunStreamingPrompt || params?.streamingBehavior !== "followUp") {

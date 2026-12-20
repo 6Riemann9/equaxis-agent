@@ -302,7 +302,13 @@ export function buildMessageEndEventPayload({
   const provider = typeof msg.provider === "string" ? msg.provider.trim() : "";
   const model = typeof msg.model === "string" ? msg.model.trim() : "";
   const modelLabel = provider && model ? `${provider}/${model}` : undefined;
-  const finalAssistantText = extractTextFromContent(msg?.content) || String(assistantText ?? "");
+  const msgText = extractTextFromContent(msg?.content).trim();
+  const accText = typeof assistantText === "string" ? assistantText.trim() : "";
+  const finalAssistantText = accText
+    ? msgText && !accText.includes(msgText)
+      ? `${accText}\n\n${msgText}`
+      : accText
+    : msgText;
   const planPending =
     permissionMode === "plan" &&
     stopReason !== "toolUse" &&

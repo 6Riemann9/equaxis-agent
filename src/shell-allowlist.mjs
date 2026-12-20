@@ -1,3 +1,4 @@
+import { isReadOnlyGitArgs } from "#protocol/permission";
 import {
   analyzeShellAst,
   extractLeadingCommandFromAst,
@@ -46,149 +47,10 @@ const SAFE_CARGO_FLAGS = new Set([
   "--all-targets", "--workspace", "--no-run", "--quiet", "-q", "--", "--nocapture"
 ]);
 
-const GIT_GLOBAL_VALUE_FLAGS = new Set([
-  "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"
-]);
-const GIT_GLOBAL_VALUE_PREFIXES = [
-  "--git-dir=", "--work-tree=", "--namespace=", "--super-prefix=", "--config-env="
-];
-const GIT_GLOBAL_BOOL_FLAGS = new Set([
-  "--no-pager", "--literal-pathspecs", "--no-optional-locks", "--paginate", "-P", "-p",
-  "--bare", "--no-replace-objects", "--icase-pathspecs", "--glob-pathspecs", "--noglob-pathspecs"
-]);
-const DANGEROUS_GIT_CONFIG_KEY_RE =
-  /^(?:alias\.|core\.fsmonitor|core\.pager|core\.sshcommand|core\.editor|core\.askpass|diff\.external|credential\.|pager\.|protocol\.|uploadpack\.|receivepack\.)/i;
-
-const SAFE_GIT_SUBCOMMANDS = new Set([
-  "status", "log", "diff", "show", "rev-parse", "ls-files",
-  "ls-tree", "describe", "shortlog", "blame", "grep"
-]);
-
-const GIT_BRANCH_MUTATING_LONG = new Set([
-  "--delete", "--move", "--copy", "--force", "--create-reflog",
-  "--edit-description", "--set-upstream-to", "--unset-upstream",
-  "--track", "--no-track"
-]);
-const GIT_BRANCH_VALUE_FLAGS = new Set([
-  "--contains", "--no-contains", "--merged", "--no-merged",
-  "--points-at", "--sort", "--format", "--color", "--column", "--abbrev"
-]);
-
-const GIT_TAG_MUTATING_LONG = new Set([
-  "--delete", "--annotate", "--sign", "--local-user", "--force",
-  "--file", "--edit", "--cleanup", "--create-reflog"
-]);
-const GIT_TAG_VALUE_FLAGS = new Set([
-  "--contains", "--no-contains", "--merged", "--no-merged",
-  "--points-at", "--sort", "--format", "--color", "--column"
-]);
-
 const FIND_VALUE_PREDICATES = new Set([
   "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename",
   "-regex", "-iregex", "-lname", "-ilname", "-type", "-maxdepth", "-mindepth"
 ]);
-
-/**
- * 检查 git branch / tag 是否严格处于只读查询形态（拦截创建分支、打标签及各类修改/删除参数）。
- */
-function isReadOnlyBranchOrTag(sub, rest) {
-  let hasListOrVerify = false;
-  const mutatingShortRe = sub === "branch" ? /^-[a-zA-Z]*[dDmMfCu]/ : /^-[a-zA-Z]*[dDasufmFe]/;
-  const mutatingLong = sub === "branch" ? GIT_BRANCH_MUTATING_LONG : GIT_TAG_MUTATING_LONG;
-  const valueFlags = sub === "branch" ? GIT_BRANCH_VALUE_FLAGS : GIT_TAG_VALUE_FLAGS;
-
-  for (let i = 0; i < rest.length; i += 1) {
-    const raw = String(rest[i] ?? "").replace(/^["']|["']$/g, "");
-    if (!raw) continue;
-    if (raw === "--") return false;
-    if (raw.startsWith("-")) {
-      const flagName = raw.split("=")[0];
-      if (mutatingLong.has(flagName)) return false;
-      if (flagName.startsWith("--")) {
-        if (flagName === "--list" || (sub === "tag" && flagName === "--verify")) {
-          hasListOrVerify = true;
-        }
-        if (valueFlags.has(flagName) && !raw.includes("=")) {
-          i += 1;
-        }
-        continue;
-      }
-      if (mutatingShortRe.test(flagName)) return false;
-      if (flagName.includes("l") || (sub === "tag" && flagName.includes("v"))) {
-        hasListOrVerify = true;
-      }
-      if (sub === "tag" && /^-n\d*$/.test(flagName) && flagName === "-n") {
-        // `-n` 可带可选数字（如 `-n 5`），若下一项是纯数字则跳过
-        if (i + 1 < rest.length && /^\d+$/.test(rest[i + 1])) i += 1;
-      }
-      continue;
-    }
-    // 非选项位置参数：仅当显式 --list / -l（或 git tag -v）时才允许作为过滤模式/校验对象
-    if (!hasListOrVerify) return false;
-  }
-  return true;
-}
-
-/** 基于 AST 参数跳过安全 git 全局选项并检查子命令是否只读。 */
-function isReadOnlyGitArgs(args) {
-  if (args.length === 0) return true;
-  let idx = 0;
-  while (idx < args.length) {
-    const arg = args[idx];
-    if (arg === "--") return false;
-    if (arg === "--version" || arg === "--help" || arg === "-v" || arg === "-h") {
-      return idx === args.length - 1;
-    }
-    if (GIT_GLOBAL_VALUE_FLAGS.has(arg)) {
-      if (idx + 1 >= args.length) return false;
-      const val = args[idx + 1];
-      if (arg === "-c" && DANGEROUS_GIT_CONFIG_KEY_RE.test(String(val ?? "").trim())) {
-        return false;
-      }
-      idx += 2;
-      continue;
-    }
-    if (arg.startsWith("-C") && arg.length > 2) {
-      idx += 1;
-      continue;
-    }
-    if (arg.startsWith("-c") && arg.length > 2) {
-      if (DANGEROUS_GIT_CONFIG_KEY_RE.test(arg.slice(2).trim())) return false;
-      idx += 1;
-      continue;
-    }
-    if (GIT_GLOBAL_VALUE_PREFIXES.some((prefix) => arg.startsWith(prefix))) {
-      idx += 1;
-      continue;
-    }
-    if (GIT_GLOBAL_BOOL_FLAGS.has(arg)) {
-      idx += 1;
-      continue;
-    }
-    if (arg.startsWith("-")) {
-      return false;
-    }
-    break;
-  }
-  if (idx >= args.length) return false;
-  const sub = args[idx].toLowerCase();
-  const rest = args.slice(idx + 1);
-  for (let i = 0; i < rest.length; i += 1) {
-    const arg = rest[i];
-    if (arg === "--") break;
-    const low = arg.toLowerCase();
-    if (low === "--output" || low.startsWith("--output=") || low === "--ext-diff") {
-      return false;
-    }
-  }
-  if (SAFE_GIT_SUBCOMMANDS.has(sub)) return true;
-  if (sub === "branch" || sub === "tag") return isReadOnlyBranchOrTag(sub, rest);
-  if (sub === "remote") return !rest.some((part) => /^(add|remove|rm|set-url|rename|prune|update)$/i.test(part));
-  if (sub === "config") {
-    return rest.length <= 1 || rest.some((part) => part === "--list" || part === "--get" || part === "--get-all" || part === "-l");
-  }
-  return false;
-}
 
 /** `rg` 严禁携带 `--pre` / `--pre-glob` 参数（引号内字面量检索不受误伤）。 */
 function isReadOnlyRgArgs(args) {
@@ -300,15 +162,8 @@ export function isAllowlistedCommandLegacy(command, extraCommands = []) {
   if (Array.isArray(extraCommands) && extraCommands.some((name) => String(name).toLowerCase() === token)) return true;
   if (token === "git") {
     if (/--output(?:=|\s|$)/i.test(text)) return false;
-    const parts = text.trim().split(/\s+/);
-    const sub = (parts[1] ?? "").replace(/^["']|["']$/g, "").toLowerCase();
-    if (!sub || SAFE_GIT_SUBCOMMANDS.has(sub)) return true;
-    if (sub === "branch" || sub === "tag") return isReadOnlyBranchOrTag(sub, parts.slice(2));
-    if (sub === "remote") return !parts.slice(2).some((part) => /^(add|remove|rm|set-url|rename)$/i.test(part));
-    if (sub === "config") {
-      const rest = parts.slice(2);
-      return rest.length <= 1 || rest.some((part) => part === "--list" || part === "--get" || part === "--get-all");
-    }
+    const parts = text.trim().split(/\s+/).slice(1).map((part) => part.replace(/^["']|["']$/g, ""));
+    return isReadOnlyGitArgs(parts);
   }
   return false;
 }

@@ -359,3 +359,186 @@ test("OBS-002 Hub Daemon 出口（buildMessageEndEventPayload + PiRpcSessionBack
 
   await backend.stop();
 });
+
+test("OBS-002 P1-1: 代码块/行内代码去噪、未闭合围栏不吞文末、控制标签反向引用与中文意图精修", () => {
+  // 1) 围栏代码块与行内代码中的计划标题/确认语不得误触发 hasStructuredImplementationPlan
+  const quotedDocReply = [
+    "`plan-mode.mjs` 通过以下格式识别实施计划：",
+    "```markdown",
+    "## Implementation Plan",
+    "1. Modify `src/a.mjs`",
+    "2. Add `tests/a.test.mjs`",
+    "Waiting for your confirmation.",
+    "```",
+    "同时也会匹配 `### 实施方案` 与 `请确认是否按此计划执行`。"
+  ].join("\n");
+  assert.equal(hasStructuredImplementationPlan(quotedDocReply), false);
+  assert.equal(
+    shouldRequestPlanConfirmation({
+      userPrompt: "把这段代码的实现逻辑讲一下",
+      assistantText: quotedDocReply
+    }),
+    false
+  );
+
+  // 2) 未闭合围栏不得吞掉后续真正的实施计划
+  const unclosedFenceRealPlan = [
+    "下面是片段说明：",
+    "```text",
+    "## 实施方案",
+    "1. 修改 `src/a.mjs`",
+    "2. 运行 `npm run check`"
+  ].join("\n");
+  assert.equal(hasStructuredImplementationPlan(unclosedFenceRealPlan), true);
+
+  // 3) EQUAXIS_CONTROL_TAG_RE 反向引用：不匹配的开闭标签不得跨标签吞噬正文
+  assert.equal(
+    stripPlanModePromptWrapper("<equaxis_plan_mode>inner</equaxis_other> keep me"),
+    "<equaxis_plan_mode>inner</equaxis_other> keep me"
+  );
+
+  // 4) 中文纯问答不再误判为改动意图
+  const zhPureQa = [
+    "在 src/policy.mjs 里实现权限判定的逻辑是什么？",
+    "把这段代码的实现逻辑讲一下",
+    "我想知道文件删除后会发生什么"
+  ];
+  for (const q of zhPureQa) {
+    assert.equal(hasPlanOrChangeIntent(q), false, `expected pure Q&A false: ${q}`);
+    assert.equal(isReadOnlyQuestionPrompt(q), true, `expected read-only true: ${q}`);
+    assert.equal(
+      shouldRequestPlanConfirmation({
+        userPrompt: q,
+        assistantText: "这里只是读取并按策略表计算风险等级。"
+      }),
+      false,
+      `expected no confirmation for Q&A: ${q}`
+    );
+  }
+
+  // 5) 常见中文改动/优化请求稳定识别为改动意图
+  const zhChangePrompts = [
+    "帮我优化一下查询性能",
+    "把超时时间改成 30 秒"
+  ];
+  for (const p of zhChangePrompts) {
+    assert.equal(hasPlanOrChangeIntent(p), true, `expected change intent true: ${p}`);
+    assert.equal(isReadOnlyQuestionPrompt(p), false, `expected read-only false: ${p}`);
+    assert.equal(
+      shouldRequestPlanConfirmation({
+        userPrompt: p,
+        assistantText: "建议调整索引与超时阈值。"
+      }),
+      true,
+      `expected confirmation for change prompt: ${p}`
+    );
+  }
+
+  // 6) extractPlanConfirmationContextFromMessages: 失败或中止的 todo_write 不置 hasTodoPlan
+  const failedTodoCtx = extractPlanConfirmationContextFromMessages([
+    { role: "user", content: "这个模块是怎么实现的？" },
+    {
+      role: "assistant",
+      content: [{ type: "toolCall", id: "tc1", name: "todo_write", arguments: { items: [] } }]
+    },
+    { role: "toolResult", toolCallId: "tc1", toolName: "todo_write", isError: true, content: [{ type: "text", text: "invalid schema" }] },
+    { role: "assistant", content: [{ type: "text", text: "它按顺序执行两个只读探针。" }] }
+  ]);
+  assert.equal(failedTodoCtx.hasTodoPlan, false);
+  assert.equal(shouldRequestPlanConfirmation(failedTodoCtx), false);
+});
+
+test("OBS-002 P1-1: Hub Daemon 跨助手消息累加 turnAssistantText，且仅在 todo_write 成功完成后置 planPending", async () => {
+  let turnIndex = 0;
+  const backend = createDefaultPiRpcSessionBackend({
+    cliPath: "fake-pi.mjs",
+    isSandboxed: () => false,
+    spawnImpl: () =>
+      createFakeChildProcess((cmd, child) => {
+        if (cmd.type === "get_state") {
+          child.stdout.write(
+            `${JSON.stringify({ type: "response", id: cmd.id, success: true, data: { sessionId: "hub-p1-s1", isStreaming: false } })}\n`
+          );
+          return;
+        }
+        if (cmd.type === "get_commands") {
+          child.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, success: true, data: { commands: [{ name: "mode" }] } })}\n`);
+          return;
+        }
+        if (cmd.type === "prompt") {
+          child.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, success: true, data: { disposition: "started" } })}\n`);
+          if (String(cmd.message).startsWith("/mode")) return;
+          turnIndex += 1;
+          child.stdout.write(`${JSON.stringify({ type: "agent_start" })}\n`);
+          if (turnIndex === 1) {
+            // 回合 1：子消息 1 输出实施计划并调用只读工具，子消息 2 仅输出简短收尾 -> 必须跨消息累加并置 planPending: true
+            child.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
+            child.stdout.write(`${JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "## Implementation Plan\n1. Update `src/a.mjs`" } })}\n`);
+            child.stdout.write(`${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "toolUse" } })}\n`);
+            child.stdout.write(`${JSON.stringify({ type: "tool_execution_start", toolCallId: "t-read", toolName: "read", args: { path: "src/a.mjs" } })}\n`);
+            child.stdout.write(`${JSON.stringify({ type: "tool_execution_end", toolCallId: "t-read", toolName: "read", result: { content: [{ type: "text", text: "ok" }] }, isError: false })}\n`);
+            child.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
+            child.stdout.write(`${JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "核对完成。" } })}\n`);
+            child.stdout.write(`${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "endTurn" } })}\n`);
+          } else {
+            // 回合 2：todo_write 执行失败（isError: true）-> 绝不可提前置 turnHasTodoPlan
+            child.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
+            child.stdout.write(`${JSON.stringify({ type: "tool_execution_start", toolCallId: "t-todo-fail", toolName: "todo_write", args: { items: [] } })}\n`);
+            child.stdout.write(`${JSON.stringify({ type: "tool_execution_end", toolCallId: "t-todo-fail", toolName: "todo_write", result: { content: [{ type: "text", text: "failed" }] }, isError: true })}\n`);
+            child.stdout.write(`${JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "它只读取默认配置。" } })}\n`);
+            child.stdout.write(`${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "endTurn" } })}\n`);
+          }
+          child.stdout.write(`${JSON.stringify({ type: "agent_end" })}\n`);
+          child.stdout.write(`${JSON.stringify({ type: "agent_settled" })}\n`);
+        }
+      })
+  });
+
+  const events = [];
+  backend.onEvent((ev) => events.push(ev));
+  await backend.start({ sessionId: "hub-p1-s1", cwd: process.cwd(), permissionMode: "plan" });
+
+  await backend.prompt({ message: "看看这个模块" });
+  await waitFor(() => events.filter((e) => e.type === "agent_end").length === 1);
+
+  await backend.prompt({ message: "这个模块是怎么实现的？" });
+  await waitFor(() => events.filter((e) => e.type === "agent_end").length === 2);
+
+  const msgEnds = events.filter((e) => e.type === "message_end");
+  assert.equal(msgEnds.length, 3);
+  assert.equal(msgEnds[0].planPending, undefined, "intermediate toolUse message must not set planPending");
+  assert.equal(msgEnds[1].planPending, true, "final message must preserve accumulated turnAssistantText from earlier assistant message");
+  assert.equal(msgEnds[2].planPending, undefined, "failed todo_write must NOT set planPending");
+
+  await backend.stop();
+});
+
+test("OBS-002 P1-1: CLI handlePlanModeAgentEnd 在 steer/followUp 后优先采用 messages 末条真实 user 消息", async () => {
+  const selectCalls = [];
+  const ctx = {
+    hasUI: true,
+    ui: {
+      select: async (title, options) => {
+        selectCalls.push({ title, options });
+        return options[0];
+      },
+      notify: () => {}
+    }
+  };
+
+  // 即使传入过时的改动型 lastUserPrompt，只要 messages 末条是 steer/followUp 后的纯问答，必须以末条真实 user 消息为准
+  const res = await handlePlanModeAgentEnd({
+    ctx,
+    activeMode: "plan",
+    setActiveMode: () => {},
+    userPrompt: "帮我重构 src/policy.mjs",
+    messages: [
+      { role: "user", content: [{ type: "text", text: "帮我重构 src/policy.mjs" }] },
+      { role: "assistant", content: [{ type: "text", text: "先读取文件。" }] },
+      { role: "user", content: [{ type: "text", text: "在 src/policy.mjs 里实现权限判定的逻辑是什么？" }] },
+      { role: "assistant", content: [{ type: "text", text: "它通过规则表计算风险级别并返回审批标志。" }] }
+    ]
+  });
+  assert.equal(res?.skipped, "read_only_qa");
+  assert.equal(selectCalls.length, 0);
+});

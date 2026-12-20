@@ -22,7 +22,8 @@ export function sessionUsageSummary(ctx) {
     }
   } catch (err) {
     console.warn(
-      `[equaxis-budget] failed to summarize session usage: ${err instanceof Error ? err.message : String(err)}`
+      "[equaxis-budget] failed to summarize session usage:",
+      err instanceof Error ? err.message : String(err)
     );
   }
   return {
@@ -82,7 +83,24 @@ export function commitHighRiskToolCall(state, classification) {
 }
 
 /**
- * 工具调用前的成本熔断校验（防止单轮内烧穿预算后继续放行高风险操作）。
+ * 判断工具调用在成本熔断激活后是否应被拦截：
+ * 保持纯只读低风险诊断可用（`risk === "low"` 且未声明非 `"read"` 副作用），
+ * 阻断所有带副作用的写/变更及非低风险工具（`sideEffect !== "read"` 或 `risk !== "low"`），真正止损。
+ */
+export function isBlockedByCostBrake(classification) {
+  if (!classification || typeof classification !== "object") return true;
+  const risk = String(classification.risk ?? "").toLowerCase();
+  const hasSideEffect =
+    typeof classification.sideEffect === "string" && classification.sideEffect.trim().length > 0;
+  const sideEffect = hasSideEffect ? classification.sideEffect.trim().toLowerCase() : null;
+  if (sideEffect !== null && sideEffect !== "read") {
+    return true;
+  }
+  return risk !== RISK.LOW;
+}
+
+/**
+ * 工具调用前的成本熔断校验（防止单轮内烧穿预算后继续放行写/变更与高风险操作）。
  */
 export function checkCostBrakeBeforeCall({ state, config, ctx, classification, effectiveMode }) {
   if (!config?.costBrake?.enabled) {
@@ -98,11 +116,12 @@ export function checkCostBrakeBeforeCall({ state, config, ctx, classification, e
       }
     } catch (err) {
       console.warn(
-        `[equaxis-budget] cost brake check failed: ${err instanceof Error ? err.message : String(err)}`
+        "[equaxis-budget] cost brake check failed:",
+        err instanceof Error ? err.message : String(err)
       );
     }
   }
-  if (state.costBrakeTriggered && classification.risk === RISK.HIGH && activeMode === "enforce") {
+  if (state.costBrakeTriggered && activeMode === "enforce" && isBlockedByCostBrake(classification)) {
     return {
       blocked: true,
       traceReason: "session cost budget exhausted",
@@ -139,7 +158,7 @@ export function applyCostBrakeAtTurnEnd({ state, config, ctx, trace, effectiveMo
     trace(ctx, "cost_brake_triggered", { costUsd: Number(cost.toFixed(4)), limitUsd: limit });
     if (ctx?.hasUI) {
       ctx.ui.notify(
-        `Session cost ${cost.toFixed(4)} USD reached the ${limit} USD budget. High-risk calls are now blocked; run /equaxis-budget reset to resume.`,
+        `Session cost ${cost.toFixed(4)} USD reached the ${limit} USD budget. Mutating and non-read-only tool calls are now blocked; run /equaxis-budget reset to resume.`,
         "error"
       );
     }
@@ -207,7 +226,7 @@ export function evaluateBudgetWatermark({ state, config, ctx, costUsd = effectiv
   }
   const percent = ratio >= 1 ? 100 : Math.round(Math.max(...crossed) * 100);
   return "[equaxis:budget] " + percent + "% reached (" + costUsd.toFixed(4) + "/" + limit +
-    " USD). " + (percent === 100 ? "Budget exhausted. Stop high-risk work." : "Prioritize remaining work.");
+    " USD). " + (percent === 100 ? "Budget exhausted. Stop mutating work; read-only diagnostics only." : "Prioritize remaining work.");
 }
 
 export function mergeBudgetMessage(plan, notice) {

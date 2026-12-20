@@ -188,17 +188,290 @@ const PLAN_SAFE_GIT_SUBCOMMANDS = new Set([
 ]);
 
 const PLAN_GIT_VALUE_FLAGS = new Set([
-  "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"
+  "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"
 ]);
 const PLAN_GIT_VALUE_PREFIXES = [
-  "--git-dir=", "--work-tree=", "--namespace=", "--super-prefix=", "--config-env="
+  "--git-dir=", "--work-tree=", "--namespace=", "--super-prefix="
 ];
 const PLAN_GIT_BOOL_FLAGS = new Set([
   "--no-pager", "--literal-pathspecs", "--no-optional-locks", "--paginate", "-P", "-p",
   "--bare", "--no-replace-objects", "--icase-pathspecs", "--glob-pathspecs", "--noglob-pathspecs"
 ]);
-const PLAN_DANGEROUS_GIT_C_RE =
-  /^(?:alias\.|core\.fsmonitor|core\.pager|core\.sshcommand|core\.editor|core\.askpass|diff\.external|credential\.|pager\.|protocol\.|uploadpack\.|receivepack\.)/i;
+const SAFE_GIT_CONFIG_EXACT_KEYS = new Set([
+  "core.quotepath",
+  "core.abbrev",
+  "diff.algorithm",
+  "diff.context",
+  "diff.mnemonicprefix",
+  "diff.renames",
+  "diff.renamelimit",
+  "diff.noprefix",
+  "diff.colormoved",
+  "diff.colormovedws",
+  "diff.statgraphwidth",
+  "diff.statwidth",
+  "diff.wserrorhighlight"
+]);
+const SAFE_GIT_CONFIG_DISPLAY_KEY_RE =
+  /^(?:color(?:\.[a-z0-9-]+){1,2}|(?:log|status|format|i18n|grep|advice|column)\.[a-z0-9-]+)$/;
+const GIT_BRANCH_VALUE_FLAGS = new Set([
+  "--contains", "--no-contains", "--merged", "--no-merged",
+  "--points-at", "--sort", "--format", "--color", "--column", "--abbrev"
+]);
+const GIT_TAG_VALUE_FLAGS = new Set([
+  "--contains", "--no-contains", "--merged", "--no-merged",
+  "--points-at", "--sort", "--format", "--color", "--column"
+]);
+const GIT_CONFIG_LIST_FLAGS = new Set(["--list", "-l"]);
+const GIT_CONFIG_GET_FLAGS = new Set(["--get", "--get-all", "--get-regexp"]);
+const GIT_CONFIG_READONLY_MODIFIER_FLAGS = new Set([
+  "--show-origin", "--show-scope", "--null", "-z",
+  "--local", "--global", "--system", "--worktree",
+  "--name-only", "--includes", "--no-includes"
+]);
+
+/**
+ * 严格白名单校验 `git -c <key>=<val>` 配置键：仅放行无代码执行能力的展示/格式化键（fail-closed）。
+ */
+export function isSafeReadOnlyGitConfigSpec(rawSpec) {
+  const spec = String(rawSpec ?? "").trim();
+  if (!spec) return false;
+  const eqIdx = spec.indexOf("=");
+  const key = (eqIdx === -1 ? spec : spec.slice(0, eqIdx)).trim().toLowerCase();
+  if (!key) return false;
+  return SAFE_GIT_CONFIG_EXACT_KEYS.has(key) || SAFE_GIT_CONFIG_DISPLAY_KEY_RE.test(key);
+}
+
+function isReadOnlyGitConfigArgs(rest) {
+  if (!Array.isArray(rest) || rest.length === 0) return false;
+  let hasList = false;
+  let hasGet = false;
+  let positionalCount = 0;
+  let afterDoubleDash = false;
+  for (const rawArg of rest) {
+    const arg = String(rawArg ?? "");
+    if (!arg) continue;
+    if (!afterDoubleDash && arg === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith("-")) {
+      if (GIT_CONFIG_LIST_FLAGS.has(arg)) {
+        hasList = true;
+        continue;
+      }
+      if (GIT_CONFIG_GET_FLAGS.has(arg)) {
+        hasGet = true;
+        continue;
+      }
+      if (GIT_CONFIG_READONLY_MODIFIER_FLAGS.has(arg)) {
+        continue;
+      }
+      // 严禁 -e / --edit / --unset / --add / --replace-all / -f / --file 及一切未知选项
+      return false;
+    }
+    positionalCount += 1;
+  }
+  if (hasList && hasGet) return false;
+  if (hasList) return positionalCount === 0;
+  if (hasGet) return positionalCount >= 1 && positionalCount <= 2;
+  return false;
+}
+
+function isReadOnlyGitRemoteArgs(rest) {
+  if (!Array.isArray(rest) || rest.length === 0) return true;
+  let idx = 0;
+  while (idx < rest.length && (rest[idx] === "-v" || rest[idx] === "--verbose")) {
+    idx += 1;
+  }
+  if (idx >= rest.length) return true;
+  const sub = String(rest[idx] ?? "").toLowerCase();
+  const tail = rest.slice(idx + 1);
+  if (sub === "show") {
+    let afterDoubleDash = false;
+    for (const arg of tail) {
+      if (!afterDoubleDash && arg === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && arg.startsWith("-")) {
+        if (arg === "-n") continue;
+        return false;
+      }
+    }
+    return true;
+  }
+  if (sub === "get-url") {
+    let afterDoubleDash = false;
+    let names = 0;
+    for (const arg of tail) {
+      if (!afterDoubleDash && arg === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && arg.startsWith("-")) {
+        if (arg === "--push" || arg === "--all") continue;
+        return false;
+      }
+      names += 1;
+    }
+    return names >= 1;
+  }
+  return false;
+}
+
+function isReadOnlyGitBranchOrTagArgs(sub, rest) {
+  let hasList = false;
+  const mutShort = sub === "branch" ? /^-[a-zA-Z]*[dDmMfCu]/ : /^-[a-zA-Z]*[dDasufmFe]/;
+  const mutLong = sub === "branch"
+    ? new Set(["--delete", "--move", "--copy", "--force", "--create-reflog", "--edit-description", "--set-upstream-to", "--unset-upstream", "--track", "--no-track"])
+    : new Set(["--delete", "--annotate", "--sign", "--local-user", "--force", "--file", "--edit", "--cleanup", "--create-reflog"]);
+  const valueFlags = sub === "branch" ? GIT_BRANCH_VALUE_FLAGS : GIT_TAG_VALUE_FLAGS;
+  for (let i = 0; i < rest.length; i += 1) {
+    const a = String(rest[i] ?? "").replace(/^["']|["']$/g, "");
+    if (!a) continue;
+    if (a === "--") return false;
+    if (a.startsWith("-")) {
+      const flag = a.split("=")[0];
+      if (mutLong.has(flag)) return false;
+      if (flag.startsWith("--")) {
+        if (flag === "--list" || (sub === "tag" && flag === "--verify")) hasList = true;
+        if (valueFlags.has(flag) && !a.includes("=")) {
+          i += 1;
+        }
+        continue;
+      }
+      if (mutShort.test(flag)) return false;
+      if (flag.includes("l") || (sub === "tag" && flag.includes("v"))) hasList = true;
+      if (sub === "tag" && flag === "-n" && i + 1 < rest.length && /^\d+$/.test(String(rest[i + 1] ?? ""))) {
+        i += 1;
+      }
+      continue;
+    }
+    if (!hasList) return false;
+  }
+  return true;
+}
+
+/**
+ * 统一的 Git 只读参数白名单校验（单一事实源，供 Plan Mode 与 Shell Allowlist 共用）。
+ * 严禁 `--config-env`、非展示类 `-c`、写/编辑形态 `git config` 与非查询形态 `git remote`。
+ */
+export function isReadOnlyGitArgs(args) {
+  if (!Array.isArray(args)) return false;
+  if (args.length === 0) return true;
+  let idx = 0;
+  while (idx < args.length) {
+    const arg = String(args[idx] ?? "");
+    if (arg === "--") return false;
+    if (arg === "--version" || arg === "--help" || arg === "-v" || arg === "-h") {
+      return idx === args.length - 1;
+    }
+    if (arg === "--config-env" || arg.startsWith("--config-env=")) {
+      return false;
+    }
+    if (PLAN_GIT_VALUE_FLAGS.has(arg)) {
+      if (idx + 1 >= args.length) return false;
+      if (arg === "-c" && !isSafeReadOnlyGitConfigSpec(args[idx + 1])) return false;
+      idx += 2;
+      continue;
+    }
+    if (arg.startsWith("-C") && arg.length > 2) {
+      idx += 1;
+      continue;
+    }
+    if (arg.startsWith("-c") && arg.length > 2) {
+      if (!isSafeReadOnlyGitConfigSpec(arg.slice(2))) return false;
+      idx += 1;
+      continue;
+    }
+    if (PLAN_GIT_VALUE_PREFIXES.some((p) => arg.startsWith(p))) {
+      idx += 1;
+      continue;
+    }
+    if (PLAN_GIT_BOOL_FLAGS.has(arg)) {
+      idx += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) return false;
+    break;
+  }
+  if (idx >= args.length) return false;
+  const sub = String(args[idx] ?? "").toLowerCase();
+  const rest = args.slice(idx + 1).map((item) => String(item ?? ""));
+  for (const arg of rest) {
+    if (arg === "--") break;
+    const low = arg.toLowerCase();
+    if (low === "--output" || low.startsWith("--output=") || low === "--ext-diff") return false;
+  }
+  if (PLAN_SAFE_GIT_SUBCOMMANDS.has(sub)) return true;
+  if (sub === "branch" || sub === "tag") return isReadOnlyGitBranchOrTagArgs(sub, rest);
+  if (sub === "remote") return isReadOnlyGitRemoteArgs(rest);
+  if (sub === "config") return isReadOnlyGitConfigArgs(rest);
+  return false;
+}
+
+/**
+ * 识别存在任意代码执行注入或 `.git/config` / remote 写风险的高危 Git 参数形态，
+ * 供 `evaluateDesktopPermissionMode` 在 `default`（含沙箱）/ `auto` / `acceptEdits` / `dontAsk` 中拦截。
+ */
+function inspectUnsafeGitArgs(args) {
+  if (!Array.isArray(args) || args.length === 0) return null;
+  let idx = 0;
+  while (idx < args.length) {
+    const arg = String(args[idx] ?? "");
+    if (arg === "--") return null;
+    if (arg === "--config-env" || arg.startsWith("--config-env=")) {
+      return "git --config-env can inject arbitrary execution config";
+    }
+    if (arg === "--exec-path" || arg.startsWith("--exec-path=")) {
+      return "git --exec-path can execute arbitrary binaries";
+    }
+    if (arg === "-c") {
+      if (idx + 1 >= args.length || !isSafeReadOnlyGitConfigSpec(args[idx + 1])) {
+        return "git -c config override is outside the read-only display allowlist";
+      }
+      idx += 2;
+      continue;
+    }
+    if (arg.startsWith("-c") && arg.length > 2) {
+      if (!isSafeReadOnlyGitConfigSpec(arg.slice(2))) {
+        return "git -c config override is outside the read-only display allowlist";
+      }
+      idx += 1;
+      continue;
+    }
+    if (PLAN_GIT_VALUE_FLAGS.has(arg)) {
+      idx += 2;
+      continue;
+    }
+    if ((arg.startsWith("-C") && arg.length > 2) || PLAN_GIT_VALUE_PREFIXES.some((p) => arg.startsWith(p)) || PLAN_GIT_BOOL_FLAGS.has(arg)) {
+      idx += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  if (idx >= args.length) return null;
+  const sub = String(args[idx] ?? "").toLowerCase();
+  const rest = args.slice(idx + 1).map((item) => String(item ?? ""));
+  for (const arg of rest) {
+    if (arg === "--") break;
+    if (arg.toLowerCase() === "--ext-diff") {
+      return "git --ext-diff can invoke external executables";
+    }
+  }
+  if (sub === "config" && !isReadOnlyGitConfigArgs(rest)) {
+    return "git config write/edit operation requires approval";
+  }
+  if (sub === "remote" && !isReadOnlyGitRemoteArgs(rest)) {
+    return "git remote mutation operation requires approval";
+  }
+  return null;
+}
 
 const PLAN_RUNTIME_OR_PKG_COMMANDS = new Set([
   "npm", "pnpm", "yarn", "npx", "cargo", "pip", "pip3",
@@ -234,73 +507,7 @@ function normalizeCmdBase(raw) {
 }
 
 function isPlanReadOnlyGit(args) {
-  if (args.length === 0) return true;
-  let idx = 0;
-  while (idx < args.length) {
-    const arg = args[idx];
-    if (arg === "--") return false;
-    if (arg === "--version" || arg === "--help" || arg === "-v" || arg === "-h") {
-      return idx === args.length - 1;
-    }
-    if (PLAN_GIT_VALUE_FLAGS.has(arg)) {
-      if (idx + 1 >= args.length) return false;
-      if (arg === "-c" && PLAN_DANGEROUS_GIT_C_RE.test(String(args[idx + 1] ?? "").trim())) return false;
-      idx += 2;
-      continue;
-    }
-    if ((arg.startsWith("-C") || arg.startsWith("-c")) && arg.length > 2) {
-      if (arg.startsWith("-c") && PLAN_DANGEROUS_GIT_C_RE.test(arg.slice(2).trim())) return false;
-      idx += 1;
-      continue;
-    }
-    if (PLAN_GIT_VALUE_PREFIXES.some((p) => arg.startsWith(p))) {
-      idx += 1;
-      continue;
-    }
-    if (PLAN_GIT_BOOL_FLAGS.has(arg)) {
-      idx += 1;
-      continue;
-    }
-    if (arg.startsWith("-")) return false;
-    break;
-  }
-  if (idx >= args.length) return false;
-  const sub = args[idx].toLowerCase();
-  const rest = args.slice(idx + 1);
-  for (const arg of rest) {
-    if (arg === "--") break;
-    const low = arg.toLowerCase();
-    if (low === "--output" || low.startsWith("--output=") || low === "--ext-diff") return false;
-  }
-  if (PLAN_SAFE_GIT_SUBCOMMANDS.has(sub)) return true;
-  if (sub === "branch" || sub === "tag") {
-    let hasList = false;
-    const mutShort = sub === "branch" ? /^-[a-zA-Z]*[dDmMfCu]/ : /^-[a-zA-Z]*[dDasufmFe]/;
-    const mutLong = sub === "branch"
-      ? new Set(["--delete", "--move", "--copy", "--force", "--create-reflog", "--edit-description", "--set-upstream-to", "--unset-upstream", "--track", "--no-track"])
-      : new Set(["--delete", "--annotate", "--sign", "--local-user", "--force", "--file", "--edit", "--cleanup", "--create-reflog"]);
-    for (let i = 0; i < rest.length; i += 1) {
-      const a = rest[i];
-      if (!a) continue;
-      if (a === "--") return false;
-      if (a.startsWith("-")) {
-        const flag = a.split("=")[0];
-        if (mutLong.has(flag)) return false;
-        if (flag.startsWith("--")) {
-          if (flag === "--list" || (sub === "tag" && flag === "--verify")) hasList = true;
-          continue;
-        }
-        if (mutShort.test(flag)) return false;
-        if (flag.includes("l") || (sub === "tag" && flag.includes("v"))) hasList = true;
-        continue;
-      }
-      if (!hasList) return false;
-    }
-    return true;
-  }
-  if (sub === "remote") return !rest.some((p) => /^(add|remove|rm|set-url|rename|prune|update)$/i.test(p));
-  if (sub === "config") return rest.length <= 1 || rest.some((p) => p === "--list" || p === "--get" || p === "--get-all" || p === "-l");
-  return false;
+  return isReadOnlyGitArgs(args);
 }
 
 function isPlanSegmentMutating(tokens) {
@@ -458,17 +665,35 @@ function tryConsumeSafePsHashLiteral(text, startIdx) {
   return { ok: true, end: pos };
 }
 
-/**
- * 基于引号感知的词法/命令头与重定向分析，判定 Plan Mode 下 Shell 命令是否含变更或非只读操作。
- * 绝不对引号内的搜索字面量（如 `rg "copy" src`、`grep -rn "rm -rf" src`）误判。
- */
-export function hasMutatingShellSyntaxForPlan(command, options = {}) {
-  const text = typeof command === "string" ? command : String(command ?? "");
-  if (!text.trim()) return false;
-  if (text.includes("\0")) return true;
+function findClosingBacktickOutsideSingleQuotes(text, startIdx) {
+  let i = startIdx;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "'") {
+      const closeSq = text.indexOf("'", i + 1);
+      if (closeSq === -1) return -1;
+      i = closeSq + 1;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") return i;
+    i += 1;
+  }
+  return -1;
+}
 
+function tokenizeShellSegmentsForPermission(command, options = {}) {
+  const text = typeof command === "string" ? command : String(command ?? "");
+  if (!text.trim()) return { mutating: false, segments: [] };
+  if (text.includes("\0")) return { mutating: true, segments: [] };
+
+  const failOnMutating = options?.failOnMutating !== false;
+  const explicitPsDialect = options?.dialect === "powershell";
   const isPsDialect =
-    options?.dialect === "powershell" ||
+    explicitPsDialect ||
     /<#[\s\S]*?#>|\$env:|\[(?:System\.)?IO\.File\]::/i.test(text);
 
   const segments = [];
@@ -481,17 +706,29 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
   while (i < len) {
     const ch = text[i];
     if (ch === " " || ch === "\t") { i += 1; continue; }
+    if (
+      explicitPsDialect &&
+      ch === "`" &&
+      (text[i + 1] === "\n" || (text[i + 1] === "\r" && text[i + 2] === "\n"))
+    ) {
+      i += text[i + 1] === "\r" ? 3 : 2;
+      continue;
+    }
     if (ch === "\n" || ch === "\r" || ch === ";") { flushSegment(); i += 1; continue; }
     if (ch === "<" && text[i + 1] === "#") {
       const close = text.indexOf("#>", i + 2);
-      if (close === -1) return true;
+      if (close === -1) return { mutating: true, segments };
       i = close + 2;
       continue;
     }
     if (ch === "#") { while (i < len && text[i] !== "\n" && text[i] !== "\r") i += 1; continue; }
     if (isPsDialect && ch === "@" && text[i + 1] === "{") {
       const hashRes = tryConsumeSafePsHashLiteral(text, i);
-      if (!hashRes.ok) return true;
+      if (!hashRes.ok) {
+        if (failOnMutating) return { mutating: true, segments };
+        i += 2;
+        continue;
+      }
       currentTokens.push({ text: text.slice(i, hashRes.end), quoted: false, hasVariable: false });
       i = hashRes.end;
       continue;
@@ -510,24 +747,39 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
     }
 
     // 检查未加引号的重定向、heredoc 与进程替换
-    if ((ch === "<" || ch === ">") && text[i + 1] === "(") return true;
+    if ((ch === "<" || ch === ">") && text[i + 1] === "(") {
+      if (failOnMutating) return { mutating: true, segments };
+      flushSegment();
+      i += 2;
+      continue;
+    }
     if (ch === "<") {
       // 未加引号 `<` / `<<`（非 `<#` / `<(`）按 fail-closed 拦截，防止与 PLAN_SEPARATORS 死循环并阻断 heredoc/重定向旁路
-      return true;
+      if (failOnMutating) return { mutating: true, segments };
+      i += 1;
+      continue;
     }
     const isDigitFdRedirect = ch >= "0" && ch <= "9" && text[i + 1] === ">";
     const isStreamRedirect = (ch === "&" || ch === "*") && text[i + 1] === ">";
     if (ch === ">" || isDigitFdRedirect || isStreamRedirect) {
       let pos = isDigitFdRedirect || isStreamRedirect ? i + 2 : i + 1;
       if (text[pos] === ">" || text[pos] === "|") pos += 1;
-      if (text[pos] === "(") return true;
+      if (text[pos] === "(") {
+        if (failOnMutating) return { mutating: true, segments };
+        flushSegment();
+        i = pos + 1;
+        continue;
+      }
       if (text[pos] === "&") {
         const dupMatch = /^&(?:[0-9]+|-)(?=[\s;|&<>()}]|$)/.exec(text.slice(pos));
         if (dupMatch) { i = pos + dupMatch[0].length; continue; }
         pos += 1;
       }
       while (pos < len && (text[pos] === " " || text[pos] === "\t")) pos += 1;
-      if (pos >= len) return true;
+      if (pos >= len) {
+        if (failOnMutating) return { mutating: true, segments };
+        break;
+      }
       let target = "";
       if (text[pos] === "'" || text[pos] === '"') {
         const q = text[pos];
@@ -537,7 +789,10 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
           if (q === '"' && !isPsDialect && text[pos] === "\\" && pos + 1 < len) { pos += 2; continue; }
           pos += 1;
         }
-        if (pos >= len) return true;
+        if (pos >= len) {
+          if (failOnMutating) return { mutating: true, segments };
+          break;
+        }
         target = text.slice(start, pos);
         pos += 1;
       } else {
@@ -546,7 +801,9 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
         target = text.slice(start, pos);
       }
       const lowTarget = target.toLowerCase();
-      if (lowTarget !== "/dev/null" && lowTarget !== "$null" && lowTarget !== "nul") return true;
+      if (failOnMutating && lowTarget !== "/dev/null" && lowTarget !== "$null" && lowTarget !== "nul") {
+        return { mutating: true, segments };
+      }
       i = pos;
       continue;
     }
@@ -558,12 +815,15 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
     let hasVariable = false;
     while (i < len) {
       const c = text[i];
-      if ((c === "<" || c === ">") && text[i + 1] === "(") return true;
+      if ((c === "<" || c === ">") && text[i + 1] === "(") {
+        if (failOnMutating) return { mutating: true, segments };
+        break;
+      }
       if (PLAN_SEPARATORS.has(c)) break;
       if (c === "'") {
         quoted = true;
         const close = text.indexOf("'", i + 1);
-        if (close === -1) return true;
+        if (close === -1) return { mutating: true, segments };
         wordText += text.slice(i + 1, close);
         i = close + 1;
         continue;
@@ -575,25 +835,46 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
         while (i < len) {
           const dc = text[i];
           if (dc === '"') { closed = true; i += 1; break; }
-          if (dc === "$" && text[i + 1] === "(") return true;
+          if (dc === "$" && text[i + 1] === "(") {
+            if (failOnMutating) return { mutating: true, segments };
+          }
           if (dc === "`") {
-            if (!isPsDialect) return true;
-            if (i + 1 < len) { wordText += text[i + 1]; i += 2; continue; }
+            if (!explicitPsDialect) {
+              if (failOnMutating) return { mutating: true, segments };
+            } else if (i + 1 < len) {
+              wordText += text[i + 1];
+              i += 2;
+              continue;
+            }
           }
           if (dc === "\\" && !isPsDialect && i + 1 < len) { wordText += text[i + 1]; i += 2; continue; }
           wordText += dc;
           i += 1;
         }
-        if (!closed) return true;
+        if (!closed) return { mutating: true, segments };
         continue;
       }
-      if (c === "$" && text[i + 1] === "(" && text[i + 2] !== "(") return true;
+      if (c === "$" && text[i + 1] === "(" && text[i + 2] !== "(") {
+        if (failOnMutating) return { mutating: true, segments };
+        wordText += "$(";
+        i += 2;
+        continue;
+      }
       if (c === "`") {
-        // 允许 PowerShell 反引号转义，并在之后由 normalizeCmdBase 脱混淆检测；Bash 反引号视作命令替换拦截
-        const prevWord = i > 0 ? text[i - 1] : "";
-        const nextWord = text[i + 1] ?? "";
-        const looksPsEscape = isPsDialect || (/[A-Za-z0-9_-]/.test(prevWord) && /[A-Za-z0-9_-]/.test(nextWord));
-        if (!looksPsEscape) return true;
+        // auto/bash 方言下只要存在成对反引号或非明确 PowerShell 续行/转义一律 fail-closed 按命令替换拦截
+        const hasPaired = findClosingBacktickOutsideSingleQuotes(text, i + 1) !== -1;
+        const isLineCont = text[i + 1] === "\n" || (text[i + 1] === "\r" && text[i + 2] === "\n");
+        const allowPsBacktick = explicitPsDialect || (!hasPaired && isPsDialect && isLineCont);
+        if (!allowPsBacktick) {
+          if (failOnMutating) return { mutating: true, segments };
+          wordText += c;
+          i += 1;
+          continue;
+        }
+        if (isLineCont) {
+          i += text[i + 1] === "\r" ? 3 : 2;
+          break;
+        }
         if (i + 1 < len) { wordText += text[i + 1]; i += 2; continue; }
       }
       if (c === "\\" && !isPsDialect && i + 1 < len) { wordText += text[i + 1]; i += 2; continue; }
@@ -601,12 +882,60 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
       wordText += c;
       i += 1;
     }
-    if (i <= wordStart) return true;
+    if (i <= wordStart) {
+      if (failOnMutating) return { mutating: true, segments };
+      i += 1;
+      continue;
+    }
     currentTokens.push({ text: wordText, quoted, hasVariable });
   }
   flushSegment();
+  return { mutating: false, segments };
+}
 
-  return segments.some((seg) => isPlanSegmentMutating(seg));
+function inspectUnsafeGitInShellCommand(command, options = {}) {
+  const { segments } = tokenizeShellSegmentsForPermission(command, {
+    ...options,
+    failOnMutating: false
+  });
+  for (const tokens of segments) {
+    let idx = 0;
+    while (idx < tokens.length) {
+      const tok = tokens[idx];
+      if (!tok.quoted && /^[A-Za-z_][A-Za-z0-9_]*\+?=.*/.test(tok.text)) {
+        idx += 1;
+        continue;
+      }
+      if (!tok.quoted && (tok.text === "!" || tok.text === "then" || tok.text === "else" || tok.text === "do" || tok.text === "&" || tok.text === ".")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    if (idx >= tokens.length) continue;
+    const head = tokens[idx];
+    if (head.hasVariable) continue;
+    const cmdName = normalizeCmdBase(head.text);
+    const cmdNoExe = cmdName.endsWith(".exe") ? cmdName.slice(0, -4) : cmdName;
+    if (cmdNoExe !== "git") continue;
+    const args = tokens.slice(idx + 1).map((t) => t.text);
+    const unsafeReason = inspectUnsafeGitArgs(args);
+    if (unsafeReason) return unsafeReason;
+  }
+  return null;
+}
+
+/**
+ * 基于引号感知的词法/命令头与重定向分析，判定 Plan Mode 下 Shell 命令是否含变更或非只读操作。
+ * 绝不对引号内的搜索字面量（如 `rg "copy" src`、`grep -rn "rm -rf" src`）误判。
+ */
+export function hasMutatingShellSyntaxForPlan(command, options = {}) {
+  const parsed = tokenizeShellSegmentsForPermission(command, {
+    ...options,
+    failOnMutating: true
+  });
+  if (parsed.mutating) return true;
+  return parsed.segments.some((seg) => isPlanSegmentMutating(seg));
 }
 
 /**
@@ -811,23 +1140,34 @@ export function evaluateDesktopPermissionMode({
 
   const lowerName = name.trim().toLowerCase();
   const isShellTool = SHELL_TOOL_NAMES.has(lowerName);
+  const shellDialect = lowerName === "powershell" || lowerName === "pwsh" ? "powershell" : "auto";
+  const unsafeGitReason = isShellTool
+    ? inspectUnsafeGitInShellCommand(String(safeInput.command ?? ""), { dialect: shellDialect })
+    : null;
+  const effectiveClass = unsafeGitReason
+    ? {
+        ...safeClass,
+        risk: RISK.HIGH,
+        approval: true,
+        reason: unsafeGitReason
+      }
+    : safeClass;
 
   // Plan Mode：严格只读探索，拦截一切写入与变更命令
   if (mode === "plan") {
     if (isShellTool) {
       const command = String(safeInput.command ?? "");
-      const dialect = lowerName === "powershell" || lowerName === "pwsh" ? "powershell" : "auto";
       const isMutating =
-        safeClass.risk !== RISK.LOW ||
-        Boolean(safeClass.isDevCommand) ||
-        hasMutatingShellSyntaxForPlan(command, { dialect });
+        effectiveClass.risk !== RISK.LOW ||
+        Boolean(effectiveClass.isDevCommand) ||
+        hasMutatingShellSyntaxForPlan(command, { dialect: shellDialect });
       if (isMutating) {
         return {
           allowed: false,
           decision: "deny",
           mode,
           risk: RISK.BLOCKED,
-          reason: `Plan Mode read-only guard blocked non-read-only ${name} command (${safeClass.reason})`,
+          reason: `Plan Mode read-only guard blocked non-read-only ${name} command (${effectiveClass.reason})`,
           sandboxed: isSandboxed
         };
       }
@@ -835,7 +1175,7 @@ export function evaluateDesktopPermissionMode({
         allowed: true,
         decision: "allow",
         mode,
-        risk: safeClass.risk,
+        risk: effectiveClass.risk,
         reason: `Read-only ${name} exploration allowed in Plan Mode`,
         sandboxed: isSandboxed
       };
@@ -870,10 +1210,10 @@ export function evaluateDesktopPermissionMode({
   const isFileWriteTool =
     name === "write" || name === "edit" || name === "multi_edit" || (name === "ast_rename" && safeInput.apply === true);
   const externalWriteNeedsApproval = Boolean(
-    isFileWriteTool && isOutsideWorkspace && safeClass.reason !== "external edit root auto-approved"
+    isFileWriteTool && isOutsideWorkspace && effectiveClass.reason !== "external edit root auto-approved"
   );
   const requiresApproval =
-    Boolean(safeClass.approval) || safeClass.risk === RISK.HIGH || externalWriteNeedsApproval;
+    Boolean(effectiveClass.approval) || effectiveClass.risk === RISK.HIGH || externalWriteNeedsApproval;
 
   if (mode === "default") {
     if (isFileWriteTool || requiresApproval) {
@@ -881,17 +1221,17 @@ export function evaluateDesktopPermissionMode({
         allowed: false,
         decision: "ask",
         mode,
-        risk: safeClass.risk ?? RISK.MEDIUM,
-        reason: `Approval required in Default mode: ${safeClass.reason}`,
+        risk: effectiveClass.risk ?? RISK.MEDIUM,
+        reason: `Approval required in Default mode: ${effectiveClass.reason}`,
         sandboxed: isSandboxed
       };
     }
     if (
       isShellTool &&
       Boolean(shellSandboxed) &&
-      safeClass.risk === RISK.MEDIUM &&
-      safeClass.ruleId === "shell.unallowlisted" &&
-      !safeClass.hasWriteTarget &&
+      effectiveClass.risk === RISK.MEDIUM &&
+      effectiveClass.ruleId === "shell.unallowlisted" &&
+      !effectiveClass.hasWriteTarget &&
       !isOutsideWorkspace
     ) {
       return {
@@ -904,13 +1244,13 @@ export function evaluateDesktopPermissionMode({
         shellSandboxed: true
       };
     }
-    if (isShellTool && safeClass.risk !== RISK.LOW) {
+    if (isShellTool && effectiveClass.risk !== RISK.LOW) {
       return {
         allowed: false,
         decision: "ask",
         mode,
-        risk: safeClass.risk ?? RISK.MEDIUM,
-        reason: `Approval required for non-allowlisted ${name} in Default mode: ${safeClass.reason}`,
+        risk: effectiveClass.risk ?? RISK.MEDIUM,
+        reason: `Approval required for non-allowlisted ${name} in Default mode: ${effectiveClass.reason}`,
         sandboxed: isSandboxed
       };
     }
@@ -918,8 +1258,8 @@ export function evaluateDesktopPermissionMode({
       allowed: true,
       decision: "allow",
       mode,
-      risk: safeClass.risk ?? RISK.LOW,
-      reason: safeClass.reason ?? "Allowed in Default mode",
+      risk: effectiveClass.risk ?? RISK.LOW,
+      reason: effectiveClass.reason ?? "Allowed in Default mode",
       sandboxed: isSandboxed
     };
   }
@@ -930,7 +1270,7 @@ export function evaluateDesktopPermissionMode({
         allowed: true,
         decision: "allow",
         mode,
-        risk: safeClass.risk ?? RISK.MEDIUM,
+        risk: effectiveClass.risk ?? RISK.MEDIUM,
         reason: "Workspace file edit auto-approved in Accept Edits mode",
         sandboxed: isSandboxed
       };
@@ -940,8 +1280,8 @@ export function evaluateDesktopPermissionMode({
         allowed: false,
         decision: "ask",
         mode,
-        risk: safeClass.risk ?? RISK.HIGH,
-        reason: `Approval required in Accept Edits mode: ${safeClass.reason}`,
+        risk: effectiveClass.risk ?? RISK.HIGH,
+        reason: `Approval required in Accept Edits mode: ${effectiveClass.reason}`,
         sandboxed: isSandboxed
       };
     }
@@ -949,8 +1289,8 @@ export function evaluateDesktopPermissionMode({
       allowed: true,
       decision: "allow",
       mode,
-      risk: safeClass.risk ?? RISK.LOW,
-      reason: safeClass.reason ?? "Allowed in Accept Edits mode",
+      risk: effectiveClass.risk ?? RISK.LOW,
+      reason: effectiveClass.reason ?? "Allowed in Accept Edits mode",
       sandboxed: isSandboxed
     };
   }
@@ -961,8 +1301,8 @@ export function evaluateDesktopPermissionMode({
         allowed: false,
         decision: "ask",
         mode,
-        risk: safeClass.risk ?? RISK.HIGH,
-        reason: `High-risk boundary in Auto mode: ${safeClass.reason}`,
+        risk: effectiveClass.risk ?? RISK.HIGH,
+        reason: `High-risk boundary in Auto mode: ${effectiveClass.reason}`,
         sandboxed: isSandboxed
       };
     }
@@ -970,20 +1310,20 @@ export function evaluateDesktopPermissionMode({
       allowed: true,
       decision: "allow",
       mode,
-      risk: safeClass.risk ?? RISK.LOW,
-      reason: safeClass.reason ?? "Allowed in Auto mode",
+      risk: effectiveClass.risk ?? RISK.LOW,
+      reason: effectiveClass.reason ?? "Allowed in Auto mode",
       sandboxed: isSandboxed
     };
   }
 
   // dontAsk：严格无头拒批模式，自动拒绝所有需要交互审批的操作（含文件写入与非白名单命令）
-  if (isFileWriteTool || requiresApproval || (isShellTool && safeClass.risk !== RISK.LOW)) {
+  if (isFileWriteTool || requiresApproval || (isShellTool && effectiveClass.risk !== RISK.LOW)) {
     return {
       allowed: false,
       decision: "deny",
       mode,
-      risk: safeClass.risk ?? RISK.HIGH,
-      reason: `Don't Ask mode rejected interactive-approval operation: ${safeClass.reason}`,
+      risk: effectiveClass.risk ?? RISK.HIGH,
+      reason: `Don't Ask mode rejected interactive-approval operation: ${effectiveClass.reason}`,
       sandboxed: isSandboxed
     };
   }
@@ -992,8 +1332,8 @@ export function evaluateDesktopPermissionMode({
     allowed: true,
     decision: "allow",
     mode,
-    risk: safeClass.risk ?? RISK.LOW,
-    reason: safeClass.reason ?? "Allowed in Don't Ask mode",
+    risk: effectiveClass.risk ?? RISK.LOW,
+    reason: effectiveClass.reason ?? "Allowed in Don't Ask mode",
     sandboxed: isSandboxed
   };
 }

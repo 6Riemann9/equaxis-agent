@@ -191,59 +191,50 @@ export async function commandsListOperation(
     }
   }
 
-  // 通过 src/runtime-profiles.mjs 与 contracts.json 计算当前工作区实际激活的扩展命令
+  // 通过 src/runtime-profiles.mjs 统一状态求值与 contracts.json 计算当前工作区实际激活的扩展命令
   try {
     const [config, profilesMod] = await Promise.all([
       ctx.services.loadConfigSafe(resolvedCwd),
       importRepoModule<{
-        profileExtensionSelection: (
-          profile: string,
-          selection?: { enabled?: string[]; disabled?: string[]; slim?: boolean }
-        ) => { enabled: string[]; disabled?: string[] } | null;
-        resolveEffectiveExtensionSelection?: (
-          profile: string,
-          selection?: { enabled?: string[]; disabled?: string[]; slim?: boolean },
-          env?: NodeJS.ProcessEnv
-        ) => { enabled: string[]; disabled?: string[] } | null;
+        evaluateExtensionContractStates: (opts: {
+          profile: string;
+          extensionsConfig?: { enabled?: string[]; disabled?: string[]; slim?: boolean };
+          contracts?: Array<{ id?: string; failureMode?: string; provides?: string[] }>;
+          env?: NodeJS.ProcessEnv;
+        }) => {
+          items: Array<{
+            id: string;
+            active: boolean;
+            contract: { id?: string; failureMode?: string; provides?: string[] };
+          }>;
+        };
       }>("src/runtime-profiles.mjs", ctx.repoRoot).catch(() => null)
     ]);
     const profile = String(config?.runtime?.profile ?? "full");
-    const selection = profilesMod
-      ? profilesMod.resolveEffectiveExtensionSelection
-        ? profilesMod.resolveEffectiveExtensionSelection(profile, config?.extensions, process.env)
-        : profilesMod.profileExtensionSelection(profile, config?.extensions)
-      : { enabled: [] };
-
     const manifestRel = String(config?.extensions?.manifest ?? ".pi/extensions/contracts.json");
     const manifestPath = path.resolve(ctx.repoRoot, manifestRel);
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
       extensions?: Array<{ id?: string; failureMode?: string; provides?: string[] }>;
     };
 
-    const disabled = new Set<string>(
-      Array.isArray(selection?.disabled)
-        ? selection.disabled
-        : Array.isArray(config?.extensions?.disabled)
-          ? config.extensions.disabled
-          : []
-    );
-    const enabledSet = selection ? new Set<string>(selection.enabled) : null;
+    const evaluatedItems = profilesMod
+      ? profilesMod.evaluateExtensionContractStates({
+          profile,
+          extensionsConfig: config?.extensions,
+          contracts: manifest.extensions ?? [],
+          env: process.env
+        }).items
+      : [];
 
-    for (const ext of manifest.extensions ?? []) {
-      if (!ext.id || disabled.has(ext.id)) continue;
-      if (selection === null) {
-        if (ext.failureMode !== "fatal") continue;
-      } else if (profile !== "full" && enabledSet && enabledSet.size > 0) {
-        if (!enabledSet.has(ext.id) && ext.failureMode !== "fatal") continue;
-      }
-
-      for (const cap of ext.provides ?? []) {
+    for (const item of evaluatedItems) {
+      if (!item.active) continue;
+      for (const cap of item.contract.provides ?? []) {
         if (!cap.startsWith("command:")) continue;
         const cmdName = cap.slice("command:".length);
         if (!byName.has(cmdName)) {
           byName.set(cmdName, {
             name: cmdName,
-            description: `Equaxis ${ext.id} command`,
+            description: `Equaxis ${item.id} command`,
             source: "extension"
           });
         }

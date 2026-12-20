@@ -195,9 +195,11 @@ test("reliability-harness /mode hot-switches modes, guards writes/prompts, and h
 
   const sessionStart = (harness.handlers.get("session_start") ?? [])[0];
   const beforeStart = (harness.handlers.get("before_agent_start") ?? [])[0];
+  const messageStart = (harness.handlers.get("message_start") ?? [])[0];
   const toolCall = (harness.handlers.get("tool_call") ?? [])[0];
+  const toolResult = (harness.handlers.get("tool_result") ?? [])[0];
   const agentEnd = (harness.handlers.get("agent_end") ?? [])[0];
-  assert.ok(sessionStart && beforeStart && toolCall && agentEnd);
+  assert.ok(sessionStart && beforeStart && messageStart && toolCall && toolResult && agentEnd);
 
   const notifications = [];
   const statuses = new Map();
@@ -338,6 +340,42 @@ test("reliability-harness /mode hot-switches modes, guards writes/prompts, and h
     tuiCtx
   );
   assert.equal(selectCalls.length, 0, "aborted Plan Mode turn must not prompt for confirmation");
+
+  // 4c) P1-1: steer/followUp 后的最新纯问答消息不得被过时的 lastUserPrompt 或前序 todo_write 覆写；失败的 todo_write 也不触发确认
+  await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "plan refactor", systemPrompt: baseUpstreamPrompt },
+    tuiCtx
+  );
+  await toolResult(
+    { toolCallId: "tc-todo-ok-before-steer", toolName: "todo_write", isError: false, content: [{ type: "text", text: "saved" }] },
+    tuiCtx
+  );
+  await messageStart(
+    { type: "message_start", message: { role: "user", content: [{ type: "text", text: "把这段代码的实现逻辑讲一下" }] } },
+    tuiCtx
+  );
+  await toolResult(
+    { toolCallId: "tc-todo-failed", toolName: "todo_write", isError: true, content: [{ type: "text", text: "validation error" }] },
+    tuiCtx
+  );
+  await agentEnd(
+    {
+      type: "agent_end",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "plan refactor" }] },
+        { role: "toolResult", toolName: "todo_write", isError: false, content: [{ type: "text", text: "saved" }] },
+        { role: "user", content: [{ type: "text", text: "把这段代码的实现逻辑讲一下" }] },
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "tc-todo-failed", name: "todo_write", arguments: { items: [] } }]
+        },
+        { role: "toolResult", toolCallId: "tc-todo-failed", toolName: "todo_write", isError: true, content: [{ type: "text", text: "err" }] },
+        { role: "assistant", content: [{ type: "text", text: "它只读取配置并返回权限结果。" }] }
+      ]
+    },
+    tuiCtx
+  );
+  assert.equal(selectCalls.length, 0, "steered read-only Q&A and failed todo_write must not prompt for confirmation");
 
   // 5) 交互 TUI 下 agent_end 产出实施计划时弹出 Plan Mode 确认菜单：选保持 plan 仍停留在 plan，选 acceptEdits 后放行写入
   await beforeStart(

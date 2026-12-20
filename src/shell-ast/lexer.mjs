@@ -16,6 +16,10 @@ import {
   scanEmbeddedSubstitutions
 } from "./substitutions.mjs";
 
+const PS_DOUBLE_QUOTE_ESCAPE_CHARS = new Set(["0", "a", "b", "e", "f", "n", "r", "t", "v", '"', "`", "$"]);
+const RISKY_INNER_BACKTICK_START_RE =
+  /^(?:rm|sh|ash|dash|ksh|mksh|zsh|bash|sudo|su|doas|pkexec|cat|curl|wget|del|erase|rd|rmdir|chmod|chown|eval|exec|env|kill|pkill|killall|dd|cp|mv|mkfs|node|nodejs|python|python2|python3|perl|ruby|php|ssh|scp|nc|ncat|tee|awk|sed|xargs|git|tar|reg|diskpart|format|shutdown|reboot)\b/i;
+
 /**
  * Shell AST 词法基类：负责方言识别、注释/续行跳过、引号与参数展开词素扫描。
  */
@@ -68,8 +72,17 @@ export class ShellAstLexer {
         this.drainHereDocs();
         continue;
       }
-      // Bash 反斜杠续行或 PowerShell 反引号续行
-      if ((ch === "\\" || ch === "`") && (this.peek(1) === "\n" || (this.peek(1) === "\r" && this.peek(2) === "\n"))) {
+      // Bash 反斜杠续行或受确认的 PowerShell 反引号续行（auto 方言下若后文存在非续行闭合反引号则按 Bash 命令替换处理）
+      if (ch === "\\" && (this.peek(1) === "\n" || (this.peek(1) === "\r" && this.peek(2) === "\n"))) {
+        this.pos += this.peek(1) === "\r" ? 3 : 2;
+        continue;
+      }
+      if (
+        ch === "`" &&
+        this.explicitDialect !== "bash" &&
+        (this.peek(1) === "\n" || (this.peek(1) === "\r" && this.peek(2) === "\n")) &&
+        (this.explicitDialect === "powershell" || !this.hasNonContinuationClosingBacktick(this.pos + 1))
+      ) {
         this.pos += this.peek(1) === "\r" ? 3 : 2;
         continue;
       }
@@ -141,29 +154,128 @@ export class ShellAstLexer {
     return parsePowerShellHereStringNode(this);
   }
 
-  /** 判断未加引号的裸词内部反引号是否属于 PowerShell 反引号混淆。 */
-  isPowerShellBacktickAtCurrentPos(wordStartPos) {
-    if (this.dialect === "powershell") return true;
-    const prev = this.pos > wordStartPos ? this.input[this.pos - 1] : "";
-    let end = this.pos;
-    let backtickCount = 0;
+  /** 扫描整条命令剩余部分查找未转义、非单引号内的闭合反引号（fail-closed，绝不在首个空白符停止）。 */
+  findClosingBacktickInAuto(startIdx) {
+    let i = startIdx;
+    while (i < this.len) {
+      const ch = this.input[i];
+      if (ch === "'") {
+        const closeSq = this.input.indexOf("'", i + 1);
+        if (closeSq === -1) return -1;
+        i = closeSq + 1;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < this.len) {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") return i;
+      i += 1;
+    }
+    return -1;
+  }
+
+  /** 检查自 startIdx 起是否存在非行尾续行符的未转义闭合反引号。 */
+  hasNonContinuationClosingBacktick(startIdx) {
+    let i = startIdx;
+    while (i < this.len) {
+      const ch = this.input[i];
+      if (ch === "'") {
+        const closeSq = this.input.indexOf("'", i + 1);
+        if (closeSq === -1) return false;
+        i = closeSq + 1;
+        continue;
+      }
+      if (ch === "\\" && i + 1 < this.len) {
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        const next = this.input[i + 1];
+        const isLineCont = next === "\n" || (next === "\r" && this.input[i + 2] === "\n");
+        if (!isLineCont) return true;
+      }
+      i += 1;
+    }
+    return false;
+  }
+
+  /** 判断词素起点是否位于命令头位置（行首或命令分隔符之后）。 */
+  isCommandHeadPos(wordStartPos) {
+    let idx = wordStartPos - 1;
+    while (idx >= 0 && (this.input[idx] === " " || this.input[idx] === "\t")) {
+      idx -= 1;
+    }
+    if (idx < 0) return true;
+    const prev = this.input[idx];
+    return prev === ";" || prev === "|" || prev === "&" || prev === "\n" || prev === "\r" || prev === "(" || prev === "{";
+  }
+
+  /** 提取包含指定位置的裸词边界与文本。 */
+  extractBareWordAround(pos) {
+    let start = pos;
+    while (start > 0 && !isWordBoundaryTerminator(this.input[start - 1]) && this.input[start - 1] !== "'" && this.input[start - 1] !== '"') {
+      start -= 1;
+    }
+    let end = pos;
     while (end < this.len && !isWordBoundaryTerminator(this.input[end]) && this.input[end] !== "'" && this.input[end] !== '"') {
-      if (this.input[end] === "`") backtickCount += 1;
       end += 1;
     }
-    const fragment = this.input.slice(wordStartPos, end);
-    const hasIdentBefore = /[A-Za-z0-9_-]/.test(prev);
-    const next = this.peek(1) ?? "";
-    const hasIdentAfter = /[A-Za-z0-9_-]/.test(next);
+    return { start, end, fragment: this.input.slice(start, end) };
+  }
 
-    if (backtickCount % 2 === 1 && hasIdentBefore && hasIdentAfter) {
+  /** 判断未加引号的裸词内部反引号是否属于 PowerShell 反引号混淆/续行（auto 方言存在成对反引号时默认 fail-closed 按 Bash 命令替换解析）。 */
+  isPowerShellBacktickAtCurrentPos(wordStartPos) {
+    if (this.explicitDialect === "powershell") return true;
+    if (this.explicitDialect === "bash") return false;
+
+    const prev = this.pos > wordStartPos ? this.input[this.pos - 1] : "";
+    const next = this.peek(1) ?? "";
+    const isLineContinuation = next === "\n" || (next === "\r" && this.peek(2) === "\n");
+    const openWord = this.extractBareWordAround(this.pos);
+    const openStripped = deobfuscatePowerShellText(openWord.fragment).toLowerCase();
+    const isMidWordAlnum = /[A-Za-z0-9]/.test(prev) && /[A-Za-z0-9]/.test(next);
+
+    // 扫描整条命令（跳过单引号与转义符），确认是否存在成对反引号
+    const closeIdx = this.findClosingBacktickInAuto(this.pos + 1);
+    if (closeIdx !== -1) {
+      // 存在成对反引号：仅当首尾均严格为命令头位置的已知 PowerShell 反引号混淆词（如 `c\`url ... | i\`ex`）
+      // 且内部首词不是可执行破坏/Shell 命令时保留 PS 反混淆；其余全部 fail-closed 按 Bash 命令替换解析。
+      if (!isMidWordAlnum || !this.isCommandHeadPos(wordStartPos)) {
+        return false;
+      }
+      if (!KNOWN_POWERSHELL_DEOBFUSCATED_WORDS.has(openStripped)) {
+        return false;
+      }
+      const closePrev = closeIdx > 0 ? this.input[closeIdx - 1] : "";
+      const closeNext = this.input[closeIdx + 1] ?? "";
+      if (!/[A-Za-z0-9]/.test(closePrev) || !/[A-Za-z0-9]/.test(closeNext)) {
+        return false;
+      }
+      const closeWord = this.extractBareWordAround(closeIdx);
+      if (!this.isCommandHeadPos(closeWord.start)) {
+        return false;
+      }
+      const closeStripped = deobfuscatePowerShellText(closeWord.fragment).toLowerCase();
+      if (!KNOWN_POWERSHELL_DEOBFUSCATED_WORDS.has(closeStripped)) {
+        return false;
+      }
+      const innerRaw = this.input.slice(this.pos + 1, closeIdx).trimStart();
+      if (RISKY_INNER_BACKTICK_START_RE.test(innerRaw)) {
+        return false;
+      }
       return true;
     }
-    if (hasIdentBefore || backtickCount >= 2 || KNOWN_POWERSHELL_DEOBFUSCATED_WORDS.has(deobfuscatePowerShellText(fragment).toLowerCase())) {
-      const stripped = deobfuscatePowerShellText(fragment).toLowerCase();
-      if (KNOWN_POWERSHELL_DEOBFUSCATED_WORDS.has(stripped) || isPowerShellVerbNoun(stripped)) {
-        return true;
-      }
+
+    // 确认不存在成对反引号：仅当明确符合 PowerShell 续行、已识别 PS 方言或明确 PS 反混淆词时按 PS 转义处理
+    if (isLineContinuation) {
+      return true;
+    }
+    if (this.dialect === "powershell") {
+      return true;
+    }
+    if (isMidWordAlnum && (KNOWN_POWERSHELL_DEOBFUSCATED_WORDS.has(openStripped) || isPowerShellVerbNoun(openStripped))) {
+      return true;
     }
     return false;
   }
@@ -313,7 +425,6 @@ export class ShellAstLexer {
 
       if (ch === "`") {
         if (this.isPowerShellBacktickAtCurrentPos(wordStart)) {
-          this.dialect = "powershell";
           hasBacktickEscape = true;
           this.pos += 1;
           if (this.pos < this.len) {
@@ -551,7 +662,16 @@ export class ShellAstLexer {
         break;
       }
       if (ch === "`") {
-        if (this.dialect === "powershell") {
+        const closeBt = this.findClosingBacktickInDoubleQuote(this.pos + 1);
+        const nextEsc = this.peek(1) ?? "";
+        const closeNextEsc = closeBt !== -1 ? (this.input[closeBt + 1] ?? "") : "";
+        const allowPsEscapeInDq =
+          this.explicitDialect === "powershell" ||
+          (this.dialect === "powershell" &&
+            this.explicitDialect !== "bash" &&
+            PS_DOUBLE_QUOTE_ESCAPE_CHARS.has(nextEsc) &&
+            (closeBt === -1 || PS_DOUBLE_QUOTE_ESCAPE_CHARS.has(closeNextEsc)));
+        if (allowPsEscapeInDq) {
           this.pos += 1;
           if (this.pos < this.len) {
             const esc = this.input[this.pos];
@@ -561,7 +681,6 @@ export class ShellAstLexer {
           }
           continue;
         }
-        const closeBt = this.findClosingBacktickInDoubleQuote(this.pos + 1);
         if (closeBt !== -1) {
           flushLit();
           const bt = this.parseBacktickCommandSubstitution();

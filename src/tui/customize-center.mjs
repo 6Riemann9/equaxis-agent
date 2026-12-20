@@ -14,8 +14,7 @@ import { resolveProjectConfigWritePath } from "#protocol/equaxis-paths";
 import { DEFAULT_EQUAXIS_CONFIG, loadEquaxisConfigLayers, mergeConfig, migrateEquaxisConfig, validateEquaxisConfig } from "../equaxis-config.mjs";
 import {
   SLIM_ENGINEERING_DISABLED_EXTENSIONS,
-  resolveEffectiveExtensionSelection,
-  resolveSlimExtensionsState
+  evaluateExtensionContractStates
 } from "../runtime-profiles.mjs";
 import { ownPackageRoot } from "../runtime-root.mjs";
 import { parseSkillFile } from "../skill-store.mjs";
@@ -115,41 +114,31 @@ export function resolveCustomizePaths(options = {}) {
   };
 }
 
-/** 读取扩展插件清单、当前 Profile 与启停状态（统一经 resolveEffectiveExtensionSelection 计算 extensions.slim）。 */
+/** 读取扩展插件清单、当前 Profile 与启停状态（统一经 evaluateExtensionContractStates 单一事实源计算）。 */
 export function loadPluginsState(options = {}) {
   const paths = resolveCustomizePaths(options);
   const layers = loadEquaxisConfigLayers(paths.cwd, { globalConfigPath: paths.globalConfigPath });
   const contracts = Array.isArray(readJsonSafe(paths.contractsPath)?.extensions) ? readJsonSafe(paths.contractsPath).extensions : [];
   const profile = layers.effective?.runtime?.profile ?? "full";
   const effectiveExt = layers.effective?.extensions ?? {};
-  const enabledCfg = Array.isArray(effectiveExt.enabled) ? effectiveExt.enabled : [];
-  const disabledCfg = Array.isArray(effectiveExt.disabled) ? effectiveExt.disabled : [];
   const env = options.env ?? process.env;
-  const slimState = resolveSlimExtensionsState(effectiveExt, env);
-  const slimIds = new Set(SLIM_ENGINEERING_DISABLED_EXTENSIONS);
-  const selection = resolveEffectiveExtensionSelection(profile, {
-    enabled: enabledCfg,
-    disabled: disabledCfg,
-    slim: Boolean(effectiveExt.slim)
-  }, env);
-  const disabledSet = new Set(Array.isArray(selection?.disabled) ? selection.disabled : disabledCfg);
-  const explicitEnabledSet = new Set(enabledCfg);
-  const explicitDisabledSet = new Set(disabledCfg);
-  const enabledSet = selection ? new Set(selection.enabled) : null;
+  const evaluated = evaluateExtensionContractStates({
+    profile,
+    extensionsConfig: effectiveExt,
+    contracts,
+    env
+  });
   const projExts = layers.project?.extensions, globExts = layers.global?.extensions;
 
-  const plugins = contracts.map((c) => {
-    const fatal = c.failureMode === "fatal";
-    const slimPresetManaged = slimIds.has(c.id);
-    const disabledBySlim =
-      !fatal && slimState.enabled && profile !== "raw" && slimPresetManaged && !explicitEnabledSet.has(c.id) && !explicitDisabledSet.has(c.id);
-    const active = fatal || (selection !== null && !disabledSet.has(c.id) && (profile === "full" || enabledSet.has(c.id)));
-    const source = (projExts?.enabled?.includes(c.id) || projExts?.disabled?.includes(c.id)) ? "project"
-      : (globExts?.enabled?.includes(c.id) || globExts?.disabled?.includes(c.id)) ? "global"
-        : disabledBySlim ? "slim" : "default";
+  const plugins = evaluated.items.map((item) => {
+    const c = item.contract;
+    const source = (layers.projectTrusted && (projExts?.enabled?.includes(item.id) || projExts?.disabled?.includes(item.id))) ? "project"
+      : (globExts?.enabled?.includes(item.id) || globExts?.disabled?.includes(item.id)) ? "global"
+        : item.disabledBySlim ? "slim" : "default";
     return {
-      id: c.id, labelZh: PLUGIN_LABELS_ZH[c.id] ?? c.id, entry: c.entry, failureMode: c.failureMode ?? "warn", fatal, enabled: active,
-      slimPresetManaged, disabledBySlim,
+      id: item.id, labelZh: PLUGIN_LABELS_ZH[item.id] ?? item.id, entry: c.entry, failureMode: c.failureMode ?? "warn",
+      fatal: item.fatal, enabled: item.active, active: item.active,
+      slimPresetManaged: item.slimPresetManaged, disabledBySlim: item.disabledBySlim,
       provides: Array.isArray(c.provides) ? c.provides : [], requires: Array.isArray(c.requires) ? c.requires : [],
       note: c.promptImpact?.notes ?? "", source
     };
@@ -157,27 +146,34 @@ export function loadPluginsState(options = {}) {
 
   return {
     paths,
-    profile,
-    slim: slimState.enabled,
-    slimConfigured: slimState.configured,
-    slimSource: slimState.source,
-    slimExtensionIds: [...SLIM_ENGINEERING_DISABLED_EXTENSIONS],
+    profile: evaluated.profile,
+    projectTrusted: Boolean(layers.projectTrusted),
+    slim: evaluated.slimState.enabled,
+    slimConfigured: evaluated.slimState.configured,
+    slimSource: evaluated.slimState.source,
+    slimExtensionIds: evaluated.slimExtensionIds,
     plugins
   };
 }
 
-/** 切换轻量工程瘦身预设（extensions.slim）并持久化到 project / global 配置。 */
+/** 切换轻量工程瘦身预设（extensions.slim）并持久化到 project / global 配置（auto 且未受信任项目直写全局）。 */
 export function toggleSlimPresetState(options = {}) {
   const { scope = "project" } = options;
   const snapshot = loadPluginsState(options);
   const nextSlim = options.slim !== undefined ? Boolean(options.slim) : !snapshot.slimConfigured;
-  const targetFile = scope === "global" ? snapshot.paths.globalConfigPath : snapshot.paths.projectConfigPath;
+  const resolvedScope =
+    scope === "global"
+      ? "global"
+      : scope === "auto"
+        ? (snapshot.projectTrusted ? "project" : "global")
+        : "project";
+  const targetFile = resolvedScope === "global" ? snapshot.paths.globalConfigPath : snapshot.paths.projectConfigPath;
   writeValidatedEquaxisScope(targetFile, (doc) => {
     const ext = (doc.extensions && typeof doc.extensions === "object" && !Array.isArray(doc.extensions)) ? doc.extensions : {};
     ext.slim = nextSlim;
     doc.extensions = ext;
   });
-  return { ok: true, slim: nextSlim, file: targetFile, state: loadPluginsState(options) };
+  return { ok: true, slim: nextSlim, scope: resolvedScope, file: targetFile, state: loadPluginsState(options) };
 }
 
 /** 切换扩展插件开关（fatal 核心锁定扩展严禁关闭，支持 project / global 持久化）。 */
@@ -434,6 +430,24 @@ export function createCustomizeCenterComponent({ ctx, pi, tui, theme, done, opti
       if (matchesKey(data, "down") || data === "j") { cursors[tab] = Math.min(Math.max(0, items.length - 1), cursors[tab] + 1); tui?.requestRender?.(); return; }
       if (data === " " || matchesKey(data, "space")) { triggerAction(false); tui?.requestRender?.(); return; }
       if (matchesKey(data, "enter")) { triggerAction(true); tui?.requestRender?.(); return; }
+      if (tab === "plugins" && (data === "m" || data === "M")) {
+        if (pluginsState.profile === "raw") {
+          setStatus("raw 模式下不加载 Equaxis 扩展，瘦身预设不生效", "warning");
+        } else {
+          try {
+            const effectiveScope = scopeMode === "project" && !pluginsState.projectTrusted ? "global" : scopeMode;
+            const res = toggleSlimPresetState({ ...options, scope: effectiveScope });
+            pluginsState = res.state;
+            pi?.events?.emit?.("equaxis:config-updated", { kind: "plugins", slim: res.slim });
+            const envNote = res.state.slimSource === "env" ? "（受 EQUAXIS_SLIM_EXTENSIONS 覆写）" : "";
+            const trustNote = scopeMode === "project" && effectiveScope === "global" ? " [未受信任项目，已改写全局]" : "";
+            setStatus(`轻量瘦身预设 (extensions.slim) 已${res.slim ? "开启" : "关闭"}（写入 ${effectiveScope === "global" ? "全局" : "项目"}配置）${envNote}${trustNote}`, "success");
+          } catch (err) {
+            setStatus(err instanceof Error ? err.message : String(err), "error");
+          }
+        }
+        tui?.requestRender?.(); return;
+      }
       if (tab === "skills" && (data === "a" || data === "A")) {
         skillsState = updateSkillsSettings({ ...options, scope: scopeMode, autoInject: !skillsState.settings.autoInject }).state;
         setStatus(`技能自动注入 (autoInject) 已${skillsState.settings.autoInject ? "开启" : "关闭"}`, "success"); tui?.requestRender?.(); return;
@@ -476,7 +490,7 @@ export function createCustomizeCenterComponent({ ctx, pi, tui, theme, done, opti
       if (items.length === 0) leftLines.push(...renderEmptyState("暂无匹配条目", tab === "hooks" ? "可在 ~/.equaxis/hooks.json 添加规则" : "按 Esc 清空筛选词", paneLeftW, t));
       else items.slice(offsets[tab], offsets[tab] + 10).forEach((item, idx) => {
         const text = tab === "hooks" ? `${item.event}: ${item.id}` : (tab === "skills" ? item.name : item.id);
-        const rightText = tab === "plugins" ? (item.fatal ? t.fg("warning", "[核心锁定]") : renderTogglePill(item.enabled, t))
+        const rightText = tab === "plugins" ? (item.fatal && item.enabled ? t.fg("warning", "[核心锁定]") : item.disabledBySlim ? t.fg("muted", "[瘦身停用]") : renderTogglePill(item.enabled, t))
           : tab === "skills" ? renderSourceBadge(item.source, t)
             : tab === "connectors" ? t.fg(DECISION_TONES[item.policy] ?? "muted", `[${CONNECTOR_DECISION_LABELS[item.policy]?.split(" ")[0] ?? item.policy}]`)
               : renderTogglePill(item.enabled, t);
@@ -484,13 +498,16 @@ export function createCustomizeCenterComponent({ ctx, pi, tui, theme, done, opti
       });
 
       const sel = items[cursors[tab]], rightLines = [];
+      const slimStatusText = pluginsState.profile === "raw"
+        ? "raw 不适用"
+        : `${pluginsState.slim ? "开启" : "关闭"}${pluginsState.slimSource === "env" ? " (env)" : ""}`;
       if (!sel) rightLines.push(...renderEmptyState("未选中项目", "切换标签或清空筛选关键词", paneRightW, t));
       else if (tab === "plugins") rightLines.push(
         fitOverlayWidth(`${t.bold(t.fg("accent", sel.labelZh))} ${t.fg("dim", `(${sel.id})`)}`, paneRightW),
-        fitOverlayWidth(`${renderMetricBadge("Profile", pluginsState.profile, "accent", t)}  ${renderMetricBadge("作用域", scopeMode === "global" ? "全局" : "项目", "muted", t)}  ${renderSourceBadge(sel.source, t)}`, paneRightW),
+        fitOverlayWidth(`${renderMetricBadge("Profile", pluginsState.profile, "accent", t)}  ${renderMetricBadge("瘦身预设", slimStatusText, pluginsState.slim ? "accent" : "dim", t)}  ${renderSourceBadge(sel.source, t)}`, paneRightW),
         fitOverlayWidth(t.fg("muted", `入口: ${sel.entry}`), paneRightW),
         fitOverlayWidth(t.fg("muted", `能力: ${sel.provides.join(", ") || "(无)"}`), paneRightW),
-        fitOverlayWidth(sel.fatal ? t.fg("warning", "[核心锁定] fatal 级核心扩展禁止禁用") : renderTogglePill(sel.enabled, t), paneRightW),
+        fitOverlayWidth(sel.fatal && sel.enabled ? t.fg("warning", "[核心锁定] fatal 级核心扩展禁止禁用") : sel.disabledBySlim ? t.fg("muted", "[瘦身停用] 受 extensions.slim 预设暂停（按 Space 单独恢复 / 按 m 切换预设）") : renderTogglePill(sel.enabled, t), paneRightW),
         ...(sel.note ? [fitOverlayWidth(t.fg("dim", sel.note), paneRightW)] : [])
       );
       else if (tab === "skills") rightLines.push(
@@ -521,10 +538,11 @@ export function createCustomizeCenterComponent({ ctx, pi, tui, theme, done, opti
       if (statusMsg) bodyLines.push(t.fg("borderMuted", "─".repeat(innerW)), fitOverlayWidth(t.fg(statusTone, statusMsg), innerW));
       const footerHint = tab === "skills" ? "1-4/Tab 切页 · / 筛选 · Enter 插入 /skill:<name> · Space 总开关 · a 自动注入 · s 切作用域 · Esc 关闭"
         : tab === "connectors" ? "1-4/Tab 切页 · / 筛选 · Space/Enter 循环策略(放行/询问/拦截) · Esc 关闭"
-          : "1-4/Tab 切页 · / 筛选 · Space/Enter 切换启停 · s 切作用域 · r 刷新 · Esc 关闭";
+          : tab === "plugins" ? "1-4/Tab 切页 · / 筛选 · Space/Enter 切换启停 · m 瘦身预设 · s 切作用域 · r 刷新 · Esc 关闭"
+            : "1-4/Tab 切页 · / 筛选 · Space/Enter 切换启停 · s 切作用域 · r 刷新 · Esc 关闭";
 
       return renderOverlayBox({
-        width: boxW, title: "Equaxis 扩展与生态工作台", subtitle: `Profile: ${pluginsState.profile}`,
+        width: boxW, title: "Equaxis 扩展与生态工作台", subtitle: `Profile: ${pluginsState.profile}${pluginsState.slim && pluginsState.profile !== "raw" ? " · slim" : ""}`,
         badge: renderMetricBadge("作用域", scopeMode === "global" ? "全局" : "项目", "muted", t),
         bodyLines, footerHint, theme: t
       }).map((line) => truncateAnsiWidth(line, boxW));

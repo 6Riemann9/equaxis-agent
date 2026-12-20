@@ -1064,9 +1064,6 @@ export class AcpAdapter implements AgentBackend {
       const toolId = String(update.toolCallId ?? update.id ?? `tool_${Date.now()}`);
       const meta = isPlainObject(update._meta) ? update._meta : undefined;
       const toolName = String(meta?.toolName ?? update.name ?? update.title ?? update.kind ?? "tool");
-      if (toolName === "todo_write") {
-        this.turnHasTodoPlan = true;
-      }
       const rawTitle = typeof update.title === "string" ? update.title : "";
       const argsSummary =
         summarizeToolArgs(update.rawInput ?? update.input ?? update.arguments) ||
@@ -1089,8 +1086,19 @@ export class AcpAdapter implements AgentBackend {
       });
 
       const status = typeof update.status === "string" ? update.status : "";
-      if (status === "completed" || status === "done" || status === "failed" || status === "error") {
-        const finalStatus = status === "failed" || status === "error" ? "error" : "done";
+      if (
+        status === "completed" ||
+        status === "done" ||
+        status === "success" ||
+        status === "failed" ||
+        status === "error" ||
+        status === "cancelled"
+      ) {
+        const finalStatus =
+          status === "failed" || status === "error" || status === "cancelled" ? "error" : "done";
+        if (toolName === "todo_write" && finalStatus === "done") {
+          this.turnHasTodoPlan = true;
+        }
         this.activeTools.delete(toolId);
         this.toolMessageByCallId.delete(toolId);
         this.emit({
@@ -1120,9 +1128,6 @@ export class AcpAdapter implements AgentBackend {
       if (!this.toolMessageByCallId.has(toolId) && !this.activeTools.has(toolId)) {
         const meta = isPlainObject(update._meta) ? update._meta : undefined;
         const toolName = String(meta?.toolName ?? update.name ?? update.title ?? update.kind ?? "tool");
-        if (toolName === "todo_write") {
-          this.turnHasTodoPlan = true;
-        }
         const card: ToolExecutionCard = {
           id: toolId,
           name: toolName,
@@ -1145,7 +1150,15 @@ export class AcpAdapter implements AgentBackend {
       const meta = isPlainObject(update._meta) ? update._meta : undefined;
       const durationMs = typeof meta?.durationMs === "number" ? meta.durationMs : undefined;
 
+      const activeTool = this.activeTools.get(toolId);
+      const resolvedToolName =
+        activeTool?.name ??
+        String(meta?.toolName ?? update.name ?? update.title ?? update.kind ?? "");
+
       if (status === "completed" || status === "done" || status === "success") {
+        if (resolvedToolName === "todo_write") {
+          this.turnHasTodoPlan = true;
+        }
         this.activeTools.delete(toolId);
         this.toolMessageByCallId.delete(toolId);
         this.emit({
