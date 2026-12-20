@@ -10,10 +10,10 @@
 
 | 部分 | 已有基础 | 本次开发交付 |
 |---|---|---|
-| Android | 复用桌面远控入口和现有协议 | 建议用 Flutter 在 `mobile/` 实现独立应用。交付可安装的 Android 测试包、构建说明、自动化测试和真机验收记录。聊天、导航、输入区由 App 本地渲染 |
+| Android | 复用桌面远控入口和现有协议 | 使用 Flutter 在 `mobile/` 实现独立应用。统一走加密 WSS 中继通道，支持本地秒开聊天、抽屉导航、只读工作区文件树与代码/图片预览（`FilesScreen`）、未暂存/已暂存代码差异审查（`DiffScreen`）以及一键引用文件路径到对话草稿 |
 | 现有 PA 网页 | 原网址、配对、节点切换、历史会话、审批、模型、Diff 和离线列表 | 在原页面增加草稿、可恢复发送、缓存、首字直显和重连。保留已有网址、书签、主屏入口和桌面二维码，不搭建第二个网站 |
 | Equaxis Desktop | 桌面会话、项目授权、模型、工具、审批和 PA 节点 | 负责执行。提前准备当前项目、签收命令、记录进度、提供断线补发，向客户端暴露真实的连接与预热状态 |
-| CLI 与中继 | CLI 上行、本地中继、Cloudflare Worker 和 Durable Objects | 两种中继共享消息语义，保持 CLI 兼容。当前自动化中继/配对集成测试针对本地 Node 环回 `src/pa-relay/local-relay.mjs` 执行，Cloudflare Worker (`relay/src/index.ts`) 本地仅做 `typecheck`；移动端 `mobile/pubspec.yaml` 暂未引入 `flutter_webrtc`（默认 `NoopPaRtcPeerAdapter` 走 WSS 中继），详细实测边界见 [PA 验收报告](./PA_ACCEPTANCE_REPORT.md) §3.1 |
+| CLI 与中继 | CLI 上行、本地中继、Cloudflare Worker 和 Durable Objects | 两种中继共享消息语义，保持 CLI 兼容。当前自动化中继/配对集成测试针对本地 Node 环回 `src/pa-relay/local-relay.mjs` 执行，Cloudflare Worker (`relay/src/index.ts`) 本地仅做 `typecheck`；移动端（`mobile/`）已移除未接入原生实现的 WebRTC 空壳抽象与假开关，专注加密 WSS 中继通道（含 `StreamSeqDeduplicator` 断线流序号去重、`reconnectNow()` 与前台唤醒），详细实测边界见 [PA 验收报告](./PA_ACCEPTANCE_REPORT.md) §3.1 |
 | 范围边界 | 电脑在线时执行本机任务 | 本版不做 iOS、云端代跑、付费 TURN、购买云主机或强制用户安装组网工具。电脑关机时只能保留待办 |
 
 **第一条验收路径**　电脑开启远控 → Android 扫码配对 → 手机切到蜂窝网 → 打开最近会话并输入中文 → 发送 → 电脑请求审批 → 手机上确认 → 锁屏再返回 → 在现有网页打开同一会话。三个界面最终应指向同一项目、同一轮任务和同一审批结果。
@@ -32,7 +32,7 @@
 | 多端并用 | 手机上切到会话 B，A 的结果在 A 里出现 | 消息按节点、会话、轮次和消息标识归属。迟到的回执不切换前台会话。设备间同步已发送内容，各端未发送草稿彼此独立 |
 | 审批和停止 | 清楚看到目标电脑、项目、操作内容及执行结果 | 区分允许、拒绝和回答问题。电脑确认前显示“确认中”，过期则刷新。停止仅针对发起时那一轮，切网后不得误停下一轮 |
 
-Android 与 Web 还要支持切换节点和项目、新建与续聊、查看历史、切换模型和权限模式、查看工具状态、文件差异和离线待办。权限仍由电脑侧判断。找不到原会话时提示重新选择，禁止静默创建另一条会话继续执行。桌面设置页区分开关意向与真实在线态，外部写入配置后提供一键连接，未连网时不渲染可误导的二维码。手机端打开时若上次记住的节点离线且舰队内存在在线节点，自动切到最近活跃在线节点并轻提示（仅用户主动点选离线节点才锁在离线态）。新对话（`aSid` 为空）派单失败时就地保留用户气泡、显示红字错误与重试入口并弹 Toast，禁止退回空白欢迎页；电脑安装扩展或冷启准备阶段透出 `preparing_runtime` 进度。
+Android 与 Web 还要支持切换节点和项目、新建与续聊、查看历史、切换模型和权限模式、查看工具状态、只读浏览工作区文件树与代码/图片预览（`list_files` / `read_file`）、按未暂存/已暂存审查代码差异（`get_diff` / `get_diff_file`）及离线待办。权限仍由电脑侧判断。找不到原会话时提示重新选择，禁止静默创建另一条会话继续执行。桌面设置页区分开关意向与真实在线态，外部写入配置后提供一键连接，未连网时不渲染可误导的二维码。手机端打开时若上次记住的节点离线且舰队内存在在线节点，自动切到最近活跃在线节点并轻提示（仅用户主动点选离线节点才锁在离线态）。新对话（`aSid` 为空）派单失败时就地保留用户气泡、显示红字错误与重试入口并弹 Toast，禁止退回空白欢迎页；电脑安装扩展或冷启准备阶段透出 `preparing_runtime` 进度。
 
 ### 2.2 与桌面端保持一致
 
@@ -52,14 +52,14 @@ Android 与 Web 还要支持切换节点和项目、新建与续聊、查看历�
 
 ```text
 Android App ─┐                                  ┌─ Desktop → 会话运行时 → 模型与工具
-             ├─ WSS → 现有 PA 中继 → 节点出站连接 ┤
+             ├─ 加密 WSS → 现有 PA 中继 → 节点出站 ┤
 现有 PA Web ─┘                                  └─ CLI 上行 → Hub
-     └──────── 可选的已认证 WebRTC 数据通道 ───────────┘
+      └─────── 可选 WebRTC 数据通道（仅限支持的桌面/浏览器端） ───────┘
 ```
 
-1. **先让中继可用。** 手机沿用 `/ws/client`，电脑沿用 `/ws/node`。建立认证连接后即可发送和审批，不等待直连。只在前台活跃时持续探活，切回前台或网络变化立即检查。起始建议为 15 秒探活、连续两次超时重连，退避从 0.5 秒到 10 秒并加随机抖动。每次连接有独立代号，旧连接关闭不能影响新连接。
-2. **后台再尝试加速。** 双方明确支持时，由当前已认证通道定向交换 WebRTC 信令。同网尝试局域网候选，异地尝试点对点连接。Node 主进程无内置 `RTCPeerConnection`，桌面端由 Electron 渲染进程或隐藏窗口承载原生 `RTCPeerConnection` 并经受信任 IPC 桥接 `PaFleetManager`（避免引入跨平台 C++ 原生编译依赖）；CLI 无头模式、授权被拒、网络限制、打洞超时（> 2.5 秒，如对称 NAT）或直连变慢时直接继续用中继。首版不向局域网开放未认证的控制端口。直连也必须核对设备身份、会话权限和凭证有效期。
-3. **一次指令只走一条路径。** 首先让直连承载只读请求和流式事件。待跨通道去重通过后再开放普通派单。审批保留原签名链路。切换时以已确认事件序号补齐缺口，禁止向两条线路同时投递同一操作。界面分别显示“中继 / 直连”和“正在准备 / 已就绪”。
+1. **先让加密 WSS 中继稳定可靠（移动端统一通道）。** 手机沿用 `/ws/client`，电脑沿用 `/ws/node`。Android Flutter 端已彻底移除空壳 WebRTC 抽象与假开关，统一走加密 WSS 中继通道：只在前台活跃时持续 15 秒探活，连续两次心跳超时自动重连，退避从 0.5 秒到 10 秒并加随机抖动；切回前台若处于断开或退避等待态且未主动停机/吊销，立即重置退避并唤醒重连；每次连接携带独立代际号（`_connGen`），旧连接关闭或迟到握手不会干扰新连接；断连或切节点时自动清理挂起的只读远程查询状态，并在界面提供「立即重连」按钮（设备被 1008 吊销时停止重连并引导重新配对）；跨重连事件流由独立 `StreamSeqDeduplicator` 按 `(nodeId, sessionId, streamId, seq)` 去重。
+2. **后台加速通道边界。** 若桌面与浏览器端双方明确支持，可由当前已认证通道定向交换 WebRTC 信令；Node 主进程无内置 `RTCPeerConnection`，桌面端由 Electron 渲染进程承载原生 `RTCPeerConnection` 并经受信任 IPC 桥接 `PaFleetManager`；CLI 无头模式、授权被拒、网络限制、打洞超时（> 2.5 秒，如对称 NAT）或直连变慢时直接继续用中继。首版不向局域网开放未认证的控制端口。直连也必须核对设备身份、会话权限和凭证有效期。
+3. **一次指令只走一条路径。** 审批始终走带签名校验的 WSS 链路。任何时候禁止向多条线路同时投递同一操作。移动端界面如实展示「加密 WSS 中继通道」、当前连接阶段与重连次数。
 4. **明确免费边界。** 复用现有 Worker 和 SQLite Durable Objects，监测请求、运行时长、行读写和失败量。接近额度时先降低无变化快照与非当前会话刷新频率，保留回执与审批。没有可用入口时保留草稿，提示离线。全新配对及首次信令仍依赖可达入口，不保证任何公司网络都能穿透。
 
 实现参考 [Cloudflare 免费额度](https://developers.cloudflare.com/durable-objects/platform/pricing/)、[WebSocket 连接限制](https://developers.cloudflare.com/network/websockets/)、[WebRTC 直连限制](https://webrtc.org/getting-started/turn-server)和[浏览器局域网权限](https://developer.chrome.com/docs/modern-web-guidance/guides/security/local-network-access)。
@@ -76,7 +76,8 @@ Android App ─┐                                  ┌─ Desktop → 会话运
 | `dispatch_task`、`abort_session` | 新建、续聊、运行中纠偏、停止 |
 | `get_models`、`set_model`、`set_mode`、`set_thinking` | 在节点支持时选择模型、权限和推理级别 |
 | `approve_action` → `resolve_approval` | 保留现有签名校验及回答问题时的 `responseValue` |
-| `get_diff`、`get_diff_file` | 先取文件列表，选中文件后再取补丁 |
+| `get_diff`、`get_diff_file` | 先取文件列表，选中文件后按未暂存（`staged: false`）或已暂存（`staged: true`）分别拉取并按 `(path, staged)` 独立缓存补丁 |
+| `list_files`、`read_file` | 只读浏览工作区目录树（`maxDepth` 1–3，支持面包屑与子目录懒加载）及单文件内容查看（文本 256 KiB / 媒体 350 KiB 预算，敏感凭据由桌面节点脱敏） |
 | `flush_offline_item`、`drop_offline_item` | 用户确认执行或删除待办，保持现有手动执行习惯 |
 
 ### 4.2 新增能力与事件
@@ -211,6 +212,6 @@ npm --prefix desktop run typecheck
 npm --prefix relay run typecheck
 ```
 
-Android 工程在 `mobile/` 目录执行 `flutter analyze`、`flutter test` 和 `flutter build apk --debug`（当前 Dart 单测基于 `FakePaTransportClient` 与 `_FakeRtcAdapter`，尚未覆盖真机 TLS `wss://` 与真实 `flutter_webrtc` 插件；详见证据与能力边界对照见 [PA_ACCEPTANCE_REPORT.md](./PA_ACCEPTANCE_REPORT.md) §3.1）。调试包用于功能联调，性能数据以真机性能分析构建或发布构建为准。网页沿用仓库无头浏览器测试方式，先用本地中继和固定速率的模拟节点验证乱序与断线，再用真实模型验证完整体验。
+Android 工程在 `mobile/` 目录执行 `flutter analyze`、`flutter test` 和 `flutter build apk --debug`（当前 Dart 单测与 Flutter Widget 测试已覆盖 `DefaultPaTransportClient` 的 `reconnectNow` / 前台恢复 / 防双连、`StreamSeqDeduplicator` 跨重连流式去重、`list_files`/`read_file` 协议解析与切节点竞态、`FilesScreen`/`DiffScreen`/`ChatScreen` 渲染交互及零 WebRTC 残留检查，尚未在实体 Android 真机与公网 TLS `wss://` 线上中继完成端到端实测；详细能力边界见 [PA 验收报告](./PA_ACCEPTANCE_REPORT.md) §3.1）。调试包用于功能联调，性能数据以真机性能分析构建或发布构建为准。网页沿用仓库无头浏览器测试方式，先用本地中继和固定速率的模拟节点验证乱序与断线，再用真实模型验证完整体验。
 
 最终提交一份验收记录，写明构建版本、设备、网络、运营商、是否代理、连接路径、命中情况、模型及上下文长度。公司电脑分别配异地 Wi-Fi 和蜂窝网手机，白天与晚高峰各验证。关键场景建议每组至少 100 次无副作用回显，真实模型单独列样本量和消耗。附三端截图、分段延迟、断线恢复结果、免费额度使用情况与未通过项。

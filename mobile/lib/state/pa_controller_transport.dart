@@ -1,7 +1,18 @@
 part of 'pa_controller.dart';
 
-/// 底层指令发送、WebSocket 状态回调与控制面协议帧解析
+/// 底层指令发送、加密 WSS 状态回调、流序号去重与控制面协议帧解析
 extension PaControllerTransport on PaController {
+  static const Set<String> _readOnlyQueryActions = {
+    'get_diff',
+    'get_diff_file',
+    'list_files',
+    'read_file',
+    'get_session_history',
+    'list_sessions',
+    'get_models',
+    'get_status',
+  };
+
   String _nextCmdId() {
     _seqCounter += 1;
     return 'mc_${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}_$_seqCounter';
@@ -13,6 +24,9 @@ extension PaControllerTransport on PaController {
     String sessionId = '',
     bool older = false,
     String filePath = '',
+    String dirPath = '',
+    bool staged = false,
+    int? reqGen,
     String checkCmdId = '',
   }) {
     return _sendRawCommand(
@@ -25,6 +39,9 @@ extension PaControllerTransport on PaController {
       navGen: _navGen,
       older: older,
       filePath: filePath,
+      dirPath: dirPath,
+      staged: staged,
+      reqGen: reqGen,
       checkCmdId: checkCmdId,
     );
   }
@@ -40,6 +57,9 @@ extension PaControllerTransport on PaController {
     int? navGen,
     bool older = false,
     String filePath = '',
+    String dirPath = '',
+    bool staged = false,
+    int? reqGen,
     String checkCmdId = '',
   }) {
     if (nodeId.isEmpty || transport.currentStatus.phase != PaConnectionPhase.open) {
@@ -54,6 +74,15 @@ extension PaControllerTransport on PaController {
           _onDispatchError(nodeId, cmdId, p.sessionId, '等待回执超时，可核对或重试');
         }
       });
+    } else if (action == 'get_diff' ||
+        action == 'get_diff_file' ||
+        action == 'list_files' ||
+        action == 'read_file') {
+      tmr = Timer(commandTimeout, () {
+        final p = _pendingCmds.remove(cmdId);
+        if (p == null || p.authGen != _authGen || p.nodeId != _activeNodeId) return;
+        _onReadOnlyQueryTimeout(p);
+      });
     }
     _pendingCmds[cmdId] = _PendingCommand(
       cmdId: cmdId,
@@ -66,6 +95,9 @@ extension PaControllerTransport on PaController {
       navGen: navGen,
       older: older,
       filePath: filePath,
+      dirPath: dirPath,
+      staged: staged,
+      reqGen: reqGen,
       checkCmdId: checkCmdId,
       timer: tmr,
     );
@@ -76,14 +108,131 @@ extension PaControllerTransport on PaController {
       'action': action,
       'payload': payload,
     };
-    final sentViaRtc =
-        _rtcChannel.shouldUseDirect(action, nodeId) && _rtcChannel.sendDirectCommand(frame);
-    final ok = sentViaRtc || transport.sendFrame(frame);
+    final ok = transport.sendFrame(frame);
     if (!ok) {
       _pendingCmds.remove(cmdId)?.timer?.cancel();
       return '';
     }
     return cmdId;
+  }
+
+  void _onReadOnlyQueryTimeout(_PendingCommand p) {
+    if (p.navGen != null && p.navGen != _navGen) return;
+    if (p.action == 'get_diff' && p.reqGen == _diffReqGen) {
+      _diffLoading = false;
+      _diffOverview = PaDiffOverview(
+        ok: false,
+        cwd: currentCwd,
+        branch: _diffOverview.branch,
+        files: _diffOverview.files,
+        error: '获取变更超时，请点击刷新重试',
+      );
+      _safeNotify();
+      return;
+    }
+    if (p.action == 'get_diff_file' && p.reqGen == _diffReqGen && p.filePath.isNotEmpty) {
+      final key = PaController.diffPatchCacheKey(p.filePath, staged: p.staged);
+      _diffPatches[key] = (
+        loading: false,
+        patch: '',
+        truncated: false,
+        error: '读取补丁超时，请重试',
+      );
+      _safeNotify();
+      return;
+    }
+    if (p.action == 'list_files' && p.reqGen == _filesReqGen) {
+      _filesLoading = false;
+      _filesOverview = PaRemoteFilesOverview(
+        ok: false,
+        root: _filesOverview.root,
+        dirPath: p.dirPath,
+        nodes: const [],
+        error: '获取目录列表超时，请点击刷新重试',
+      );
+      _safeNotify();
+      return;
+    }
+    if (p.action == 'read_file' && p.reqGen == _fileReadReqGen) {
+      _fileContent = PaRemoteFileReadState.errorState(
+        relPath: p.filePath,
+        error: '读取文件超时，请重试',
+      );
+      _safeNotify();
+    }
+  }
+
+  void _cancelPendingReadOnlyQueries() {
+    _pendingCmds.removeWhere((_, p) {
+      if (_readOnlyQueryActions.contains(p.action)) {
+        p.timer?.cancel();
+        return true;
+      }
+      return false;
+    });
+  }
+
+  void _clearPendingRemoteQueriesOnDisconnect() {
+    _cancelPendingReadOnlyQueries();
+    _isSyncing = false;
+
+    if (_diffLoading) {
+      _diffReqGen += 1;
+      _diffLoading = false;
+      if (_diffOverview.files.isEmpty) {
+        _diffOverview = PaDiffOverview(
+          ok: false,
+          cwd: currentCwd,
+          branch: _diffOverview.branch,
+          files: const [],
+          error: '连接已断开，请重连后刷新',
+        );
+      }
+    }
+
+    var hadLoadingPatch = false;
+    final loadingPatchKeys = _diffPatches.entries
+        .where((e) => e.value.loading)
+        .map((e) => e.key)
+        .toList();
+    for (final k in loadingPatchKeys) {
+      hadLoadingPatch = true;
+      _diffPatches[k] = (
+        loading: false,
+        patch: '',
+        truncated: false,
+        error: '连接已断开，请重连后重试',
+      );
+    }
+    if (hadLoadingPatch) {
+      _diffReqGen += 1;
+    }
+
+    if (_filesLoading) {
+      _filesReqGen += 1;
+      _filesLoading = false;
+      if (_filesOverview.nodes.isEmpty) {
+        _filesOverview = PaRemoteFilesOverview(
+          ok: false,
+          root: _filesOverview.root,
+          dirPath: _currentFilesDirPath,
+          nodes: const [],
+          error: '连接已断开，请重连后刷新',
+        );
+      }
+    }
+
+    if (_fileContent.loading) {
+      _fileReadReqGen += 1;
+      _fileContent = PaRemoteFileReadState.errorState(
+        relPath: _fileContent.relPath,
+        error: '连接已断开，请重连后重试',
+      );
+    }
+
+    for (final th in _threads.values) {
+      th.loadingHistory = false;
+    }
   }
 
   void _handleTransportStatus(PaTransportStatus st) {
@@ -96,6 +245,10 @@ extension PaControllerTransport on PaController {
         ),
       );
       unawaited(transport.disconnect());
+    } else if (st.phase == PaConnectionPhase.connecting) {
+      _isSyncing = true;
+    } else if (st.phase == PaConnectionPhase.closed || st.phase == PaConnectionPhase.idle) {
+      _clearPendingRemoteQueriesOnDisconnect();
     } else if (st.phase == PaConnectionPhase.open) {
       _syncedNodes.clear();
       _cancelAllStatusPolls(resetAttempts: true);
@@ -121,6 +274,14 @@ extension PaControllerTransport on PaController {
     if (nodeId.isEmpty || transport.currentStatus.phase != PaConnectionPhase.open) return;
     _syncedNodes.add(nodeId);
     final cwd = nodeId == _activeNodeId ? currentCwd : (_projByNode[nodeId] ?? '');
+    _sendRawCommand(
+      cmdId: _nextCmdId(),
+      action: 'get_status',
+      nodeId: nodeId,
+      cwd: cwd,
+      navGen: _navGen,
+      payload: const {},
+    );
     _sendRawCommand(
       cmdId: _nextCmdId(),
       action: 'list_sessions',
@@ -151,6 +312,25 @@ extension PaControllerTransport on PaController {
         );
       }
     }
+  }
+
+  /// 统一流式事件入口：经 StreamSeqDeduplicator 跨重连去重后再应用至会话线程
+  void _ingestNodeEvent(String nodeId, PaStreamEvent ev) {
+    if (ev.sessionId.isEmpty && ev.turnId.isNotEmpty) {
+      final list = _preBindBuffer.putIfAbsent(ev.turnId, () => []);
+      if (list.length < 200) list.add(ev);
+      return;
+    }
+    final sid = ev.sessionId.isNotEmpty ? ev.sessionId : '__node__';
+    if (ev.streamId.isNotEmpty && ev.seq != null) {
+      if (!_streamSeqGuard.acceptStreamSeq(sid, ev.streamId, ev.seq, nodeId: nodeId)) {
+        return;
+      }
+      final th = _ensureThread(nodeId, sid);
+      th.streamId = ev.streamId;
+      th.lastSeq = ev.seq!;
+    }
+    _applyNodeEvent(nodeId, sid, ev);
   }
 
   void _handleFrame(Map<String, dynamic> frame) {
@@ -221,7 +401,10 @@ extension PaControllerTransport on PaController {
       final events = frame['events'] is List ? frame['events'] as List : const [];
       for (final item in events) {
         if (item is Map) {
-          onNodeEvent(nodeId, PaStreamEvent.fromJson(item.map((k, v) => MapEntry(k.toString(), v))));
+          _ingestNodeEvent(
+            nodeId,
+            PaStreamEvent.fromJson(item.map((k, v) => MapEntry(k.toString(), v))),
+          );
         }
       }
       _safeNotify();
@@ -231,15 +414,6 @@ extension PaControllerTransport on PaController {
     if (type == 'cmd_result') {
       _onCmdResult(frame);
       return;
-    }
-
-    if (type == 'rtc_signal') {
-      unawaited(_rtcChannel.handleSignal(frame));
-      return;
-    }
-
-    if (type == 'rtc_signal_error') {
-      _rtcChannel.handleSignalError(frame);
     }
   }
 
@@ -258,6 +432,9 @@ extension PaControllerTransport on PaController {
       if (_activeNodeId != chosen.nodeId) {
         _activeNodeId = chosen.nodeId;
         _navGen += 1;
+        _cancelPendingReadOnlyQueries();
+        _clearDiffState(cwd: currentCwd);
+        clearFileBrowserCache(notify: false);
         unawaited(store.saveLastNodeId(_activeNodeId));
       }
       return;
@@ -269,6 +446,9 @@ extension PaControllerTransport on PaController {
         final best = onlineNodes.first;
         _activeNodeId = best.nodeId;
         _navGen += 1;
+        _cancelPendingReadOnlyQueries();
+        _clearDiffState(cwd: currentCwd);
+        clearFileBrowserCache(notify: false);
         unawaited(store.saveLastNodeId(_activeNodeId));
         _showNotice('上次节点已离线，已自动切至在线节点 ${best.name}');
       }

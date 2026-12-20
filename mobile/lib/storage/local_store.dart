@@ -71,7 +71,6 @@ class PaLocalStore {
   static const _kDrafts = 'eq.pa.drafts';
   static const _kOutbox = 'eq.pa.outbox';
   static const _kTailCache = 'eq.pa.tailCache';
-  static const _kRtcEnabled = 'eq.pa.rtc';
   static const _kUnsentArchive = 'eq.pa.unsentArchive';
 
   final PaKvBackend _kv;
@@ -163,10 +162,6 @@ class PaLocalStore {
     final clean = nodeId.trim();
     return clean.isEmpty ? _safeRemove(_kNode) : _safeSetString(_kNode, clean);
   }
-
-  bool get rtcEnabled => _safeGetString(_kRtcEnabled) != 'off';
-  Future<bool> saveRtcEnabled(bool enabled) =>
-      _safeSetString(_kRtcEnabled, enabled ? 'on' : 'off');
 
   Map<String, String> loadStringMap(String key) {
     final raw = _safeGetString(key);
@@ -289,7 +284,7 @@ class PaLocalStore {
     return _safeSetString(_kTailCache, jsonEncode(trimmed));
   }
 
-  /// 清空当前登录账号的运行时持久化键值（保留主题、RTC 开关、设备 ID 与隔离的未发内容归档）
+  /// 清空当前登录账号的运行时持久化键值（保留主题、设备 ID 与隔离的未发内容归档）
   Future<void> clearAccountData() async {
     await Future.wait([
       _safeRemove(_kToken),

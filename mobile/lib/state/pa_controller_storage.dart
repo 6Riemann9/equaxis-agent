@@ -61,15 +61,23 @@ extension PaControllerStorage on PaController {
         expectedAuthGen: _authGen,
       );
 
-  Future<void> setRtcEnabled(bool enabled) async {
-    _rtcChannel.setEnabled(enabled);
-    await store.saveRtcEnabled(enabled);
-    _safeNotify();
+  /// 将远端文件路径以 `@<relPath>` 形式追加至当前上下文草稿，并通知聊天输入框同步
+  Future<void> appendFileReferenceToDraft(String relPath) async {
+    final clean = relPath.trim().replaceAll('\\', '/').replaceFirst(RegExp(r'^/+'), '');
+    if (_disposed || clean.isEmpty) return;
+    final ref = '@$clean';
+    final key = _draftContextKey();
+    final current = _drafts[key] ?? '';
+    final next = current.trim().isEmpty
+        ? '$ref '
+        : (current.endsWith(' ') || current.endsWith('\n') ? '$current$ref ' : '$current $ref ');
+    await saveDraftForKey(key, next, expectedAuthGen: _authGen);
+    _draftInjectVersion += 1;
+    _showNotice('已引用 $ref 到对话草稿');
   }
 
   void _restoreFromLocal() {
     _themeMode = store.themeMode;
-    _rtcChannel.setEnabled(store.rtcEnabled);
     final savedRelay = store.relayUrl;
     if (savedRelay.isNotEmpty) _relayUrl = savedRelay;
     _token = store.token;
@@ -244,10 +252,21 @@ extension PaControllerStorage on PaController {
     _busyApprovalIds.clear();
     _resolvedApprovalAt.clear();
     _liveApprovals.clear();
+    _diffReqGen += 1;
     _diffOverview = const PaDiffOverview(ok: true, cwd: '', branch: '', files: []);
     _diffPatches.clear();
     _selectedDiffPath = '';
+    _diffStaged = false;
     _diffLoading = false;
+    _filesReqGen += 1;
+    _fileReadReqGen += 1;
+    _filesOverview = const PaRemoteFilesOverview(ok: true, root: '', dirPath: '', nodes: []);
+    _currentFilesDirPath = '';
+    _filesLoading = false;
+    _filesCacheByDir.clear();
+    _fileContent = const PaRemoteFileReadState.empty();
+    _selectedFilePath = '';
+    _fileReadCache.clear();
     _issuedTicket = null;
     _devices = const [];
     _pendingPairs = const [];
@@ -257,7 +276,7 @@ extension PaControllerStorage on PaController {
     _recoverableOutbox = [];
     _recoverableRelayUrl = '';
     _recoverableNodeIds = {};
-    _rtcChannel.reset();
+    _streamSeqGuard.reset();
     if (clearPersistedAccount) {
       pendingOps.add(store.clearAccountData());
     }
