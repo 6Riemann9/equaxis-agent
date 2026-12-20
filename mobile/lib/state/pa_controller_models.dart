@@ -51,6 +51,9 @@ class _PendingCommand {
     this.navGen,
     this.older = false,
     this.filePath = '',
+    this.dirPath = '',
+    this.staged = false,
+    this.reqGen,
     this.checkCmdId = '',
     this.timer,
   });
@@ -65,6 +68,9 @@ class _PendingCommand {
   final int? navGen;
   final bool older;
   final String filePath;
+  final String dirPath;
+  final bool staged;
+  final int? reqGen;
   final String checkCmdId;
   bool boundShown = false;
   Timer? timer;

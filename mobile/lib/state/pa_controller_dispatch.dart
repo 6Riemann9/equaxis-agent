@@ -391,28 +391,195 @@ extension PaControllerDispatch on PaController {
     _safeNotify();
   }
 
-  void loadDiff() {
+  void _clearDiffState({String cwd = ''}) {
+    _diffReqGen += 1;
+    _diffOverview = PaDiffOverview(ok: true, cwd: cwd, branch: '', files: const []);
+    _diffPatches.clear();
+    _selectedDiffPath = '';
+    _diffStaged = false;
+    _diffLoading = false;
+  }
+
+  void loadDiff({bool? staged}) {
     if (_activeNodeId.isEmpty) return;
+    if (staged != null) _diffStaged = staged;
+    _diffReqGen += 1;
+    final myReqGen = _diffReqGen;
     _diffLoading = true;
     _selectedDiffPath = '';
     _diffPatches.clear();
     _safeNotify();
-    _sendCommand('get_diff', {if (currentCwd.isNotEmpty) 'cwd': currentCwd});
+    final sent = _sendCommand(
+      'get_diff',
+      {if (currentCwd.isNotEmpty) 'cwd': currentCwd},
+      reqGen: myReqGen,
+    );
+    if (sent.isEmpty) {
+      _diffLoading = false;
+      _diffOverview = PaDiffOverview(
+        ok: false,
+        cwd: currentCwd,
+        branch: '',
+        files: const [],
+        error: '连接未就绪，请重连后刷新',
+      );
+      _safeNotify();
+    }
   }
 
-  void loadDiffFile(String filePath) {
-    _selectedDiffPath = filePath;
-    if (_diffPatches.containsKey(filePath)) {
+  void setDiffStaged(bool staged) {
+    if (_diffStaged == staged) return;
+    _diffStaged = staged;
+    if (_selectedDiffPath.isNotEmpty) {
+      loadDiffFile(_selectedDiffPath, staged: staged);
+    } else {
+      _safeNotify();
+    }
+  }
+
+  void loadDiffFile(
+    String filePath, {
+    bool staged = false,
+    bool forceRefresh = false,
+  }) {
+    final fp = filePath.trim();
+    if (_activeNodeId.isEmpty || fp.isEmpty) return;
+    _selectedDiffPath = fp;
+    _diffStaged = staged;
+    final cacheKey = PaController.diffPatchCacheKey(fp, staged: staged);
+    final cached = _diffPatches[cacheKey];
+    if (!forceRefresh && cached != null && !cached.loading && cached.error.isEmpty) {
       _safeNotify();
       return;
     }
-    _diffPatches[filePath] = (loading: true, patch: '', truncated: false, error: '');
+    _diffPatches[cacheKey] = (loading: true, patch: '', truncated: false, error: '');
     _safeNotify();
-    _sendCommand(
+    final sent = _sendCommand(
       'get_diff_file',
-      {if (currentCwd.isNotEmpty) 'cwd': currentCwd, 'filePath': filePath},
-      filePath: filePath,
+      {
+        if (currentCwd.isNotEmpty) 'cwd': currentCwd,
+        'filePath': fp,
+        'staged': staged,
+      },
+      filePath: fp,
+      staged: staged,
+      reqGen: _diffReqGen,
     );
+    if (sent.isEmpty) {
+      _diffPatches[cacheKey] = (
+        loading: false,
+        patch: '',
+        truncated: false,
+        error: '连接未就绪，请重连后重试',
+      );
+      _safeNotify();
+    }
+  }
+
+  /// 清空远端文件树与文件预览缓存，并推进请求代际防止慢响应回写
+  void clearFileBrowserCache({bool notify = true}) {
+    _filesReqGen += 1;
+    _fileReadReqGen += 1;
+    _filesLoading = false;
+    _currentFilesDirPath = '';
+    _filesOverview = const PaRemoteFilesOverview(ok: true, root: '', dirPath: '', nodes: []);
+    _filesCacheByDir.clear();
+    _selectedFilePath = '';
+    _fileContent = const PaRemoteFileReadState.empty();
+    _fileReadCache.clear();
+    _pendingCmds.removeWhere((_, p) {
+      if (p.action == 'list_files' || p.action == 'read_file') {
+        p.timer?.cancel();
+        return true;
+      }
+      return false;
+    });
+    if (notify) _safeNotify();
+  }
+
+  /// 加载当前节点工作区目录树（对齐 node-downlink.ts list_files）
+  void loadFiles({
+    String dirPath = '',
+    int maxDepth = 2,
+    bool forceRefresh = false,
+  }) {
+    if (_activeNodeId.isEmpty) return;
+    final cleanDir = dirPath
+        .trim()
+        .replaceAll('\\', '/')
+        .replaceAll(RegExp(r'^/+|/+$'), '');
+    final clampedDepth = maxDepth.clamp(1, 3);
+    _filesReqGen += 1;
+    final myReqGen = _filesReqGen;
+    _currentFilesDirPath = cleanDir;
+
+    if (!forceRefresh && _filesCacheByDir.containsKey(cleanDir)) {
+      _filesOverview = _filesCacheByDir[cleanDir]!;
+      _filesLoading = false;
+      _safeNotify();
+      return;
+    }
+
+    _filesLoading = true;
+    _safeNotify();
+    final sent = _sendCommand(
+      'list_files',
+      {
+        if (currentCwd.isNotEmpty) 'cwd': currentCwd,
+        if (cleanDir.isNotEmpty) 'dirPath': cleanDir,
+        'maxDepth': clampedDepth,
+      },
+      dirPath: cleanDir,
+      reqGen: myReqGen,
+    );
+    if (sent.isEmpty) {
+      _filesLoading = false;
+      _filesOverview = PaRemoteFilesOverview(
+        ok: false,
+        root: _filesOverview.root,
+        dirPath: cleanDir,
+        nodes: const [],
+        error: '连接未就绪，请重连后刷新',
+      );
+      _safeNotify();
+    }
+  }
+
+  /// 加载当前节点工作区单个只读文件（对齐 node-downlink.ts read_file）
+  void loadFileContent(String filePath, {bool forceRefresh = false}) {
+    final fp = filePath
+        .trim()
+        .replaceAll('\\', '/')
+        .replaceFirst(RegExp(r'^/+'), '');
+    if (_activeNodeId.isEmpty || fp.isEmpty) return;
+    _fileReadReqGen += 1;
+    final myReqGen = _fileReadReqGen;
+    _selectedFilePath = fp;
+
+    if (!forceRefresh && _fileReadCache.containsKey(fp)) {
+      _fileContent = _fileReadCache[fp]!;
+      _safeNotify();
+      return;
+    }
+
+    _fileContent = PaRemoteFileReadState.loading(fp);
+    _safeNotify();
+    final sent = _sendCommand(
+      'read_file',
+      {
+        if (currentCwd.isNotEmpty) 'cwd': currentCwd,
+        'filePath': fp,
+      },
+      filePath: fp,
+      reqGen: myReqGen,
+    );
+    if (sent.isEmpty) {
+      _fileContent = PaRemoteFileReadState.errorState(
+        relPath: fp,
+        error: '连接未就绪，请重连后重试',
+      );
+      _safeNotify();
+    }
   }
 
   Future<void> refreshDevices() async {

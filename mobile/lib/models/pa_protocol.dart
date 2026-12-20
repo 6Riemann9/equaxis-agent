@@ -1,6 +1,34 @@
-// PA 协议 v2 与可靠投递 / 配对模型（对齐 src/pa-relay/protocol.mjs 与 desktop/src/shared/protocol/pa.ts）
+import 'package:flutter/foundation.dart';
+
+// PA 协议 v2 与可靠投递 / 配对 / 远端只读文件模型（对齐 src/pa-relay/protocol.mjs 与 desktop/src/shared/protocol/pa.ts）
+
+const int kMaxRemoteFileTreeDepth = 8;
+const int kMaxRemoteFileTreeNodes = 2000;
+const Set<String> kAllowedRemoteMediaKinds = {'image', 'pdf', 'audio', 'video'};
 
 String _str(dynamic v, [String fallback = '']) => v == null ? fallback : v.toString();
+
+String _strictStr(dynamic v, [String fallback = '']) => v is String ? v : fallback;
+
+int _strictNonNegInt(dynamic v, [int fallback = 0]) {
+  if (v is int) return v >= 0 ? v : fallback;
+  if (v is double && v.isFinite) {
+    final n = v.toInt();
+    return n >= 0 ? n : fallback;
+  }
+  return fallback;
+}
+
+int? _strictNullableNonNegInt(dynamic v) {
+  if (v is int) return v >= 0 ? v : null;
+  if (v is double && v.isFinite) {
+    final n = v.toInt();
+    return n >= 0 ? n : null;
+  }
+  return null;
+}
+
+bool _strictBool(dynamic v, [bool fallback = false]) => v is bool ? v : fallback;
 
 int _int(dynamic v, [int fallback = 0]) {
   if (v is int) return v;
@@ -581,6 +609,279 @@ class PaDiffOverview {
         files: _list(json['files']).map((e) => PaDiffFileEntry.fromJson(_map(e))).toList(),
         error: _str(json['error']),
       );
+}
+
+class _FileTreeParseBudget {
+  _FileTreeParseBudget({required this.maxDepth, required this.maxNodes});
+  final int maxDepth;
+  final int maxNodes;
+  int visitedNodes = 0;
+  bool truncated = false;
+}
+
+/// 远端工作区文件树节点（显式白名单逐字段校验，内置深度与总节点数防畸形保护）
+@immutable
+class PaRemoteFileNode {
+  const PaRemoteFileNode({
+    required this.name,
+    required this.relPath,
+    required this.kind,
+    this.size,
+    this.children,
+  });
+
+  final String name;
+  final String relPath;
+  final String kind;
+  final int? size;
+  final List<PaRemoteFileNode>? children;
+
+  bool get isDir => kind == 'dir';
+  bool get isFile => kind == 'file';
+
+  static PaRemoteFileNode? tryFromJson(
+    dynamic raw, {
+    int depth = 0,
+    int maxDepth = kMaxRemoteFileTreeDepth,
+    int maxNodes = kMaxRemoteFileTreeNodes,
+  }) {
+    final budget = _FileTreeParseBudget(maxDepth: maxDepth, maxNodes: maxNodes);
+    return _parseNode(raw, depth: depth, budget: budget);
+  }
+
+  static PaRemoteFileNode? _parseNode(
+    dynamic raw, {
+    required int depth,
+    required _FileTreeParseBudget budget,
+  }) {
+    if (raw is! Map) return null;
+    if (budget.visitedNodes >= budget.maxNodes) {
+      budget.truncated = true;
+      return null;
+    }
+
+    final name = _strictStr(raw['name']).trim();
+    final relPath = _strictStr(raw['relPath']).trim().replaceAll('\\', '/');
+    final kind = _strictStr(raw['kind']);
+    if (name.isEmpty ||
+        relPath.isEmpty ||
+        name.contains('\u0000') ||
+        relPath.contains('\u0000')) {
+      return null;
+    }
+    if (kind != 'dir' && kind != 'file') return null;
+
+    budget.visitedNodes += 1;
+
+    if (kind == 'file') {
+      return PaRemoteFileNode(
+        name: name,
+        relPath: relPath,
+        kind: 'file',
+        size: _strictNullableNonNegInt(raw['size']),
+      );
+    }
+
+    List<PaRemoteFileNode>? parsedChildren;
+    final rawChildren = raw['children'];
+    if (rawChildren is List) {
+      if (depth >= budget.maxDepth) {
+        budget.truncated = true;
+        parsedChildren = null;
+      } else {
+        final items = <PaRemoteFileNode>[];
+        for (final entry in rawChildren) {
+          if (budget.visitedNodes >= budget.maxNodes) {
+            budget.truncated = true;
+            break;
+          }
+          final child = _parseNode(entry, depth: depth + 1, budget: budget);
+          if (child != null) items.add(child);
+        }
+        parsedChildren = List<PaRemoteFileNode>.unmodifiable(items);
+      }
+    }
+
+    return PaRemoteFileNode(
+      name: name,
+      relPath: relPath,
+      kind: 'dir',
+      children: parsedChildren,
+    );
+  }
+
+  factory PaRemoteFileNode.fromJson(
+    Map<String, dynamic> json, {
+    int depth = 0,
+    int maxDepth = kMaxRemoteFileTreeDepth,
+  }) {
+    final parsed = tryFromJson(json, depth: depth, maxDepth: maxDepth);
+    if (parsed != null) return parsed;
+    throw const FormatException('Invalid PaRemoteFileNode payload');
+  }
+}
+
+/// 远端工作区目录树查询结果（对齐 desktop/src/main/pa-fleet/node-files.ts list_files）
+@immutable
+class PaRemoteFilesOverview {
+  const PaRemoteFilesOverview({
+    required this.ok,
+    required this.root,
+    required this.dirPath,
+    required this.nodes,
+    this.truncated = false,
+    this.error = '',
+  });
+
+  final bool ok;
+  final String root;
+  final String dirPath;
+  final List<PaRemoteFileNode> nodes;
+  final bool truncated;
+  final String error;
+
+  factory PaRemoteFilesOverview.fromJson(
+    Map<String, dynamic> json, {
+    int maxDepth = kMaxRemoteFileTreeDepth,
+    int maxNodes = kMaxRemoteFileTreeNodes,
+  }) {
+    final error = _strictStr(json['error']);
+    final ok = _strictBool(json['ok'], error.isEmpty);
+    final root = _strictStr(json['root']);
+    final dirPath = _strictStr(json['dirPath'])
+        .trim()
+        .replaceAll('\\', '/')
+        .replaceAll(RegExp(r'^/+|/+$'), '');
+    final rawNodes = json['nodes'];
+    final budget = _FileTreeParseBudget(maxDepth: maxDepth, maxNodes: maxNodes);
+    final parsedNodes = <PaRemoteFileNode>[];
+    if (rawNodes is List) {
+      for (final entry in rawNodes) {
+        if (budget.visitedNodes >= budget.maxNodes) {
+          budget.truncated = true;
+          break;
+        }
+        final node = PaRemoteFileNode._parseNode(entry, depth: 0, budget: budget);
+        if (node != null) parsedNodes.add(node);
+      }
+    }
+    final truncated = _strictBool(json['truncated']) || budget.truncated;
+    return PaRemoteFilesOverview(
+      ok: ok,
+      root: root,
+      dirPath: dirPath,
+      nodes: List<PaRemoteFileNode>.unmodifiable(parsedNodes),
+      truncated: truncated,
+      error: error,
+    );
+  }
+}
+
+/// 远端只读文件内容与加载态模型（对齐 desktop/src/main/pa-fleet/node-files.ts read_file）
+@immutable
+class PaRemoteFileReadState {
+  const PaRemoteFileReadState({
+    this.loading = false,
+    this.ok = true,
+    this.relPath = '',
+    this.content = '',
+    this.bytes = 0,
+    this.lines = 0,
+    this.truncated = false,
+    this.binary = false,
+    this.mediaKind,
+    this.mimeType,
+    this.dataUrl,
+    this.error = '',
+  });
+
+  const PaRemoteFileReadState.empty() : this();
+
+  const PaRemoteFileReadState.loading(String relPath)
+      : this(loading: true, ok: true, relPath: relPath);
+
+  const PaRemoteFileReadState.errorState({
+    required String relPath,
+    required String error,
+  }) : this(loading: false, ok: false, relPath: relPath, error: error);
+
+  final bool loading;
+  final bool ok;
+  final String relPath;
+  final String content;
+  final int bytes;
+  final int lines;
+  final bool truncated;
+  final bool binary;
+  final String? mediaKind;
+  final String? mimeType;
+  final String? dataUrl;
+  final String error;
+
+  bool get hasFile => !loading && ok && error.isEmpty && relPath.isNotEmpty;
+
+  /// 安全解码图片 dataUrl；畸形或非 image MIME 一律返回 null 降级展示元信息
+  Uint8List? decodeImageBytes() {
+    if (mediaKind != 'image') return null;
+    final raw = dataUrl;
+    if (raw == null || raw.isEmpty || !raw.startsWith('data:image/')) return null;
+    try {
+      final uriData = UriData.parse(raw);
+      if (!uriData.mimeType.toLowerCase().startsWith('image/')) return null;
+      final decoded = uriData.contentAsBytes();
+      return decoded.isEmpty ? null : decoded;
+    } catch (_) {
+      // 畸形图片 dataUrl 安全降级为空，避免解码异常导致界面崩溃
+      return null;
+    }
+  }
+
+  factory PaRemoteFileReadState.fromJson(
+    Map<String, dynamic> json, {
+    String fallbackPath = '',
+    String fallbackError = '',
+  }) {
+    final rawError = _strictStr(json['error']);
+    final ok = _strictBool(json['ok'], rawError.isEmpty);
+    final rawFile = json['file'];
+    if (!ok || rawFile is! Map) {
+      final err = rawError.isNotEmpty
+          ? rawError
+          : (fallbackError.isNotEmpty ? fallbackError : '读取文件失败');
+      return PaRemoteFileReadState.errorState(relPath: fallbackPath, error: err);
+    }
+
+    final fileMap = rawFile.map((k, v) => MapEntry(k.toString(), v));
+    final relPath = _strictStr(fileMap['relPath'], fallbackPath)
+        .trim()
+        .replaceAll('\\', '/');
+    final content = _strictStr(fileMap['content']);
+    final bytes = _strictNonNegInt(fileMap['bytes']);
+    final lines = _strictNonNegInt(fileMap['lines']);
+    final truncated = _strictBool(fileMap['truncated']);
+    final binary = _strictBool(fileMap['binary']);
+    final rawMediaKind = _strictStr(fileMap['mediaKind']).trim().toLowerCase();
+    final mediaKind = kAllowedRemoteMediaKinds.contains(rawMediaKind) ? rawMediaKind : null;
+    final rawMime = _strictStr(fileMap['mimeType']).trim();
+    final mimeType = rawMime.isNotEmpty ? rawMime : null;
+    final rawDataUrl = _strictStr(fileMap['dataUrl']).trim();
+    final dataUrl = rawDataUrl.startsWith('data:') ? rawDataUrl : null;
+
+    return PaRemoteFileReadState(
+      loading: false,
+      ok: true,
+      relPath: relPath,
+      content: content,
+      bytes: bytes,
+      lines: lines,
+      truncated: truncated,
+      binary: binary,
+      mediaKind: mediaKind,
+      mimeType: mimeType,
+      dataUrl: dataUrl,
+      error: '',
+    );
+  }
 }
 
 class PaPairingTicket {

@@ -5,6 +5,8 @@ import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/pa_protocol.dart';
 
+typedef PaWebSocketConnector = WebSocketChannel Function(Uri uri);
+
 enum PaConnectionPhase { idle, connecting, open, closed }
 
 class PaTransportStatus {
@@ -13,12 +15,16 @@ class PaTransportStatus {
     this.revoked = false,
     this.closeCode,
     this.error,
+    this.reconnectAttempts = 0,
+    this.nextRetryDelayMs,
   });
 
   final PaConnectionPhase phase;
   final bool revoked;
   final int? closeCode;
   final String? error;
+  final int reconnectAttempts;
+  final int? nextRetryDelayMs;
 }
 
 /// PA 传输层接口，方便单元测试注入内存 Fake 传输实现
@@ -28,6 +34,7 @@ abstract class PaTransportClient {
   PaTransportStatus get currentStatus;
 
   Future<void> connect({required String relayUrl, required String token});
+  Future<void> reconnectNow();
   Future<void> disconnect();
   bool sendFrame(Map<String, dynamic> frame);
   void setForeground(bool visible);
@@ -78,12 +85,16 @@ abstract class PaTransportClient {
   void dispose();
 }
 
-/// 默认基于 HTTP + WebSocket 的 PA Relay 客户端（含 15s 前台保活与抖动退避重连）
+/// 默认基于 HTTP + 加密 WebSocket (WSS) 的 PA Relay 客户端（含 15s 前台保活与抖动退避重连）
 class DefaultPaTransportClient implements PaTransportClient {
-  DefaultPaTransportClient({http.Client? httpClient})
-      : _http = httpClient ?? http.Client();
+  DefaultPaTransportClient({
+    http.Client? httpClient,
+    PaWebSocketConnector? wsConnector,
+  })  : _http = httpClient ?? http.Client(),
+        _wsConnector = wsConnector ?? WebSocketChannel.connect;
 
   final http.Client _http;
+  final PaWebSocketConnector _wsConnector;
   final _framesCtrl = StreamController<Map<String, dynamic>>.broadcast();
   final _statusCtrl = StreamController<PaTransportStatus>.broadcast();
   final _rng = Random();
@@ -97,7 +108,9 @@ class DefaultPaTransportClient implements PaTransportClient {
   int _connGen = 0;
   int _missedPongs = 0;
   int _retryDelayMs = 500;
+  int _reconnectAttempts = 0;
   bool _stopped = true;
+  bool _revoked = false;
   bool _foreground = true;
   bool _disposed = false;
   String _relayUrl = '';
@@ -142,9 +155,19 @@ class DefaultPaTransportClient implements PaTransportClient {
 
   @override
   Future<void> connect({required String relayUrl, required String token}) async {
+    if (_disposed) return;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _stopKeepalive();
     _relayUrl = normalizeRelayBase(relayUrl);
     _token = token.trim();
+    _revoked = false;
+    _retryDelayMs = 500;
+    _reconnectAttempts = 0;
     if (_relayUrl.isEmpty || _token.isEmpty) {
+      _stopped = true;
+      _connGen += 1;
+      await _closeCurrentSocket();
       _emitStatus(const PaTransportStatus(phase: PaConnectionPhase.idle));
       return;
     }
@@ -152,8 +175,21 @@ class DefaultPaTransportClient implements PaTransportClient {
     await _openSocket();
   }
 
+  /// 重置退避延迟为 500ms 并立即以新连接代际发起重连，安全取代旧连接与挂起定时器
+  @override
+  Future<void> reconnectNow() async {
+    if (_disposed || _stopped || _revoked || _relayUrl.isEmpty || _token.isEmpty) {
+      return;
+    }
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _retryDelayMs = 500;
+    _reconnectAttempts += 1;
+    await _openSocket();
+  }
+
   Future<void> _openSocket() async {
-    if (_disposed || _stopped || _relayUrl.isEmpty || _token.isEmpty) return;
+    if (_disposed || _stopped || _revoked || _relayUrl.isEmpty || _token.isEmpty) return;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _stopKeepalive();
@@ -162,27 +198,41 @@ class DefaultPaTransportClient implements PaTransportClient {
     final myGen = _connGen;
 
     await _closeCurrentSocket();
-    if (_disposed || _stopped || myGen != _connGen) return;
+    if (_disposed || _stopped || _revoked || myGen != _connGen) return;
 
-    _emitStatus(const PaTransportStatus(phase: PaConnectionPhase.connecting));
+    _emitStatus(
+      PaTransportStatus(
+        phase: PaConnectionPhase.connecting,
+        reconnectAttempts: _reconnectAttempts,
+      ),
+    );
 
+    WebSocketChannel? channel;
     try {
       final uri = buildWsUri(_relayUrl, _token);
-      final channel = WebSocketChannel.connect(uri);
+      channel = _wsConnector(uri);
       _channel = channel;
       await channel.ready;
-      if (_disposed || _stopped || myGen != _connGen) {
+      if (_disposed || _stopped || _revoked || myGen != _connGen) {
         try {
           await channel.sink.close(1000, 'superseded');
         } catch (_) {
           // 忽略已被新连接取代的通道关闭异常
+        }
+        if (identical(_channel, channel)) {
+          _channel = null;
         }
         return;
       }
 
       _retryDelayMs = 500;
       _missedPongs = 0;
-      _emitStatus(const PaTransportStatus(phase: PaConnectionPhase.open));
+      _emitStatus(
+        PaTransportStatus(
+          phase: PaConnectionPhase.open,
+          reconnectAttempts: _reconnectAttempts,
+        ),
+      );
       _startKeepalive(myGen);
 
       _sub = channel.stream.listen(
@@ -206,12 +256,19 @@ class DefaultPaTransportClient implements PaTransportClient {
         },
         onDone: () {
           if (myGen != _connGen || _disposed) return;
-          final code = channel.closeCode;
+          final code = channel?.closeCode;
           _handleDisconnect(myGen, closeCode: code);
         },
         cancelOnError: true,
       );
     } catch (err) {
+      if (channel != null && !identical(_channel, channel)) {
+        try {
+          await channel.sink.close(1000, 'superseded');
+        } catch (_) {
+          // 忽略已被新连接取代或已关闭的通道异常
+        }
+      }
       if (myGen != _connGen || _disposed) return;
       _handleDisconnect(myGen, error: err.toString());
     }
@@ -220,21 +277,41 @@ class DefaultPaTransportClient implements PaTransportClient {
   void _handleDisconnect(int myGen, {int? closeCode, String? error}) {
     if (myGen != _connGen || _disposed) return;
     _stopKeepalive();
-    _sub?.cancel();
+    final sub = _sub;
     _sub = null;
+    unawaited(sub?.cancel());
     _channel = null;
 
     if (closeCode == 1008) {
       _stopped = true;
+      _revoked = true;
+      _reconnectTimer?.cancel();
+      _reconnectTimer = null;
       _emitStatus(
         PaTransportStatus(
           phase: PaConnectionPhase.closed,
           revoked: true,
           closeCode: closeCode,
           error: '设备授权已失效或被撤销',
+          reconnectAttempts: _reconnectAttempts,
         ),
       );
       return;
+    }
+
+    int? scheduledDelayMs;
+    if (!_stopped && !_revoked && _foreground && _relayUrl.isNotEmpty && _token.isNotEmpty) {
+      final jitterFactor = 0.75 + _rng.nextDouble() * 0.5;
+      scheduledDelayMs = (_retryDelayMs * jitterFactor).round().clamp(300, 12000);
+      _retryDelayMs = (_retryDelayMs * 1.6).round().clamp(500, 10000);
+      _reconnectTimer?.cancel();
+      _reconnectTimer = Timer(Duration(milliseconds: scheduledDelayMs), () {
+        _reconnectTimer = null;
+        if (!_disposed && !_stopped && !_revoked && _foreground && myGen == _connGen) {
+          _reconnectAttempts += 1;
+          unawaited(_openSocket());
+        }
+      });
     }
 
     _emitStatus(
@@ -242,18 +319,10 @@ class DefaultPaTransportClient implements PaTransportClient {
         phase: PaConnectionPhase.closed,
         closeCode: closeCode,
         error: error,
+        reconnectAttempts: _reconnectAttempts,
+        nextRetryDelayMs: scheduledDelayMs,
       ),
     );
-
-    if (_stopped || !_foreground) return;
-    final jitterFactor = 0.75 + _rng.nextDouble() * 0.5;
-    final delayMs = (_retryDelayMs * jitterFactor).round().clamp(300, 12000);
-    _retryDelayMs = (_retryDelayMs * 1.6).round().clamp(500, 10000);
-    _reconnectTimer = Timer(Duration(milliseconds: delayMs), () {
-      if (!_disposed && !_stopped && myGen == _connGen) {
-        unawaited(_openSocket());
-      }
-    });
   }
 
   void _startKeepalive(int myGen) {
@@ -262,7 +331,18 @@ class DefaultPaTransportClient implements PaTransportClient {
       if (_disposed || myGen != _connGen || !_foreground) return;
       if (_status.phase != PaConnectionPhase.open || _channel == null) return;
       if (_missedPongs >= 2) {
-        unawaited(_closeCurrentSocket());
+        final ch = _channel;
+        final sub = _sub;
+        _channel = null;
+        _sub = null;
+        unawaited(sub?.cancel());
+        if (ch != null) {
+          unawaited(
+            ch.sink.close(1000, 'keepalive timeout').catchError((_) {
+              // 忽略心跳超时关闭已失效连接时的异常
+            }),
+          );
+        }
         _handleDisconnect(myGen, error: '心跳超时');
         return;
       }
@@ -295,9 +375,12 @@ class DefaultPaTransportClient implements PaTransportClient {
   @override
   Future<void> disconnect() async {
     _stopped = true;
+    _token = '';
     _connGen += 1;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    _retryDelayMs = 500;
+    _reconnectAttempts = 0;
     _stopKeepalive();
     await _closeCurrentSocket();
     _emitStatus(const PaTransportStatus(phase: PaConnectionPhase.idle));
@@ -311,6 +394,7 @@ class DefaultPaTransportClient implements PaTransportClient {
       ch.sink.add(jsonEncode(frame));
       return true;
     } catch (_) {
+      // 发送帧写入失败时返回 false，由上层感知断连或保留待发状态
       return false;
     }
   }
@@ -318,12 +402,22 @@ class DefaultPaTransportClient implements PaTransportClient {
   @override
   void setForeground(bool visible) {
     _foreground = visible;
-    if (!visible || _stopped || _disposed) return;
+    if (_disposed) return;
+    if (!visible) {
+      // 切入后台后暂停退避重连定时器，切回前台时立即唤醒重连
+      _reconnectTimer?.cancel();
+      _reconnectTimer = null;
+      return;
+    }
+    if (_stopped || _revoked || _relayUrl.isEmpty || _token.isEmpty) return;
     if (_status.phase == PaConnectionPhase.open) {
       sendFrame({'type': 'ping', 'ts': DateTime.now().millisecondsSinceEpoch});
-    } else if (_status.phase == PaConnectionPhase.closed ||
+      return;
+    }
+    if (_reconnectTimer != null ||
+        _status.phase == PaConnectionPhase.closed ||
         _status.phase == PaConnectionPhase.idle) {
-      unawaited(_openSocket());
+      unawaited(reconnectNow());
     }
   }
 

@@ -12,6 +12,8 @@ class FakePaTransportClient implements PaTransportClient {
   final _statusCtrl = StreamController<PaTransportStatus>.broadcast();
   final List<Map<String, dynamic>> sentFrames = [];
   PaTransportStatus _status = const PaTransportStatus(phase: PaConnectionPhase.idle);
+  int reconnectNowCalls = 0;
+  int connectCalls = 0;
 
   void emitFrame(Map<String, dynamic> frame) => _framesCtrl.add(frame);
 
@@ -31,7 +33,20 @@ class FakePaTransportClient implements PaTransportClient {
 
   @override
   Future<void> connect({required String relayUrl, required String token}) async {
+    connectCalls += 1;
     emitStatus(const PaTransportStatus(phase: PaConnectionPhase.open));
+  }
+
+  @override
+  Future<void> reconnectNow() async {
+    if (_status.revoked) return;
+    reconnectNowCalls += 1;
+    emitStatus(
+      PaTransportStatus(
+        phase: PaConnectionPhase.open,
+        reconnectAttempts: reconnectNowCalls,
+      ),
+    );
   }
 
   @override

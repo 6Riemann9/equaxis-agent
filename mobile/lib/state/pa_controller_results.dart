@@ -15,13 +15,22 @@ extension PaControllerResults on PaController {
         ? (frame['data'] as Map).map((k, v) => MapEntry(k.toString(), v))
         : <String, dynamic>{};
 
+    if (action == 'get_status') {
+      _isSyncing = false;
+      _safeNotify();
+      return;
+    }
+
     if (action == 'list_sessions') {
+      if (cmdId.isNotEmpty && req == null) return;
       if (req != null &&
-          req.cwd.isNotEmpty &&
-          nodeId == _activeNodeId &&
-          req.cwd.toLowerCase() != currentCwd.toLowerCase()) {
+          ((req.navGen != null && req.navGen != _navGen) ||
+              (req.cwd.isNotEmpty &&
+                  nodeId == _activeNodeId &&
+                  req.cwd.toLowerCase() != currentCwd.toLowerCase()))) {
         return;
       }
+      _isSyncing = false;
       if (ok && data['sessions'] is List) {
         _sessionsByNode[nodeId] = (data['sessions'] as List)
             .whereType<Map>()
@@ -33,10 +42,12 @@ extension PaControllerResults on PaController {
     }
 
     if (action == 'get_models') {
+      if (cmdId.isNotEmpty && req == null) return;
       if (req != null &&
-          req.cwd.isNotEmpty &&
-          nodeId == _activeNodeId &&
-          req.cwd.toLowerCase() != currentCwd.toLowerCase()) {
+          ((req.navGen != null && req.navGen != _navGen) ||
+              (req.cwd.isNotEmpty &&
+                  nodeId == _activeNodeId &&
+                  req.cwd.toLowerCase() != currentCwd.toLowerCase()))) {
         return;
       }
       if (ok && data['models'] is List) {
@@ -76,16 +87,16 @@ extension PaControllerResults on PaController {
         );
         return;
       }
+      final fallbackStreamId = data['streamId']?.toString() ?? '';
       final events = data['events'] is List ? data['events'] as List : const [];
       for (final item in events) {
         if (item is Map) {
-          onNodeEvent(
-            nodeId,
-            PaStreamEvent.fromJson({
-              ...item.map((k, v) => MapEntry(k.toString(), v)),
-              'sessionId': sid,
-            }),
-          );
+          final map = item.map((k, v) => MapEntry(k.toString(), v));
+          if ((map['streamId']?.toString() ?? '').isEmpty && fallbackStreamId.isNotEmpty) {
+            map['streamId'] = fallbackStreamId;
+          }
+          map['sessionId'] = sid;
+          onNodeEvent(nodeId, PaStreamEvent.fromJson(map));
         }
       }
       _safeNotify();
@@ -297,7 +308,8 @@ extension PaControllerResults on PaController {
       if (data['permissionMode'] != null &&
           nodeId == _activeNodeId &&
           sid == activeSessionId &&
-          (req?.navGen == null || req!.navGen == _navGen)) {
+          req != null &&
+          req.navGen == _navGen) {
         _permissionMode = data['permissionMode'].toString();
       }
       final inc = (data['messages'] is List ? data['messages'] as List : const [])
@@ -400,6 +412,7 @@ extension PaControllerResults on PaController {
       if (req == null ||
           req.nodeId != _activeNodeId ||
           req.navGen != _navGen ||
+          (req.reqGen != null && req.reqGen != _diffReqGen) ||
           (req.cwd.isNotEmpty && req.cwd.toLowerCase() != currentCwd.toLowerCase())) {
         return;
       }
@@ -417,7 +430,7 @@ extension PaControllerResults on PaController {
       }
       _diffOverview = PaDiffOverview.fromJson(data);
       if (_diffOverview.files.isNotEmpty) {
-        loadDiffFile(_diffOverview.files.first.path);
+        loadDiffFile(_diffOverview.files.first.path, staged: _diffStaged);
       }
       _safeNotify();
       return;
@@ -427,12 +440,15 @@ extension PaControllerResults on PaController {
       if (req == null ||
           req.nodeId != _activeNodeId ||
           req.navGen != _navGen ||
+          (req.reqGen != null && req.reqGen != _diffReqGen) ||
           (req.cwd.isNotEmpty && req.cwd.toLowerCase() != currentCwd.toLowerCase())) {
         return;
       }
-      final fp = data['filePath']?.toString() ?? req.filePath;
+      final fp = data['filePath']?.toString().trim().isNotEmpty == true
+          ? data['filePath'].toString().trim()
+          : req.filePath;
       if (fp.isEmpty) return;
-      _diffPatches[fp] = ok
+      final resultEntry = ok
           ? (
               loading: false,
               patch: data['patch']?.toString() ?? '',
@@ -445,25 +461,95 @@ extension PaControllerResults on PaController {
               truncated: false,
               error: frame['error']?.toString() ?? '读取补丁失败',
             );
+      final cacheKey = PaController.diffPatchCacheKey(fp, staged: req.staged);
+      _diffPatches[cacheKey] = resultEntry;
+      if (req.filePath.isNotEmpty && req.filePath != fp) {
+        _diffPatches[PaController.diffPatchCacheKey(req.filePath, staged: req.staged)] =
+            resultEntry;
+      }
+      _safeNotify();
+      return;
+    }
+
+    if (action == 'list_files') {
+      if (req == null ||
+          req.nodeId != _activeNodeId ||
+          req.navGen != _navGen ||
+          req.reqGen != _filesReqGen ||
+          (req.cwd.isNotEmpty && req.cwd.toLowerCase() != currentCwd.toLowerCase())) {
+        return;
+      }
+      _filesLoading = false;
+      if (!ok) {
+        _filesOverview = PaRemoteFilesOverview(
+          ok: false,
+          root: _filesOverview.root,
+          dirPath: req.dirPath,
+          nodes: const [],
+          error: frame['error']?.toString() ?? '获取目录树失败',
+        );
+        _safeNotify();
+        return;
+      }
+      final parsed = PaRemoteFilesOverview.fromJson(data);
+      _filesOverview = parsed;
+      if (parsed.ok) {
+        _filesCacheByDir[parsed.dirPath] = parsed;
+        if (req.dirPath != parsed.dirPath) {
+          _filesCacheByDir[req.dirPath] = parsed;
+        }
+        while (_filesCacheByDir.length > 32) {
+          _filesCacheByDir.remove(_filesCacheByDir.keys.first);
+        }
+      }
+      _safeNotify();
+      return;
+    }
+
+    if (action == 'read_file') {
+      if (req == null ||
+          req.nodeId != _activeNodeId ||
+          req.navGen != _navGen ||
+          req.reqGen != _fileReadReqGen ||
+          (req.cwd.isNotEmpty && req.cwd.toLowerCase() != currentCwd.toLowerCase())) {
+        return;
+      }
+      if (!ok) {
+        _fileContent = PaRemoteFileReadState.errorState(
+          relPath: req.filePath,
+          error: frame['error']?.toString() ?? '读取文件失败',
+        );
+        _safeNotify();
+        return;
+      }
+      final parsed = PaRemoteFileReadState.fromJson(
+        data,
+        fallbackPath: req.filePath,
+        fallbackError: frame['error']?.toString() ?? '读取文件失败',
+      );
+      _fileContent = parsed;
+      if (parsed.hasFile) {
+        _fileReadCache.remove(req.filePath);
+        _fileReadCache[req.filePath] = parsed;
+        if (parsed.relPath.isNotEmpty && parsed.relPath != req.filePath) {
+          _fileReadCache.remove(parsed.relPath);
+          _fileReadCache[parsed.relPath] = parsed;
+        }
+        while (_fileReadCache.length > 24) {
+          _fileReadCache.remove(_fileReadCache.keys.first);
+        }
+      }
       _safeNotify();
     }
   }
 
-  /// 直接公开给单测与内部事件循环使用
+  /// 直接公开给单测与内部事件循环使用（统一走 StreamSeqDeduplicator 去重）
   void onNodeEvent(String nodeId, PaStreamEvent ev) {
-    if (ev.sessionId.isEmpty && ev.turnId.isNotEmpty) {
-      final list = _preBindBuffer.putIfAbsent(ev.turnId, () => []);
-      if (list.length < 200) list.add(ev);
-      return;
-    }
-    final sid = ev.sessionId.isNotEmpty ? ev.sessionId : '__node__';
-    final th = _ensureThread(nodeId, sid);
+    _ingestNodeEvent(nodeId, ev);
+  }
 
-    if (ev.streamId.isNotEmpty && ev.seq != null) {
-      if (th.streamId == ev.streamId && ev.seq! <= th.lastSeq) return;
-      th.streamId = ev.streamId;
-      if (ev.seq! > th.lastSeq) th.lastSeq = ev.seq!;
-    }
+  void _applyNodeEvent(String nodeId, String sid, PaStreamEvent ev) {
+    final th = _ensureThread(nodeId, sid);
 
     PaChatMessage getAssistant(String messageId, [String label = '']) {
       if (messageId.isNotEmpty) {

@@ -5,6 +5,7 @@ import '../state/pa_controller.dart';
 import '../theme/equaxis_theme.dart';
 import '../transport/pa_transport.dart';
 import 'diff_screen.dart';
+import 'files_screen.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.controller});
@@ -26,12 +27,14 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _followBottom = true;
   bool _sending = false;
   int _lastMsgCount = 0;
+  int _lastDraftInjectVersion = 0;
   String _lastDraftKey = '';
 
   @override
   void initState() {
     super.initState();
     _lastDraftKey = widget.controller.currentDraftContextKey;
+    _lastDraftInjectVersion = widget.controller.draftInjectVersion;
     _promptCtrl.text = widget.controller.currentDraftText;
     _scrollCtrl.addListener(_handleScroll);
     widget.controller.addListener(_onControllerUpdated);
@@ -62,8 +65,10 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _onControllerUpdated() {
     final nextDraftKey = widget.controller.currentDraftContextKey;
-    if (nextDraftKey != _lastDraftKey) {
+    final nextInjectVer = widget.controller.draftInjectVersion;
+    if (nextDraftKey != _lastDraftKey || nextInjectVer != _lastDraftInjectVersion) {
       _lastDraftKey = nextDraftKey;
+      _lastDraftInjectVersion = nextInjectVer;
       _syncDraftBoxFromController();
     }
     final msgs = widget.controller.visibleMessages;
@@ -83,7 +88,10 @@ class _ChatScreenState extends State<ChatScreen> {
   void _syncDraftBoxFromController() {
     final saved = widget.controller.currentDraftText;
     if (_promptCtrl.text != saved) {
-      _promptCtrl.text = saved;
+      _promptCtrl.value = TextEditingValue(
+        text: saved,
+        selection: TextSelection.collapsed(offset: saved.length),
+      );
     }
   }
 
@@ -161,12 +169,12 @@ class _ChatScreenState extends State<ChatScreen> {
                           _badge(
                             c.transportBadge,
                             p,
-                            color: c.transportBadge == '直连' ? p.ok : p.textMuted,
+                            color: phase == PaConnectionPhase.open ? p.ok : p.warn,
                           ),
                         ],
                       ),
                       Text(
-                        '${phase == PaConnectionPhase.open ? (c.isSyncing ? '同步中' : '在线') : '重连中'} · ${cwdName.isEmpty ? '默认目录' : cwdName}',
+                        '${_phaseShortLabel(phase, syncing: c.isSyncing, revoked: c.isConnectionRevoked)} · ${cwdName.isEmpty ? '默认目录' : cwdName}',
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 10.5, color: p.textMuted),
                       ),
@@ -177,16 +185,37 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
             actions: [
               IconButton(
+                key: const Key('chat_open_files_btn'),
+                tooltip: '工作区文件',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.folder_outlined, size: 20),
+                onPressed: () async {
+                  _draftDebounce?.cancel();
+                  await c.saveCurrentDraft(_promptCtrl.text);
+                  if (!context.mounted) return;
+                  await Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => FilesScreen(controller: c)),
+                  );
+                },
+              ),
+              IconButton(
+                key: const Key('chat_open_diff_btn'),
                 tooltip: '变更审查',
+                visualDensity: VisualDensity.compact,
                 icon: const Icon(Icons.difference_outlined, size: 20),
-                onPressed: () {
-                  Navigator.of(context).push(
+                onPressed: () async {
+                  _draftDebounce?.cancel();
+                  await c.saveCurrentDraft(_promptCtrl.text);
+                  if (!context.mounted) return;
+                  await Navigator.of(context).push(
                     MaterialPageRoute(builder: (_) => DiffScreen(controller: c)),
                   );
                 },
               ),
               IconButton(
+                key: const Key('chat_new_session_btn'),
                 tooltip: '新对话',
+                visualDensity: VisualDensity.compact,
                 icon: const Icon(Icons.add, size: 22),
                 onPressed: () async {
                   _draftDebounce?.cancel();
@@ -204,6 +233,8 @@ class _ChatScreenState extends State<ChatScreen> {
             top: false,
             child: Column(
               children: [
+                if (phase != PaConnectionPhase.open || c.isConnectionRevoked)
+                  _buildConnectionBanner(c, p),
                 if (c.noticeText.isNotEmpty)
                   Container(
                     key: const Key('chat_notice_banner'),
@@ -879,18 +910,95 @@ class _ChatScreenState extends State<ChatScreen> {
                 );
               }).toList(),
             ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              dense: true,
-              title: Text('WebRTC 直连加速', style: TextStyle(fontSize: 12.5, color: p.textPrimary)),
-              subtitle: c.rtcChannel.isSupported
-                  ? null
-                  : Text(
-                      '预览版暂未接入原生 WebRTC，统一走加密 WSS 中继',
-                      style: TextStyle(fontSize: 11, color: p.textMuted),
-                    ),
-              value: c.rtcEnabled,
-              onChanged: c.rtcChannel.isSupported ? (v) => c.setRtcEnabled(v) : null,
+            const SizedBox(height: 10),
+            Container(
+              key: const Key('drawer_wss_status_card'),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: p.surface,
+                borderRadius: BorderRadius.circular(kEquaxisCardRadius),
+                border: Border.all(color: p.borderSubtle),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.lock_outline,
+                        size: 15,
+                        color: c.isConnectionRevoked
+                            ? p.danger
+                            : (c.connectionPhase == PaConnectionPhase.open ? p.ok : p.warn),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '加密 WSS 中继通道',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: p.textStrong,
+                          ),
+                        ),
+                      ),
+                      _badge(
+                        _phaseShortLabel(
+                          c.connectionPhase,
+                          syncing: c.isSyncing,
+                          revoked: c.isConnectionRevoked,
+                        ),
+                        p,
+                        color: c.isConnectionRevoked
+                            ? p.danger
+                            : (c.connectionPhase == PaConnectionPhase.open ? p.ok : p.warn),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          c.isConnectionRevoked
+                              ? '当前设备凭据已失效，请重新配对'
+                              : '重连次数: ${c.reconnectAttemptCount}',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: c.isConnectionRevoked ? p.danger : p.textMuted,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                      if (c.isConnectionRevoked)
+                        TextButton(
+                          key: const Key('drawer_repair_btn'),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                            minimumSize: Size.zero,
+                          ),
+                          onPressed: () {
+                            Navigator.pop(context);
+                            unawaited(c.logout());
+                          },
+                          child: Text('重新配对', style: TextStyle(fontSize: 11.5, color: p.danger)),
+                        )
+                      else
+                        TextButton(
+                          key: const Key('drawer_reconnect_btn'),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                            minimumSize: Size.zero,
+                          ),
+                          onPressed: () => unawaited(c.reconnectNow()),
+                          child: const Text('立即重连', style: TextStyle(fontSize: 11.5)),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
             ),
             const SizedBox(height: 12),
             Text('在线设备 (${nodes.where((n) => n.online).length}/${nodes.length})',
@@ -1089,6 +1197,107 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
       ),
     );
+  }
+
+  Widget _buildConnectionBanner(PaController c, EquaxisPalette p) {
+    final st = c.transportStatus;
+    if (st.revoked) {
+      return Container(
+        key: const Key('chat_connection_banner'),
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        color: p.danger.withValues(alpha: 0.14),
+        child: Row(
+          children: [
+            Icon(Icons.gpp_bad_outlined, size: 16, color: p.danger),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                st.error?.isNotEmpty == true ? st.error! : '设备授权已失效，请重新配对',
+                style: TextStyle(fontSize: 12, color: p.danger),
+              ),
+            ),
+            TextButton(
+              key: const Key('chat_repair_btn'),
+              onPressed: () => unawaited(c.logout()),
+              child: Text('重新配对', style: TextStyle(fontSize: 12, color: p.danger)),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final attempts = st.reconnectAttempts;
+    final String label;
+    switch (st.phase) {
+      case PaConnectionPhase.connecting:
+        label = attempts > 0 ? '加密 WSS 重连中（第 $attempts 次）…' : '正在连接加密 WSS 中继…';
+      case PaConnectionPhase.closed:
+        label = attempts > 0
+            ? '加密 WSS 连接已断开（已重连 $attempts 次）'
+            : '加密 WSS 连接已断开，等待重连';
+      case PaConnectionPhase.idle:
+        label = '尚未连接加密 WSS 中继';
+      case PaConnectionPhase.open:
+        label = '已连接';
+    }
+
+    return Container(
+      key: const Key('chat_connection_banner'),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      color: p.warn.withValues(alpha: 0.14),
+      child: Row(
+        children: [
+          Icon(
+            st.phase == PaConnectionPhase.connecting ? Icons.sync : Icons.wifi_off,
+            size: 16,
+            color: p.warn,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                color: p.textStrong,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+          FilledButton.tonal(
+            key: const Key('chat_reconnect_now_btn'),
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(kEquaxisCtrlRadius),
+              ),
+            ),
+            onPressed: () => unawaited(c.reconnectNow()),
+            child: const Text('立即重连', style: TextStyle(fontSize: 12)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _phaseShortLabel(
+    PaConnectionPhase phase, {
+    required bool syncing,
+    required bool revoked,
+  }) {
+    if (revoked) return '已吊销';
+    switch (phase) {
+      case PaConnectionPhase.open:
+        return syncing ? '同步中' : '在线';
+      case PaConnectionPhase.connecting:
+        return '连接中';
+      case PaConnectionPhase.closed:
+        return '已断开';
+      case PaConnectionPhase.idle:
+        return '未连接';
+    }
   }
 
   Widget _badge(String text, EquaxisPalette p, {Color? color}) {

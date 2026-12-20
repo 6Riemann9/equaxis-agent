@@ -9,6 +9,15 @@ extension PaControllerAuthNav on PaController {
     await transport.connect(relayUrl: _relayUrl, token: _token);
   }
 
+  /// 重置退避延迟并立即重连加密 WSS 通道（已吊销状态拒绝死循环重连）
+  Future<void> reconnectNow() async {
+    if (_disposed || !isAuthenticated || transport.currentStatus.revoked) return;
+    if (_token.isEmpty || _relayUrl.isEmpty) return;
+    _isSyncing = true;
+    _safeNotify();
+    await transport.reconnectNow();
+  }
+
   Future<void> connectManual({required String relayUrl, required String token}) async {
     final cleanRelay = relayUrl.trim().isEmpty ? _relayUrl : relayUrl.trim();
     final cleanToken = token.trim();
@@ -220,10 +229,9 @@ extension PaControllerAuthNav on PaController {
       if (n.nodeId == nodeId) target = n;
     }
     _manualOfflineNodeId = (target != null && !target.online) ? nodeId : '';
-    _diffOverview = PaDiffOverview(ok: true, cwd: currentCwd, branch: '', files: const []);
-    _diffPatches.clear();
-    _selectedDiffPath = '';
-    _diffLoading = false;
+    _cancelPendingReadOnlyQueries();
+    _clearDiffState(cwd: currentCwd);
+    clearFileBrowserCache(notify: false);
     _permissionMode = 'default';
     _selectedModelKey = '';
     _safeNotify();
@@ -241,10 +249,9 @@ extension PaControllerAuthNav on PaController {
     _projByNode[nodeId] = cwd;
     _sessionByNode.remove(nodeId);
     _sessionsByNode.remove(nodeId);
-    _diffOverview = PaDiffOverview(ok: true, cwd: cwd, branch: '', files: const []);
-    _diffPatches.clear();
-    _selectedDiffPath = '';
-    _diffLoading = false;
+    _cancelPendingReadOnlyQueries();
+    _clearDiffState(cwd: cwd);
+    clearFileBrowserCache(notify: false);
     _permissionMode = 'default';
     _selectedModelKey = '';
     _safeNotify();

@@ -4,7 +4,7 @@ import '../models/pa_protocol.dart';
 import '../storage/local_store.dart';
 import '../theme/equaxis_theme.dart';
 import '../transport/pa_transport.dart';
-import '../transport/rtc_channel.dart';
+import '../transport/stream_seq_guard.dart';
 
 part 'pa_controller_models.dart';
 part 'pa_controller_storage.dart';
@@ -13,12 +13,12 @@ part 'pa_controller_dispatch.dart';
 part 'pa_controller_transport.dart';
 part 'pa_controller_results.dart';
 
-/// Mobile 核心状态控制器：本地秒开、配对授权、早绑队列、断线补齐、审批与 Diff
+/// Mobile 核心状态控制器：本地秒开、配对授权、早绑队列、加密 WSS 断线补齐、审批、文件浏览与 Diff
 class PaController extends ChangeNotifier {
   PaController({
     required this.store,
     required this.transport,
-    PaRtcChannel? rtcChannel,
+    StreamSeqDeduplicator? streamSeqGuard,
     this.commandTimeout = const Duration(seconds: 25),
     this.statusPollDelays = const [
       Duration(seconds: 2),
@@ -27,16 +27,15 @@ class PaController extends ChangeNotifier {
       Duration(seconds: 15),
       Duration(seconds: 30),
     ],
-  }) : _rtcChannel = rtcChannel ?? PaRtcChannel() {
+  }) : _streamSeqGuard = streamSeqGuard ?? StreamSeqDeduplicator() {
     _frameSub = transport.frames.listen((frame) => _handleFrame(frame));
     _statusSub = transport.statusStream.listen((st) => _handleTransportStatus(st));
-    _rtcChannel.addListener(_onRtcChanged);
     _restoreFromLocal();
   }
 
   final PaLocalStore store;
   final PaTransportClient transport;
-  final PaRtcChannel _rtcChannel;
+  final StreamSeqDeduplicator _streamSeqGuard;
   final Duration commandTimeout;
   final List<Duration> statusPollDelays;
 
@@ -55,12 +54,15 @@ class PaController extends ChangeNotifier {
   String _noticeText = '';
   bool _noticeIsError = false;
   String _authError = '';
-  String _transportBadge = '中继';
   bool _isSyncing = false;
   int _seqCounter = 0;
   int _navGen = 0;
   int _authGen = 0;
   int _pairGen = 0;
+  int _diffReqGen = 0;
+  int _filesReqGen = 0;
+  int _fileReadReqGen = 0;
+  int _draftInjectVersion = 0;
   bool _pairPollInFlight = false;
   bool _archiveCheckedForSession = false;
   Map<String, String> _recoverableDrafts = {};
@@ -99,7 +101,17 @@ class PaController extends ChangeNotifier {
   PaDiffOverview _diffOverview = const PaDiffOverview(ok: true, cwd: '', branch: '', files: []);
   final Map<String, ({bool loading, String patch, bool truncated, String error})> _diffPatches = {};
   String _selectedDiffPath = '';
+  bool _diffStaged = false;
   bool _diffLoading = false;
+
+  PaRemoteFilesOverview _filesOverview =
+      const PaRemoteFilesOverview(ok: true, root: '', dirPath: '', nodes: []);
+  String _currentFilesDirPath = '';
+  bool _filesLoading = false;
+  final Map<String, PaRemoteFilesOverview> _filesCacheByDir = {};
+  PaRemoteFileReadState _fileContent = const PaRemoteFileReadState.empty();
+  String _selectedFilePath = '';
+  final Map<String, PaRemoteFileReadState> _fileReadCache = {};
 
   ({String pairId, String verifyCode, String relayUrl, String statusText})? _pendingPair;
   Timer? _pairPollTimer;
@@ -117,12 +129,15 @@ class PaController extends ChangeNotifier {
   String get deviceId => _deviceId;
   bool get isAuthenticated => _token.isNotEmpty;
   PaConnectionPhase get connectionPhase => transport.currentStatus.phase;
-  String get transportBadge => _transportBadge;
-  bool get rtcEnabled => _rtcChannel.enabled;
-  PaRtcChannel get rtcChannel => _rtcChannel;
+  PaTransportStatus get transportStatus => transport.currentStatus;
+  int get reconnectAttemptCount => transport.currentStatus.reconnectAttempts;
+  bool get isConnectionRevoked => transport.currentStatus.revoked;
+  String get transportBadge => 'WSS';
+  StreamSeqDeduplicator get streamSeqGuard => _streamSeqGuard;
   bool get isSyncing => _isSyncing;
   String get activeNodeId => _activeNodeId;
   int get authGen => _authGen;
+  int get draftInjectVersion => _draftInjectVersion;
   String get currentDraftContextKey => _draftContextKey();
   String get permissionMode => _permissionMode;
   String get selectedModelKey => _selectedModelKey;
@@ -147,15 +162,25 @@ class PaController extends ChangeNotifier {
 
   PaDiffOverview get diffOverview => _diffOverview;
   bool get diffLoading => _diffLoading;
+  bool get diffStaged => _diffStaged;
   String get selectedDiffPath => _selectedDiffPath;
   Map<String, ({bool loading, String patch, bool truncated, String error})> get diffPatches =>
       _diffPatches;
 
-  void setTransportBadge(String badge) {
-    if (_transportBadge == badge) return;
-    _transportBadge = badge;
-    _safeNotify();
-  }
+  static String diffPatchCacheKey(String filePath, {bool staged = false}) =>
+      '${staged ? 'staged' : 'working'}::$filePath';
+
+  ({bool loading, String patch, bool truncated, String error})? diffPatchFor(
+    String filePath, {
+    bool staged = false,
+  }) =>
+      _diffPatches[diffPatchCacheKey(filePath, staged: staged)];
+
+  PaRemoteFilesOverview get filesOverview => _filesOverview;
+  String get currentFilesDirPath => _currentFilesDirPath;
+  bool get filesLoading => _filesLoading;
+  PaRemoteFileReadState get fileContent => _fileContent;
+  String get selectedFilePath => _selectedFilePath;
 
   PaNodeInfo? get currentNode {
     if (_fleet.nodes.isEmpty) return null;
@@ -346,10 +371,6 @@ class PaController extends ChangeNotifier {
     return null;
   }
 
-  void _onRtcChanged() {
-    setTransportBadge(_rtcChannel.badgeLabel);
-  }
-
   void _showNotice(String text, {bool isError = false}) {
     _noticeText = text;
     _noticeIsError = isError;
@@ -379,8 +400,7 @@ class PaController extends ChangeNotifier {
     _pendingCmds.clear();
     unawaited(_frameSub.cancel());
     unawaited(_statusSub.cancel());
-    _rtcChannel.removeListener(_onRtcChanged);
-    _rtcChannel.dispose();
+    _streamSeqGuard.reset();
     transport.dispose();
     super.dispose();
   }
