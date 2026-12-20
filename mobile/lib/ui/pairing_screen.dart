@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import '../models/pa_protocol.dart';
 import '../state/pa_controller.dart';
@@ -18,6 +19,7 @@ class _PairingScreenState extends State<PairingScreen> {
   late final TextEditingController _relayCtrl;
   final _tokenCtrl = TextEditingController();
   bool _obscureToken = true;
+  bool _submitting = false;
 
   @override
   void initState() {
@@ -35,7 +37,8 @@ class _PairingScreenState extends State<PairingScreen> {
     super.dispose();
   }
 
-  void _submitSixDigitCode() {
+  Future<void> _submitSixDigitCode() async {
+    if (_submitting) return;
     final digits = _codeCtrl.text.replaceAll(RegExp(r'\D+'), '');
     if (digits.length != 6) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -43,33 +46,64 @@ class _PairingScreenState extends State<PairingScreen> {
       );
       return;
     }
-    widget.controller.claimPairing(
-      relayOverride: _relayCtrl.text.trim(),
-      pairCode: digits,
-      deviceName: _nameCtrl.text.trim(),
-    );
+    setState(() => _submitting = true);
+    try {
+      await widget.controller.claimPairing(
+        relayOverride: _relayCtrl.text.trim(),
+        pairCode: digits,
+        deviceName: _nameCtrl.text.trim(),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _submitting = false);
+      }
+    }
   }
 
-  void _submitPairLink() {
+  Future<void> _submitPairLink() async {
+    if (_submitting) return;
     final parsed = parsePairInputText(_linkCtrl.text);
     if (parsed.token != null && parsed.token!.isNotEmpty) {
-      widget.controller.connectManual(
-        relayUrl: parsed.relayUrl ?? _relayCtrl.text,
-        token: parsed.token!,
-      );
+      setState(() => _submitting = true);
+      try {
+        await widget.controller.connectManual(
+          relayUrl: parsed.relayUrl ?? _relayCtrl.text,
+          token: parsed.token!,
+        );
+      } finally {
+        if (mounted) setState(() => _submitting = false);
+      }
       return;
     }
     if (parsed.pairId != null && parsed.pairId!.isNotEmpty) {
-      widget.controller.claimPairing(
-        relayOverride: parsed.relayUrl ?? _relayCtrl.text,
-        pairId: parsed.pairId,
-        deviceName: _nameCtrl.text.trim(),
-      );
+      setState(() => _submitting = true);
+      try {
+        await widget.controller.claimPairing(
+          relayOverride: parsed.relayUrl ?? _relayCtrl.text,
+          pairId: parsed.pairId,
+          deviceName: _nameCtrl.text.trim(),
+        );
+      } finally {
+        if (mounted) setState(() => _submitting = false);
+      }
       return;
     }
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('未识别到有效的配对链接 (#pair=...)')),
     );
+  }
+
+  Future<void> _submitManualConnect() async {
+    if (_submitting) return;
+    setState(() => _submitting = true);
+    try {
+      await widget.controller.connectManual(
+        relayUrl: _relayCtrl.text,
+        token: _tokenCtrl.text,
+      );
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
   }
 
   @override
@@ -220,7 +254,7 @@ class _PairingScreenState extends State<PairingScreen> {
                       const SizedBox(height: 10),
                       FilledButton(
                         key: const Key('pair_submit_btn'),
-                        onPressed: _submitSixDigitCode,
+                        onPressed: _submitting ? null : () => unawaited(_submitSixDigitCode()),
                         style: FilledButton.styleFrom(
                           backgroundColor: p.accent,
                           foregroundColor: p.accentInk,
@@ -228,7 +262,7 @@ class _PairingScreenState extends State<PairingScreen> {
                             borderRadius: BorderRadius.circular(kEquaxisCtrlRadius),
                           ),
                         ),
-                        child: const Text('使用 6 位配对码接入'),
+                        child: Text(_submitting ? '正在配对…' : '使用 6 位配对码接入'),
                       ),
                       const SizedBox(height: 10),
                       Row(
@@ -243,7 +277,8 @@ class _PairingScreenState extends State<PairingScreen> {
                           ),
                           const SizedBox(width: 8),
                           OutlinedButton(
-                            onPressed: _submitPairLink,
+                            key: const Key('pair_link_submit_btn'),
+                            onPressed: _submitting ? null : () => unawaited(_submitPairLink()),
                             child: const Text('解析'),
                           ),
                         ],
@@ -286,10 +321,9 @@ class _PairingScreenState extends State<PairingScreen> {
                           Align(
                             alignment: Alignment.centerRight,
                             child: OutlinedButton(
-                              onPressed: () => c.connectManual(
-                                relayUrl: _relayCtrl.text,
-                                token: _tokenCtrl.text,
-                              ),
+                              key: const Key('manual_connect_btn'),
+                              onPressed:
+                                  _submitting ? null : () => unawaited(_submitManualConnect()),
                               child: const Text('手工密钥连接'),
                             ),
                           ),

@@ -4,7 +4,9 @@ import {
   PA_MAX_PAIR_ATTEMPTS,
   PA_PAIR_TTL_MS,
   PA_RELAY_CAPABILITIES as SHARED_PA_RELAY_CAPABILITIES,
-  PA_SAFE_NODE_ID_RE
+  PA_SAFE_NODE_ID_RE,
+  normalizePaNodeSnapshot,
+  normalizePaProjects
 } from "#protocol/pa-relay-security";
 
 export const PA_PROTOCOL_VERSION = 2;
@@ -113,15 +115,7 @@ export function truncateUtf8ToByteLimit(text, maxBytes, suffix = "\n...[truncate
 export function normalizeNodeHello(raw = {}) {
   const nodeId = String(raw.nodeId ?? "").trim().replace(/[^a-zA-Z0-9._-]/g, "").slice(0, 64);
   const name = String(raw.name ?? nodeId).trim().slice(0, 64) || nodeId;
-  const projects = Array.isArray(raw.projects)
-    ? raw.projects
-        .filter((p) => p && typeof p.path === "string" && p.path.trim())
-        .slice(0, 64)
-        .map((p) => ({
-          name: String(p.name ?? p.path.split(/[\\/]/).filter(Boolean).pop() ?? p.path).slice(0, 80),
-          path: p.path.trim()
-        }))
-    : [];
+  const projects = normalizePaProjects(raw.projects);
   const capabilities = Array.isArray(raw.capabilities)
     ? [...new Set(raw.capabilities.map((c) => String(c ?? "").trim()).filter(Boolean))].slice(0, 32)
     : undefined;
@@ -140,79 +134,9 @@ export function normalizeNodeHello(raw = {}) {
   };
 }
 
-/** 规范化节点影子状态快照（供 Relay 内存缓存，手机打开 <50ms 秒渲染） */
+/** 规范化节点影子状态快照（供 Relay 内存缓存，手机打开 <50ms 秒渲染；共享 #protocol/pa-relay-security 单一事实源） */
 export function normalizeNodeSnapshot(raw = {}) {
-  const sessions = Array.isArray(raw.sessions)
-    ? raw.sessions.slice(0, 50).map((s) => ({
-        sessionId: String(s.sessionId ?? ""),
-        cwd: String(s.cwd ?? ""),
-        status: String(s.status ?? "idle"),
-        isRunning: Boolean(s.isRunning),
-        elapsedMs: Number(s.elapsedMs ?? 0),
-        pendingApprovalCount: Number(s.pendingApprovalCount ?? 0),
-        ...(typeof s.sessionFile === "string" && s.sessionFile.trim()
-          ? { sessionFile: s.sessionFile.trim() }
-          : {}),
-        ...(typeof s.permissionMode === "string" && s.permissionMode.trim()
-          ? { permissionMode: s.permissionMode.trim() }
-          : {}),
-        ...(typeof s.modelLabel === "string" && s.modelLabel.trim()
-          ? { modelLabel: s.modelLabel.trim() }
-          : {}),
-        ...(typeof s.thinkingLevel === "string" && s.thinkingLevel.trim()
-          ? { thinkingLevel: s.thinkingLevel.trim() }
-          : {}),
-        ...(s.startedAt ? { startedAt: String(s.startedAt) } : {})
-      }))
-    : [];
-  const pendingApprovals = Array.isArray(raw.pendingApprovals)
-    ? raw.pendingApprovals.slice(0, 50).map((a) => ({
-        id: String(a.id ?? a.approvalId ?? ""),
-        sessionId: String(a.sessionId ?? ""),
-        cwd: String(a.cwd ?? ""),
-        toolName: String(a.toolName ?? "tool"),
-        risk: String(a.risk ?? "medium"),
-        summary: String(a.summary ?? "").slice(0, 320),
-        createdAt: String(a.createdAt ?? new Date().toISOString()),
-        ...(typeof a.interactionKind === "string" && a.interactionKind.trim()
-          ? { interactionKind: a.interactionKind.trim() }
-          : {}),
-        ...(typeof a.dialogMethod === "string" && a.dialogMethod.trim()
-          ? { dialogMethod: a.dialogMethod.trim() }
-          : {}),
-        ...(Array.isArray(a.options)
-          ? { options: a.options.slice(0, 20).map((opt) => String(opt).slice(0, 200)) }
-          : {}),
-        ...(typeof a.placeholder === "string" && a.placeholder.trim()
-          ? { placeholder: a.placeholder.trim().slice(0, 200) }
-          : {}),
-        ...(typeof a.reason === "string" && a.reason.trim()
-          ? { reason: a.reason.trim().slice(0, 320) }
-          : {}),
-        ...(typeof a.timeoutMs === "number" && Number.isFinite(a.timeoutMs) && a.timeoutMs >= 0
-          ? { timeoutMs: Math.trunc(a.timeoutMs) }
-          : {})
-      }))
-    : [];
-  return {
-    type: "node_snapshot",
-    nodeId: String(raw.nodeId ?? ""),
-    runningCount: sessions.filter((s) => s.isRunning).length,
-    pendingApprovalCount: pendingApprovals.length,
-    warmPool: raw.warmPool
-      ? {
-          ready: Boolean(raw.warmPool.ready),
-          warming: Boolean(raw.warmPool.warming),
-          hits: Number(raw.warmPool.hits ?? 0),
-          misses: Number(raw.warmPool.misses ?? 0),
-          cwd: raw.warmPool.cwd ? String(raw.warmPool.cwd) : null,
-          warmDurationMs: raw.warmPool.warmDurationMs ?? null
-        }
-      : { ready: false, warming: false, hits: 0, misses: 0, cwd: null, warmDurationMs: null },
-    sessions,
-    pendingApprovals,
-    updatedAt: new Date().toISOString()
-  };
+  return normalizePaNodeSnapshot(raw);
 }
 
 /**

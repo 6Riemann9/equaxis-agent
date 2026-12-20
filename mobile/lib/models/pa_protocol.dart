@@ -6,6 +6,23 @@ const int kMaxRemoteFileTreeDepth = 8;
 const int kMaxRemoteFileTreeNodes = 2000;
 const Set<String> kAllowedRemoteMediaKinds = {'image', 'pdf', 'audio', 'video'};
 
+/// 与 packages/protocol/permission.mjs 严格对齐的 7 档权限模式
+const Set<String> kValidPermissionModes = {
+  'default',
+  'acceptEdits',
+  'plan',
+  'auto',
+  'dontAsk',
+  'bypass',
+  'zen',
+};
+
+/// 归一化远端下发的权限模式，未知值安全回退为 default 防止下拉框崩溃
+String normalizePermissionMode(String? raw) {
+  final clean = raw?.trim() ?? '';
+  return kValidPermissionModes.contains(clean) ? clean : 'default';
+}
+
 String _str(dynamic v, [String fallback = '']) => v == null ? fallback : v.toString();
 
 String _strictStr(dynamic v, [String fallback = '']) => v is String ? v : fallback;

@@ -2,15 +2,25 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   PA_APPROVAL_TTL_MS,
+  PA_DEVICE_ROLES,
+  PA_MAX_CMD_ID_LEN,
+  PA_MAX_JSON_BODY_BYTES,
+  PA_MAX_OFFLINE_QUEUE_GLOBAL,
+  PA_MAX_OFFLINE_QUEUE_PER_NODE,
   PA_MAX_PAIR_ATTEMPTS,
   PA_PAIR_TTL_MS,
   PA_RELAY_CAPABILITIES,
   PA_SECURITY_HEADERS,
+  canActAsPaNodeRole,
   canManagePaFleet,
   createPairClaimRateLimiter,
   isSafePaNodeId,
+  normalizePaCmdId,
+  normalizePaNodeSnapshot,
+  normalizePaProjects,
   normalizePairClaimInput,
   toPublicPaRelayError,
+  validateClientWsAuthorization,
   validateNodeWsAuthorization
 } from "#protocol/pa-relay-security";
 import {
@@ -124,4 +134,170 @@ test("createPairClaimRateLimiter 按 deviceId 独立锁定、支持时间窗恢�
   limiter.recordFailure("d2", t0 + 2001);
   limiter.recordFailure("d3", t0 + 2002);
   assert.ok(limiter.size() <= 2, `rate limiter size must stay bounded (got ${limiter.size()})`);
+});
+
+test("validateClientWsAuthorization 与 desktop 双角色矩阵严格执行最小权限", () => {
+  assert.deepEqual(PA_DEVICE_ROLES, ["node", "client", "desktop"]);
+  assert.equal(PA_MAX_JSON_BODY_BYTES, 64 * 1024);
+  assert.equal(PA_MAX_OFFLINE_QUEUE_PER_NODE, 50);
+  assert.equal(PA_MAX_OFFLINE_QUEUE_GLOBAL, 100);
+  assert.equal(PA_MAX_CMD_ID_LEN, 128);
+
+  // /ws/client 角色隔离矩阵
+  assert.equal(validateClientWsAuthorization({ kind: "master" }).ok, true);
+  assert.equal(validateClientWsAuthorization({ kind: "device", device: { role: "client" } }).ok, true);
+  assert.equal(validateClientWsAuthorization({ kind: "device", device: { role: "desktop" } }).ok, true);
+  assert.deepEqual(validateClientWsAuthorization({ kind: "device", device: { role: "node" } }), {
+    ok: false,
+    statusCode: 403,
+    error: "forbidden_node_role"
+  });
+  assert.deepEqual(validateClientWsAuthorization({ kind: "device", device: { role: "admin" } }), {
+    ok: false,
+    statusCode: 403,
+    error: "forbidden_node_role"
+  });
+  assert.deepEqual(validateClientWsAuthorization({ kind: "device", device: null }), {
+    ok: false,
+    statusCode: 403,
+    error: "forbidden_node_role"
+  });
+  assert.deepEqual(validateClientWsAuthorization(null), {
+    ok: false,
+    statusCode: 401,
+    error: "Unauthorized"
+  });
+
+  // desktop 双通道角色：可管理舰队 + 可连本机 /ws/node + 禁冒充他机
+  assert.equal(canActAsPaNodeRole("node"), true);
+  assert.equal(canActAsPaNodeRole("desktop"), true);
+  assert.equal(canActAsPaNodeRole("client"), false);
+  assert.equal(canActAsPaNodeRole("admin"), false);
+  assert.equal(canManagePaFleet({ kind: "device", device: { role: "desktop" } }), true);
+
+  assert.deepEqual(
+    validateNodeWsAuthorization({ kind: "device", deviceId: "desk-1", device: { role: "desktop" } }, "desk-1"),
+    { ok: true, statusCode: 200, error: "", nodeId: "desk-1" }
+  );
+  assert.equal(
+    validateNodeWsAuthorization({ kind: "device", deviceId: "desk-1", device: { role: "desktop" } }, "desk-2")
+      .statusCode,
+    403
+  );
+  assert.equal(
+    validateNodeWsAuthorization({ kind: "device", deviceId: "desk-1", device: { role: "unknown" } }, "desk-1")
+      .statusCode,
+    403
+  );
+
+  // normalizePairClaimInput 接受 desktop 角色并丢弃未白名单字段
+  const deskClaim = normalizePairClaimInput({
+    deviceId: "desk-host-9",
+    deviceName: "Workstation",
+    role: "desktop",
+    platform: "win32",
+    pairCode: "123456",
+    spoofed: true
+  });
+  assert.equal(deskClaim.ok, true);
+  assert.equal(deskClaim.value.role, "desktop");
+  assert.equal("spoofed" in deskClaim.value, false);
+});
+
+test("normalizePaCmdId 透传合法 cmdId 并防控制字符/超长/同毫秒碰撞", () => {
+  assert.equal(normalizePaCmdId("  pa_app_12345  "), "pa_app_12345");
+  assert.equal(normalizePaCmdId("a".repeat(PA_MAX_CMD_ID_LEN)), "a".repeat(PA_MAX_CMD_ID_LEN));
+
+  // 超长、空串、非字符串、含控制字符均走防碰撞回退
+  for (const invalid of ["", "   ", null, 123, "bad\r\nid", "bad\u0000id", "a".repeat(PA_MAX_CMD_ID_LEN + 1)]) {
+    const out = normalizePaCmdId(invalid, { prefix: "app" });
+    assert.match(out, /^app_[a-z0-9]+_[a-z0-9]+$/i);
+    assert.ok(out.length <= PA_MAX_CMD_ID_LEN);
+  }
+
+  const s1 = normalizePaCmdId("", { prefix: "app", randomSuffix: "r1" });
+  const s2 = normalizePaCmdId("", { prefix: "app", randomSuffix: "r2" });
+  assert.notEqual(s1, s2);
+});
+
+test("normalizePaProjects 与 normalizePaNodeSnapshot 白名单清洗、条数裁剪与异常输入容错", () => {
+  const rawProjects = [
+    null,
+    123,
+    [],
+    { path: "  " },
+    ...Array.from({ length: 80 }, (_, i) => ({
+      name: `proj-${i}-` + "n".repeat(120),
+      path: `/workspace/p-${i}/` + "p".repeat(600),
+      evilExtra: "drop-me"
+    }))
+  ];
+  const cleanProjects = normalizePaProjects(rawProjects);
+  assert.equal(cleanProjects.length, 64);
+  assert.equal(cleanProjects[0].name.length, 80);
+  assert.equal(cleanProjects[0].path.length, 512);
+  assert.equal("evilExtra" in cleanProjects[0], false);
+
+  const rawSnap = {
+    nodeId: "node-clean",
+    extraRootField: "drop-me",
+    sessions: [
+      null,
+      "bad",
+      ...Array.from({ length: 65 }, (_, i) => ({
+        sessionId: `s-${i}`,
+        cwd: `/repo/${i}`,
+        isRunning: i % 2 === 0,
+        elapsedMs: i === 0 ? -50 : i === 1 ? Number.NaN : 1234.9,
+        pendingApprovalCount: i === 0 ? -3 : 2.7,
+        permissionMode: "bypass",
+        extraSessionField: "drop-me"
+      }))
+    ],
+    pendingApprovals: [
+      42,
+      ...Array.from({ length: 65 }, (_, i) => ({
+        id: `ap-${i}`,
+        sessionId: `s-${i}`,
+        toolName: "bash",
+        summary: "x".repeat(500),
+        options: Array.from({ length: 30 }, (_, j) => `opt-${j}`),
+        extraApprovalField: "drop-me"
+      }))
+    ],
+    warmPool: {
+      ready: 1,
+      warming: 0,
+      hits: -5,
+      misses: 3.8,
+      warmDurationMs: 42.9,
+      evilWarm: true
+    }
+  };
+  const snap = normalizePaNodeSnapshot(rawSnap, "fallback");
+  assert.equal(snap.nodeId, "node-clean");
+  assert.equal("extraRootField" in snap, false);
+  assert.equal(snap.sessions.length, 50);
+  assert.equal(snap.sessions[0].elapsedMs, 0);
+  assert.equal(snap.sessions[1].elapsedMs, 0);
+  assert.equal(snap.sessions[2].elapsedMs, 1234);
+  assert.equal(snap.sessions[0].pendingApprovalCount, 0);
+  assert.equal(snap.sessions[2].pendingApprovalCount, 2);
+  assert.equal("extraSessionField" in snap.sessions[0], false);
+
+  assert.equal(snap.pendingApprovals.length, 50);
+  assert.equal(snap.pendingApprovals[0].summary.length, 320);
+  assert.equal(snap.pendingApprovals[0].options.length, 20);
+  assert.equal("extraApprovalField" in snap.pendingApprovals[0], false);
+
+  assert.deepEqual(snap.warmPool, {
+    ready: true,
+    warming: false,
+    hits: 0,
+    misses: 3,
+    cwd: null,
+    warmDurationMs: 42
+  });
+  assert.equal("evilWarm" in snap.warmPool, false);
+  assert.equal(toPublicPaRelayError(new Error("payload_too_large")), "payload_too_large");
 });

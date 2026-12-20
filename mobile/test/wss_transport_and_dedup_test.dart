@@ -7,8 +7,16 @@ import 'package:equaxis_mobile/storage/local_store.dart';
 import 'package:equaxis_mobile/transport/pa_transport.dart';
 import 'package:equaxis_mobile/transport/stream_seq_guard.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'pa_protocol_and_controller_test.dart';
+
+class _HangingHttpClient extends http.BaseClient {
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    return Completer<http.StreamedResponse>().future;
+  }
+}
 
 class _ControlledWebSocketSink implements WebSocketSink {
   _ControlledWebSocketSink(this._owner);
@@ -298,6 +306,89 @@ void main() {
       expect(transport.currentStatus.phase, PaConnectionPhase.open);
       expect(sockets.length, 2);
       expect(frames.length, 2);
+    });
+
+    test('wsConnectTimeout 与 httpTimeout 防止弱网黑洞握手与配对 HTTP 请求永久挂死', () async {
+      final created = <_ControlledWebSocketChannel>[];
+      final transport = DefaultPaTransportClient(
+        httpClient: _HangingHttpClient(),
+        wsConnectTimeout: const Duration(milliseconds: 45),
+        httpTimeout: const Duration(milliseconds: 45),
+        wsConnector: (_) {
+          final ch = _ControlledWebSocketChannel(autoReady: false);
+          created.add(ch);
+          return ch;
+        },
+      );
+      addTearDown(transport.dispose);
+
+      // 1) channel.ready 永久挂起 -> 到达 wsConnectTimeout 后关闭挂起连接、转入 closed 并排程退避
+      await transport.connect(relayUrl: 'https://relay.example.com', token: 'tok_timeout');
+      await pumpEventQueue();
+      expect(created.length, 1);
+      expect(created.first.closedByClient, isTrue);
+      expect(transport.currentStatus.phase, PaConnectionPhase.closed);
+      expect(transport.currentStatus.error, isNotNull);
+
+      // 2) HTTP 请求永久挂起 -> 到达 httpTimeout 抛出 TimeoutException
+      await expectLater(
+        transport.claimPair(
+          relayUrl: 'https://relay.example.com',
+          deviceId: 'dev_1',
+          deviceName: 'Phone',
+          pairCode: '123456',
+        ),
+        throwsA(isA<TimeoutException>()),
+      );
+    });
+
+    test('setForeground(true) 检测卡滞 connecting 并触发重连；open 态 ping 无 pong 超时自动重连、收到 pong 则保持连接', () async {
+      final created = <_ControlledWebSocketChannel>[];
+      var autoReady = false;
+      final transport = DefaultPaTransportClient(
+        wsConnectTimeout: const Duration(seconds: 5),
+        connectingStallThreshold: const Duration(milliseconds: 25),
+        foregroundPingTimeout: const Duration(milliseconds: 45),
+        wsConnector: (_) {
+          final ch = _ControlledWebSocketChannel(autoReady: autoReady);
+          created.add(ch);
+          return ch;
+        },
+      );
+      addTearDown(transport.dispose);
+
+      // 1) 卡在 connecting 超过 connectingStallThreshold，切回前台立刻放弃旧握手重连
+      unawaited(transport.connect(relayUrl: 'https://relay.example.com', token: 'tok_fg'));
+      await pumpEventQueue();
+      expect(transport.currentStatus.phase, PaConnectionPhase.connecting);
+      expect(created.length, 1);
+
+      transport.setForeground(false);
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      autoReady = true;
+      transport.setForeground(true);
+      await pumpEventQueue();
+      expect(created.length, 2);
+      expect(created[0].closedByClient, isTrue);
+      expect(transport.currentStatus.phase, PaConnectionPhase.open);
+
+      // 2) open 态切回前台：发 ping 且在超时前收到 pong -> 保持原连接不重连
+      final activeSink = created[1].sink as _ControlledWebSocketSink;
+      activeSink.sent.clear();
+      transport.setForeground(false);
+      transport.setForeground(true);
+      await pumpEventQueue();
+      expect(activeSink.sent.any((raw) => raw.toString().contains('"ping"')), isTrue);
+      created[1].emitServerJson({'type': 'pong'});
+      await Future<void>.delayed(const Duration(milliseconds: 70));
+      expect(created.length, 2, reason: '收到 pong 后不应触发无谓重连');
+
+      // 3) open 态切回前台：发 ping 但对端假死不回 pong -> 超过 foregroundPingTimeout 自动重连
+      transport.setForeground(false);
+      transport.setForeground(true);
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(created.length, 3, reason: '假死连接未回 pong 必须自动触发重连');
+      expect(created[1].closedByClient, isTrue);
     });
   });
 

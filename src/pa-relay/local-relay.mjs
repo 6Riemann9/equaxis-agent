@@ -3,9 +3,15 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import {
+  PA_MAX_JSON_BODY_BYTES as MAX_JSON_BODY_BYTES,
+  PA_MAX_OFFLINE_QUEUE_GLOBAL as MAX_OFFLINE_QUEUE_GLOBAL,
+  PA_MAX_OFFLINE_QUEUE_PER_NODE as MAX_OFFLINE_QUEUE_PER_NODE,
   PA_SECURITY_HEADERS as SECURITY_HEADERS,
+  canActAsPaNodeRole,
   canManagePaFleet as canManageFleetDevices,
+  normalizePaCmdId,
   toPublicPaRelayError as toPublicRelayError,
+  validateClientWsAuthorization,
   validateNodeWsAuthorization
 } from "#protocol/pa-relay-security";
 import {
@@ -28,7 +34,28 @@ import {
 } from "./pwa-html.mjs";
 import { upgradeToWebSocket } from "./ws-server.mjs";
 
-const MAX_JSON_BODY_BYTES = 64 * 1024;
+const CLIENT_ONLY_FRAME_TYPES = new Set([
+  "client_cmd",
+  "approve_action",
+  "flush_offline_item",
+  "drop_offline_item"
+]);
+
+function sendJsonError(res, err) {
+  if (err instanceof Error && (err.message === "Payload too large" || err.message === "payload_too_large")) {
+    if (!res.headersSent && !res.writableEnded) {
+      res.writeHead(413, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        Connection: "close",
+        ...SECURITY_HEADERS
+      });
+      res.end(JSON.stringify({ ok: false, error: "payload_too_large" }));
+    }
+    return;
+  }
+  sendJson(res, 400, { ok: false, error: toPublicRelayError(err) });
+}
 
 function extractCredential(parsedUrl, headers = {}) {
   const queryTok = parsedUrl.searchParams.get("token");
@@ -53,19 +80,36 @@ function sendJson(res, statusCode, data) {
 }
 
 function readJsonBody(req) {
+  const rawContentLen = req.headers?.["content-length"];
+  const declaredLen =
+    typeof rawContentLen === "string" ? Number.parseInt(rawContentLen, 10) : Number.NaN;
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_JSON_BODY_BYTES) {
+    req.pause();
+    return Promise.reject(new Error("Payload too large"));
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      req.pause();
+      reject(err);
+    };
     req.on("data", (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > MAX_JSON_BODY_BYTES) {
-        reject(new Error("Payload too large"));
-        req.destroy();
+        fail(new Error("Payload too large"));
         return;
       }
       chunks.push(chunk);
     });
     req.on("end", () => {
+      if (settled) return;
+      settled = true;
       if (chunks.length === 0) return resolve({});
       try {
         const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -74,7 +118,7 @@ function readJsonBody(req) {
         reject(new Error("Invalid JSON body"));
       }
     });
-    req.on("error", reject);
+    req.on("error", fail);
   });
 }
 
@@ -333,7 +377,8 @@ export async function startLocalPaRelay({
       );
     };
 
-    const canManage = meta.authKind === "master" || meta.authRole === "client";
+    const canManage =
+      meta.authKind === "master" || meta.authRole === "client" || meta.authRole === "desktop";
     const requireManager = () => {
       if (canManage) return true;
       replyCtl(false, undefined, "forbidden_node_role");
@@ -353,7 +398,7 @@ export async function startLocalPaRelay({
     if (frame.type === "pair_approve") {
       if (!requireManager()) return true;
       const res = pairingStore.approveTicket({ pairId: frame.pairId });
-      if (res.ok && res.device?.role === "node") {
+      if (res.ok && canActAsPaNodeRole(res.device?.role)) {
         const existing = nodes.get(res.device.deviceId);
         if (!existing) {
           nodes.set(res.device.deviceId, {
@@ -437,6 +482,23 @@ export async function startLocalPaRelay({
 
     if (handleControlFrame(ws, frame)) return;
 
+    // 二次防御：禁止节点通道发送任何客户端控制/审批/离线队列帧
+    if (CLIENT_ONLY_FRAME_TYPES.has(String(frame.type ?? ""))) {
+      if (ws.readyState === 1) {
+        const cmdId = typeof frame.cmdId === "string" ? frame.cmdId.trim() : "";
+        ws.send(
+          JSON.stringify({
+            type: "cmd_result",
+            ...(cmdId ? { cmdId } : {}),
+            action: frame.type === "approve_action" ? "resolve_approval" : String(frame.action ?? frame.type ?? ""),
+            ok: false,
+            error: "forbidden_node_role"
+          })
+        );
+      }
+      return;
+    }
+
     if (frame.type === "node_hello") {
       const hello = normalizeNodeHello({ ...frame, nodeId });
       record.name = hello.name;
@@ -509,9 +571,56 @@ export async function startLocalPaRelay({
       return;
     }
 
-    if (action === "dispatch_task" && nodes.has(nodeId)) {
+    if (action === "dispatch_task") {
+      if (!nodes.has(nodeId)) {
+        clientWs?.send(
+          JSON.stringify({
+            type: "cmd_result",
+            nodeId,
+            cmdId,
+            action,
+            ...(requestClientId ? { requestClientId } : {}),
+            ok: false,
+            error: `Node ${nodeId} is not registered`
+          })
+        );
+        return;
+      }
+      const payloadJson = JSON.stringify(payload ?? {});
+      if (Buffer.byteLength(payloadJson, "utf8") > MAX_JSON_BODY_BYTES) {
+        clientWs?.send(
+          JSON.stringify({
+            type: "cmd_result",
+            nodeId,
+            cmdId,
+            action,
+            ...(requestClientId ? { requestClientId } : {}),
+            ok: false,
+            error: "payload_too_large"
+          })
+        );
+        return;
+      }
       const existing = offlineQueue.find((x) => x.id === cmdId && x.nodeId === nodeId);
       if (!existing) {
+        const nodeCount = offlineQueue.filter((x) => x.nodeId === nodeId).length;
+        if (
+          offlineQueue.length >= MAX_OFFLINE_QUEUE_GLOBAL ||
+          nodeCount >= MAX_OFFLINE_QUEUE_PER_NODE
+        ) {
+          clientWs?.send(
+            JSON.stringify({
+              type: "cmd_result",
+              nodeId,
+              cmdId,
+              action,
+              ...(requestClientId ? { requestClientId } : {}),
+              ok: false,
+              error: "offline_queue_full"
+            })
+          );
+          return;
+        }
         offlineQueue.push({
           id: cmdId || `oq_${Date.now().toString(36)}`,
           nodeId,
@@ -521,7 +630,6 @@ export async function startLocalPaRelay({
           ...(requestClientId ? { requestClientId } : {}),
           queuedAt: new Date().toISOString()
         });
-        if (offlineQueue.length > 100) offlineQueue.shift();
         persist();
         broadcastFleet();
       }
@@ -567,13 +675,37 @@ export async function startLocalPaRelay({
 
     if (handleControlFrame(ws, frame)) return;
 
+    const hasClientControlAuth =
+      meta.authKind === "master" || meta.authRole === "client" || meta.authRole === "desktop";
+    if (!hasClientControlAuth) {
+      if (CLIENT_ONLY_FRAME_TYPES.has(String(frame.type ?? "")) && ws.readyState === 1) {
+        const cmdId = typeof frame.cmdId === "string" ? frame.cmdId.trim() : "";
+        ws.send(
+          JSON.stringify({
+            type: "cmd_result",
+            ...(cmdId ? { cmdId } : {}),
+            action: frame.type === "approve_action" ? "resolve_approval" : String(frame.action ?? frame.type ?? ""),
+            ok: false,
+            error: "forbidden_node_role"
+          })
+        );
+      }
+      return;
+    }
+
     if (frame.type === "client_cmd") {
       dispatchToNodeOrQueue(
         {
-          nodeId: String(frame.nodeId ?? ""),
-          cmdId: String(frame.cmdId ?? `c_${Date.now().toString(36)}`),
+          nodeId: String(frame.nodeId ?? "").trim(),
+          cmdId: normalizePaCmdId(frame.cmdId, {
+            prefix: "c",
+            randomSuffix: crypto.randomBytes(4).toString("hex")
+          }),
           action: String(frame.action ?? ""),
-          payload: frame.payload && typeof frame.payload === "object" ? frame.payload : {},
+          payload:
+            frame.payload && typeof frame.payload === "object" && !Array.isArray(frame.payload)
+              ? frame.payload
+              : {},
           requestClientId
         },
         ws
@@ -598,10 +730,14 @@ export async function startLocalPaRelay({
         exp,
         responseValue
       });
+      const cmdId = normalizePaCmdId(frame.cmdId, {
+        prefix: "app",
+        randomSuffix: crypto.randomBytes(4).toString("hex")
+      });
       dispatchToNodeOrQueue(
         {
           nodeId,
-          cmdId: `app_${Date.now().toString(36)}`,
+          cmdId,
           action: "resolve_approval",
           payload: {
             sessionId,
@@ -739,7 +875,7 @@ export async function startLocalPaRelay({
           expiresAt: claimed.expiresAt
         });
       } catch (err) {
-        sendJson(res, 400, { ok: false, error: toPublicRelayError(err) });
+        sendJsonError(res, err);
       }
       return;
     }
@@ -781,7 +917,7 @@ export async function startLocalPaRelay({
           });
           sendJson(res, 200, { ok: true, ...ticket });
         } catch (err) {
-          sendJson(res, 400, { ok: false, error: toPublicRelayError(err) });
+          sendJsonError(res, err);
         }
         return;
       }
@@ -798,7 +934,7 @@ export async function startLocalPaRelay({
             sendJson(res, approved.statusCode || 400, { ok: false, error: approved.error });
             return;
           }
-          if (approved.device?.role === "node" && !nodes.has(approved.device.deviceId)) {
+          if (canActAsPaNodeRole(approved.device?.role) && !nodes.has(approved.device.deviceId)) {
             nodes.set(approved.device.deviceId, {
               nodeId: approved.device.deviceId,
               deviceId: approved.device.deviceId,
@@ -814,7 +950,7 @@ export async function startLocalPaRelay({
           broadcastFleet();
           sendJson(res, 200, approved);
         } catch (err) {
-          sendJson(res, 400, { ok: false, error: toPublicRelayError(err) });
+          sendJsonError(res, err);
         }
         return;
       }
@@ -830,7 +966,7 @@ export async function startLocalPaRelay({
           broadcastFleet();
           sendJson(res, rejected.ok ? 200 : rejected.statusCode || 400, rejected);
         } catch (err) {
-          sendJson(res, 400, { ok: false, error: toPublicRelayError(err) });
+          sendJsonError(res, err);
         }
         return;
       }
@@ -881,7 +1017,7 @@ export async function startLocalPaRelay({
           broadcastFleet();
           sendJson(res, 200, revoked);
         } catch (err) {
-          sendJson(res, 400, { ok: false, error: toPublicRelayError(err) });
+          sendJsonError(res, err);
         }
         return;
       }
@@ -970,6 +1106,24 @@ export async function startLocalPaRelay({
     }
 
     if (parsedUrl.pathname === "/ws/client") {
+      const clientCheck = validateClientWsAuthorization(auth);
+      if (!clientCheck.ok) {
+        const body = JSON.stringify({ ok: false, error: clientCheck.error });
+        const statusText = clientCheck.statusCode === 401 ? "Unauthorized" : "Forbidden";
+        socket.write(
+          `HTTP/1.1 ${clientCheck.statusCode} ${statusText}\r\n` +
+            `Content-Type: application/json; charset=utf-8\r\n` +
+            `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n` +
+            `Cache-Control: no-store\r\n` +
+            `X-Content-Type-Options: nosniff\r\n` +
+            `X-Frame-Options: DENY\r\n` +
+            `Referrer-Policy: no-referrer\r\n` +
+            `Connection: close\r\n\r\n` +
+            body
+        );
+        socket.destroy();
+        return;
+      }
       const ws = upgradeToWebSocket(req, socket, head);
       if (!ws) return;
       const clientId = `c_${crypto.randomUUID()}`;

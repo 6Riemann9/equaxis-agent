@@ -820,7 +820,10 @@ class _ChatScreenState extends State<ChatScreen> {
             child: Row(
               children: [
                 DropdownButton<String>(
-                  value: c.permissionMode,
+                  key: const Key('chat_permission_mode_dropdown'),
+                  value: kValidPermissionModes.contains(c.permissionMode)
+                      ? c.permissionMode
+                      : 'default',
                   isDense: true,
                   underline: const SizedBox.shrink(),
                   items: const [
@@ -829,6 +832,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     DropdownMenuItem(value: 'plan', child: Text('只读规划', style: TextStyle(fontSize: 12))),
                     DropdownMenuItem(value: 'auto', child: Text('受控自治', style: TextStyle(fontSize: 12))),
                     DropdownMenuItem(value: 'dontAsk', child: Text('静默拒批', style: TextStyle(fontSize: 12))),
+                    DropdownMenuItem(value: 'bypass', child: Text('沙箱直通', style: TextStyle(fontSize: 12))),
                     DropdownMenuItem(value: 'zen', child: Text('Zen 放行', style: TextStyle(fontSize: 12))),
                   ],
                   onChanged: (val) {
