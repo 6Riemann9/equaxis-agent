@@ -237,7 +237,7 @@ docker compose -f deploy/docker-compose.yml up -d --build   # 或通过非 root 
 | `npm run test:protocols` | MCP / ACP / LSP / DAP 协议适配器验证套件 |
 | `npm run smoke:desktop` | Desktop Bridge 与 `equaxis-native` 端到端冒烟验证及子孙进程零泄漏断言 |
 | `npm --prefix desktop run test:e2e` | Playwright 真实 Electron 7 大稳定性恢复测试（`desktop/tests/e2e/electron-resilience-m5.spec.ts`） |
-| PA 移动端 / WebRTC / Relay 测试边界 | Mobile `flutter test` 基于内存桩 `FakePaTransportClient`（非真实 TLS `wss://`）与 `_FakeRtcAdapter` 运行，`mobile/pubspec.yaml` 未集成 `flutter_webrtc` 且默认使用 `NoopPaRtcPeerAdapter`；桌面端 `PaRtcBridge` / `pa-rtc-host.ts` 仅验证模拟 IPC 信令；Node 集成测试连接环回 `src/pa-relay/local-relay.mjs`（`ws://127.0.0.1`），Cloudflare Worker（`relay/src/index.ts`）本地仅通过 `npm --prefix relay run typecheck` 检查（详见 [PA 验收报告](docs/pa/PA_ACCEPTANCE_REPORT.md)） |
+| PA 移动端 / WebRTC / Relay 测试边界 | Android Flutter 客户端（`mobile/`，PR #277 已移除未接入原生实现的 WebRTC 空壳）统一走加密 WSS 中继通道，支持只读远程文件树/预览（`FilesScreen`）与未暂存/已暂存 Diff 审查（`DiffScreen`）；`flutter test` 在本地覆盖 `PaController`、`StreamSeqDeduplicator`、WSS 重连与界面单测（实体 Android 真机与公网 TLS `wss://` 待实机签收）；桌面端 `PaRtcBridge` / `pa-rtc-host.ts`（面向 PA Web 可选 DataChannel）仅验证模拟 IPC 信令；Node 协议与安全测试针对环回 `src/pa-relay/local-relay.mjs`（`ws://127.0.0.1`）与 `#protocol/pa-relay-security`，Cloudflare Worker（`relay/src/index.ts`）本地仅通过 `npm --prefix relay run typecheck` 检查（详见 [PA 验收报告](docs/pa/PA_ACCEPTANCE_REPORT.md)） |
 | `npm --prefix desktop run test:magpie` | 先构建桌面端，再手动运行。通过本机 Magpie 发起一次随机码校验和一次短对话，服务商可能计费。 |
 | `npm --prefix desktop run test:magpie -- --queue` | 使用支持工具调用的 Magpie 模型，在临时项目拒绝写入、调整两条消息的顺序并重载窗口。手动恢复队列后核对会话日志中的两次回复。会产生真实请求，服务商可能计费。 |
 | `npm --prefix desktop run test:magpie:restart` | 把 `EQUAXIS_LIVE_MODEL` 设为第二个 Magpie 模型。通过 CLI 和无窗口桌面端发起真实请求，重启桥接服务和浏览器后确认队列保持暂停，切换模型并手动恢复，核对只发送一次。服务商可能计费。 |

@@ -400,5 +400,5 @@
 | 桌面主进程、RPC、Store、UI 与包体积 | `npm --prefix desktop run typecheck` + `npm --prefix desktop run lint` + `npm --prefix desktop test` + `node --test desktop/tests/bundle-size.test.mjs` |
 | Rust 原生底座 | `cargo test --manifest-path crates/equaxis-native/Cargo.toml` |
 | 桌面端冒烟与进程零残留 | `npm run smoke:desktop` |
-| PA 远控 / 中继 / 移动端 | `node --test tests/pa-pairing-and-protocol-v1.test.mjs tests/pa-relay-and-warm-pool.test.mjs desktop/tests/pa-fleet-manager.test.mjs` + `npm --prefix relay run typecheck`（改动 Android 时在 `mobile/` 跑 `flutter analyze` 与 `flutter test`） |
+| PA 远控 / 中继 / 移动端 | `node --test tests/pa-pairing-and-protocol-v1.test.mjs tests/pa-relay-and-warm-pool.test.mjs tests/pa-relay-security-hardening.test.mjs tests/pa-relay-security-kernel.test.mjs desktop/tests/pa-fleet-manager.test.mjs desktop/tests/pa-remote-files.test.mjs desktop/tests/pa-relay-web-client.test.mjs` + `npm --prefix relay run typecheck`（改动 Android 时在 `mobile/` 跑 `flutter analyze` 与 `flutter test`） |
 | 文档与配置默认项变更 | `npm run docs:gen` + `node scripts/check-docs-drift.mjs` |
