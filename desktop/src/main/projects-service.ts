@@ -13,6 +13,7 @@ import {
   resolveDesktopProjectConfigReadPath,
   resolveDesktopProjectConfigWritePath
 } from "./settings/shared.js";
+import { getDesktopWorkspaceTrustStatus } from "./workspace-trust-service.js";
 import {
   applySandboxNetworkPatch,
   resolveProjectSandboxNetworkConfig
@@ -628,7 +629,7 @@ export async function updateProjectConfig(params: {
     const desktopObj = ensureDesktopObj();
     if (patch.defaultPermissionMode === "") {
       delete desktopObj.defaultPermissionMode;
-    } else if (VALID_PERMISSION_MODES.has(patch.defaultPermissionMode)) {
+    } else if (patch.defaultPermissionMode !== "zen" && VALID_PERMISSION_MODES.has(patch.defaultPermissionMode)) {
       desktopObj.defaultPermissionMode = patch.defaultPermissionMode;
     } else {
       throw new Error(`Invalid defaultPermissionMode: "${String(patch.defaultPermissionMode)}"`);
@@ -773,8 +774,11 @@ export async function updateProjectConfig(params: {
 /**
  * 同步读取项目运行时覆盖（系统指令与安全过滤后的环境变量），供 AgentBridge 在每次发消息前注入。
  */
-export function readProjectRuntimeOverrides(cwd: string): ProjectRuntimeOverrides {
-  if (!cwd) {
+export function readProjectRuntimeOverrides(
+  cwd: string,
+  options: { settingsFile?: string; trustFile?: string } = {}
+): ProjectRuntimeOverrides {
+  if (!cwd || !getDesktopWorkspaceTrustStatus(cwd, options).trusted) {
     return { instructions: "", env: {}, envSignature: "" };
   }
   const equaxisPath = resolveDesktopProjectConfigReadPath(cwd, "equaxis.json");

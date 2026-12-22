@@ -358,3 +358,105 @@ test("switchWorkspace 后端切换失败时在同 epoch 下向 permissionNotice 
   await useDesktopStore.getState().switchWorkspace(targetDir);
   assert.match(String(useDesktopStore.getState().permissionNotice ?? ""), /Workspace directory is inaccessible/);
 });
+
+test("Bug 6 & 7: deleteSession 清理审批/规则/恢复状态/模型/通知定时器，且工作区切换清理治理与记忆缓存并拦截过期响应", async (t) => {
+  const { useDesktopStore, storeEpochs } = await loadStoreModule();
+  let resolveSlowUpsert;
+  let resolveSlowSearch;
+  let pendingMemResolvers = [];
+  const client = createStubClient({
+    sessionsDelete: async ({ sessionIds }) => ({ deletedIds: sessionIds, errors: [] }),
+    scheduledUpsert: async () => await new Promise((r) => { resolveSlowUpsert = r; }),
+    memorySearch: async ({ query }) =>
+      await new Promise((r) => {
+        const resolver = (res) => r(res);
+        pendingMemResolvers.push({ query, resolve: resolver });
+        if (query === "ws-a") resolveSlowSearch = resolver;
+      })
+  });
+  installFakeWindow(t, client);
+
+  const s1 = {
+    id: "del-s1",
+    path: "/tmp/del-s1.jsonl",
+    cwd: "/repo/a",
+    name: "Delete Me",
+    createdAt: "2026-12-18T00:00:00.000Z",
+    updatedAt: "2026-12-18T00:00:00.000Z",
+    messageCount: 1,
+    firstMessage: "hi",
+    isRunning: false,
+    permissionMode: "default"
+  };
+
+  useDesktopStore.setState({
+    cwd: "/repo/a",
+    sessions: [s1],
+    activeSessionId: "del-s1",
+    activeSessionPath: s1.path,
+    approvals: [
+      { id: "ap-del", sessionId: "del-s1", cwd: "/repo/a", toolName: "bash", risk: "high", summary: "rm", createdAt: "2026-12-18T00:00:00.000Z" },
+      { id: "ap-keep", sessionId: "other-s2", cwd: "/repo/a", toolName: "bash", risk: "low", summary: "ls", createdAt: "2026-12-18T00:00:00.000Z" }
+    ],
+    sessionApprovalRules: [{ id: "rule-1", signature: "bash:ls", toolName: "bash", summary: "ls", createdAt: "2026-12-18T00:00:00.000Z" }],
+    queueRecoveryStatus: { "del-s1": "saved", "other-s2": "saving" },
+    modelBySession: { "del-s1": { provider: "openai", id: "gpt-4.1" } },
+    thinkingLevelBySession: { "del-s1": "high" },
+    harnessSnapshot: { score: 90 },
+    memoryStats: { backend: "sqlite", totalMemories: 5, totalEntities: 2, totalFacts: 3, wings: 1 },
+    memoryResults: [{ id: "m-old", text: "old", score: 1 }],
+    memoryGraph: { nodes: [], edges: [] },
+    companionOverview: { enabled: true },
+    scheduledTasks: [{ id: "st-1", cwd: "/repo/a", name: "Old", prompt: "hi", cron: "0 9 * * *", enabled: true, source: "local" }]
+  });
+
+  // 触发带 pendingError timer 的 error 事件，随后 deleteSession 必须清除审批、规则、queueRecoveryStatus 与 timer
+  useDesktopStore.getState().handleAgentEvent({ sessionId: "del-s1", type: "error", message: "boom" });
+  await useDesktopStore.getState().deleteSession("del-s1");
+  const afterDel = useDesktopStore.getState();
+  assert.deepEqual(afterDel.approvals.map((a) => a.id), ["ap-keep"]);
+  assert.deepEqual(afterDel.sessionApprovalRules, []);
+  assert.equal(afterDel.queueRecoveryStatus["del-s1"], undefined);
+  assert.equal(afterDel.queueRecoveryStatus["other-s2"], "saving");
+  assert.equal(afterDel.modelBySession?.["del-s1"], undefined);
+  assert.equal(afterDel.thinkingLevelBySession?.["del-s1"], undefined);
+
+  // 切换工作区必须清空 governance / memory / companion / scheduled 缓存
+  await useDesktopStore.getState().switchWorkspace("/repo/b");
+  const afterSwitch = useDesktopStore.getState();
+  assert.equal(afterSwitch.harnessSnapshot, null);
+  assert.equal(afterSwitch.memoryStats, null);
+  assert.deepEqual(afterSwitch.memoryResults, []);
+  assert.equal(afterSwitch.memoryGraph, null);
+  assert.equal(afterSwitch.companionOverview, null);
+  assert.deepEqual(afterSwitch.scheduledTasks, []);
+
+  // searchMemory: 乱序响应与跨工作区响应不得覆盖新结果
+  const memOld = useDesktopStore.getState().searchMemory("old-q");
+  const memNew = useDesktopStore.getState().searchMemory("new-q");
+  pendingMemResolvers[1].resolve([{ id: "fresh", text: "fresh", score: 1 }]);
+  await memNew;
+  pendingMemResolvers[0].resolve([{ id: "stale", text: "stale", score: 0.5 }]);
+  await memOld;
+  assert.deepEqual(useDesktopStore.getState().memoryResults.map((x) => x.id), ["fresh"]);
+
+  const memCross = useDesktopStore.getState().searchMemory("ws-a");
+  storeEpochs.workspace += 1;
+  resolveSlowSearch([{ id: "wrong-ws", text: "wrong", score: 1 }]);
+  await memCross;
+  assert.deepEqual(useDesktopStore.getState().memoryResults.map((x) => x.id), ["fresh"]);
+
+  // upsertScheduledTask: 跨工作区世代变化后丢弃旧响应
+  const upsertP = useDesktopStore.getState().upsertScheduledTask({
+    id: "st-stale",
+    cwd: "/repo/b",
+    name: "Stale",
+    prompt: "p",
+    cron: "0 9 * * *",
+    enabled: true
+  });
+  storeEpochs.workspace += 1;
+  resolveSlowUpsert([{ id: "st-stale", cwd: "/repo/b", name: "Stale", prompt: "p", cron: "0 9 * * *", enabled: true, source: "local" }]);
+  await upsertP;
+  assert.deepEqual(useDesktopStore.getState().scheduledTasks, []);
+});

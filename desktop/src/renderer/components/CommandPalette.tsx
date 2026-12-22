@@ -506,6 +506,9 @@ export const CommandPalette: React.FC = () => {
               data-testid="palette-mode-files"
               onClick={() => {
                 setPaletteMode("files");
+                setQuery((prev) =>
+                  prev.trimStart().startsWith("@") ? prev.trimStart().slice(1).trimStart() : prev
+                );
                 setSelectedIdx(0);
                 inputRef.current?.focus();
               }}

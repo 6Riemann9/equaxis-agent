@@ -183,13 +183,8 @@ export const FilesEditorPane: React.FC = () => {
                 externalIdeSupported={ctrl.externalIdeSupported}
                 editorSelection={ctrl.editorSelection}
                 activeEditorTargetLine={ctrl.activeEditorTargetLine}
-                onReloadFromDisk={() =>
-                  void ctrl.openFileEditor(currentRelPath, {
-                    ...(ctrl.activeEditorAbsPath ? { absPath: ctrl.activeEditorAbsPath } : {}),
-                    discardDirty: true
-                  })
-                }
-                onForceOverwrite={() => void ctrl.saveFileEditor(currentRelPath, { force: true })}
+                onReloadFromDisk={() => void ctrl.handleReloadFromDisk()}
+                onForceOverwrite={() => void ctrl.handleForceOverwrite()}
                 onRevealInFolder={ctrl.handleRevealInFolder}
                 onOpenSystemDefault={ctrl.handleOpenSystemDefault}
                 t={t}

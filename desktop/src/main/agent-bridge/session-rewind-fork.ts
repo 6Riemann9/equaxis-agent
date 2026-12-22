@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type {
   ChatMessage,
+  PermissionMode,
   SessionForkParams,
   SessionForkResult,
   SessionReadRangeParams,
@@ -10,6 +11,8 @@ import type {
   SessionRewindParams,
   SessionRewindResult
 } from "../../shared/protocol.js";
+import { readDesktopSettings } from "../desktop-settings.js";
+import { validatePermissionModeChange } from "../permission-modes.js";
 import { mapSessionMessagesToChat } from "./message-mapper.js";
 import {
   atomicWriteTextFileSync,
@@ -293,10 +296,38 @@ export async function sessionForkOperation(
 
   ctx.authorizedSessionPaths.add(newPath);
   ctx.sessionFiles.set(newSessionId, newPath);
-  const inheritedMode =
+  const rawInheritedMode =
     ctx.sessionModes.get(parentSessionId) ?? target.inMem?.permissionMode;
-  if (inheritedMode) {
-    ctx.sessionModes.set(newSessionId, inheritedMode);
+  if (rawInheritedMode) {
+    let resolvedInheritedMode: PermissionMode =
+      rawInheritedMode === "zen" ? "default" : rawInheritedMode;
+    if (resolvedInheritedMode !== "default") {
+      try {
+        const sandboxed = ctx.services ? ctx.services.isSandboxed() : false;
+        const reliabilityConfig = ctx.services
+          ? (await ctx.services.loadConfigSafe(sessionCwd))?.reliability ?? {}
+          : {};
+        const modeCheck = await validatePermissionModeChange({
+          requestedMode: resolvedInheritedMode,
+          currentMode: "default",
+          reliabilityConfig,
+          sandboxed,
+          repoRoot: ctx.repoRoot
+        });
+        if (!modeCheck.ok) {
+          resolvedInheritedMode = "default";
+        } else if (resolvedInheritedMode === "bypass") {
+          const settings = readDesktopSettings(ctx.settingsFile);
+          if (!settings.code.allowBypassInSandbox) {
+            resolvedInheritedMode = "default";
+          }
+        }
+      } catch {
+        // catch-ok: 分叉会话校验继承权限模式异常时安全降级为 default
+        resolvedInheritedMode = "default";
+      }
+    }
+    ctx.sessionModes.set(newSessionId, resolvedInheritedMode);
   }
 
   await ctx.onSessionFileChanged?.(newPath);

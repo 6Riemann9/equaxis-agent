@@ -92,14 +92,15 @@ function applyLocalTaskPatch(
   };
 }
 
+const taskLoadEpochCleaners = new WeakMap<object, (sessionId: string) => void>();
+export function clearSessionTaskLoadEpochForStore(applyTodoGraphFn: object | undefined, sessionId: string): void {
+  if (applyTodoGraphFn && sessionId) taskLoadEpochCleaners.get(applyTodoGraphFn)?.(sessionId);
+}
+
 /** 创建会话任务图（Todos / Task Graph）状态切片 */
 export const createTodosSlice: DesktopSliceCreator<TodosSlice> = (set, get) => {
   const taskLoadEpochBySession = new Map<string, number>();
-
-  return {
-  taskGraphsBySession: {},
-
-  applyTodoGraph: (sessionId, graph) => {
+  const applyTodoGraph: TodosSlice["applyTodoGraph"] = (sessionId, graph) => {
     const cleanId = typeof sessionId === "string" ? sessionId.trim() : "";
     if (!cleanId) return;
     taskLoadEpochBySession.set(cleanId, (taskLoadEpochBySession.get(cleanId) ?? 0) + 1);
@@ -111,13 +112,15 @@ export const createTodosSlice: DesktopSliceCreator<TodosSlice> = (set, get) => {
         return { taskGraphsBySession: next };
       }
       return {
-        taskGraphsBySession: {
-          ...state.taskGraphsBySession,
-          [cleanId]: normalizeClientGraph(cleanId, graph)
-        }
+        taskGraphsBySession: { ...state.taskGraphsBySession, [cleanId]: normalizeClientGraph(cleanId, graph) }
       };
     });
-  },
+  };
+  taskLoadEpochCleaners.set(applyTodoGraph, (sid) => { taskLoadEpochBySession.delete(sid.trim()); });
+
+  return {
+  taskGraphsBySession: {},
+  applyTodoGraph,
 
   loadSessionTasks: async (sessionId, cwdOverride, opts) => {
     const cleanId = typeof sessionId === "string" ? sessionId.trim() : "";
@@ -128,18 +131,16 @@ export const createTodosSlice: DesktopSliceCreator<TodosSlice> = (set, get) => {
     taskLoadEpochBySession.set(cleanId, reqEpoch);
     try {
       const res = await api.tasksGet({
-        sessionId: cleanId,
-        cwd: cwdOverride ?? get().cwd,
+        sessionId: cleanId, cwd: cwdOverride ?? get().cwd,
         ...(opts?.status ? { status: opts.status } : {}),
         ...(opts?.owner ? { owner: opts.owner } : {}),
         ...(opts?.readyOnly !== undefined ? { readyOnly: opts.readyOnly } : {})
       });
       if (res?.ok) {
+        if (!get().sessions.some((s) => s.id === cleanId)) return null;
         const cur = get().taskGraphsBySession[cleanId];
         if (taskLoadEpochBySession.get(cleanId) !== reqEpoch) return cur ?? null;
-        if (cur && res.graph && Number(res.graph.revision ?? 0) < Number(cur.revision ?? 0)) {
-          return cur;
-        }
+        if (cur && res.graph && Number(res.graph.revision ?? 0) < Number(cur.revision ?? 0)) return cur;
         get().applyTodoGraph(cleanId, res.graph ?? null);
         return res.graph ?? null;
       }

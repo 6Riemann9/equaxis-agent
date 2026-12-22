@@ -315,11 +315,18 @@ export function attachTerminalPtyBridge(params: {
     term.writeln(`\r\n[process exited with code ${ev.code ?? "null"}]`);
   };
 
-  const shouldBufferEarly = (ev: { id: string }) =>
-    !ptyIdRef.current &&
-    pendingPtySpawns.has(tab.id) &&
-    !seenEarlyPtyEventObjects.has(ev) &&
-    !useDesktopStore.getState().terminalTabs.some((item) => item.ptyId === ev.id);
+  const shouldBufferEarly = (ev: { id: string }) => {
+    const liveEpoch =
+      useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id)?.restartEpoch ??
+      tab.restartEpoch ??
+      0;
+    return (
+      !ptyIdRef.current &&
+      pendingPtySpawns.has(`${tab.id}:${liveEpoch}`) &&
+      !seenEarlyPtyEventObjects.has(ev) &&
+      !useDesktopStore.getState().terminalTabs.some((item) => item.ptyId === ev.id)
+    );
+  };
 
   const unsubData = api.onPtyData((ev) => {
     if (isDisposed()) return;
@@ -407,19 +414,19 @@ export function attachTerminalPtyBridge(params: {
       return;
     }
 
-    if (liveTab.status === "exited" || pendingPtySpawns.has(tab.id)) {
+    const spawnEpoch = liveTab.restartEpoch ?? 0;
+    const spawnKey = `${tab.id}:${spawnEpoch}`;
+    if (liveTab.status === "exited" || pendingPtySpawns.has(spawnKey)) {
       return;
     }
 
-    pendingPtySpawns.add(tab.id);
-    const spawnEpoch = liveTab.restartEpoch ?? 0;
+    pendingPtySpawns.add(spawnKey);
     const cols = Math.max(40, term.cols || 80);
     const rows = Math.max(12, term.rows || 24);
     const preferredShell = prefsRef.current.defaultShell.trim();
     void api
       .ptySpawn({ cwd: liveTab.cwd, cols, rows, ...(preferredShell ? { shell: preferredShell } : {}) })
       .then((res) => {
-        pendingPtySpawns.delete(tab.id);
         const earlyEvents = drainEarlyPtyEvents(res.id);
         const shellBase = res.shell.split(/[/\\]/).pop() || "shell";
         const bound = setTerminalTabPty(tab.id, res.id, shellBase, spawnEpoch);
@@ -461,7 +468,6 @@ export function attachTerminalPtyBridge(params: {
         );
       })
       .catch((err) => {
-        pendingPtySpawns.delete(tab.id);
         const currentTab = useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id);
         if (currentTab && (currentTab.restartEpoch ?? 0) === spawnEpoch) {
           markTerminalTabFailed(tab.id);
@@ -469,6 +475,9 @@ export function attachTerminalPtyBridge(params: {
         if (!isDisposed()) {
           term.writeln(`\r\n[PTY spawn failed: ${err instanceof Error ? err.message : String(err)}]`);
         }
+      })
+      .finally(() => {
+        pendingPtySpawns.delete(spawnKey);
       });
   });
 

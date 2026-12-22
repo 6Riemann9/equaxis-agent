@@ -117,3 +117,65 @@ test("CM6 三套品牌主题扩展与 Compartment 动态热切换（主题/Tab/�
     cleanup();
   }
 });
+
+test("Bug 1: EquaxisCodeEditor 外部值同步使用 Annotation 跳过脏标记，Controller 覆盖 auto-save/reload/forceOverwrite/external reset", async () => {
+  const editorSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "files", "EquaxisCodeEditor.tsx"),
+    "utf8"
+  );
+  assert.match(editorSrc, /const externalDocSyncAnnotation = Annotation\.define<boolean>\(\);/);
+  assert.match(editorSrc, /annotations:\s*externalDocSyncAnnotation\.of\(true\)/);
+  assert.match(editorSrc, /const isExternalSync = update\.transactions\.some\(\(tr\) =>[\s\S]*externalDocSyncAnnotation/);
+  assert.match(editorSrc, /if \(update\.docChanged && !isExternalSync && !callbacksRef\.current\.readOnly\)/);
+
+  const ctrlSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "files", "useFilesEditorController.ts"),
+    "utf8"
+  );
+  assert.match(ctrlSrc, /const runEditorSave = async \(targetPath: string[\s\S]*?cmEditorRef\.current\?\.flushDraft\(\);\s*const ok = await saveFileEditor\(targetPath,/);
+  assert.match(ctrlSrc, /window\.setTimeout\(\(\) => void runEditorSave\(targetPath, \{ flashMs: 1200 \}\), 800\)/);
+  assert.match(ctrlSrc, /setLocalDirtyPath\(\(cur\) => \(cur === targetPath \? null : cur\)\)/);
+  assert.match(ctrlSrc, /const handleReloadFromDisk = async \(\) =>/);
+  assert.match(ctrlSrc, /const handleForceOverwrite = async \(\) =>/);
+  assert.match(ctrlSrc, /if \(currentRelPath && prev\.path === currentRelPath && prev\.dirty && !storeDirtyForCurrent\)/);
+
+  const paneSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "FilesEditorPane.tsx"),
+    "utf8"
+  );
+  assert.match(paneSrc, /onReloadFromDisk=\{\(\) => void ctrl\.handleReloadFromDisk\(\)\}/);
+  assert.match(paneSrc, /onForceOverwrite=\{\(\) => void ctrl\.handleForceOverwrite\(\)\}/);
+
+  // 真实 CM6 EditorState Annotation 行为校验
+  const tmpDir = fs.mkdtempSync(path.join(desktopRoot, ".tmp-cm6-ann-"));
+  const outFile = path.join(tmpDir, "ann-bundle.mjs");
+  await esbuild({
+    stdin: {
+      contents: 'export { Annotation, EditorState } from "@codemirror/state";',
+      resolveDir: desktopRoot,
+      loader: "ts"
+    },
+    outfile: outFile,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    packages: "external"
+  });
+  try {
+    const { Annotation, EditorState } = await import(pathToFileURL(outFile).href);
+    const extSync = Annotation.define();
+    const state = EditorState.create({ doc: "dirty draft" });
+    const syncedTr = state.update({
+      changes: { from: 0, to: state.doc.length, insert: "disk content" },
+      annotations: extSync.of(true)
+    });
+    assert.equal(syncedTr.docChanged, true);
+    assert.equal(syncedTr.annotation(extSync), true);
+    const userTr = syncedTr.state.update({
+      changes: { from: 0, to: 4, insert: "edit" }
+    });
+    assert.equal(userTr.annotation(extSync), undefined);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -937,3 +937,55 @@ test("commitSessionCacheUpdate 在 LRU 淘汰会话时同步清理 messageWindow
     hasMoreAfter: false
   });
 });
+
+test("Bug 5: 存在 queuedPromptsBySession 或活跃 queueHolds（编辑草稿）的会话豁免 LRU 淘汰，孤立草稿正常淘汰", async () => {
+  const { commitSessionCacheUpdate } = await loadCacheHelpersModule();
+  assert.equal(typeof commitSessionCacheUpdate, "function");
+
+  let state = {
+    activeSessionId: "q-15",
+    splitSessionId: null,
+    paneLayout: null,
+    chatPaneLayout: null,
+    streamingSessionIds: [],
+    sessions: [],
+    queuedPromptsBySession: {
+      "q-1": [{ id: "qp-1", sessionId: "q-1", text: "queued msg", cwd: "/repo", createdAt: 1 }]
+    },
+    queueHolds: {
+      "q-2": "editing"
+    },
+    queueEditDraftsBySession: {
+      "q-2": { "qp-2": "editing draft" },
+      "q-3": { "qp-3": "orphaned draft" }
+    },
+    messagesBySession: {},
+    messageWindowBySession: {},
+    sessionAccessOrder: []
+  };
+
+  for (let i = 1; i <= 15; i += 1) {
+    const sid = `q-${i}`;
+    const res = commitSessionCacheUpdate({
+      state,
+      sessionId: sid,
+      messages: [makeMessage(`${sid}-m-1`)],
+      windowMode: "replace",
+      touch: true,
+      prune: true
+    });
+    state = {
+      ...state,
+      messagesBySession: res.messagesBySession,
+      sessionAccessOrder: res.sessionAccessOrder,
+      messageWindowBySession: res.messageWindowBySession,
+      ...(res.queueEditDraftsBySession ? { queueEditDraftsBySession: res.queueEditDraftsBySession } : {})
+    };
+  }
+
+  assert.ok(state.messagesBySession["q-1"], "queuedPromptsBySession 非空的 q-1 必须豁免淘汰");
+  assert.ok(state.messagesBySession["q-2"], "活跃 queueHolds 的 q-2 必须豁免淘汰");
+  assert.equal(state.queueEditDraftsBySession["q-2"]?.["qp-2"], "editing draft");
+  assert.equal(state.messagesBySession["q-3"], undefined, "无排队且无 queueHold 的孤立草稿会话 q-3 应被正常淘汰");
+  assert.equal(state.queueEditDraftsBySession["q-3"], undefined, "q-3 淘汰时须同步清理孤立编辑草稿");
+});

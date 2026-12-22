@@ -211,6 +211,7 @@ export function createDesktopContextBuilders(deps: {
     }),
     getWorkspaceOpsContext: () => ({
       repoRoot: deps.repoRoot,
+      settingsFile: deps.paths.settingsFile,
       uiStateFile: deps.paths.uiStateFile,
       sshConfigFile: deps.paths.sshConfigFile,
       schedulesFile: deps.paths.schedulesFile,

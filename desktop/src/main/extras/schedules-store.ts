@@ -215,6 +215,12 @@ function sanitizePersistedTask(raw: unknown, fallbackCwd: string): ScheduledTask
     ...(typeof rec.maxTotalBudgetUsd === "number" ? {maxTotalBudgetUsd: rec.maxTotalBudgetUsd} : {}),
     ...(typeof rec.pauseReason === "string" ? {pauseReason: rec.pauseReason as ScheduledTaskItem["pauseReason"]} : {}),
     isolatedWorktree: Boolean(rec.isolatedWorktree),
+    ...(typeof rec.persistentWorktree === "boolean"
+      ? { persistentWorktree: rec.persistentWorktree }
+      : {}),
+    ...(rec.worktreeBranchStrategy === "ephemeral" || rec.worktreeBranchStrategy === "persistent"
+      ? { worktreeBranchStrategy: rec.worktreeBranchStrategy }
+      : {}),
     enabled: rec.enabled !== false,
     source,
     ...pickRunMetadataFields({
@@ -621,6 +627,12 @@ export async function upsertScheduledTask(
         ? parseValidatedNonNegNumber(input.lastCostUsd, "lastCostUsd")
         : undefined;
     const inputLastBranch = trimmedNonEmpty(input.lastWorktreeBranch);
+    const inputPersistentWorktree =
+      typeof input.persistentWorktree === "boolean" ? input.persistentWorktree : undefined;
+    const inputBranchStrategy =
+      input.worktreeBranchStrategy === "ephemeral" || input.worktreeBranchStrategy === "persistent"
+        ? input.worktreeBranchStrategy
+        : undefined;
 
     const id = String(input.id ?? "").trim() || `sched-${randomUUID()}`;
     const doc = readSchedulesDoc(schedulesFile, resolvedCwd);
@@ -628,6 +640,8 @@ export async function upsertScheduledTask(
 
     if (existingIdx !== -1) {
       const prev = doc.tasks[existingIdx];
+      const nextPersistentWorktree = inputPersistentWorktree ?? prev.persistentWorktree;
+      const nextBranchStrategy = inputBranchStrategy ?? prev.worktreeBranchStrategy;
       doc.tasks[existingIdx] = {
         ...prev, ...limits,
         ...(input.enabled !== false ? {pauseReason: undefined} : {pauseReason: "manual" as const}),
@@ -637,6 +651,12 @@ export async function upsertScheduledTask(
         prompt,
         cwd: path.resolve(trimmedNonEmpty(input.cwd) ?? prev.cwd ?? resolvedCwd),
         isolatedWorktree: Boolean(input.isolatedWorktree),
+        ...(nextPersistentWorktree !== undefined
+          ? { persistentWorktree: nextPersistentWorktree }
+          : {}),
+        ...(nextBranchStrategy !== undefined
+          ? { worktreeBranchStrategy: nextBranchStrategy }
+          : {}),
         enabled: input.enabled !== false,
         source: "desktop",
         ...pickRunMetadataFields({
@@ -673,6 +693,12 @@ export async function upsertScheduledTask(
           prompt,
           cwd: path.resolve(trimmedNonEmpty(input.cwd) ?? resolvedCwd),
           isolatedWorktree: Boolean(input.isolatedWorktree),
+          ...(inputPersistentWorktree !== undefined
+            ? { persistentWorktree: inputPersistentWorktree }
+            : {}),
+          ...(inputBranchStrategy !== undefined
+            ? { worktreeBranchStrategy: inputBranchStrategy }
+            : {}),
           enabled: input.enabled !== false,
           source: "desktop",
           ...pickRunMetadataFields({

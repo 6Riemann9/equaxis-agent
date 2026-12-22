@@ -3,7 +3,7 @@ import { useEffect } from "react";
 import type { Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
 import { encodeUtf8ToBase64, getDesktopClient } from "../../lib/client";
-import { getXtermTheme, type TerminalPrefs } from "../../lib/terminal-helpers";
+import { getXtermTheme, isXtermRendererAlive, type TerminalPrefs } from "../../lib/terminal-helpers";
 import {
   buildCodeFontStack,
   useDesktopStore,
@@ -11,6 +11,13 @@ import {
 } from "../../store/useDesktopStore";
 
 type BrandTheme = ReturnType<typeof useDesktopStore.getState>["brandTheme"];
+
+function canTouchXtermRenderer(term: Terminal | null, disposed: boolean): term is Terminal {
+  return isXtermRendererAlive(
+    term as unknown as Parameters<typeof isXtermRendererAlive>[0],
+    disposed
+  );
+}
 
 export function computeEffectiveTerminalFontSize(codeFontSize: number | undefined, compact: boolean): number {
   return compact
@@ -50,7 +57,7 @@ export function useTerminalSurfaceSync(params: {
   // Sync theme, font family, font size and terminal options dynamically
   useEffect(() => {
     const term = termRef.current;
-    if (!term || disposedRef.current) return;
+    if (!canTouchXtermRenderer(term, disposedRef.current)) return;
     try {
       term.options.theme = getXtermTheme(brandTheme);
     } catch {
@@ -60,7 +67,7 @@ export function useTerminalSurfaceSync(params: {
 
   useEffect(() => {
     const term = termRef.current;
-    if (!term || disposedRef.current) return;
+    if (!canTouchXtermRenderer(term, disposedRef.current)) return;
     try {
       term.options.cursorStyle = prefs.cursorStyle;
       term.options.cursorBlink = prefs.cursorBlink;
@@ -72,7 +79,7 @@ export function useTerminalSurfaceSync(params: {
 
   useEffect(() => {
     const term = termRef.current;
-    if (!term || disposedRef.current) return;
+    if (!canTouchXtermRenderer(term, disposedRef.current)) return;
     try {
       term.options.fontSize = effectiveFontSize;
       term.options.fontFamily = buildCodeFontStack(codeFont);
@@ -82,7 +89,7 @@ export function useTerminalSurfaceSync(params: {
     const el = containerRef.current;
     if (active && paneVisible && el && el.clientWidth >= 16 && el.clientHeight >= 16) {
       try {
-        if (term.element) {
+        if (canTouchXtermRenderer(term, disposedRef.current)) {
           fitRef.current?.fit();
         }
       } catch {
@@ -97,16 +104,14 @@ export function useTerminalSurfaceSync(params: {
     const rafId = window.requestAnimationFrame(() => {
       const el = containerRef.current;
       const term = termRef.current;
-      if (!term || disposedRef.current) return;
+      if (!canTouchXtermRenderer(term, disposedRef.current)) return;
       try {
-        if (el && el.clientWidth >= 16 && el.clientHeight >= 16 && term.element) {
+        if (el && el.clientWidth >= 16 && el.clientHeight >= 16) {
           fitRef.current?.fit();
         }
-        if (term.element) {
-          term.scrollToBottom();
-          if (!compact) {
-            term.focus();
-          }
+        term.scrollToBottom();
+        if (!compact) {
+          term.focus();
         }
       } catch {
         // catch-ok: 切回显示焦点或滚动到底部时元素可能正处于卸载过渡态

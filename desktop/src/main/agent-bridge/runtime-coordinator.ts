@@ -79,6 +79,7 @@ export function buildBackendEnv(params: EnsureRuntimeParams): Record<string, str
   const rawPiAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() ?? "";
   const backendEnv: Record<string, string | undefined> = {
     ...process.env,
+    ...params.projectEnv,
     ...(params.piAgentHomeDir?.trim() ||
     process.env.EQUAXIS_AGENT_DIR?.trim() ||
     !rawPiAgentDir ||
@@ -92,7 +93,6 @@ export function buildBackendEnv(params: EnsureRuntimeParams): Record<string, str
       undefined,
       allowedProviders !== undefined ? { allowedProviders } : undefined
     ),
-    ...params.projectEnv,
     EQUAXIS_DESKTOP_PERMISSION_MODE: params.permissionMode,
     EQUAXIS_DESKTOP_EXECUTION_ENV: params.executionEnv,
     EQUAXIS_NETWORK_PROFILE: params.networkProfile ?? "online",

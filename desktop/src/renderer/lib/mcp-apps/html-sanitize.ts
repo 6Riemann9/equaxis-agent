@@ -141,6 +141,18 @@ function parseTagAttributes(tagSource: string): Array<{ name: string; value: str
   return attrs;
 }
 
+/** 按 WHATWG HTML5 注释状态机查找注释结束后的下标（未闭合返回 -1），兼容 `<!-->`、`<!--->` 与 `--!>` */
+function findHtmlCommentEnd(html: string, start: number): number {
+  if (html.startsWith("<!-->", start)) return start + 5;
+  if (html.startsWith("<!--->", start)) return start + 6;
+  const searchFrom = start + 4;
+  const stdEnd = html.indexOf("-->", searchFrom);
+  const bangEnd = html.indexOf("--!>", searchFrom);
+  if (stdEnd === -1 && bangEnd === -1) return -1;
+  if (stdEnd !== -1 && (bangEnd === -1 || stdEnd < bangEnd)) return stdEnd + 3;
+  return bangEnd + 4;
+}
+
 /**
  * 剥离 HTML 中所有危险的 `<base ...>` 与既有 CSP / refresh `<meta ...>` 标签，
  * 同时跳过注释与 `<script>` / `<style>` 原文内容以避免误伤脚本字符串。
@@ -159,13 +171,13 @@ function stripDangerousHeadTags(html: string): string {
 
     // 保留 HTML 注释原样，避免注释内容干扰外层标签匹配
     if (html.startsWith("<!--", lt)) {
-      const commentEnd = html.indexOf("-->", lt + 4);
+      const commentEnd = findHtmlCommentEnd(html, lt);
       if (commentEnd === -1) {
         out += html.slice(lt);
         break;
       }
-      out += html.slice(lt, commentEnd + 3);
-      i = commentEnd + 3;
+      out += html.slice(lt, commentEnd);
+      i = commentEnd;
       continue;
     }
 
@@ -373,9 +385,9 @@ function skipHtmlPrologue(html: string, startIndex = 0, allowDoctype = true): nu
       continue;
     }
     if (html.startsWith("<!--", cursor)) {
-      const commentEnd = html.indexOf("-->", cursor + 4);
+      const commentEnd = findHtmlCommentEnd(html, cursor);
       if (commentEnd === -1) return html.length;
-      cursor = commentEnd + 3;
+      cursor = commentEnd;
       continue;
     }
     if (allowDoctype && /^<!doctype\b/i.test(html.slice(cursor))) {

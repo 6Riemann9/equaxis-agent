@@ -389,3 +389,95 @@ test("B4: WorkspaceAuthManager.authorizeWorkspace 不注册 worktree 为项目�
   assert.equal(switchCalls.length, 0, "打开 Swarm Worker 会话不得触发 switchWorkspace 切入 worktree");
   assert.equal(store.getState().cwd, repoDir);
 });
+
+test("Bug 7: appendSwarmBoardMessage 支持 autoSelect:false 且 swarm-slice 5 个异步动作拦截跨工作区与乱序响应", async (t) => {
+  const { ui } = await loadModules();
+  const prevWindow = globalThis.window;
+  const resolvers = [];
+  const makeDeferred = (tag) => {
+    let resolve;
+    const promise = new Promise((r) => { resolve = r; });
+    resolvers.push({ tag, resolve });
+    return promise;
+  };
+  globalThis.window = {
+    equaxis: new Proxy({
+      swarmPost: async ({ text }) => makeDeferred(`post:${text}`),
+      swarmSwitchModel: async ({ model }) => makeDeferred(`model:${model}`),
+      swarmKillWorker: async ({ workerName }) => makeDeferred(`kill:${workerName}`),
+      swarmWorktreeDiff: async ({ workerName }) => makeDeferred(`diff:${workerName}`),
+      swarmWorktreeMerge: async ({ workerName }) => makeDeferred(`merge:${workerName}`),
+      switchWorkspace: async ({ cwd }) => ({ ok: true, cwd }),
+      projectConfigGet: async () => null,
+      modelsList: async () => [],
+      projectsList: async () => [],
+      gitStatus: async () => null,
+      gitDiff: async () => null,
+      gitWorktrees: async () => [],
+      fsTree: async () => [],
+      sessionsList: async () => [],
+      commandsList: async () => [],
+      previewState: async () => null,
+      scheduledList: async () => [],
+      harnessSnapshot: async () => null,
+      memoryStats: async () => null,
+      memoryGraph: async () => null,
+      approvalsList: async () => [],
+      sessionApprovalRulesList: async () => [],
+      companionOverview: async () => null
+    }, {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        if (typeof prop === "string") return async () => null;
+        return undefined;
+      }
+    })
+  };
+  t.after(() => {
+    globalThis.window = prevWindow;
+  });
+
+  const store = ui.useDesktopStore;
+  store.setState({
+    cwd: "/ws-swarm-1",
+    activeSessionId: "sess-a",
+    swarmsById: {
+      sw1: { swarmId: "sw1", sessionId: "sess-a", workers: [{ name: "w1", state: "waiting", model: "m0" }], board: [], headSeq: 0, updatedAt: "2026-12-20T00:00:00Z" }
+    },
+    activeSwarmId: null,
+    selectedWorkerDiff: null,
+    swarmError: null
+  });
+
+  // 非当前会话的 swarm_board_message 不得抢占 activeSwarmId
+  store.getState().appendSwarmBoardMessage(
+    "bg-swarm",
+    { seq: 1, swarmId: "bg-swarm", agent: "worker", text: "bg", time: "2026-12-20T00:00:01Z", createdAt: "2026-12-20T00:00:01Z", mentions: [], msgKind: "agent" },
+    { autoSelect: false }
+  );
+  assert.equal(store.getState().activeSwarmId, null);
+  assert.equal(store.getState().swarmsById["bg-swarm"]?.board?.length, 1);
+
+  // diff 乱序竞争：先发起的 w1 diff 晚于 w2 diff 返回，不得覆盖 w2
+  const diff1 = store.getState().loadSwarmWorktreeDiff({ swarmId: "sw1", workerName: "w1" });
+  const diff2 = store.getState().loadSwarmWorktreeDiff({ swarmId: "sw1", workerName: "w2" });
+  resolvers.find((r) => r.tag === "diff:w2").resolve({ ok: true, workerName: "w2", diff: "diff-w2" });
+  await diff2;
+  resolvers.find((r) => r.tag === "diff:w1").resolve({ ok: true, workerName: "w1", diff: "stale-w1" });
+  await diff1;
+  assert.equal(store.getState().selectedWorkerDiff?.workerName, "w2");
+
+  // post / switchModel / kill / merge 跨工作区切走后不得回写或报错
+  const postP = store.getState().postSwarmMessage({ swarmId: "sw1", text: "late" });
+  const modelP = store.getState().switchSwarmWorkerModel({ swarmId: "sw1", workerName: "w1", model: "m-new" });
+  const killP = store.getState().killSwarmWorker({ swarmId: "sw1", workerName: "w1" });
+  const mergeP = store.getState().mergeSwarmWorktree({ swarmId: "sw1", workerName: "w1" });
+  await store.getState().switchWorkspace("/ws-swarm-2");
+  resolvers.find((r) => r.tag === "post:late").resolve({ ok: true, message: { seq: 9, swarmId: "sw1", agent: "human", text: "late", time: "", createdAt: "", mentions: [], msgKind: "human" } });
+  resolvers.find((r) => r.tag === "model:m-new").resolve({ ok: true, overview: { swarmId: "sw1", workers: [{ name: "w1", state: "waiting", model: "m-new" }], board: [], headSeq: 0, updatedAt: "" } });
+  resolvers.find((r) => r.tag === "kill:w1").resolve({ ok: false, error: "stale kill err" });
+  resolvers.find((r) => r.tag === "merge:w1").resolve({ ok: false, error: "stale merge err" });
+  await Promise.all([postP, modelP, killP, mergeP]);
+  assert.equal(store.getState().swarmsById.sw1, undefined);
+  assert.equal(store.getState().swarmError, null);
+});

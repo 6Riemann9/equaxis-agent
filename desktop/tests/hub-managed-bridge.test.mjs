@@ -1059,3 +1059,82 @@ test("HubDaemonBackend forwards todo_updated, swarm_updated, and swarm_board_mes
     "unknown events outside STREAM_EVENT_TYPES must still be filtered out"
   );
 });
+
+test("HubDaemonClient timeouts exceed server budgets and HubDaemonBackend.pollOnce stops on detach/stop", async (t) => {
+  const client = new HubDaemonClient({
+    repoRoot,
+    stateDir: os.tmpdir(),
+    host: "127.0.0.1",
+    port: 1,
+    token: "tok"
+  });
+  const recorded = [];
+  client.requestAuthenticated = async (method, urlPath, _body, timeoutMs) => {
+    recorded.push({ method, urlPath, timeoutMs });
+    return { ok: true, removed: 0, rules: [], thinkingLevel: "low", data: { provider: "openai", id: "gpt-4o" } };
+  };
+  await client.setSessionMode("s1", "default");
+  await client.setSessionModel("s1", "openai", "gpt-4o");
+  await client.setSessionThinkingLevel("s1", "low");
+  await client.promptSession({ sessionId: "s1", message: "hi" });
+  await client.revokeApprovalRule({ sessionId: "s1", id: "r1" });
+
+  const byPath = new Map(recorded.map((r) => [r.urlPath, r.timeoutMs]));
+  assert.ok((byPath.get("/sessions/mode") ?? 0) >= 15_000);
+  assert.ok((byPath.get("/sessions/model") ?? 0) >= 40_000);
+  assert.ok((byPath.get("/sessions/thinking") ?? 0) >= 40_000);
+  assert.ok((byPath.get("/sessions/prompt") ?? 0) >= 70_000);
+  assert.ok((byPath.get("/approvals/rules/revoke") ?? 0) >= 20_000);
+
+  // pollOnce must drop events if detached/stopped while awaiting getEvents or mid-loop
+  let resolveEvents;
+  let backend;
+  const mockClient = {
+    getEvents: () => new Promise((resolve) => { resolveEvents = resolve; }),
+    detachClient: async () => {},
+    stopSession: async () => {},
+    listSessions: async () => []
+  };
+  backend = new HubDaemonBackend({ client: mockClient, pollIntervalMs: 60_000 });
+  backend.sessionId = "s-detach";
+  backend.alive = true;
+  backend.detached = false;
+  const emitted = [];
+  backend.onEvent((ev) => {
+    emitted.push(ev);
+    // Detach mid-loop on first event to verify loop breaks before second event
+    if (ev.type === "text_delta" && ev.delta === "first") {
+      backend.detached = true;
+    }
+  });
+
+  // Case A: detached before getEvents resolves
+  const p1 = backend.pollOnce();
+  backend.detached = true;
+  resolveEvents({
+    events: [{ cursor: 1, sessionId: "s-detach", type: "text_delta", messageId: "m1", delta: "stale" }],
+    latestCursor: 1,
+    oldestCursor: 1,
+    hasMore: false,
+    gap: false
+  });
+  await p1;
+  assert.equal(emitted.length, 0);
+
+  // Case B: detached during event delivery loop
+  backend.detached = false;
+  const p2 = backend.pollOnce();
+  resolveEvents({
+    events: [
+      { cursor: 1, sessionId: "s-detach", type: "text_delta", messageId: "m1", delta: "first" },
+      { cursor: 2, sessionId: "s-detach", type: "text_delta", messageId: "m1", delta: "second" }
+    ],
+    latestCursor: 2,
+    oldestCursor: 1,
+    hasMore: false,
+    gap: false
+  });
+  await p2;
+  assert.deepEqual(emitted.map((e) => e.delta), ["first"]);
+});
+

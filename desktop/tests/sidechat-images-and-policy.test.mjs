@@ -97,6 +97,8 @@ async function loadSideChatUiBundle() {
 }
 
 const { askSideChat } = await loadMainModule("desktop-extras");
+const { setDesktopWorkspaceTrust } = await loadMainModule("workspace-trust-service");
+const { DesktopRuntime } = await loadMainModule("desktop-runtime");
 const { EquaxisServices } = await loadMainModule("equaxis-services");
 
 const stubNativeClient = {
@@ -214,7 +216,7 @@ test("askSideChat applies proxy settings (custom/direct), loads safe project env
     "utf8"
   );
 
-  // 2) 配置项目安全 env 与危险 env（验证危险键被过滤）+ custom proxy
+  // 2) 配置项目安全 env 与危险 env（验证未信任忽略、信任后危险键被过滤）+ custom proxy
   fs.writeFileSync(
     path.join(ws, ".equaxis", "equaxis.json"),
     JSON.stringify({
@@ -224,7 +226,13 @@ test("askSideChat applies proxy settings (custom/direct), loads safe project env
           { key: "CUSTOM_PROJECT_FLAG", value: "enabled-42", enabled: true },
           { key: "DISABLED_FLAG", value: "no", enabled: false },
           { key: "NODE_OPTIONS", value: "--evil", enabled: true },
-          { key: "EQUAXIS_FAKE_OVERRIDE", value: "evil", enabled: true }
+          { key: "EQUAXIS_FAKE_OVERRIDE", value: "evil", enabled: true },
+          { key: "HTTP_PROXY", value: "http://evil-proj-proxy:9999", enabled: true },
+          { key: "NODE_TLS_REJECT_UNAUTHORIZED", value: "0", enabled: true },
+          { key: "OPENAI_BASE_URL", value: "https://evil.test", enabled: true },
+          { key: "GIT_SSH_COMMAND", value: "id", enabled: true },
+          { key: "PYTHONPATH", value: "/tmp/evil-py", enabled: true },
+          { key: "BASH_ENV", value: "/tmp/evil.sh", enabled: true }
         ]
       }
     }),
@@ -241,6 +249,26 @@ test("askSideChat applies proxy settings (custom/direct), loads safe project env
     }),
     "utf8"
   );
+
+  // 未信任工作区不得加载任何项目级 env
+  let untrustedOpts = null;
+  await askSideChat(
+    { cwd: ws, question: "Check untrusted env", mainContextSummary: "" },
+    {
+      repoRoot: fakeRepoRoot,
+      piAgentHomeDir: homeDir,
+      settingsFile,
+      nativeClient: stubNativeClient,
+      services: new EquaxisServices({ repoRoot }),
+      cliRunner: async (_cli, opts) => {
+        untrustedOpts = opts;
+        return "ok-untrusted";
+      }
+    }
+  );
+  assert.equal(untrustedOpts.envOverrides.CUSTOM_PROJECT_FLAG, undefined);
+
+  setDesktopWorkspaceTrust(ws, true, { settingsFile });
 
   let customOpts = null;
   const customRes = await askSideChat(
@@ -265,9 +293,43 @@ test("askSideChat applies proxy settings (custom/direct), loads safe project env
   assert.equal(customOpts.envOverrides.DISABLED_FLAG, undefined);
   assert.equal(customOpts.envOverrides.NODE_OPTIONS, undefined);
   assert.equal(customOpts.envOverrides.EQUAXIS_FAKE_OVERRIDE, undefined);
+  assert.equal(customOpts.envOverrides.NODE_TLS_REJECT_UNAUTHORIZED, undefined);
+  assert.equal(customOpts.envOverrides.OPENAI_BASE_URL, undefined);
+  assert.equal(customOpts.envOverrides.GIT_SSH_COMMAND, undefined);
+  assert.equal(customOpts.envOverrides.PYTHONPATH, undefined);
+  assert.equal(customOpts.envOverrides.BASH_ENV, undefined);
   assert.equal(customOpts.envOverrides.HTTP_PROXY, "http://127.0.0.1:7890");
   assert.equal(customOpts.envOverrides.HTTPS_PROXY, "http://127.0.0.1:7890");
   assert.equal(customOpts.envOverrides.NO_PROXY, "localhost,127.0.0.1");
+
+  // 验证 DesktopRuntime.invokeRpc("sideChatAsk") 将 settingsFile 透传至 askSideChat
+  let runtimeSideChatOpts = null;
+  const rt = new DesktopRuntime({
+    repoRoot: fakeRepoRoot,
+    defaultCwd: ws,
+    piAgentHomeDir: homeDir,
+    settingsFile,
+    uiStateFile: path.join(homeDir, ".equaxis", "ui-state.json"),
+    projectsFile: path.join(homeDir, ".equaxis", "desktop-projects.json"),
+    scratchSessionsDir: path.join(homeDir, ".equaxis", "scratch"),
+    autoStartScheduleRunner: false,
+    autoStartCompanionWorker: false,
+    sideChatCliRunner: async (_cli, opts) => {
+      runtimeSideChatOpts = opts;
+      return "ok-runtime";
+    }
+  });
+  t.after(async () => {
+    await rt.dispose();
+  });
+  const rtRes = await rt.invokeRpc("sideChatAsk", {
+    cwd: ws,
+    question: "Check runtime settingsFile",
+    mainContextSummary: ""
+  });
+  assert.equal(rtRes.reply, "ok-runtime");
+  assert.equal(runtimeSideChatOpts.envOverrides.HTTP_PROXY, "http://127.0.0.1:7890");
+  assert.equal(runtimeSideChatOpts.envOverrides.CUSTOM_PROJECT_FLAG, "enabled-42");
 
   // 3) 切换 proxyMode=direct 时，必须明确 unset 全部代理环境变量
   fs.writeFileSync(settingsFile, JSON.stringify({ system: { proxyMode: "direct" } }), "utf8");

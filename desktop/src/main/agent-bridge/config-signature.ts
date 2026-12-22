@@ -377,7 +377,9 @@ export function buildRuntimeSnapshotForCwd(params: {
   globalEquaxisConfigFile?: string;
 }): RuntimeConfigSnapshot {
   const policySnapshot = buildConnectorPolicySnapshot(params.connectorPoliciesFile);
-  const projectOverrides = readProjectRuntimeOverrides(params.cwd);
+  const projectOverrides = readProjectRuntimeOverrides(params.cwd, {
+    settingsFile: params.settingsFile
+  });
   const desktopSettings = readDesktopSettings(params.settingsFile);
   const proxySnapshot = buildProxyRuntimeSnapshot(desktopSettings);
   const browserSnapshot = buildBrowserConfigSnapshot(desktopSettings, proxySnapshot.config);

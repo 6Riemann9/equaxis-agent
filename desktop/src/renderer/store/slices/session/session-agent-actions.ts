@@ -111,7 +111,7 @@ export function createSessionAgentActions(deps: {
   explicitSessionPermissionModes: Map<string, PermissionMode>;
   manuallyAbortedSessions: Set<string>;
   abortingSessions?: Map<string, Promise<void>>;
-}): SessionAgentActions {
+}): SessionAgentActions & { cleanupDeletedSession: (sessionId: string) => void } {
   const {
     set,
     get,
@@ -394,18 +394,36 @@ export function createSessionAgentActions(deps: {
     }
   };
 
+  const cleanupDeletedSession = (sessionId: string): void => {
+    resetTurnNotifyState(sessionId);
+    abortEpochBySession.delete(sessionId);
+    awaitingBackendStartForSend.delete(sessionId);
+    manuallyAbortedSessions.delete(sessionId);
+    inFlightAborts.delete(sessionId);
+    pendingGuardedAborts.delete(sessionId);
+  };
+
   return {
+    cleanupDeletedSession,
     setPermissionMode: async (mode, opts) => {
-      const { bootstrap, cwd, activeSessionId, locale } = get();
-      const targetSessionId = activeSessionId;
-      const targetCwd = cwd;
+      const { bootstrap, cwd, activeSessionId, locale, sessions } = get();
+      const targetSessionId = opts?.sessionId ?? activeSessionId;
+      const targetSessionRecord = targetSessionId
+        ? sessions.find((s) => s.id === targetSessionId)
+        : undefined;
+      const targetCwd =
+        opts?.sessionId && opts.sessionId !== activeSessionId
+          ? targetSessionRecord?.cwd || cwd
+          : cwd;
       const targetKey = toComposerUiKey(targetSessionId);
       setSessionLastSendError(targetKey, null);
       const sandboxed = Boolean(bootstrap?.sandboxed);
       if (mode === "bypass" && !sandboxed) {
         const reason = translate(locale, "sandboxOnlyBypass");
         setSessionLastSendError(targetKey, reason);
-        set({ permissionNotice: reason });
+        if (targetSessionId === activeSessionId) {
+          set({ permissionNotice: reason });
+        }
         return;
       }
 
@@ -531,12 +549,16 @@ export function createSessionAgentActions(deps: {
     ): Promise<boolean> => {
       streamBuffer.flushPendingDeltas();
       const trimmed = text.trim();
-      const initialTargetId = opts?.targetSessionId ?? get().activeSessionId;
+      const explicitSessionId = opts?.targetSessionId;
+      const initialTargetId = explicitSessionId ?? get().activeSessionId;
       const isInitialTargetActive =
-        !opts?.targetSessionId || opts.targetSessionId === get().activeSessionId;
-      const initialPendingComments = isInitialTargetActive
-        ? get().reviewComments
-        : get().reviewCommentsBySession?.[initialTargetId!] ?? [];
+        !explicitSessionId || explicitSessionId === get().activeSessionId;
+      const initialPendingComments =
+        get().topMode === "chat" && !explicitSessionId
+          ? []
+          : isInitialTargetActive
+            ? get().reviewComments
+            : get().reviewCommentsBySession?.[initialTargetId!] ?? [];
       const commentsToSend = overrideComments ?? initialPendingComments;
       const promptImages = opts?.images?.length ? opts.images : undefined;
       const displayAttachments = opts?.displayAttachments?.length
@@ -1052,40 +1074,79 @@ export function createSessionAgentActions(deps: {
       }
     }) as unknown as SessionSlice["compactSession"],
 
-    setModel: async (provider, modelId) => {
-      const targetSessionId = get().activeSessionId;
-      const prevModel = get().activeModel;
+    setModel: async (provider, modelId, opts) => {
+      const activeSid = get().activeSessionId;
+      const targetSessionId = opts?.sessionId ?? activeSid;
+      const isPrimaryTarget = !opts?.sessionId || opts.sessionId === activeSid;
+      const prevModel = isPrimaryTarget
+        ? get().activeModel
+        : (targetSessionId ? get().modelBySession?.[targetSessionId] : undefined) ?? get().activeModel;
       const requested = { provider, id: modelId };
-      set({ activeModel: requested });
+      set((state) => ({
+        ...(isPrimaryTarget ? { activeModel: requested } : {}),
+        ...(targetSessionId
+          ? { modelBySession: { ...(state.modelBySession ?? {}), [targetSessionId]: requested } }
+          : {})
+      }));
       if (targetSessionId) {
         try {
           await getDesktopClient().agentSetModel({ sessionId: targetSessionId, provider, modelId });
         } catch (err) {
-          if (get().activeSessionId !== targetSessionId || get().activeModel !== requested) return;
+          const curLiveModel = isPrimaryTarget
+            ? get().activeModel
+            : get().modelBySession?.[targetSessionId];
+          if ((isPrimaryTarget && get().activeSessionId !== targetSessionId) || curLiveModel !== requested) {
+            return;
+          }
           const reason = sanitizeUserFacingError(err);
           const fallbackLabel = prevModel ? `${prevModel.provider}/${prevModel.id}` : "previous model";
-          set({
-            activeModel: prevModel,
-            permissionNotice: `Failed to switch model to ${provider}/${modelId}: ${reason} (reverted to ${fallbackLabel})`
+          const notice = `Failed to switch model to ${provider}/${modelId}: ${reason} (reverted to ${fallbackLabel})`;
+          if (!isPrimaryTarget) {
+            setSessionLastSendError(toComposerUiKey(targetSessionId), notice);
+          }
+          set((state) => {
+            const nextMap = { ...(state.modelBySession ?? {}) };
+            if (prevModel) nextMap[targetSessionId] = prevModel;
+            else delete nextMap[targetSessionId];
+            return {
+              modelBySession: nextMap,
+              ...(isPrimaryTarget ? { activeModel: prevModel, permissionNotice: notice } : {})
+            };
           });
         }
       }
     },
 
-    setThinkingLevel: async (level) => {
-      const targetSessionId = get().activeSessionId;
-      const prevThinkingLevel = get().thinkingLevel;
-      set({ thinkingLevel: level });
+    setThinkingLevel: async (level, opts) => {
+      const activeSid = get().activeSessionId;
+      const targetSessionId = opts?.sessionId ?? activeSid;
+      const isPrimaryTarget = !opts?.sessionId || opts.sessionId === activeSid;
+      const prevThinkingLevel = isPrimaryTarget
+        ? get().thinkingLevel
+        : (targetSessionId ? get().thinkingLevelBySession?.[targetSessionId] : undefined) ?? get().thinkingLevel;
+      set((state) => ({
+        ...(isPrimaryTarget ? { thinkingLevel: level } : {}),
+        ...(targetSessionId
+          ? { thinkingLevelBySession: { ...(state.thinkingLevelBySession ?? {}), [targetSessionId]: level } }
+          : {})
+      }));
       if (targetSessionId) {
         try {
           await getDesktopClient().agentSetThinkingLevel({ sessionId: targetSessionId, level });
         } catch (err) {
-          if (get().activeSessionId !== targetSessionId) return;
+          if (isPrimaryTarget && get().activeSessionId !== targetSessionId) return;
           const reason = sanitizeUserFacingError(err);
-          set({
-            thinkingLevel: prevThinkingLevel,
-            permissionNotice: `Failed to set thinking level to ${level}: ${reason} (reverted to ${prevThinkingLevel})`
-          });
+          const notice = `Failed to set thinking level to ${level}: ${reason} (reverted to ${prevThinkingLevel})`;
+          if (!isPrimaryTarget) {
+            setSessionLastSendError(toComposerUiKey(targetSessionId), notice);
+          }
+          set((state) => ({
+            thinkingLevelBySession: {
+              ...(state.thinkingLevelBySession ?? {}),
+              [targetSessionId]: prevThinkingLevel
+            },
+            ...(isPrimaryTarget ? { thinkingLevel: prevThinkingLevel, permissionNotice: notice } : {})
+          }));
         }
       }
     },
@@ -1240,7 +1301,9 @@ export function createSessionAgentActions(deps: {
         return;
       } else if (event.type === "swarm_board_message") {
         if (typeof get().appendSwarmBoardMessage === "function") {
-          get().appendSwarmBoardMessage(event.swarmId, event.message);
+          get().appendSwarmBoardMessage(event.swarmId, event.message, {
+            autoSelect: sessionId === get().activeSessionId
+          });
         } else {
           set((state) =>
             reduceAgentEvent(state, event, { inFlightAborts, manuallyAbortedSessions })

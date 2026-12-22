@@ -18,7 +18,8 @@ test.after(async () => {
 });
 
 const {
-  getDesktopWorkspaceTrustStatus
+  getDesktopWorkspaceTrustStatus,
+  setDesktopWorkspaceTrust
 } = await loadMainModule("workspace-trust-service");
 const {
   buildDecryptedVaultEnv,
@@ -710,3 +711,53 @@ test("equaxis:clipboardReadText & equaxis:clipboardWriteText enforce trusted IPC
     await assert.rejects(() => writeHandler(badEvent, "hijack"), /Untrusted IPC sender blocked/);
   }
 });
+
+test("workspace-trust-service scopes builtin extension exemption, inherits linked worktree trust, and uses UUID tmp filenames", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ws-trust-hardening-"));
+  const trustFile = path.join(tempRoot, "trust.json");
+  const thirdParty = path.join(tempRoot, "third-party");
+  const mainRepo = path.join(tempRoot, "main-repo");
+  const linkedWt = path.join(tempRoot, "linked-wt");
+  fs.mkdirSync(path.join(thirdParty, ".pi", "extensions"), { recursive: true });
+  fs.mkdirSync(path.join(thirdParty, ".equaxis", "extensions"), { recursive: true });
+  fs.writeFileSync(path.join(thirdParty, ".pi", "extensions", "swarm.ts"), "export default {}\n", "utf8");
+  fs.writeFileSync(path.join(thirdParty, ".equaxis", "extensions", "memory.ts"), "export default {}\n", "utf8");
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  // 1) Third-party repo must NOT have builtin extension names exempted (neither .pi nor .equaxis)
+  const tpStatus = getDesktopWorkspaceTrustStatus(thirdParty, { trustFile });
+  assert.equal(tpStatus.riskItems.includes(".pi/extensions/swarm.ts"), true);
+  assert.equal(tpStatus.riskItems.includes(".equaxis/extensions/memory.ts"), true);
+
+  // 2) Linked git worktree inherits trust from trusted main repo
+  fs.mkdirSync(mainRepo, { recursive: true });
+  const git = (cwd, args) => {
+    const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(res.status, 0, `git ${args.join(" ")} failed: ${res.stderr}`);
+  };
+  git(mainRepo, ["init"]);
+  git(mainRepo, ["config", "user.email", "test@example.com"]);
+  git(mainRepo, ["config", "user.name", "Test"]);
+  fs.writeFileSync(path.join(mainRepo, "README.md"), "hello\n", "utf8");
+  git(mainRepo, ["add", "README.md"]);
+  git(mainRepo, ["commit", "-m", "init"]);
+  git(mainRepo, ["worktree", "add", "-b", "wt-branch", linkedWt]);
+
+  assert.equal(getDesktopWorkspaceTrustStatus(linkedWt, { trustFile }).trusted, false);
+  setDesktopWorkspaceTrust(mainRepo, true, { trustFile });
+  assert.equal(getDesktopWorkspaceTrustStatus(linkedWt, { trustFile }).trusted, true);
+
+  // 3) Trust store writer source uses crypto.randomUUID() for tmp filename uniqueness
+  const src = fs.readFileSync(
+    path.join(desktopRoot, "src", "main", "workspace-trust-service.ts"),
+    "utf8"
+  );
+  assert.ok(src.includes("crypto.randomUUID()"), "writeTrustStore must include crypto.randomUUID()");
+  // Forged/broken backlink in linked worktree must NOT inherit trust
+  const wtGitFile = fs.readFileSync(path.join(linkedWt, ".git"), "utf8");
+  const wtGitDir = path.resolve(linkedWt, wtGitFile.replace(/^\s*gitdir:\s*/i, "").trim());
+  fs.writeFileSync(path.join(wtGitDir, "gitdir"), path.join(tempRoot, "wrong", ".git"), "utf8");
+  assert.equal(getDesktopWorkspaceTrustStatus(linkedWt, { trustFile }).trusted, false);
+});
+

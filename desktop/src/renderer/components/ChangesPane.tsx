@@ -124,6 +124,13 @@ export const ChangesPane: React.FC<{
   const findInputRef = useRef<HTMLInputElement>(null);
   const fileSectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const scopeReqSeqRef = useRef(0);
+  const eagerSyncedRef = useRef<{
+    cwd: string;
+    scope: DiffScopeMode;
+    gitDiff: GitDiffResult | null;
+    gitStatus: typeof gitStatus;
+    reloadNonce: number;
+  } | null>(null);
   const prevCwdRef = useRef(cwd);
   const seenDiffPathsRef = useRef<Set<string>>(
     new Set((gitDiff?.files ?? []).map((file) => file.path))
@@ -133,6 +140,7 @@ export const ChangesPane: React.FC<{
     if (prevCwdRef.current === cwd) return;
     prevCwdRef.current = cwd;
     scopeReqSeqRef.current += 1;
+    eagerSyncedRef.current = null;
     setScopedSelection({ cwd, scope: "unstaged" });
     setScopedDiff(null);
     setScopeLoading(false);
@@ -153,12 +161,21 @@ export const ChangesPane: React.FC<{
       setScopeLoading(false);
       return;
     }
-    const reqSeq = ++scopeReqSeqRef.current;
     const targetScope = diffScope;
     const targetCwd = cwd;
-    if (targetScope === "staged") {
-      setScopeLoading(true);
+    if (
+      eagerSyncedRef.current &&
+      eagerSyncedRef.current.cwd === targetCwd &&
+      eagerSyncedRef.current.scope === targetScope &&
+      eagerSyncedRef.current.gitDiff === gitDiff &&
+      eagerSyncedRef.current.gitStatus === gitStatus &&
+      eagerSyncedRef.current.reloadNonce === scopeReloadNonce
+    ) {
+      eagerSyncedRef.current = null;
+      return;
     }
+    const reqSeq = ++scopeReqSeqRef.current;
+    setScopeLoading(true);
     void api
       .gitDiff({ cwd: targetCwd, staged: targetScope === "staged" })
       .then((result) => {
@@ -342,12 +359,38 @@ export const ChangesPane: React.FC<{
     const alreadyMatched = Boolean(
       scopedDiff && scopedDiff.cwd === cwd && scopedDiff.scope === nextScope
     );
-    if (nextScope === "staged" && !alreadyMatched) {
-      setScopeLoading(true);
-    } else if (nextScope === "unstaged") {
-      setScopeLoading(false);
-    }
+    setScopeLoading(!alreadyMatched);
     setDiffScope(nextScope);
+  };
+
+  const refreshScopedDiffEagerly = async (
+    targetCwd: string,
+    targetScope: DiffScopeMode,
+    reloadNonce: number
+  ): Promise<boolean> => {
+    const api = getDesktopClient();
+    if (!targetCwd || typeof api.gitDiff !== "function") return false;
+    const reqSeq = ++scopeReqSeqRef.current;
+    try {
+      const result = await api.gitDiff({ cwd: targetCwd, staged: targetScope === "staged" });
+      if (scopeReqSeqRef.current === reqSeq && useDesktopStore.getState().cwd === targetCwd) {
+        const latest = useDesktopStore.getState();
+        eagerSyncedRef.current = {
+          cwd: targetCwd,
+          scope: targetScope,
+          gitDiff: latest.gitDiff,
+          gitStatus: latest.gitStatus,
+          reloadNonce
+        };
+        setScopedDiff({ cwd: targetCwd, scope: targetScope, result });
+        setScopeLoading(false);
+        return true;
+      }
+      return true;
+    } catch {
+      // catch-ok: eager scoped diff refresh failed; caller falls back to scopeReloadNonce
+      return false;
+    }
   };
 
   const dispatchReviewPrompt = (promptText: string) => {
@@ -423,7 +466,17 @@ export const ChangesPane: React.FC<{
   };
 
   const handleConfirmDiscardHunk = async (filePath: string, hunk: ProcessedDiffHunk) => {
-    if (diffScope === "staged" || discardingHunkKey || stagingHunkKey) return;
+    if (
+      diffScope === "staged" ||
+      !hasMatchingScopedDiff ||
+      scopeLoading ||
+      discardingHunkKey ||
+      stagingHunkKey
+    ) {
+      return;
+    }
+    const targetCwd = cwd;
+    const targetScope = diffScope;
     const hunkKey = `${filePath}::${hunk.rawHunkIndex}`;
     setConfirmDiscardHunkKey(null);
     setHunkDiscardError(null);
@@ -437,12 +490,14 @@ export const ChangesPane: React.FC<{
         hunkIndex: hunk.rawHunkIndex,
         oldStart: hunk.oldStart,
         newStart: hunk.newStart,
-        staged: hasMatchingScopedDiff ? false : undefined
+        staged: false
       });
+      const eagerOk = await refreshScopedDiffEagerly(targetCwd, targetScope, scopeReloadNonce);
       const after = useDesktopStore.getState();
       if (
-        cwd &&
-        after.cwd === cwd &&
+        !eagerOk &&
+        targetCwd &&
+        after.cwd === targetCwd &&
         after.gitDiff !== null &&
         after.gitDiff === prevGitDiff &&
         after.gitStatus === prevGitStatus
@@ -457,7 +512,9 @@ export const ChangesPane: React.FC<{
   };
 
   const handleStageHunk = async (filePath: string, hunk: ProcessedDiffHunk) => {
-    if (stagingHunkKey || discardingHunkKey) return;
+    if (!hasMatchingScopedDiff || scopeLoading || stagingHunkKey || discardingHunkKey) return;
+    const targetCwd = cwd;
+    const targetScope = diffScope;
     const hunkKey = `${filePath}::${hunk.rawHunkIndex}`;
     setConfirmDiscardHunkKey(null);
     setHunkDiscardError(null);
@@ -471,12 +528,14 @@ export const ChangesPane: React.FC<{
         hunkIndex: hunk.rawHunkIndex,
         oldStart: hunk.oldStart,
         newStart: hunk.newStart,
-        staged: diffScope === "staged"
+        staged: targetScope === "staged"
       });
+      const eagerOk = await refreshScopedDiffEagerly(targetCwd, targetScope, scopeReloadNonce);
       const after = useDesktopStore.getState();
       if (
-        cwd &&
-        after.cwd === cwd &&
+        !eagerOk &&
+        targetCwd &&
+        after.cwd === targetCwd &&
         after.gitDiff !== null &&
         after.gitDiff === prevGitDiff &&
         after.gitStatus === prevGitStatus
@@ -1025,6 +1084,7 @@ export const ChangesPane: React.FC<{
                             staged={diffScope === "staged"}
                             canStageHunk={!untrackedPaths.has(file.path.replace(/\\/g, "/"))}
                             isStaging={stagingHunkKey === hunkKey}
+                            stageDisabled={!hasMatchingScopedDiff || scopeLoading}
                             isConfirmingDiscard={confirmDiscardHunkKey === hunkKey}
                             isDiscarding={discardingHunkKey === hunkKey}
                             onStageHunk={() => void handleStageHunk(file.path, hunk)}

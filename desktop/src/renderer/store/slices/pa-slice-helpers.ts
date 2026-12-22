@@ -182,7 +182,11 @@ export function settleThreadStreaming(
     if (!m.streaming && !hasRunningTool) return m;
     changed = true;
     const nextTools = hasRunningTool
-      ? m.tools!.map((t) => (t.status === "running" ? { ...t, status: "done" as const } : t))
+      ? m.tools!.map((t) =>
+          t.status === "running"
+            ? { ...t, status: markAborted ? ("aborted" as const) : ("done" as const) }
+            : t
+        )
       : m.tools;
     return {
       ...m,
@@ -226,13 +230,19 @@ export function updateRemoteToolApprovalOutcome(
   outcome: ToolApprovalRecord["status"],
   decision: ApprovalDecision
 ): PaRemoteChatMessage[] {
+  const hasExactMatch = messages.some((m) =>
+    Boolean(m.tools?.some((t) => t.approval?.id === approvalId))
+  );
   let updated = false;
   const next = messages.map((m) => {
     if (!m.tools || m.tools.length === 0) return m;
     let toolsChanged = false;
     const mappedTools = m.tools.map((t) => {
       if (!t.approval) return t;
-      if (t.approval.id !== approvalId && t.approval.status !== "pending") return t;
+      const matched = hasExactMatch
+        ? t.approval.id === approvalId
+        : !t.approval.id && t.approval.status === "pending";
+      if (!matched) return t;
       toolsChanged = true;
       updated = true;
       return {
@@ -597,6 +607,9 @@ export function reduceNodeEventsToState(
     }
 
     if (type === "agent_end") {
+      if (ev.willRetry) {
+        continue;
+      }
       setThread(sessionId, {
         ...thread,
         isRunning: false,

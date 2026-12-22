@@ -9,16 +9,16 @@ import {
   resolveDesktopProjectConfigReadPath,
   resolveReadableAgentFile
 } from "../settings/shared.js";
+import { getDesktopWorkspaceTrustStatus } from "../workspace-trust-service.js";
 import type { ManagedSessionRuntime } from "./types.js";
 
-const VALID_PERMISSION_MODES = new Set<PermissionMode>([
+const VALID_DEFAULT_PERMISSION_MODES = new Set<PermissionMode>([
   "default",
   "acceptEdits",
   "plan",
   "auto",
   "dontAsk",
-  "bypass",
-  "zen"
+  "bypass"
 ]);
 
 /** 解析工作区与桌面配置的默认权限模式 */
@@ -26,6 +26,7 @@ export function resolveDefaultPermissionModeOperation(
   ctx: {
     settingsFile: string;
     services: EquaxisServices;
+    trustFile?: string;
   },
   cwd?: string,
   cache?: Map<string, PermissionMode>
@@ -38,24 +39,31 @@ export function resolveDefaultPermissionModeOperation(
   const allowBypass = ctx.services.isSandboxed() && Boolean(settings.code.allowBypassInSandbox);
   const isAllowed = (val: unknown): val is PermissionMode =>
     typeof val === "string" &&
-    VALID_PERMISSION_MODES.has(val as PermissionMode) &&
+    val !== "zen" &&
+    VALID_DEFAULT_PERMISSION_MODES.has(val as PermissionMode) &&
     (val !== "bypass" || allowBypass);
 
   let resolved: PermissionMode | undefined;
   if (cacheKey) {
-    const cfgPath = resolveDesktopProjectConfigReadPath(cacheKey, "equaxis.json");
-    if (fs.existsSync(cfgPath)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as {
-          desktop?: { defaultPermissionMode?: unknown };
-        };
-        const projMode = parsed?.desktop?.defaultPermissionMode;
-        if (isAllowed(projMode)) resolved = projMode;
-      } catch (err) {
-        console.warn(
-          "[agent-bridge] invalid project equaxis.json permission config:",
-          err instanceof Error ? err.message : String(err)
-        );
+    const trusted = getDesktopWorkspaceTrustStatus(cacheKey, {
+      settingsFile: ctx.settingsFile,
+      trustFile: ctx.trustFile
+    }).trusted;
+    if (trusted) {
+      const cfgPath = resolveDesktopProjectConfigReadPath(cacheKey, "equaxis.json");
+      if (fs.existsSync(cfgPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as {
+            desktop?: { defaultPermissionMode?: unknown };
+          };
+          const projMode = parsed?.desktop?.defaultPermissionMode;
+          if (isAllowed(projMode)) resolved = projMode;
+        } catch (err) {
+          console.warn(
+            "[agent-bridge] invalid project equaxis.json permission config:",
+            err instanceof Error ? err.message : String(err)
+          );
+        }
       }
     }
   }

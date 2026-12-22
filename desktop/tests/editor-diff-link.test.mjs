@@ -488,7 +488,19 @@ test("buildDiffHunkQuote、resolveActiveScopedDiff 与 ChangesPane / DiffHunkHea
     ["src/staged.ts"]
   );
 
-  // ChangesPane SSR: unstaged 视图展示「暂存此块」「引用到对话」「撤销此块」；staged 视图在未拉取权威 staged Diff 前展示加载态而不泄露混合 Diff
+  const unstagedLeakGuard = resolveActiveScopedDiff({
+    cwd: "D:/repo",
+    diffScope: "unstaged",
+    gitDiff: baseDiff,
+    gitStatus: baseStatus,
+    scopedDiff: null,
+    scopeLoading: false
+  });
+  assert.equal(unstagedLeakGuard.hasMatchingScopedDiff, false);
+  assert.equal(unstagedLeakGuard.pending, true);
+  assert.deepEqual(unstagedLeakGuard.activeDiff?.files, []);
+
+  // ChangesPane SSR: 有已暂存文件且无匹配 scopedDiff 时 unstaged 也进入 pending 防止混合 diff 泄露；纯 unstaged 展示禁用态暂存按钮直到 authoritative scopedDiff 返回
   useDesktopStore.setState({
     locale: "zh",
     cwd: "D:/repo",
@@ -496,15 +508,25 @@ test("buildDiffHunkQuote、resolveActiveScopedDiff 与 ChangesPane / DiffHunkHea
     gitDiff: baseDiff,
     reviewComments: []
   });
+  const unstagedPendingHtml = renderToStaticMarkup(React.createElement(ChangesPane, { initialDiffScope: "unstaged" }));
+  assert.match(unstagedPendingHtml, /data-testid="changes-scope-loading"/);
+  assert.equal(unstagedPendingHtml.includes("src/staged.ts"), false);
+
+  const unstagedOnlyStatus = {
+    ...baseStatus,
+    files: [{ path: "src/unstaged.ts", status: "M", staged: false, added: 1, removed: 1 }]
+  };
+  useDesktopStore.setState({ gitStatus: unstagedOnlyStatus });
   const unstagedHtml = renderToStaticMarkup(React.createElement(ChangesPane, { initialDiffScope: "unstaged" }));
   assert.match(unstagedHtml, /data-testid="changes-scope-unstaged-btn"/);
   assert.match(unstagedHtml, /data-testid="changes-scope-staged-btn"/);
-  assert.match(unstagedHtml, /data-testid="diff-hunk-stage-btn"[^>]*data-stage-mode="stage"/);
+  assert.match(unstagedHtml, /data-testid="diff-hunk-stage-btn"[^>]*data-stage-mode="stage"[^>]*disabled=""/);
   assert.match(unstagedHtml, /暂存此块/);
   assert.match(unstagedHtml, /data-testid="diff-hunk-quote-btn"/);
   assert.match(unstagedHtml, /引用到对话/);
   assert.match(unstagedHtml, /data-testid="diff-hunk-discard-btn-0"/);
 
+  useDesktopStore.setState({ gitStatus: baseStatus });
   const stagedLoadingHtml = renderToStaticMarkup(React.createElement(ChangesPane, { initialDiffScope: "staged" }));
   assert.match(stagedLoadingHtml, /data-testid="changes-scope-loading"/);
   assert.equal(stagedLoadingHtml.includes("src/unstaged.ts"), false);

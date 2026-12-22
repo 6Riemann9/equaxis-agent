@@ -676,6 +676,8 @@ test("AgentBridge resolves session permissionMode from explicit session > projec
     JSON.stringify({ desktop: { defaultPermissionMode: "bypass" } }),
     "utf8"
   );
+  trustWorkspace(projOverride);
+  trustWorkspace(projBypass);
 
   const nativeClient = new NativeClient({
     desktopRoot,

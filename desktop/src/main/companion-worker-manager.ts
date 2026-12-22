@@ -17,6 +17,20 @@ const MAX_LOG_LINES = 20;
 const STARTUP_SETTLE_MS = 80;
 const STOP_TIMEOUT_MS = 2500;
 
+async function raceWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export interface CompanionOverviewService {
   companionOverview(cwd: string): Promise<CompanionOverviewData>;
   companionSubmitTask(
@@ -333,13 +347,7 @@ export class CompanionWorkerManager {
       resolveExit();
     });
 
-    await Promise.race([
-      exitPromise,
-      new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, STARTUP_SETTLE_MS);
-        timer.unref?.();
-      })
-    ]);
+    await raceWithTimeout(exitPromise, STARTUP_SETTLE_MS);
 
     if (resolvedEarlyExit) {
       return this.getStatus(resolvedCwd);
@@ -359,13 +367,7 @@ export class CompanionWorkerManager {
     entry.stopping = true;
     const pid = entry.pid;
     await this.killTreeImpl(entry.child);
-    await Promise.race([
-      entry.exitPromise,
-      new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, STOP_TIMEOUT_MS);
-        timer.unref?.();
-      })
-    ]);
+    await raceWithTimeout(entry.exitPromise, STOP_TIMEOUT_MS);
 
     if (this.workers.get(key) === entry) {
       this.workers.delete(key);

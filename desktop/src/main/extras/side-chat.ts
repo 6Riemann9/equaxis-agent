@@ -29,6 +29,8 @@ import {
   resolveEquaxisUserHomeDir,
   resolveReadableAgentFile
 } from "../settings/shared.js";
+import { sanitizeProjectEnvEntries } from "../projects-service/paths-and-env.js";
+import { getDesktopWorkspaceTrustStatus } from "../workspace-trust-service.js";
 import { readJsonObjectSafe } from "./shared.js";
 
 const SIDE_CHAT_CLI_TIMEOUT_MS = 30_000;
@@ -52,16 +54,6 @@ const PROXY_ENV_KEYS = [
   "NO_PROXY",
   "no_proxy"
 ] as const;
-
-const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
-const MAX_PROJECT_ENV_VARS = 64;
-const MAX_ENV_VALUE_LENGTH = 16_384;
-const DANGEROUS_PROJECT_ENV_KEYS = new Set<string>([
-  "PATH", "PATHEXT", "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "ELECTRON_RUN_AS_NODE",
-  "COMSPEC", "SHELL", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PI_CODING_AGENT_DIR",
-  "TEMP", "TMP", "TMPDIR"
-]);
-const DANGEROUS_PROJECT_ENV_PREFIXES = ["DYLD_", "EQUAXIS_", "LD_"] as const;
 
 const PROVIDER_ENV_VARS: ReadonlyArray<readonly [string, string]> = [
   ["anthropic", "ANTHROPIC_API_KEY"],
@@ -137,35 +129,16 @@ function readSideChatDesktopSettings(
   return null;
 }
 
-function readSideChatProjectEnv(cwd: string): Record<string, string> {
-  if (!cwd) return {};
+function readSideChatProjectEnv(
+  cwd: string,
+  options: { settingsFile?: string; trustFile?: string } = {}
+): Record<string, string> {
+  if (!cwd || !getDesktopWorkspaceTrustStatus(cwd, options).trusted) return {};
   const cfgPath = resolveDesktopProjectConfigReadPath(cwd, "equaxis.json");
   const doc = readJsonObjectSafe(cfgPath);
   const rawEnv = doc?.desktop && typeof doc.desktop === "object" ? (doc.desktop as Record<string, unknown>).env : null;
-  if (!Array.isArray(rawEnv)) return {};
-
-  const envMap: Record<string, string> = {};
-  let count = 0;
-  for (const rawItem of rawEnv) {
-    if (count >= MAX_PROJECT_ENV_VARS) break;
-    if (!rawItem || typeof rawItem !== "object") continue;
-    const rec = rawItem as Record<string, unknown>;
-    if (rec.enabled === false) continue;
-    const key = typeof rec.key === "string" ? rec.key.trim() : "";
-    if (!key || !ENV_KEY_RE.test(key)) continue;
-    const upper = key.toUpperCase();
-    if (
-      DANGEROUS_PROJECT_ENV_KEYS.has(upper) ||
-      DANGEROUS_PROJECT_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
-    ) {
-      continue;
-    }
-    const val = typeof rec.value === "string" ? rec.value : String(rec.value ?? "");
-    if (val.length > MAX_ENV_VALUE_LENGTH || val.includes("\0")) continue;
-    envMap[key] = val;
-    count += 1;
-  }
-  return envMap;
+  if (!rawEnv) return {};
+  return sanitizeProjectEnvEntries(rawEnv, false).map;
 }
 
 function resolveSideChatProxyEnv(settings: DesktopSettings | null): {
@@ -635,7 +608,7 @@ export async function askSideChat(
   }
 
   const desktopSettings = readSideChatDesktopSettings(deps.settingsFile, deps.piAgentHomeDir);
-  const projectEnv = readSideChatProjectEnv(resolvedCwd);
+  const projectEnv = readSideChatProjectEnv(resolvedCwd, { settingsFile: deps.settingsFile });
   const proxyEnv = resolveSideChatProxyEnv(desktopSettings);
 
   const effectiveNetworkProfile = normalizeNetworkProfile(

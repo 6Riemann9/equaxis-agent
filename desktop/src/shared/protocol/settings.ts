@@ -81,6 +81,10 @@ export interface ScheduledTaskItem {
   lastCostUsd?: number;
   /** 最近一次隔离执行使用的 Worktree 分支名 */
   lastWorktreeBranch?: string;
+  /** 是否持久化复用隔离 Git Worktree（为 true 时结束后不自动清理） */
+  persistentWorktree?: boolean;
+  /** 隔离 Worktree 分支策略 */
+  worktreeBranchStrategy?: "ephemeral" | "persistent";
 }
 
 export type ScheduledTaskRunStatus = "ok" | "error" | "budget_exceeded";

@@ -429,3 +429,73 @@ test("PR-5 主题对比度与 TopNavBar PR 竞态保护验证", async () => {
   assert.match(topNavSrc, /prEpochRef\.current !== epoch \|\| useDesktopStore\.getState\(\)\.cwd !== targetCwd/);
   assert.match(topNavSrc, /data-testid="pr-lifecycle-panel"[\s\S]*?max-h-\[calc\(100vh-80px\)\][\s\S]*?overflow-y-auto/);
 });
+
+test("Bug 3: runCommandInTerminal 遇到 exited 标签页时切换 ready 标签或重启当前标签；PTY bridge 按 epoch 加锁；surfaceSync 校验渲染器存活", async () => {
+  const { createLayoutSlice, createWorkspaceSlice } = await loadModules();
+  const origWindow = globalThis.window;
+  const written = [];
+  const killed = [];
+  globalThis.window = {
+    equaxis: {
+      ptyWrite: async (p) => { written.push(p); },
+      ptyKill: async (p) => { killed.push(p); }
+    }
+  };
+  try {
+    const store = createStore((set, get, api) => ({
+      ...createLayoutSlice(set, get, api),
+      ...createWorkspaceSlice(set, get, api),
+      settings: { code: { defaultPermissionMode: "default" }, shortcuts: {} }
+    }));
+
+    // 1) activeTab 为 exited，存在另一 ready 标签 -> 切到 ready 标签并立即 ptyWrite
+    store.setState({
+      cwd: "/repo",
+      terminalTabs: [
+        { id: "t-exit", title: "sh1", cwd: "/repo", ptyId: "pty-old", status: "exited", exitCode: 1, recentOutput: "", restartEpoch: 0 },
+        { id: "t-ready", title: "sh2", cwd: "/repo", ptyId: "pty-live", status: "ready", exitCode: null, recentOutput: "", restartEpoch: 0 }
+      ],
+      activeTerminalTabId: "t-exit",
+      pendingTerminalCommand: null
+    });
+    store.getState().runCommandInTerminal("echo hi");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(store.getState().activeTerminalTabId, "t-ready");
+    assert.equal(store.getState().pendingTerminalCommand, null);
+    assert.equal(written.length, 1);
+    assert.equal(written[0].id, "pty-live");
+
+    // 2) 所有标签均为 exited -> 保留 pendingTerminalCommand 并重启 activeTab
+    store.setState({
+      terminalTabs: [
+        { id: "t-exit", title: "sh1", cwd: "/repo", ptyId: "pty-old", status: "exited", exitCode: 0, recentOutput: "", restartEpoch: 2 }
+      ],
+      activeTerminalTabId: "t-exit",
+      pendingTerminalCommand: null
+    });
+    store.getState().runCommandInTerminal("npm test");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(store.getState().pendingTerminalCommand, "npm test");
+    assert.deepEqual(killed, [{ id: "pty-old" }]);
+    const restarted = store.getState().terminalTabs.find((t) => t.id === "t-exit");
+    assert.equal(restarted?.status, "connecting");
+    assert.equal(restarted?.ptyId, null);
+    assert.equal(restarted?.restartEpoch, 3);
+  } finally {
+    globalThis.window = origWindow;
+  }
+
+  const bridgeSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "terminal", "terminal-pty-bridge.ts"),
+    "utf8"
+  );
+  assert.match(bridgeSrc, /const spawnKey = `\$\{tab\.id\}:\$\{spawnEpoch\}`;/);
+  assert.match(bridgeSrc, /\.finally\(\(\) => \{\s*pendingPtySpawns\.delete\(spawnKey\);\s*\}\)/);
+
+  const syncSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "terminal", "useTerminalSurfaceSync.ts"),
+    "utf8"
+  );
+  assert.match(syncSrc, /isXtermRendererAlive/);
+  assert.match(syncSrc, /canTouchXtermRenderer\(term, disposedRef\.current\)/);
+});

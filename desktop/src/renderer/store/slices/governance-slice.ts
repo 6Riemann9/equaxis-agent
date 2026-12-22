@@ -203,6 +203,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   let latestSettingsWriteSeq = 0;
   let latestProjectRefresh = 0;
   let latestSessionApprovalRulesSeq = 0;
+  let latestMemorySearchSeq = 0;
 
   return {
   settings: DEFAULT_CLIENT_SETTINGS,
@@ -702,7 +703,16 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   searchMemory: async (query) => {
     const cwd = get().cwd;
     if (!cwd) return;
+    const wEpoch = storeEpochs.workspace;
+    const reqSeq = ++latestMemorySearchSeq;
     const memoryResults = await getDesktopClient().memorySearch({ cwd, query, limit: 20 });
+    if (
+      storeEpochs.workspace !== wEpoch ||
+      latestMemorySearchSeq !== reqSeq ||
+      normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+    ) {
+      return;
+    }
     set({ memoryResults });
   },
 
@@ -718,11 +728,13 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   },
 
   upsertScheduledTask: async (task) => {
+    const wEpoch = storeEpochs.workspace;
     const currentCwd = get().cwd;
     const targetCwd = task.cwd?.trim() || currentCwd;
     if (!targetCwd) return;
     const scheduledTasks = await getDesktopClient().scheduledUpsert({ cwd: targetCwd, task });
-    if (currentCwd && normalizeClientPath(targetCwd) === normalizeClientPath(currentCwd)) {
+    if (storeEpochs.workspace !== wEpoch) return;
+    if (normalizeClientPath(targetCwd) === normalizeClientPath(get().cwd)) {
       set({ scheduledTasks });
     } else if (get().scheduledTasks.some((item) => item.id === task.id)) {
       set((state) => ({
@@ -732,12 +744,14 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   },
 
   deleteScheduledTask: async (id, targetCwdArg) => {
+    const wEpoch = storeEpochs.workspace;
     const currentCwd = get().cwd;
     const matchedTask = get().scheduledTasks.find((item) => item.id === id);
     const targetCwd = targetCwdArg?.trim() || matchedTask?.cwd?.trim() || currentCwd;
     if (!targetCwd) return;
     const scheduledTasks = await getDesktopClient().scheduledDelete({ cwd: targetCwd, id });
-    if (currentCwd && normalizeClientPath(targetCwd) === normalizeClientPath(currentCwd)) {
+    if (storeEpochs.workspace !== wEpoch) return;
+    if (normalizeClientPath(targetCwd) === normalizeClientPath(get().cwd)) {
       set({ scheduledTasks });
     } else {
       set((state) => ({

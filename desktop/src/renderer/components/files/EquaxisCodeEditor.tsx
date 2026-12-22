@@ -14,7 +14,7 @@ import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { bracketMatching, foldGutter, foldKeymap, indentUnit } from "@codemirror/language";
 import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from "@codemirror/search";
-import { Compartment, EditorState, StateEffect, StateField, type Extension } from "@codemirror/state";
+import { Annotation, Compartment, EditorState, StateEffect, StateField, type Extension } from "@codemirror/state";
 import {
   Decoration,
   type DecorationSet,
@@ -121,6 +121,7 @@ export function createEquaxisEditorKeymapBindings(params: {
 }
 
 const setJumpHighlightLine = StateEffect.define<number | null>();
+const externalDocSyncAnnotation = Annotation.define<boolean>();
 
 const jumpHighlightField = StateField.define<DecorationSet>({
   create: () => Decoration.none,
@@ -378,7 +379,10 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
       ]),
       langCompartmentRef.current.of([]),
       EditorView.updateListener.of((update) => {
-        if (update.docChanged && !callbacksRef.current.readOnly) {
+        const isExternalSync = update.transactions.some((tr) =>
+          Boolean(tr.annotation(externalDocSyncAnnotation))
+        );
+        if (update.docChanged && !isExternalSync && !callbacksRef.current.readOnly) {
           callbacksRef.current.onDirtyTransition?.();
           callbacksRef.current.onDocMetricsChange?.({
             lineCount: update.state.doc.lines,
@@ -494,7 +498,8 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
         }
         lastSyncedDocRef.current = value;
         view.dispatch({
-          changes: { from: 0, to: currentDoc.length, insert: value }
+          changes: { from: 0, to: currentDoc.length, insert: value },
+          annotations: externalDocSyncAnnotation.of(true)
         });
         callbacksRef.current.onDocMetricsChange?.({
           lineCount: view.state.doc.lines,
