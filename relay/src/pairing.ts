@@ -3,7 +3,6 @@ import {
   PA_PAIR_TTL_MS as PAIR_TTL_MS,
   PA_RELAY_CAPABILITIES,
   canActAsPaNodeRole,
-  createPairClaimRateLimiter,
   normalizePairClaimInput
 } from "../../packages/protocol/pa-relay-security.mjs";
 
@@ -41,11 +40,6 @@ export type StoredPairingRow = {
   pending_approval_secret?: string | null;
   claim_secret_hash?: string | null;
 };
-
-const cloudClaimRateLimiter = createPairClaimRateLimiter({
-  maxAttempts: MAX_PAIR_ATTEMPTS,
-  windowMs: PAIR_TTL_MS
-});
 
 export async function sha256Hex(value: string): Promise<string> {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
@@ -97,6 +91,80 @@ async function computeVerifyCode(pairId: string, deviceId: string): Promise<stri
   return String(val % 10_000).padStart(4, "0");
 }
 
+const MAX_RATE_LIMIT_ENTRIES = 2048;
+
+function pruneCloudRateLimits(sql: SqlStorage, nowMs: number): void {
+  sql.exec(
+    "DELETE FROM pair_claim_rate_limits WHERE reset_at <= ? AND locked_until <= ?",
+    nowMs,
+    nowMs
+  );
+  const count =
+    sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM pair_claim_rate_limits").toArray()[0]
+      ?.cnt ?? 0;
+  if (count > MAX_RATE_LIMIT_ENTRIES) {
+    sql.exec(
+      `DELETE FROM pair_claim_rate_limits WHERE rate_key IN (
+        SELECT rate_key FROM pair_claim_rate_limits ORDER BY reset_at ASC LIMIT ?
+      )`,
+      count - MAX_RATE_LIMIT_ENTRIES
+    );
+  }
+}
+
+function isCloudRateLimited(sql: SqlStorage, rateKey: string, nowMs: number): boolean {
+  const row = sql
+    .exec<{ attempts: number; reset_at: number; locked_until: number }>(
+      "SELECT attempts, reset_at, locked_until FROM pair_claim_rate_limits WHERE rate_key = ?",
+      rateKey
+    )
+    .toArray()[0];
+  if (!row) return false;
+  if (row.locked_until > nowMs) return true;
+  if (row.reset_at <= nowMs) {
+    sql.exec("DELETE FROM pair_claim_rate_limits WHERE rate_key = ?", rateKey);
+  }
+  return false;
+}
+
+function recordCloudRateLimitFailure(
+  sql: SqlStorage,
+  rateKey: string,
+  nowMs: number
+): { locked: boolean; attempts: number; statusCode: number; error: string } {
+  const prev = sql
+    .exec<{ attempts: number; reset_at: number; locked_until: number }>(
+      "SELECT attempts, reset_at, locked_until FROM pair_claim_rate_limits WHERE rate_key = ?",
+      rateKey
+    )
+    .toArray()[0];
+  const attempts = (prev && prev.reset_at > nowMs ? prev.attempts : 0) + 1;
+  const locked = attempts >= MAX_PAIR_ATTEMPTS;
+  sql.exec(
+    `INSERT INTO pair_claim_rate_limits (rate_key, attempts, reset_at, locked_until)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(rate_key) DO UPDATE SET
+       attempts = excluded.attempts,
+       reset_at = excluded.reset_at,
+       locked_until = excluded.locked_until`,
+    rateKey,
+    attempts,
+    nowMs + PAIR_TTL_MS,
+    locked ? nowMs + PAIR_TTL_MS : 0
+  );
+  pruneCloudRateLimits(sql, nowMs);
+  return {
+    locked,
+    attempts,
+    statusCode: locked ? 429 : 401,
+    error: locked ? "pair_locked" : "invalid_pair_code"
+  };
+}
+
+function resetCloudRateLimit(sql: SqlStorage, rateKey: string): void {
+  sql.exec("DELETE FROM pair_claim_rate_limits WHERE rate_key = ?", rateKey);
+}
+
 export function initPairingTables(sql: SqlStorage): void {
   sql.exec(`
     CREATE TABLE IF NOT EXISTS devices (
@@ -129,6 +197,12 @@ export function initPairingTables(sql: SqlStorage): void {
       pending_device_token TEXT,
       pending_approval_secret TEXT,
       claim_secret_hash TEXT
+    );
+    CREATE TABLE IF NOT EXISTS pair_claim_rate_limits (
+      rate_key TEXT PRIMARY KEY,
+      attempts INTEGER NOT NULL,
+      reset_at INTEGER NOT NULL,
+      locked_until INTEGER NOT NULL
     );
   `);
   for (const alterSql of [
@@ -226,7 +300,11 @@ export function createCloudPairTicket(
   };
 }
 
-export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string, unknown>) {
+export async function claimCloudPairTicket(
+  sql: SqlStorage,
+  body: Record<string, unknown>,
+  options: { clientIp?: string } = {}
+) {
   cleanupExpiredPairings(sql);
   const normalized = normalizePairClaimInput(body);
   if (!normalized.ok) {
@@ -242,9 +320,11 @@ export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string,
     pairCode: rawCode
   } = normalized.value;
 
-  // 检查发起方是否因高频猜码处于临时限流窗口（避免多票据并发时被全局锁死 DoS）
+  // 检查发起方是否因高频猜码处于临时限流窗口（持久化至 DO SQLite，避免休眠/重启清空）
+  const cleanIp = String(options.clientIp ?? "").trim() || "unknown";
+  const rateKey = `${cleanIp}|${cleanDeviceId}`;
   const nowMs = Date.now();
-  if (cloudClaimRateLimiter.isLocked(cleanDeviceId, nowMs)) {
+  if (isCloudRateLimited(sql, rateKey, nowMs)) {
     return { ok: false, statusCode: 429, error: "pair_locked" };
   }
 
@@ -253,7 +333,13 @@ export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string,
     target =
       sql.exec<StoredPairingRow>("SELECT * FROM pairings WHERE pair_id = ?", rawPairId).toArray()[0] ??
       null;
-    if (!target) return { ok: false, statusCode: 404, error: "pair_not_found" };
+    if (!target) {
+      const failRes = recordCloudRateLimitFailure(sql, rateKey, nowMs);
+      if (failRes.locked) {
+        return { ok: false, statusCode: 429, error: "pair_locked" };
+      }
+      return { ok: false, statusCode: 404, error: "pair_not_found" };
+    }
     if (target.status === "expired") return { ok: false, statusCode: 410, error: "pair_expired" };
     if (target.status === "locked") return { ok: false, statusCode: 429, error: "pair_locked" };
     if (target.status !== "open") return { ok: false, statusCode: 409, error: "pair_already_used" };
@@ -278,7 +364,7 @@ export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string,
     target = openRows.find((r) => r.pair_code === rawCode) ?? null;
     if (!target) {
       // 仅在系统恰好只有 1 张 open 票据时递增其失败次数（防换 deviceId 暴力猜码）；
-      // 存在多张并发 open 票据时绝不连坐锁死无关票据，仅对发起 deviceId 执行独立限流锁定。
+      // 存在多张并发 open 票据时绝不连坐锁死无关票据，仅对发起 IP+deviceId 执行独立限流锁定。
       if (openRows.length === 1) {
         const sole = openRows[0];
         const nextAttempts = sole.attempts + 1;
@@ -295,7 +381,7 @@ export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string,
           error: locked ? "pair_locked" : "invalid_pair_code"
         };
       }
-      const failRes = cloudClaimRateLimiter.recordFailure(cleanDeviceId, nowMs);
+      const failRes = recordCloudRateLimitFailure(sql, rateKey, nowMs);
       return {
         ok: false,
         statusCode: failRes.statusCode,
@@ -304,7 +390,7 @@ export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string,
     }
   }
 
-  cloudClaimRateLimiter.reset(cleanDeviceId);
+  resetCloudRateLimit(sql, rateKey);
   const verifyCode = await computeVerifyCode(target.pair_id, cleanDeviceId);
   const claimSecret = `eqcs_${randomBase64Url(24)}`;
   const claimSecretHash = await sha256Hex(claimSecret);

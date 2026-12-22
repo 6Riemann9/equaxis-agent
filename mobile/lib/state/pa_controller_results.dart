@@ -94,10 +94,12 @@ extension PaControllerResults on PaController {
         return;
       }
       if (ok && data['models'] is List) {
-        final list = (data['models'] as List)
-            .whereType<Map>()
-            .map((e) => PaModelDescriptor.fromJson(e.map((k, v) => MapEntry(k.toString(), v))))
-            .toList();
+        final seenKeys = <String>{};
+        final list = <PaModelDescriptor>[];
+        for (final e in (data['models'] as List).whereType<Map>()) {
+          final desc = PaModelDescriptor.fromJson(e.map((k, v) => MapEntry(k.toString(), v)));
+          if (seenKeys.add(desc.key)) list.add(desc);
+        }
         final dp = data['defaultProvider']?.toString() ?? '';
         final dm = data['defaultModel']?.toString() ?? '';
         _modelsByNode[nodeId] = (
@@ -113,15 +115,42 @@ extension PaControllerResults on PaController {
     }
 
     if (action == 'resume_session') {
-      final sid = data['sessionId']?.toString() ?? req?.sessionId ?? activeSessionId;
+      String firstNonEmpty(List<dynamic> candidates) {
+        for (final c in candidates) {
+          final s = c?.toString().trim() ?? '';
+          if (s.isNotEmpty) return s;
+        }
+        return '';
+      }
+
+      final sid = firstNonEmpty([data['sessionId'], req?.sessionId, activeSessionId]);
       if (sid.isEmpty) return;
       if (!ok || data['snapshotRequired'] == true) {
         final th = _ensureThread(nodeId, sid);
+        if (ok && data['snapshotRequired'] == true) {
+          final nextStreamId = data['streamId']?.toString().trim() ?? '';
+          final rawLastSeq = data['lastSeq'];
+          final parsedLastSeq = rawLastSeq is int
+              ? rawLastSeq
+              : (rawLastSeq is num && rawLastSeq.isFinite ? rawLastSeq.toInt() : 0);
+          _streamSeqGuard.resetSession(sid, nodeId: nodeId);
+          if (nextStreamId.isNotEmpty && parsedLastSeq >= 0) {
+            th.streamId = nextStreamId;
+            th.lastSeq = parsedLastSeq;
+            if (parsedLastSeq > 0) {
+              _streamSeqGuard.acceptStreamSeq(sid, nextStreamId, parsedLastSeq, nodeId: nodeId);
+            }
+          } else {
+            th.streamId = '';
+            th.lastSeq = 0;
+          }
+        }
         _sendRawCommand(
           cmdId: _nextCmdId(),
           action: 'get_session_history',
           nodeId: nodeId,
           sessionId: sid,
+          navGen: _navGen,
           payload: {
             'sessionId': sid,
             if (th.sessionFile.isNotEmpty) 'sessionFile': th.sessionFile,
@@ -397,6 +426,7 @@ extension PaControllerResults on PaController {
       }
       final sid = data['sessionId']?.toString() ?? '';
       if (ok && sid.isNotEmpty) {
+        final matchedOutbox = findOutbox(cmdId);
         _cancelStatusPoll(cmdId);
         _statusPollAttempts.remove(cmdId);
         _manualStatusChecks.remove(cmdId);
@@ -421,7 +451,14 @@ extension PaControllerResults on PaController {
             th.messages.add(uMsg);
           }
         }
-        final sameView = req?.navGen != null && req!.navGen == _navGen;
+        final cwdLower = cwd.toLowerCase();
+        final activeCwdLower = currentCwd.toLowerCase();
+        final matchesActiveCwd =
+            (cwdLower.isNotEmpty && activeCwdLower.isNotEmpty && cwdLower == activeCwdLower) ||
+            (matchedOutbox != null && (cwdLower.isEmpty || activeCwdLower.isEmpty));
+        final sameView = req?.navGen != null
+            ? req!.navGen == _navGen
+            : (req == null && activeSessionId.isEmpty && matchesActiveCwd);
         if (nodeId == _activeNodeId && sameView && (activeSessionId.isEmpty || activeSessionId == sid)) {
           _sessionByNode[nodeId] = sid;
           unawaited(store.saveSessionByNode(_sessionByNode));
@@ -706,6 +743,7 @@ extension PaControllerResults on PaController {
         _persistTailCache();
         return;
       case 'agent_end':
+        if (ev.raw['willRetry'] == true) return;
         th.isRunning = false;
         for (final m in th.messages) {
           m.streaming = false;

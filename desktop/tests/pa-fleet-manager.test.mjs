@@ -4239,3 +4239,318 @@ test("P0-3 & P1-7(Cloud DO 实机行为): FleetRelayDO 角色隔离、64KiB 限�
   const oqCount = db.prepare("SELECT COUNT(*) AS cnt FROM offline_queue WHERE node_id = ?").get("cloud-desk-1").cnt;
   assert.equal(oqCount, 50);
 });
+
+test("Wave 2 回归：Cloud DO 定向 RTC、devices 鉴权、JSON 401、pair_pending 过滤、SQLite 限流持久化与离线队列跨节点隔离", async (t) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { build } = await import("esbuild");
+  const { pathToFileURL } = await import("node:url");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-cloud-do-w2-"));
+  const outFile = path.join(tmpDir, "cloud-relay.mjs");
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  await build({
+    entryPoints: [path.join(repoRoot, "relay", "src", "index.ts")],
+    outfile: outFile,
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    target: "node22",
+    logLevel: "silent",
+    plugins: [
+      {
+        name: "mock-cloudflare-workers",
+        setup(b) {
+          b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({
+            path: "cloudflare:workers",
+            namespace: "cf-mock"
+          }));
+          b.onLoad({ filter: /.*/, namespace: "cf-mock" }, () => ({
+            contents: `export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }`,
+            loader: "js"
+          }));
+        }
+      }
+    ]
+  });
+
+  const { FleetRelayDO } = await import(pathToFileURL(outFile).href);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+
+  const accepted = new Map();
+  const makeFakeDoWs = () => {
+    const ws = {
+      sent: [],
+      closed: null,
+      send(raw) { ws.sent.push(JSON.parse(String(raw))); },
+      close(code, reason) { ws.closed = { code, reason }; }
+    };
+    return ws;
+  };
+  const prevWebSocketPair = globalThis.WebSocketPair;
+  let lastPair = null;
+  globalThis.WebSocketPair = class FakeWebSocketPair {
+    constructor() {
+      const client = makeFakeDoWs();
+      const server = makeFakeDoWs();
+      lastPair = { client, server };
+      return [client, server];
+    }
+  };
+  t.after(() => {
+    if (prevWebSocketPair === undefined) delete globalThis.WebSocketPair;
+    else globalThis.WebSocketPair = prevWebSocketPair;
+  });
+
+  const sql = {
+    exec(query, ...params) {
+      const trimmed = String(query).trim();
+      if (params.length === 0 && /^(CREATE|PRAGMA|ALTER|BEGIN|COMMIT|ROLLBACK)/i.test(trimmed)) {
+        db.exec(trimmed);
+        return { toArray: () => [], one: () => undefined };
+      }
+      const stmt = db.prepare(trimmed);
+      if (/^(SELECT|WITH)\b/i.test(trimmed)) {
+        const rows = stmt.all(...params);
+        return { toArray: () => rows, one: () => rows[0] };
+      }
+      stmt.run(...params);
+      return { toArray: () => [], one: () => undefined };
+    }
+  };
+  const createCtx = () => ({
+    storage: { sql },
+    blockConcurrencyWhile(fn) { return fn(); },
+    acceptWebSocket(ws, tags = []) { accepted.set(ws, [...tags]); },
+    getWebSockets(tag) {
+      const out = [];
+      for (const [ws, tags] of accepted.entries()) {
+        if (!tag || tags.includes(tag)) out.push(ws);
+      }
+      return out;
+    },
+    getTags(ws) { return accepted.get(ws) ?? []; }
+  });
+
+  const masterToken = generateRelayToken();
+  const env = { RELAY_TOKEN: masterToken };
+  let doInst = new FleetRelayDO(createCtx(), env);
+
+  // 1) HTTP 401 返回标准 JSON
+  const res401 = await doInst.fetch(new Request("https://relay.example.com/api/devices"));
+  assert.equal(res401.status, 401);
+  assert.deepEqual(await res401.json(), { ok: false, error: "Unauthorized" });
+
+  // 2) SQLite 限流跨 DO 重启持久化（重建 FleetRelayDO 实例共享同一 SQLite DB）
+  for (let i = 1; i <= 4; i += 1) {
+    const r = await doInst.fetch(new Request("https://relay.example.com/api/pair/claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.9" },
+      body: JSON.stringify({ pairId: "pr_nope", deviceId: "brute-ip-dev", role: "client" })
+    }));
+    assert.equal(r.status, 404);
+  }
+  doInst = new FleetRelayDO(createCtx(), env);
+  const locked5 = await doInst.fetch(new Request("https://relay.example.com/api/pair/claim", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.9" },
+    body: JSON.stringify({ pairId: "pr_nope", deviceId: "brute-ip-dev", role: "client" })
+  }));
+  assert.equal(locked5.status, 429);
+  assert.equal((await locked5.json()).error, "pair_locked");
+
+  const pairDevice = async (deviceId, role) => {
+    const tkt = await (await doInst.fetch(new Request("https://relay.example.com/api/pair/create", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+      body: "{}"
+    }))).json();
+    const clm = await (await doInst.fetch(new Request("https://relay.example.com/api/pair/claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.1" },
+      body: JSON.stringify({ pairCode: tkt.pairCode, deviceId, deviceName: deviceId, role, platform: "linux" })
+    }))).json();
+    await doInst.fetch(new Request("https://relay.example.com/api/pair/approve", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ pairId: tkt.pairId })
+    }));
+    return (await (await doInst.fetch(new Request(
+      `https://relay.example.com/api/pair/status?pairId=${encodeURIComponent(tkt.pairId)}&deviceId=${encodeURIComponent(deviceId)}`,
+      { headers: { "X-Equaxis-Claim-Secret": clm.claimSecret } }
+    ))).json()).deviceToken;
+  };
+
+  const tokNode1 = await pairDevice("c-node-1", "node");
+  const tokNode2 = await pairDevice("c-node-2", "node");
+  const tokDesk = await pairDevice("c-desk-1", "desktop");
+  const tokClient = await pairDevice("c-cli-1", "client");
+
+  // 3) GET /api/devices 对 role=node 返回 403
+  const devForbid = await doInst.fetch(new Request("https://relay.example.com/api/devices", {
+    headers: { Authorization: `Bearer ${tokNode1}` }
+  }));
+  assert.equal(devForbid.status, 403);
+  assert.deepEqual(await devForbid.json(), { ok: false, error: "forbidden_node_role" });
+
+  const attachViaUpgrade = async (urlPath) => {
+    lastPair = null;
+    try {
+      await doInst.fetch(new Request(`https://relay.example.com${urlPath}`, { headers: { Upgrade: "websocket" } }));
+    } catch (err) {
+      // catch-ok: Node Undici Response 拒绝 status 101，acceptWebSocket 已在构造 Response 前完成
+      if (!(err instanceof RangeError)) throw err;
+    }
+    assert.ok(lastPair?.server, `upgrade ${urlPath} should have called acceptWebSocket`);
+    return lastPair.server;
+  };
+  const n1Ws = await attachViaUpgrade(`/ws/node?nodeId=c-node-1&token=${encodeURIComponent(tokNode1)}`);
+  const n2Ws = await attachViaUpgrade(`/ws/node?nodeId=c-node-2&token=${encodeURIComponent(tokNode2)}`);
+  const dNodeWs = await attachViaUpgrade(`/ws/node?nodeId=c-desk-1&token=${encodeURIComponent(tokDesk)}`);
+  const cliWs = await attachViaUpgrade(`/ws/client?token=${encodeURIComponent(tokClient)}`);
+
+  // 4) WS list_devices 对 role=node 返回 forbidden_node_role
+  await doInst.webSocketMessage(n1Ws, JSON.stringify({ type: "list_devices", cmdId: "c-ld-1" }));
+  assert.equal(n1Ws.sent.find((m) => m.cmdId === "c-ld-1")?.error, "forbidden_node_role");
+
+  // 5) pair_pending 过滤掉 auth:node
+  const pTkt = await (await doInst.fetch(new Request("https://relay.example.com/api/pair/create", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+    body: "{}"
+  }))).json();
+  await doInst.fetch(new Request("https://relay.example.com/api/pair/claim", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.2" },
+    body: JSON.stringify({ pairCode: pTkt.pairCode, deviceId: "new-cli", role: "client" })
+  }));
+  assert.equal(dNodeWs.sent.some((m) => m.type === "pair_pending"), true);
+  assert.equal(n1Ws.sent.some((m) => m.type === "pair_pending"), false);
+
+  // 6) 定向 RTC 信令
+  const exp = Date.now() + 30_000;
+  await doInst.webSocketMessage(n1Ws, JSON.stringify({ type: "rtc_signal", connGen: "co-1", targetDeviceId: "c-cli-1", signalType: "offer", expiresAt: exp }));
+  await doInst.webSocketMessage(n1Ws, JSON.stringify({ type: "rtc_signal", connGen: "co-2", targetDeviceId: "c-node-2", signalType: "answer", expiresAt: exp }));
+  await doInst.webSocketMessage(cliWs, JSON.stringify({ type: "rtc_signal", connGen: "co-3", targetDeviceId: "c-node-1", signalType: "answer", expiresAt: exp }));
+  assert.equal(n1Ws.sent.find((m) => m.connGen === "co-1")?.reason, "forbidden_node_role");
+  assert.equal(n1Ws.sent.find((m) => m.connGen === "co-2")?.reason, "forbidden_node_role");
+  assert.equal(cliWs.sent.find((m) => m.connGen === "co-3")?.reason, "forbidden_node_role");
+
+  // 7) 离线队列按 nodeId 隔离与跨节点 cmdId 冲突拒收
+  accepted.delete(n1Ws);
+  await doInst.webSocketMessage(cliWs, JSON.stringify({ type: "client_cmd", cmdId: "c-shared-1", nodeId: "c-node-1", action: "dispatch_task", payload: { prompt: "x" } }));
+  assert.equal(cliWs.sent.find((m) => m.cmdId === "c-shared-1" && m.type === "cmd_result")?.queuedOffline, true);
+
+  await doInst.webSocketMessage(n2Ws, JSON.stringify({ type: "cmd_result", cmdId: "c-shared-1", action: "dispatch_task", ok: true }));
+  assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM offline_queue WHERE id = 'c-shared-1' AND node_id = 'c-node-1'").get().cnt, 1);
+
+  accepted.delete(n2Ws);
+  const sentBeforeConflict = cliWs.sent.length;
+  await doInst.webSocketMessage(cliWs, JSON.stringify({ type: "client_cmd", cmdId: "c-shared-1", nodeId: "c-node-2", action: "dispatch_task", payload: { prompt: "y" } }));
+  const cConflict = cliWs.sent.slice(sentBeforeConflict).find((m) => m.cmdId === "c-shared-1" && m.nodeId === "c-node-2" && m.type === "cmd_result");
+  assert.equal(cConflict?.ok, false);
+  assert.equal(cConflict?.error, "cmd_id_conflict");
+});
+
+test("Wave 2 回归：PaFleetManager 断连清空 streamRingBuffer；PaRtcBridge 超 200 KiB 回退 WSS", async (t) => {
+  const { PaFleetManager, PaRtcBridge } = await loadMainModule("pa-fleet-manager");
+
+  // 1) PaRtcBridge 超 200 KiB 回退 WSS，broadcastStreamFrame 跳过超限帧
+  const bridge = new PaRtcBridge();
+  const rtcEvents = [];
+  const wssFrames = [];
+  bridge.handleIncomingSignal(
+    { connGen: "g-big", fromDeviceId: "peer-big", signalType: "offer", payload: {}, expiresAt: Date.now() + 20_000 },
+    true,
+    (e) => rtcEvents.push(e),
+    { relayEpoch: 1, nodeId: "n-big" }
+  );
+  await bridge.handleInboundDataFrame(
+    { connGen: "g-big", peerDeviceId: "peer-big", frame: { type: "rtc_state", state: "open" } },
+    () => ({}),
+    (e) => rtcEvents.push(e),
+    { relayEpoch: 1, nodeId: "n-big" }
+  );
+  bridge.broadcastStreamFrame(
+    { type: "node_events", nodeId: "n-big", events: [{ type: "text_delta", delta: "a".repeat(205 * 1024) }] },
+    (e) => rtcEvents.push(e),
+    { relayEpoch: 1, nodeId: "n-big" }
+  );
+  assert.equal(rtcEvents.filter((e) => e.type === "rtc_outbound_frame").length, 0);
+
+  const bigContent = "B".repeat(210 * 1024);
+  await bridge.handleInboundDataFrame(
+    { connGen: "g-big", peerDeviceId: "peer-big", frame: { type: "client_cmd", cmdId: "big-read", action: "get_models", payload: {} } },
+    (sendFrame) => ({
+      activeNodeId: "n-big",
+      activeToken: "",
+      activeApprovalSecret: "",
+      knownSessionIds: new Set(),
+      loadProtocolModule: async () => ({}),
+      sendNodeFrame: sendFrame,
+      emitEvent: () => {},
+      pushSnapshotNow: async () => {},
+      host: {
+        defaultCwd: "/work",
+        modelsList: async () => [{ provider: "test", id: "big", name: bigContent, configured: true }]
+      }
+    }),
+    (e) => rtcEvents.push(e),
+    { relayEpoch: 1, nodeId: "n-big" },
+    (f) => { wssFrames.push(f); return true; }
+  );
+  assert.equal(rtcEvents.filter((e) => e.type === "rtc_outbound_frame").length, 0, "oversized frame must not go over RTC");
+  assert.equal(wssFrames.length, 1, "oversized frame must fall back to WSS");
+  assert.equal(wssFrames[0].cmdId, "big-read");
+
+  // 2) PaFleetManager 节点意外断连 (1006) 后清空 streamRingBuffer，重连 resume_session 返回 snapshotRequired=true
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-fleet-disc-"));
+  const workDir = path.join(tmpDir, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const sockets = [];
+  const harness = makeStep2WsHarness({
+    workDir,
+    paHomeDir: tmpDir,
+    piAgentHomeDir: tmpDir,
+    sockets
+  });
+  const manager = new PaFleetManager({
+    repoRoot,
+    host: harness.host,
+    paHomeDir: tmpDir,
+    piAgentHomeDir: tmpDir,
+    coalesceMs: 10,
+    snapshotIntervalMs: 60_000,
+    wsFactory: (url) => new harness.FakeStep2Ws(url)
+  });
+  t.after(async () => {
+    await manager.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const connPromise = manager.connectNode({
+    relayUrl: "http://127.0.0.1:30199",
+    token: "tok-disc-ring",
+    nodeName: "disc-node"
+  });
+  await waitFor(() => sockets.length > 0, 1000, "node socket");
+  const ws1 = sockets[0];
+  ws1.emitOpen();
+  await connPromise;
+
+  harness.getAgentListener()?.({ type: "text_delta", sessionId: "s-disc", delta: "before-drop" });
+  await waitFor(() => ws1.sent.some((f) => f.type === "node_events"), 1000);
+  const streamId1 = ws1.sent.find((f) => f.type === "node_events").events[0].streamId;
+
+  ws1.emitClose(1006, "Abnormal drop");
+  await waitFor(() => sockets.length > 1, 2000, "reconnect socket");
+  const ws2 = sockets[1];
+  ws2.emitOpen();
+  await waitFor(() => ws2.sent.some((f) => f.type === "node_hello"), 1000);
+  ws2.emitJson({ type: "cmd_dispatch", cmdId: "res-after-drop", action: "resume_session", payload: { sessionId: "s-disc", streamId: streamId1, lastSeq: 0 } });
+  await waitFor(() => ws2.sent.some((f) => f.type === "cmd_result" && f.cmdId === "res-after-drop"), 1000);
+  const resAfterDrop = ws2.sent.find((f) => f.type === "cmd_result" && f.cmdId === "res-after-drop");
+  assert.equal(resAfterDrop.data.snapshotRequired, true);
+  assert.deepEqual(resAfterDrop.data.events, []);
+});

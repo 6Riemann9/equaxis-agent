@@ -18,7 +18,6 @@ import { listNodeWorkspaceFiles, readNodeWorkspaceFile } from "./files-ops.mjs";
 import {
   DEFAULT_COALESCE_MS,
   MAX_PA_FRAME_BYTES,
-  PA_NODE_CAPABILITIES,
   computeDispatchPayloadHash,
   createEventCoalescer,
   normalizeNodeHello,
@@ -36,6 +35,12 @@ import {
 
 const execFileAsync = promisify(execFile);
 const MAX_DIFF_PATCH_BYTES = 384 * 1024;
+const UPLINK_CAPABILITIES = Object.freeze([
+  "dispatch_ack_v1",
+  "turn_bound_v1",
+  "dispatch_dedup_v1",
+  "pair_v1"
+]);
 const ALL_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const DEFAULT_REASONING_LEVELS = ["off", "minimal", "low", "medium", "high"];
 const PROVIDER_API_KEY_ENV = {
@@ -56,12 +61,6 @@ const PROVIDER_API_KEY_ENV = {
   minimax: "MINIMAX_API_KEY",
   "minimax-cn": "MINIMAX_API_KEY"
 };
-
-function sameFsPath(a, b) {
-  const pa = path.resolve(String(a ?? ""));
-  const pb = path.resolve(String(b ?? ""));
-  return process.platform === "win32" ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
-}
 
 function resolveRealBestEffort(targetPath) {
   const resolved = path.resolve(String(targetPath ?? ""));
@@ -132,7 +131,7 @@ function parseGitNumstat(stdout, targetMap) {
 
 function countUntrackedLinesSafe(cwd, relPath) {
   try {
-    const abs = path.join(cwd, relPath);
+    const abs = assertPathInsideBase(path.join(cwd, relPath), cwd);
     const st = fs.statSync(abs);
     if (!st.isFile() || st.size > 256 * 1024) return 0;
     const buf = fs.readFileSync(abs);
@@ -140,7 +139,7 @@ function countUntrackedLinesSafe(cwd, relPath) {
     const txt = buf.toString("utf8");
     return txt.length === 0 ? 0 : txt.split(/\r?\n/).length;
   } catch {
-    // catch-ok: 未跟踪文件行数统计失败时返回 0
+    // catch-ok: 未跟踪文件行数统计失败或越界时返回 0
     return 0;
   }
 }
@@ -484,28 +483,37 @@ export function createNodeUplink({
       ? projects
       : discoverLocalProjects({ cwd, env: activeEnv() });
 
+  const isFsRoot = (p) => path.dirname(p) === p;
+
   const assertAuthorizedCwd = (rawCwd) => {
     const projectList = resolvedProjects();
     const defaultCwd = path.resolve(cwd);
-    if (rawCwd === undefined || rawCwd === null || (typeof rawCwd === "string" && !rawCwd.trim())) {
-      return projectList[0]?.path ? path.resolve(projectList[0].path) : defaultCwd;
-    }
-    if (typeof rawCwd !== "string" || rawCwd.includes("\0") || /[\r\n]/.test(rawCwd)) {
+    const rawTarget =
+      rawCwd === undefined || rawCwd === null || (typeof rawCwd === "string" && !rawCwd.trim())
+        ? projectList[0]?.path
+          ? path.resolve(projectList[0].path)
+          : defaultCwd
+        : rawCwd;
+    if (typeof rawTarget !== "string" || rawTarget.includes("\0") || /[\r\n]/.test(rawTarget)) {
       throw new Error("Invalid cwd");
     }
-    const candidate = path.resolve(rawCwd.trim());
+    const candidate = path.resolve(rawTarget.trim());
     const realCandidate = resolveRealBestEffort(candidate);
+    if (isFsRoot(realCandidate)) {
+      throw new Error(`Refusing filesystem root cwd: ${rawTarget}`);
+    }
     const realDefault = resolveRealBestEffort(defaultCwd);
-    const matchesDefault = sameFsPath(candidate, defaultCwd) || sameFsPath(realCandidate, realDefault);
+    const matchesDefault = !isFsRoot(realDefault) && isSameOrInside(realDefault, realCandidate);
     const matchesProject = projectList.some((p) => {
       if (!p?.path) return false;
-      const base = path.resolve(p.path);
-      const realBase = resolveRealBestEffort(base);
-      return isSameOrInside(base, candidate) || isSameOrInside(realBase, realCandidate);
+      const realBase = resolveRealBestEffort(path.resolve(p.path));
+      if (isFsRoot(realBase)) return false;
+      return isSameOrInside(realBase, realCandidate);
     });
     if (!matchesDefault && !matchesProject) {
-      throw new Error(`Refusing cwd outside authorized projects: ${rawCwd}`);
+      throw new Error(`Refusing cwd outside authorized projects: ${rawTarget}`);
     }
+    // 已按 realCandidate 完成根路径与软链越界校验；返回 candidate 以保留 Windows 8.3 短路径与 warm-pool / session-store 键一致
     return candidate;
   };
 
@@ -1098,12 +1106,26 @@ export function createNodeUplink({
     }, delay);
   };
 
+  let wsGen = 0;
+
   const connect = () => {
     if (stopped) return;
     clearTimers();
+    const myGen = ++wsGen;
+    const prevWs = ws;
+    ws = null;
+    if (prevWs) {
+      try {
+        prevWs.close?.(1000, "Reconnect");
+      } catch {
+        // catch-ok: 重连前关闭旧 socket 忽略已断开异常
+      }
+    }
     const wsUrl = buildNodeWsUrl(relayUrl, nodeId, token, deviceId);
+    let socket;
     try {
-      ws = wsFactory(wsUrl);
+      socket = wsFactory(wsUrl);
+      ws = socket;
     } catch (err) {
       onLog("warn", "uplink_ws_create_failed", {
         error: err instanceof Error ? err.message : String(err)
@@ -1112,7 +1134,10 @@ export function createNodeUplink({
       return;
     }
 
-    ws.addEventListener("open", () => {
+    const isCurrent = () => !stopped && myGen === wsGen && ws === socket;
+
+    socket.addEventListener("open", () => {
+      if (!isCurrent()) return;
       connected = true;
       retryDelayMs = 500;
       lastSnapshotDigest = "";
@@ -1120,17 +1145,20 @@ export function createNodeUplink({
 
       void callLocalHub(hubUrl, hubToken, "/events?since=0&limit=1")
         .then((res) => {
-          if (typeof res?.latestCursor === "number") lastCursor = res.latestCursor;
+          if (isCurrent() && typeof res?.latestCursor === "number") {
+            lastCursor = res.latestCursor;
+          }
         })
         .catch(() => {
           // catch-ok: 初次同步 cursor 失败时从 0 开始追赶事件流
         })
         .finally(() => {
+          if (!isCurrent() || !connected) return;
           sendFrame(
             normalizeNodeHello({
               nodeId,
               deviceId: deviceId || nodeId,
-              capabilities: [...PA_NODE_CAPABILITIES],
+              capabilities: [...UPLINK_CAPABILITIES],
               name: nodeName,
               platform: process.platform,
               arch: process.arch,
@@ -1140,14 +1168,16 @@ export function createNodeUplink({
             })
           );
           void fetchAndPushSnapshot(true);
+          if (eventTimer) clearInterval(eventTimer);
+          eventTimer = setInterval(() => void pollHubEvents(), eventPollMs);
         });
 
       snapshotTimer = setInterval(() => void fetchAndPushSnapshot(false), snapshotIntervalMs);
-      eventTimer = setInterval(() => void pollHubEvents(), eventPollMs);
       pingTimer = setInterval(() => sendFrame({ type: "ping", ts: Date.now() }), 20_000);
     });
 
-    ws.addEventListener("message", (evt) => {
+    socket.addEventListener("message", (evt) => {
+      if (!isCurrent()) return;
       const frame = safeParseJsonFrame(evt.data);
       if (!frame) return;
       if (frame.type === "cmd_dispatch") {
@@ -1157,15 +1187,20 @@ export function createNodeUplink({
       }
     });
 
-    ws.addEventListener("close", () => {
+    socket.addEventListener("close", (evt) => {
+      if (myGen !== wsGen || ws !== socket) return;
       connected = false;
       clearTimers();
       coalescer.flush();
       onLog("info", "uplink_disconnected", { nodeId });
+      if (evt?.code === 1008) {
+        stopped = true;
+        return;
+      }
       scheduleReconnect();
     });
 
-    ws.addEventListener("error", () => {
+    socket.addEventListener("error", () => {
       // catch-ok: 错误后紧随 close 事件处理退避重连
     });
   };
@@ -1178,18 +1213,20 @@ export function createNodeUplink({
   const stop = async () => {
     stopped = true;
     connected = false;
+    wsGen += 1;
     clearTimers();
     coalescer.dispose();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    const oldWs = ws;
+    ws = null;
     try {
-      ws?.close?.();
+      oldWs?.close?.();
     } catch {
       // catch-ok: 关闭阶段静默忽略已断开连接错误
     }
-    ws = null;
   };
 
   return {

@@ -3,6 +3,7 @@ import { type NodeDownlinkContext, executeNodeDownlinkCommand } from "./node-dow
 
 const MAX_ACTIVE_RTC_SESSIONS = 8;
 const DEFAULT_SIGNAL_TTL_MS = 30_000;
+const MAX_RTC_DATA_CHANNEL_BYTES = 200 * 1024;
 
 /** WebRTC DataChannel 仅允许只读查询与经 DispatchDedupLedger 幂等校验的派单，严禁绕过 HMAC 审批链路 */
 const RTC_ALLOWED_ACTIONS = new Set([
@@ -178,7 +179,8 @@ export class PaRtcBridge {
     params: { connGen: string; peerDeviceId: string; frame: Record<string, unknown> },
     createDownlinkCtx: (sendFrame: (f: Record<string, unknown>) => boolean) => NodeDownlinkContext,
     emitEvent: (ev: PaEventPayload) => void,
-    expected?: { relayEpoch: number; nodeId: string }
+    expected?: { relayEpoch: number; nodeId: string },
+    sendWssFallback?: (f: Record<string, unknown>) => boolean
   ): Promise<{ ok: boolean; error?: string }> {
     const connGen = String(params.connGen ?? "").trim();
     const peerDeviceId = String(params.peerDeviceId ?? "").trim();
@@ -222,6 +224,10 @@ export class PaRtcBridge {
           (session.nodeId !== undefined && session.nodeId !== expected.nodeId))
       ) {
         return false;
+      }
+      const serializedBytes = Buffer.byteLength(JSON.stringify(outFrame), "utf8");
+      if (serializedBytes > MAX_RTC_DATA_CHANNEL_BYTES) {
+        return sendWssFallback ? sendWssFallback(outFrame) : false;
       }
       emitEvent({
         type: "rtc_outbound_frame",
@@ -270,6 +276,9 @@ export class PaRtcBridge {
   ): void {
     if (this.sessions.size === 0) return;
     if (frame.type !== "node_events") return;
+    if (Buffer.byteLength(JSON.stringify(frame), "utf8") > MAX_RTC_DATA_CHANNEL_BYTES) {
+      return;
+    }
     for (const session of this.sessions.values()) {
       if (!session.open) continue;
       if (expected?.relayEpoch !== undefined && session.relayEpoch !== undefined && session.relayEpoch !== expected.relayEpoch) {

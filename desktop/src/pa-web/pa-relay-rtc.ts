@@ -220,6 +220,15 @@ export class PaWebRtcController {
     }
   }
 
+  handleSignalError(connGen: unknown): void {
+    const active = this.slot;
+    if (!active) return;
+    const incoming = String(connGen ?? "");
+    if (!incoming || incoming === active.connGen) {
+      this.close(false);
+    }
+  }
+
   handleSignal(frame: Record<string, unknown>): void {
     const active = this.slot;
     if (!active || String(frame.connGen ?? "") !== active.connGen) return;

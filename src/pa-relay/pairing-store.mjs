@@ -119,7 +119,7 @@ export function createLocalPairingStore({
     };
   };
 
-  const claimTicket = (rawClaim) => {
+  const claimTicket = (rawClaim, { clientIp = "" } = {}) => {
     cleanupExpired();
     const normalized = normalizePairClaimInput(rawClaim);
     if (!normalized.ok) {
@@ -135,8 +135,10 @@ export function createLocalPairingStore({
       pairCode: rawCode
     } = normalized.value;
 
+    const cleanIp = String(clientIp ?? "").trim() || "unknown";
+    const rateKey = `${cleanIp}|${cleanDeviceId}`;
     const nowMs = Date.now();
-    if (claimRateLimiter.isLocked(cleanDeviceId, nowMs)) {
+    if (claimRateLimiter.isLocked(rateKey, nowMs)) {
       return { ok: false, statusCode: 429, error: "pair_locked" };
     }
 
@@ -144,6 +146,10 @@ export function createLocalPairingStore({
     if (rawPairId) {
       target = pairings.get(rawPairId) ?? null;
       if (!target) {
+        const failRes = claimRateLimiter.recordFailure(rateKey, nowMs);
+        if (failRes.locked) {
+          return { ok: false, statusCode: 429, error: "pair_locked" };
+        }
         return { ok: false, statusCode: 404, error: "pair_not_found" };
       }
       if (target.status === "expired") {
@@ -173,7 +179,7 @@ export function createLocalPairingStore({
       target = openTickets.find((p) => p.pairCode === rawCode) ?? null;
       if (!target) {
         // 仅当系统恰好仅有 1 张 open 票据时累计其失败次数防换 deviceId 暴力枚举；
-        // 多张并发 open 票据并存时绝不连坐锁死无关票据，仅按发起 deviceId 限流锁定。
+        // 多张并发 open 票据并存时绝不连坐锁死无关票据，仅按发起 IP+deviceId 限流锁定。
         if (openTickets.length === 1) {
           const sole = openTickets[0];
           sole.attempts += 1;
@@ -186,7 +192,7 @@ export function createLocalPairingStore({
             error: locked ? "pair_locked" : "invalid_pair_code"
           };
         }
-        const failRes = claimRateLimiter.recordFailure(cleanDeviceId, nowMs);
+        const failRes = claimRateLimiter.recordFailure(rateKey, nowMs);
         return {
           ok: false,
           statusCode: failRes.statusCode,
@@ -195,7 +201,7 @@ export function createLocalPairingStore({
       }
     }
 
-    claimRateLimiter.reset(cleanDeviceId);
+    claimRateLimiter.reset(rateKey);
     const verifyCode = computePairVerifyCode(target.pairId, cleanDeviceId);
     const claimSecret = `eqcs_${crypto.randomBytes(24).toString("base64url")}`;
     target.status = "pending_approval";

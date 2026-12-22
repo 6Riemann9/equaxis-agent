@@ -221,6 +221,13 @@ class PaNodeInfo {
   factory PaNodeInfo.fromJson(Map<String, dynamic> json) {
     final wpRaw = _map(json['warmPool']);
     final nodeId = _str(json['nodeId']);
+    final seenPaths = <String>{};
+    final projects = <PaNodeProject>[];
+    for (final e in _list(json['projects'])) {
+      final proj = PaNodeProject.fromJson(_map(e));
+      if (proj.path.isEmpty || !seenPaths.add(proj.path)) continue;
+      projects.add(proj);
+    }
     return PaNodeInfo(
       nodeId: nodeId,
       name: _str(json['name'], nodeId),
@@ -228,7 +235,7 @@ class PaNodeInfo {
       online: _bool(json['online']),
       runningCount: _int(json['runningCount']),
       pendingApprovalCount: _int(json['pendingApprovalCount']),
-      projects: _list(json['projects']).map((e) => PaNodeProject.fromJson(_map(e))).toList(),
+      projects: projects,
       sessions: _list(json['sessions']).map((e) => PaNodeSessionSnapshot.fromJson(_map(e))).toList(),
       pendingApprovals: _list(json['pendingApprovals'])
           .map((e) => PaApprovalItem.fromJson(_map(e), fallbackNodeId: nodeId))

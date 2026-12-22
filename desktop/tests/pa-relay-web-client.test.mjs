@@ -403,3 +403,127 @@ test("PaRelayWebClient: WS RPC 关联、approve_action 跨 cmdId 匹配、事件
     client.dispose();
   }
 });
+
+test("PaRelayWebClient Wave 2 回归：node_events 去重、logout 先发 RTC bye、connGen 匹配报错、pairUrl 归一化与 consumed/403 停轮询", async () => {
+  const { PaRelayWebClient, PA_WEB_STORAGE_KEYS } = await loadPaRelayClientModule();
+  const storage = createMemoryStorage({
+    [PA_WEB_STORAGE_KEYS.token]: "tok_w2",
+    [PA_WEB_STORAGE_KEYS.activeNodeId]: "node-1"
+  });
+  const { factory, sockets } = createFakeWsFactory();
+  const events = [];
+
+  // 最小化 Fake RTCPeerConnection / DataChannel 验证 logout 先发 bye 且 connGen 不匹配不误关
+  const prevRtcPc = globalThis.RTCPeerConnection;
+  let fakeDc = null;
+  globalThis.RTCPeerConnection = class FakePc {
+    createDataChannel() {
+      fakeDc = { readyState: "open", send() {}, close() { fakeDc.readyState = "closed"; }, onopen: null, onclose: null, onerror: null, onmessage: null };
+      return fakeDc;
+    }
+    async createOffer() { return { type: "offer", sdp: "v=0" }; }
+    async setLocalDescription() {}
+    close() {}
+  };
+
+  let claimCount = 0;
+  let statusCallCount = 0;
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.endsWith("/api/pair/create")) {
+      return new Response(JSON.stringify({ ok: true, pairId: "pr_rel", pairCode: "123456", pairUrl: "#pair=pr_rel", expiresAt: "2099-01-01T00:00:00Z" }), { status: 200 });
+    }
+    if (u.endsWith("/api/pair/claim")) {
+      claimCount += 1;
+      await new Promise((r) => setTimeout(r, 40));
+      return new Response(JSON.stringify({ ok: true, pairId: "pr_c", verifyCode: "1122", claimSecret: "sec_1", expiresAt: "2099-01-01T00:00:00Z" }), { status: 200 });
+    }
+    if (u.includes("/api/pair/status?")) {
+      statusCallCount += 1;
+      if (statusCallCount === 1) {
+        return new Response(JSON.stringify({ ok: true, status: "consumed" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: false, error: "invalid_claim_secret" }), { status: 403 });
+    }
+    return new Response(JSON.stringify({ ok: false, error: "not_found" }), { status: 404 });
+  };
+
+  const client = new PaRelayWebClient({
+    storage,
+    origin: "https://relay.example.com",
+    locationHref: "https://relay.example.com/",
+    fetchImpl,
+    webSocketFactory: factory
+  });
+  client.api.onPaEvent((ev) => events.push(ev));
+
+  try {
+    // 1) paPairCreate 归一化相对 #pair=
+    const ticket = await client.api.paPairCreate({});
+    assert.equal(ticket.pairUrl, "https://relay.example.com/#pair=pr_rel");
+
+    client.connectWs();
+    const ws = sockets[0];
+    ws.triggerOpen();
+
+    // 2) node_events 去重 + streamId 轮换重置
+    ws.triggerFrame({
+      type: "node_events",
+      nodeId: "node-1",
+      events: [
+        { type: "text_delta", sessionId: "s1", streamId: "st-a", seq: 1, delta: "a1" },
+        { type: "text_delta", sessionId: "s1", streamId: "st-a", seq: 1, delta: "dup" },
+        { type: "text_delta", sessionId: "s1", streamId: "st-a", seq: 2, delta: "a2" },
+        { type: "text_delta", sessionId: "s1", streamId: "st-b", seq: 1, delta: "b1" }
+      ]
+    });
+    const evs1 = events.filter((e) => e.type === "node_events").flatMap((e) => e.events);
+    assert.deepEqual(evs1.map((e) => e.delta), ["a1", "a2", "b1"]);
+
+    // 3) 触发 RTC offer，验证不匹配 connGen 的 rtc_signal_error 不会误关通道
+    ws.triggerFrame({
+      type: "fleet_state",
+      nodes: [{ nodeId: "node-1", deviceId: "node-1", name: "N1", platform: "linux", online: true, capabilities: ["rtc_signal_v1"], projects: [], runningCount: 0, pendingApprovalCount: 0, warmPool: { ready: false, warming: false, hits: 0, misses: 0 }, sessions: [], pendingApprovals: [] }],
+      offlineQueue: []
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const offerFrame = ws.sentFrames.find((f) => f.type === "rtc_signal" && f.signalType === "offer");
+    assert.ok(offerFrame?.connGen);
+
+    ws.triggerFrame({ type: "rtc_signal_error", connGen: "wrong-gen", reason: "expired" });
+    assert.equal(fakeDc.readyState, "open", "mismatched connGen must not close active RTC slot");
+
+    // 4) logout() 必须在关闭 ws 之前发送 bye 信令，并清空 streamCursors
+    client.logout();
+    const byeIdx = ws.sentFrames.findIndex((f) => f.type === "rtc_signal" && f.signalType === "bye");
+    assert.ok(byeIdx >= 0, "logout must send RTC bye before closing WebSocket");
+    assert.equal(ws.closedWith?.code, 1000);
+
+    // 重新登录后，旧 streamId/seq 必须重新被接受
+    client.connectWithToken("tok_w2_relogin");
+    const ws2 = sockets[1];
+    ws2.triggerOpen();
+    events.length = 0;
+    ws2.triggerFrame({
+      type: "node_events",
+      nodeId: "node-1",
+      events: [{ type: "text_delta", sessionId: "s1", streamId: "st-b", seq: 1, delta: "b1-again" }]
+    });
+    assert.equal(events.filter((e) => e.type === "node_events").length, 1);
+
+    // 5) startPairClaim 并发防重入 + consumed 状态停轮询
+    client.logout();
+    await Promise.all([
+      client.startPairClaim({ pairCode: "123456" }),
+      client.startPairClaim({ pairCode: "123456" })
+    ]);
+    assert.equal(claimCount, 1, "overlapping startPairClaim must be ignored while in-flight");
+    await new Promise((r) => setTimeout(r, 1750));
+    assert.equal(client.getUiSnapshot().pendingPair, null, "consumed status must stop polling and clear pendingPair");
+    assert.equal(statusCallCount, 1);
+  } finally {
+    if (prevRtcPc === undefined) delete globalThis.RTCPeerConnection;
+    else globalThis.RTCPeerConnection = prevRtcPc;
+    client.dispose();
+  }
+});

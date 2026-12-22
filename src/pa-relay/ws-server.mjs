@@ -61,9 +61,23 @@ export function upgradeToWebSocket(req, socket, head, { maxMessageBytes = DEFAUL
   let fragChunks = [];
   let fragBytes = 0;
 
+  const truncateCloseReason = (reason, maxBytes = 123) => {
+    const buf = Buffer.from(String(reason ?? ""), "utf8");
+    if (buf.length <= maxBytes) return buf;
+    let end = maxBytes;
+    while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+      end -= 1;
+    }
+    return buf.subarray(0, end);
+  };
+
   const cleanup = () => {
     if (closed) return;
     closed = true;
+    buffer = Buffer.alloc(0);
+    fragOpcode = 0;
+    fragChunks = [];
+    fragBytes = 0;
     emitter.readyState = 3;
     emitter.emit("close");
   };
@@ -83,7 +97,7 @@ export function upgradeToWebSocket(req, socket, head, { maxMessageBytes = DEFAUL
   emitter.close = (code = 1000, reason = "") => {
     if (closed) return;
     try {
-      const reasonBuf = Buffer.from(String(reason).slice(0, 120), "utf8");
+      const reasonBuf = truncateCloseReason(reason, 123);
       const body = Buffer.allocUnsafe(2 + reasonBuf.length);
       body.writeUInt16BE(code, 0);
       reasonBuf.copy(body, 2);
@@ -97,18 +111,39 @@ export function upgradeToWebSocket(req, socket, head, { maxMessageBytes = DEFAUL
   };
 
   const pump = () => {
-    while (buffer.length >= 2) {
+    while (!closed && buffer.length >= 2) {
       const b0 = buffer[0];
       const b1 = buffer[1];
       const fin = (b0 & 0x80) !== 0;
+      const rsv = b0 & 0x70;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
+      if (rsv !== 0) {
+        emitter.close(1002, "Reserved RSV bits must be 0");
+        return;
+      }
       if (!masked) {
         // RFC 6455 §5.1：服务端收到未掩码的客户端帧必须以 1002 Protocol Error 关闭连接
         emitter.close(1002, "Client frames must be masked");
         return;
       }
+      const isControl = (opcode & 0x08) !== 0;
+      const isValidOpcode =
+        opcode === 0x0 ||
+        opcode === 0x1 ||
+        opcode === 0x2 ||
+        opcode === 0x8 ||
+        opcode === 0x9 ||
+        opcode === 0x0a;
+      if (!isValidOpcode) {
+        emitter.close(1002, "Reserved opcode");
+        return;
+      }
       let payloadLen = b1 & 0x7f;
+      if (isControl && (!fin || payloadLen > 125)) {
+        emitter.close(1002, "Invalid control frame");
+        return;
+      }
       let offset = 2;
 
       if (payloadLen === 126) {
@@ -154,11 +189,20 @@ export function upgradeToWebSocket(req, socket, head, { maxMessageBytes = DEFAUL
       if (opcode === 0x0a) continue;
 
       if (opcode !== 0x0) {
+        if (fragOpcode !== 0) {
+          emitter.close(1002, "Unexpected data frame during fragmentation");
+          return;
+        }
         fragOpcode = opcode;
         fragChunks = [payload];
         fragBytes = payload.length;
       } else {
+        if (fragOpcode === 0) {
+          emitter.close(1002, "Unexpected continuation frame");
+          return;
+        }
         if (fragBytes + payload.length > maxBytes) {
+          fragOpcode = 0;
           fragChunks = [];
           fragBytes = 0;
           emitter.close(1009, "Fragmented message too large");
@@ -169,10 +213,12 @@ export function upgradeToWebSocket(req, socket, head, { maxMessageBytes = DEFAUL
       }
 
       if (fin) {
+        const completedOpcode = fragOpcode;
         const full = fragChunks.length === 1 ? fragChunks[0] : Buffer.concat(fragChunks);
+        fragOpcode = 0;
         fragChunks = [];
         fragBytes = 0;
-        if (fragOpcode === 0x1 || fragOpcode === 0x2) {
+        if (completedOpcode === 0x1 || completedOpcode === 0x2) {
           emitter.emit("message", full.toString("utf8"));
         }
       }
@@ -180,6 +226,7 @@ export function upgradeToWebSocket(req, socket, head, { maxMessageBytes = DEFAUL
   };
 
   socket.on("data", (chunk) => {
+    if (closed) return;
     if (buffer.length + chunk.length > maxBytes + 64 * 1024) {
       buffer = Buffer.alloc(0);
       emitter.close(1009, "Receive buffer limit exceeded");

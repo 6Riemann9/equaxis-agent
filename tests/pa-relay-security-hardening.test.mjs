@@ -607,3 +607,266 @@ test("ws-server 严格执行 RFC 6455 掩码校验 (1002) 与分片消息总字�
   assert.equal(closeCode2, 1009);
   c2.socket.destroy();
 });
+
+test("PA Relay 安全加固回归：定向 RTC 信令、devices/list_devices 鉴权、pair_pending 过滤、CSP、离线队列按节点隔离与重连顶号顺序", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-pa-wave2-"));
+  const masterToken = generateRelayToken();
+  const relay = await startLocalPaRelay({
+    port: 0,
+    token: masterToken,
+    stateFile: path.join(tempDir, "relay-state.json")
+  });
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  // 1) PWA HTML 响应包含严格 CSP
+  const htmlRes = await fetch(`${relay.baseUrl}/`);
+  const csp = htmlRes.headers.get("content-security-policy") || "";
+  assert.match(csp, /default-src 'self'/);
+  assert.match(csp, /object-src 'none'/);
+  assert.match(csp, /base-uri 'none'/);
+
+  // 2) 配对 node-a, node-b (role=node), desk-1 (role=desktop), client-1 (role=client)
+  const pairDevice = async (deviceId, role) => {
+    const tkt = await (
+      await fetch(`${relay.baseUrl}/api/pair/create`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+        body: "{}"
+      })
+    ).json();
+    const clm = await (
+      await fetch(`${relay.baseUrl}/api/pair/claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pairCode: tkt.pairCode, deviceId, deviceName: deviceId, role, platform: "linux" })
+      })
+    ).json();
+    await fetch(`${relay.baseUrl}/api/pair/approve`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ pairId: tkt.pairId })
+    });
+    const st = await (
+      await fetch(`${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(tkt.pairId)}&deviceId=${encodeURIComponent(deviceId)}`, {
+        headers: { "X-Equaxis-Claim-Secret": clm.claimSecret }
+      })
+    ).json();
+    return st.deviceToken;
+  };
+
+  const tokNodeA = await pairDevice("node-a", "node");
+  const tokNodeB = await pairDevice("node-b", "node");
+  const tokDesk = await pairDevice("desk-1", "desktop");
+  const tokClient = await pairDevice("client-1", "client");
+
+  // 3) GET /api/devices 对 role=node 返回 403 forbidden_node_role
+  const nodeDevicesRes = await fetch(`${relay.baseUrl}/api/devices`, {
+    headers: { Authorization: `Bearer ${tokNodeA}` }
+  });
+  assert.equal(nodeDevicesRes.status, 403);
+  assert.deepEqual(await nodeDevicesRes.json(), { ok: false, error: "forbidden_node_role" });
+
+  // 4) pair_not_found 计入 IP+deviceId 限流，第 5 次返回 429 pair_locked，不影响其他 deviceId
+  for (let i = 1; i <= 5; i += 1) {
+    const missRes = await fetch(`${relay.baseUrl}/api/pair/claim`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pairId: "pr_missing_xyz", deviceId: "scanner-dev", role: "client" })
+    });
+    assert.equal(missRes.status, i === 5 ? 429 : 404);
+  }
+  const otherMiss = await fetch(`${relay.baseUrl}/api/pair/claim`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pairId: "pr_missing_xyz", deviceId: "other-dev", role: "client" })
+  });
+  assert.equal(otherMiss.status, 404);
+
+  const wsBase = relay.baseUrl.replace("http://", "ws://");
+  const openWs = async (pathWithQuery) => {
+    const ws = new globalThis.WebSocket(`${wsBase}${pathWithQuery}`);
+    const msgs = [];
+    ws.addEventListener("message", (e) => msgs.push(JSON.parse(String(e.data))));
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve, { once: true });
+      ws.addEventListener("error", reject, { once: true });
+    });
+    return { ws, msgs };
+  };
+
+  const nodeA = await openWs(`/ws/node?nodeId=node-a&token=${encodeURIComponent(tokNodeA)}`);
+  const nodeB = await openWs(`/ws/node?nodeId=node-b&token=${encodeURIComponent(tokNodeB)}`);
+  const deskNode = await openWs(`/ws/node?nodeId=desk-1&token=${encodeURIComponent(tokDesk)}`);
+  const deskClient = await openWs(`/ws/client?token=${encodeURIComponent(tokDesk)}`);
+  const phone = await openWs(`/ws/client?token=${encodeURIComponent(tokClient)}`);
+  t.after(() => {
+    for (const s of [nodeA, nodeB, deskNode, deskClient, phone]) {
+      try { s.ws.close(); } catch { /* catch-ok: 测试清理 */ }
+    }
+  });
+
+  // 5) WS list_devices 对 role=node 返回 forbidden_node_role
+  nodeA.ws.send(JSON.stringify({ type: "list_devices", cmdId: "ld-node" }));
+  const ldRes = await waitForMsg(nodeA.msgs, (m) => m.cmdId === "ld-node", "node list_devices forbidden");
+  assert.equal(ldRes.ok, false);
+  assert.equal(ldRes.error, "forbidden_node_role");
+
+  // 6) pair_pending 仅广播给 client 与 master/desktop 节点，绝不泄露给 role=node
+  const pendTkt = await (
+    await fetch(`${relay.baseUrl}/api/pair/create`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+      body: "{}"
+    })
+  ).json();
+  await fetch(`${relay.baseUrl}/api/pair/claim`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pairCode: pendTkt.pairCode, deviceId: "new-phone", role: "client" })
+  });
+  await waitForMsg(deskNode.msgs, (m) => m.type === "pair_pending", "desktop node pair_pending");
+  await waitForMsg(phone.msgs, (m) => m.type === "pair_pending", "client pair_pending");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(nodeA.msgs.some((m) => m.type === "pair_pending"), false);
+
+  // 7) 定向 RTC 信令：禁 node 发 offer、禁 node 发给 node、禁 client 发 answer 或发给纯 client
+  const futureExp = Date.now() + 30_000;
+  nodeA.ws.send(JSON.stringify({ type: "rtc_signal", connGen: "n-offer", targetDeviceId: "client-1", signalType: "offer", expiresAt: futureExp }));
+  nodeA.ws.send(JSON.stringify({ type: "rtc_signal", connGen: "n-to-n", targetDeviceId: "node-b", signalType: "answer", expiresAt: futureExp }));
+  nodeA.ws.send(JSON.stringify({ type: "rtc_signal", connGen: "n-to-nid", targetDeviceId: "desk-1", targetNodeId: "desk-1", signalType: "candidate", expiresAt: futureExp }));
+  phone.ws.send(JSON.stringify({ type: "rtc_signal", connGen: "c-ans", targetDeviceId: "node-a", signalType: "answer", expiresAt: futureExp }));
+  phone.ws.send(JSON.stringify({ type: "rtc_signal", connGen: "c-to-c", targetDeviceId: "desk-1", signalType: "offer", expiresAt: futureExp }));
+
+  for (const [sock, gen] of [
+    [nodeA, "n-offer"],
+    [nodeA, "n-to-n"],
+    [nodeA, "n-to-nid"],
+    [phone, "c-ans"]
+  ]) {
+    const err = await waitForMsg(sock.msgs, (m) => m.type === "rtc_signal_error" && m.connGen === gen, gen);
+    assert.equal(err.reason, "forbidden_node_role", `${gen} must fail forbidden_node_role`);
+  }
+  // client -> desktop 双通道发 offer 只应落到 deskNode，不得回流 deskClient
+  await waitForMsg(deskNode.msgs, (m) => m.type === "rtc_signal" && m.connGen === "c-to-c", "deskNode receives offer");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(deskClient.msgs.some((m) => m.type === "rtc_signal" && m.connGen === "c-to-c"), false);
+
+  // node -> desktop 双通道发 answer 只应落到 deskClient，不得回流 deskNode
+  nodeA.ws.send(JSON.stringify({ type: "rtc_signal", connGen: "n-to-dc", targetDeviceId: "desk-1", signalType: "answer", payload: {}, expiresAt: futureExp }));
+  await waitForMsg(deskClient.msgs, (m) => m.type === "rtc_signal" && m.connGen === "n-to-dc", "deskClient receives answer");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(deskNode.msgs.some((m) => m.type === "rtc_signal" && m.connGen === "n-to-dc"), false);
+
+  // 8) 节点重连顶号：新 socket 先接管 nodeSockets，旧 socket 关闭不得把在线状态打为 false
+  const nodeA2 = await openWs(`/ws/node?nodeId=node-a&token=${encodeURIComponent(tokNodeA)}`);
+  t.after(() => { try { nodeA2.ws.close(); } catch { /* catch-ok: 测试清理 */ } });
+  await new Promise((r) => setTimeout(r, 80));
+  const afterReplace = relay.getFleetState().nodes.find((n) => n.nodeId === "node-a");
+  assert.equal(afterReplace?.online, true, "replaced node socket must remain online");
+
+  // 9) 离线队列按 nodeId 作用域隔离：cross-node cmdId 冲突拒收；其他节点 ACK 不得误删
+  nodeA2.ws.close();
+  await waitForMsg(phone.msgs, (m) => m.type === "fleet_state" && m.nodes?.some((n) => n.nodeId === "node-a" && !n.online), "node-a offline");
+  phone.ws.send(JSON.stringify({ type: "client_cmd", cmdId: "shared-oq-1", nodeId: "node-a", action: "dispatch_task", payload: { prompt: "a1" } }));
+  await waitForMsg(phone.msgs, (m) => m.type === "cmd_result" && m.cmdId === "shared-oq-1" && m.queuedOffline === true, "node-a queued");
+
+  // node-b 上线后发送相同 cmdId 的 cmd_result，不得清除 node-a 的离线任务
+  nodeB.ws.send(JSON.stringify({ type: "cmd_result", cmdId: "shared-oq-1", action: "dispatch_task", ok: true }));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(relay.getFleetState().offlineQueue.some((x) => x.id === "shared-oq-1" && x.nodeId === "node-a"), true);
+
+  // node-b 也离线后入队相同 cmdId 必须返回 cmd_id_conflict
+  nodeB.ws.close();
+  await waitForMsg(phone.msgs, (m) => m.type === "fleet_state" && m.nodes?.some((n) => n.nodeId === "node-b" && !n.online), "node-b offline");
+  const conflictStartIdx = phone.msgs.length;
+  phone.ws.send(JSON.stringify({ type: "client_cmd", cmdId: "shared-oq-1", nodeId: "node-b", action: "dispatch_task", payload: { prompt: "b1" } }));
+  const conflict = await waitForMsg(
+    phone.msgs,
+    (m) => m.type === "cmd_result" && m.cmdId === "shared-oq-1" && m.nodeId === "node-b" && m.error === "cmd_id_conflict",
+    "cross-node conflict"
+  );
+  assert.ok(conflictStartIdx <= phone.msgs.indexOf(conflict));
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.error, "cmd_id_conflict");
+
+  // 带错误 nodeId 的 drop_offline_item 不得误删 node-a 的队列项
+  phone.ws.send(JSON.stringify({ type: "drop_offline_item", id: "shared-oq-1", nodeId: "node-b" }));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(relay.getFleetState().offlineQueue.some((x) => x.id === "shared-oq-1" && x.nodeId === "node-a"), true);
+});
+
+test("ws-server 严格校验 RSV/保留操作码/控制帧/分片状态机与 UTF-8 安全 Close reason 截断", async (t) => {
+  const srv = http.createServer();
+  const sockets = [];
+  srv.on("upgrade", (req, socket, head) => {
+    const ws = upgradeToWebSocket(req, socket, head, { maxMessageBytes: 4096 });
+    if (ws) sockets.push(ws);
+  });
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const { port } = srv.address();
+  t.after(() => new Promise((resolve) => srv.close(resolve)));
+
+  const expectCloseCode = async (frames) => {
+    const conn = await sendRawUpgrade(port, "/");
+    assert.equal(conn.statusCode, 101);
+    const code = await new Promise((resolve) => {
+      conn.socket.on("data", (buf) => {
+        if (buf.length >= 4 && (buf[0] & 0x0f) === 0x8) resolve(buf.readUInt16BE(2));
+      });
+      for (const f of frames) conn.socket.write(f);
+    });
+    conn.socket.destroy();
+    return code;
+  };
+
+  // RSV1 置位 -> 1002
+  const rsvFrame = buildClientWsFrame(0x1, Buffer.from("hi"));
+  rsvFrame[0] |= 0x40;
+  assert.equal(await expectCloseCode([rsvFrame]), 1002);
+
+  // 保留 opcode 0x3 -> 1002
+  assert.equal(await expectCloseCode([buildClientWsFrame(0x3, Buffer.from("bad"))]), 1002);
+
+  // 分片控制帧 ping -> 1002
+  assert.equal(await expectCloseCode([buildClientWsFrame(0x9, Buffer.from("p"), { fin: false })]), 1002);
+
+  // 超长控制帧 (>125B) -> 1002
+  assert.equal(await expectCloseCode([buildClientWsFrame(0x9, Buffer.alloc(126, 0x61))]), 1002);
+
+  // 孤立续传帧 -> 1002
+  assert.equal(await expectCloseCode([buildClientWsFrame(0x0, Buffer.from("orphan"))]), 1002);
+
+  // 分片中途插入新的数据帧 -> 1002
+  assert.equal(
+    await expectCloseCode([
+      buildClientWsFrame(0x1, Buffer.from("part1"), { fin: false }),
+      buildClientWsFrame(0x1, Buffer.from("part2"), { fin: true })
+    ]),
+    1002
+  );
+
+  // 正常分片结束后 fragOpcode 必须归零，随后发送单独文本帧仍能正常解析；超长中文 Close reason 安全截断 <=123B
+  const cOk = await sendRawUpgrade(port, "/");
+  const serverWs = sockets[sockets.length - 1];
+  const received = [];
+  serverWs.on("message", (msg) => received.push(msg));
+  cOk.socket.write(buildClientWsFrame(0x1, Buffer.from("hel"), { fin: false }));
+  cOk.socket.write(buildClientWsFrame(0x0, Buffer.from("lo"), { fin: true }));
+  cOk.socket.write(buildClientWsFrame(0x1, Buffer.from("next"), { fin: true }));
+  await waitForMsg(received, (m) => m === "next", "post-fragment text frame");
+  assert.deepEqual(received, ["hello", "next"]);
+
+  const closeBuf = await new Promise((resolve) => {
+    cOk.socket.once("data", resolve);
+    serverWs.close(1000, "中".repeat(60));
+  });
+  const reasonLen = closeBuf[1] & 0x7f;
+  assert.ok(reasonLen <= 125, "close frame payload must be <= 125 bytes");
+  const reasonBytes = closeBuf.subarray(4, 2 + reasonLen);
+  assert.ok(reasonBytes.length <= 123);
+  assert.equal(reasonBytes.toString("utf8").includes("\ufffd"), false, "UTF-8 close reason must not split characters");
+  cOk.socket.destroy();
+});

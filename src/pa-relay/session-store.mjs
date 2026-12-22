@@ -883,14 +883,16 @@ export function readDiskSessionHistory({
     if (entry.type === "thinking_level_change" && typeof entry.thinkingLevel === "string" && entry.thinkingLevel) {
       thinkingLevel = entry.thinkingLevel;
     } else if (entry.type === "model_change" && entry.provider && entry.modelId) {
-      model = { provider: String(entry.provider), modelId: String(entry.modelId) };
+      const modelId = String(entry.modelId);
+      model = { provider: String(entry.provider), id: modelId, modelId };
     } else if (
       entry.type === "message" &&
       entry.message?.role === "assistant" &&
       entry.message.provider &&
       entry.message.model
     ) {
-      model = { provider: String(entry.message.provider), modelId: String(entry.message.model) };
+      const modelId = String(entry.message.model);
+      model = { provider: String(entry.message.provider), id: modelId, modelId };
     }
   }
 

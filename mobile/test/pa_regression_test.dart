@@ -8,6 +8,8 @@ import 'package:equaxis_mobile/theme/equaxis_theme.dart';
 import 'package:equaxis_mobile/transport/pa_transport.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'pa_protocol_and_controller_test.dart';
 
@@ -1720,5 +1722,288 @@ void main() {
       ctrl.cancelPendingPair();
       await tester.pump();
     });
+
+    test('Wave 2 回归：project/model 去重、willRetry、resume_session 游标与 navGen、离线 flush 绑定、目录/Diff 断连错误及 consumed/403 停轮询', () async {
+      // 1) PaNodeInfo.fromJson 按 path 去重 projects
+      final nodeInfo = PaNodeInfo.fromJson({
+        'nodeId': 'n1',
+        'name': 'N1',
+        'online': true,
+        'projects': [
+          {'name': 'First', 'path': '/repo'},
+          {'name': 'Dup', 'path': '/repo'},
+          {'name': 'Second', 'path': '/repo2'},
+        ],
+      });
+      expect(nodeInfo.projects.map((p) => p.name).toList(), ['First', 'Second']);
+
+      // 2) Controller 回归
+      final store = PaLocalStore(MemoryKvBackend());
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(store: store, transport: transport);
+      addTearDown(ctrl.dispose);
+
+      await ctrl.connectManual(relayUrl: 'https://relay.example.com', token: 'tok_w2');
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.open));
+      transport.emitFrame({
+        'type': 'fleet_state',
+        'nodes': [
+          {
+            'nodeId': 'win-1',
+            'name': 'Win',
+            'platform': 'win32',
+            'online': true,
+            'projects': [
+              {'name': 'App', 'path': '/app'},
+            ],
+            'sessions': [],
+            'pendingApprovals': [],
+          },
+        ],
+        'offlineQueue': [],
+      });
+      await pumpEventQueue();
+
+      // get_models 去重
+      final modelsCmd = transport.sentFrames.lastWhere((f) => f['action'] == 'get_models');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': modelsCmd['cmdId'],
+        'nodeId': 'win-1',
+        'action': 'get_models',
+        'ok': true,
+        'data': {
+          'models': [
+            {'provider': 'anthropic', 'id': 'claude', 'name': 'Claude A', 'configured': true},
+            {'provider': 'anthropic', 'id': 'claude', 'name': 'Claude Dup', 'configured': true},
+            {'provider': 'openai', 'id': 'gpt', 'name': 'GPT', 'configured': true},
+          ],
+        },
+      });
+      await pumpEventQueue();
+      expect(ctrl.currentModels.length, 2);
+      expect(ctrl.currentModels.first.name, 'Claude A');
+
+      // 离线 flush dispatch_task (req == null && activeSessionId.isEmpty) 绑定活跃会话
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': 'offline_flushed_1',
+        'nodeId': 'win-1',
+        'action': 'dispatch_task',
+        'ok': true,
+        'data': {'sessionId': 's-flushed', 'cwd': '/app'},
+      });
+      await pumpEventQueue();
+      expect(ctrl.activeSessionId, 's-flushed');
+
+      // agent_end willRetry == true 不得清除 streaming 与 isRunning
+      ctrl.onNodeEvent('win-1', PaStreamEvent.fromJson({'type': 'status', 'sessionId': 's-flushed', 'isRunning': true}));
+      ctrl.onNodeEvent('win-1', PaStreamEvent.fromJson({'type': 'text_delta', 'sessionId': 's-flushed', 'messageId': 'm1', 'streamId': 'st-old', 'seq': 5, 'delta': 'hi'}));
+      ctrl.onNodeEvent('win-1', PaStreamEvent.fromJson({'type': 'agent_end', 'sessionId': 's-flushed', 'willRetry': true}));
+      expect(ctrl.activeThread?.isRunning, isTrue);
+      expect(ctrl.activeThread?.messages.last.streaming, isTrue);
+
+      // resume_session: 空 sessionId 回退到 req.sessionId/activeSessionId，并在 snapshotRequired 时同步游标
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': 'unknown_resume_1',
+        'nodeId': 'win-1',
+        'action': 'resume_session',
+        'ok': true,
+        'data': {
+          'sessionId': '',
+          'snapshotRequired': true,
+          'streamId': 'st-new',
+          'lastSeq': 2,
+          'events': [],
+        },
+      });
+      await pumpEventQueue();
+      expect(ctrl.activeThread?.streamId, 'st-new');
+      expect(ctrl.activeThread?.lastSeq, 2);
+      expect(transport.sentFrames.last['action'], 'get_session_history');
+
+      // loadFiles 切换未缓存目录先清空 _filesOverview；断连时表面错误
+      ctrl.loadFiles(dirPath: '');
+      final listRoot = transport.sentFrames.lastWhere((f) => f['action'] == 'list_files');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': listRoot['cmdId'],
+        'nodeId': 'win-1',
+        'action': 'list_files',
+        'ok': true,
+        'data': {
+          'ok': true,
+          'root': '/app',
+          'dirPath': '',
+          'nodes': [
+            {'name': 'a.dart', 'relPath': 'a.dart', 'kind': 'file', 'size': 10},
+          ],
+        },
+      });
+      await pumpEventQueue();
+      expect(ctrl.filesOverview.nodes.length, 1);
+
+      ctrl.loadFiles(dirPath: 'sub');
+      expect(ctrl.filesOverview.dirPath, 'sub');
+      expect(ctrl.filesOverview.nodes, isEmpty);
+
+      // 断连时即便已有 diff files 也必须提示错误
+      ctrl.loadDiff();
+      final diffCmd = transport.sentFrames.lastWhere((f) => f['action'] == 'get_diff');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': diffCmd['cmdId'],
+        'nodeId': 'win-1',
+        'action': 'get_diff',
+        'ok': true,
+        'data': {
+          'ok': true,
+          'cwd': '/app',
+          'branch': 'main',
+          'files': [
+            {'path': 'a.dart', 'status': 'modified', 'added': 1, 'removed': 0},
+          ],
+        },
+      });
+      await pumpEventQueue();
+      ctrl.loadDiff();
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.closed, error: 'net down'));
+      await pumpEventQueue();
+      expect(ctrl.diffOverview.ok, isFalse);
+      expect(ctrl.diffOverview.error, contains('连接已断开'));
+    });
+
+    test('DefaultPaTransportClient 非 JSON 错误体回退 HTTP 状态码报错且 _startPairPoll 在 consumed/403 停轮询', () async {
+      var httpCalls = 0;
+      final mockHttp = MockClient((req) async {
+        httpCalls += 1;
+        if (req.url.path == '/api/devices') {
+          return http.Response('<html>502 Bad Gateway</html>', 502);
+        }
+        if (req.url.path == '/api/pair/claim') {
+          return http.Response(
+            jsonEncode({'ok': true, 'pairId': 'pr_403', 'verifyCode': '9999', 'claimSecret': 'cs_1', 'expiresAt': '2099-01-01T00:00:00Z'}),
+            200,
+          );
+        }
+        return http.Response(jsonEncode({'ok': false, 'error': 'invalid_claim_secret'}), 403);
+      });
+      final realTransport = DefaultPaTransportClient(httpClient: mockHttp);
+      await expectLater(
+        () => realTransport.listDevices(relayUrl: 'https://relay.example.com', token: 'tok'),
+        throwsA(isA<StateError>().having((e) => e.message, 'message', 'HTTP 502')),
+      );
+      expect(httpCalls, 1);
+
+      final store403 = PaLocalStore(MemoryKvBackend());
+      final ctrl403 = PaController(store: store403, transport: realTransport);
+      addTearDown(ctrl403.dispose);
+      await ctrl403.claimPairing(relayOverride: 'https://relay.example.com', pairCode: '112233');
+      await Future<void>.delayed(const Duration(milliseconds: 1750));
+      expect(ctrl403.pendingPair, isNull);
+      expect(ctrl403.authError, contains('凭证校验失败'));
+      expect(httpCalls, 3);
+
+      final store = PaLocalStore(MemoryKvBackend());
+      final fakeClient = _ConsumedPairTransport();
+      final ctrl = PaController(store: store, transport: fakeClient);
+      addTearDown(ctrl.dispose);
+
+      await ctrl.claimPairing(relayOverride: 'https://relay.example.com', pairCode: '112233');
+      expect(ctrl.pendingPair, isNotNull);
+      await Future<void>.delayed(const Duration(milliseconds: 1750));
+      expect(ctrl.pendingPair, isNull);
+      expect(ctrl.authError, contains('已被使用'));
+      expect(fakeClient.pollCalls, 1);
+    });
+
+    testWidgets('ChatScreen: blocked 审批禁用允许按钮，ask_user 提供跳过与空输入拦截，模型下拉去重', (tester) async {
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final store = PaLocalStore(MemoryKvBackend());
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(store: store, transport: transport);
+      addTearDown(ctrl.dispose);
+
+      await ctrl.connectManual(relayUrl: 'https://relay.example.com', token: 'tok_ui');
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.open));
+      transport.emitFrame({
+        'type': 'fleet_state',
+        'nodes': [
+          {
+            'nodeId': 'win-1',
+            'name': 'Win',
+            'platform': 'win32',
+            'online': true,
+            'projects': [{'name': 'App', 'path': '/app'}],
+            'sessions': [],
+            'pendingApprovals': [
+              {
+                'id': 'apr_blocked',
+                'sessionId': 's1',
+                'toolName': 'bash',
+                'risk': 'blocked',
+                'summary': 'rm -rf /',
+              },
+              {
+                'id': 'apr_ask',
+                'sessionId': 's1',
+                'toolName': 'ask_user',
+                'interactionKind': 'ask_user',
+                'risk': 'low',
+                'reason': '请输入名称',
+                'options': [],
+              },
+            ],
+          },
+        ],
+        'offlineQueue': [],
+      });
+
+      await tester.pumpWidget(EquaxisMobileApp(controller: ctrl));
+      await tester.pumpAndSettle();
+
+      // blocked 审批不允许点击「允许一次」
+      final allowBtn = tester.widget<FilledButton>(find.widgetWithText(FilledButton, '允许一次'));
+      expect(allowBtn.onPressed, isNull);
+
+      // ask_user 空输入时「提交」按钮禁用，且「跳过」发送 deny
+      final submitBtn = tester.widget<FilledButton>(find.widgetWithText(FilledButton, '提交'));
+      expect(submitBtn.onPressed, isNull);
+
+      await tester.tap(find.widgetWithText(TextButton, '跳过'));
+      await tester.pump();
+      final denyFrame = transport.sentFrames.lastWhere((f) => f['type'] == 'approve_action');
+      expect(denyFrame['approvalId'], 'apr_ask');
+      expect(denyFrame['decision'], 'deny');
+    });
   });
+}
+
+class _ConsumedPairTransport extends FakePaTransportClient {
+  int pollCalls = 0;
+
+  @override
+  Future<({String pairId, String verifyCode, String expiresAt})> claimPair({
+    required String relayUrl,
+    required String deviceId,
+    required String deviceName,
+    String? pairId,
+    String? pairCode,
+  }) async {
+    return (pairId: 'pr_consumed', verifyCode: '4321', expiresAt: '2099-01-01T00:00:00Z');
+  }
+
+  @override
+  Future<({String status, String? deviceToken, String? deviceId})> readPairStatus({
+    required String relayUrl,
+    required String pairId,
+    required String deviceId,
+  }) async {
+    pollCalls += 1;
+    return (status: 'consumed', deviceToken: null, deviceId: deviceId);
+  }
 }

@@ -566,6 +566,14 @@ extension PaControllerDispatch on PaController {
       return;
     }
 
+    if (_filesOverview.dirPath != cleanDir) {
+      _filesOverview = PaRemoteFilesOverview(
+        ok: true,
+        root: _filesOverview.root,
+        dirPath: cleanDir,
+        nodes: const [],
+      );
+    }
     _filesLoading = true;
     _safeNotify();
     final sent = _sendCommand(

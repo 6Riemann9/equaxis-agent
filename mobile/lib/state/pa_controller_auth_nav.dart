@@ -161,20 +161,32 @@ extension PaControllerAuthNav on PaController {
           }
           _showNotice('配对成功，正在连接舰队');
           await connect();
-        } else if (st.status == 'rejected' || st.status == 'expired') {
+        } else if (st.status == 'rejected' ||
+            st.status == 'expired' ||
+            st.status == 'consumed') {
           _pairPollTimer?.cancel();
           _pairPollTimer = null;
           _pendingPair = null;
-          _authError = st.status == 'rejected' ? '电脑已拒绝本次配对请求' : '配对码已过期，请重新生成';
+          _authError = st.status == 'rejected'
+              ? '电脑已拒绝本次配对请求'
+              : st.status == 'consumed'
+                  ? '配对票据已被使用，请重新生成'
+                  : '配对码已过期，请重新生成';
           _safeNotify();
         }
       } catch (err) {
         if (_disposed || _pairGen != pairGen || _pendingPair?.pairId != pairId) return;
-        if (err.toString().contains('pair_not_found')) {
+        final msg = err.toString();
+        if (msg.contains('pair_not_found') ||
+            msg.contains('claim_secret_required') ||
+            msg.contains('invalid_claim_secret') ||
+            msg.contains('device_mismatch')) {
           _pairPollTimer?.cancel();
           _pairPollTimer = null;
           _pendingPair = null;
-          _authError = '配对票据已失效，请重试';
+          _authError = msg.contains('pair_not_found')
+              ? '配对票据已失效，请重试'
+              : '配对凭证校验失败，请重新生成配对码';
           _safeNotify();
         }
       } finally {

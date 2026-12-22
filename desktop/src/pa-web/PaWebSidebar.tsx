@@ -58,12 +58,18 @@ export const PaWebSidebar: React.FC<PaWebSidebarProps> = ({
   const [creatingPair, setCreatingPair] = useState(false);
   const [copiedPairUrl, setCopiedPairUrl] = useState(false);
   const [busyDeviceId, setBusyDeviceId] = useState<string | null>(null);
+  const [devicesLoaded, setDevicesLoaded] = useState(false);
+  const [pendingPairsLoaded, setPendingPairsLoaded] = useState(false);
 
   const nodes = paState?.fleet.nodes ?? [];
   const devices =
-    paAuthorizedDevices.length > 0 ? paAuthorizedDevices : (paState?.fleet.devices ?? []);
+    devicesLoaded || paAuthorizedDevices.length > 0
+      ? paAuthorizedDevices
+      : (paState?.fleet.devices ?? []);
   const pendingPairs =
-    paPendingPairs.length > 0 ? paPendingPairs : (paState?.fleet.pendingPairs ?? []);
+    pendingPairsLoaded || paPendingPairs.length > 0
+      ? paPendingPairs
+      : (paState?.fleet.pendingPairs ?? []);
 
   const connLabel =
     snap.connStatus === "open"
@@ -103,14 +109,18 @@ export const PaWebSidebar: React.FC<PaWebSidebarProps> = ({
 
   const handleDevicesToggle = (e: React.SyntheticEvent<HTMLDetailsElement>) => {
     if (e.currentTarget.open) {
-      void paRefreshDevices();
+      void paRefreshDevices().then(() => {
+        setDevicesLoaded(true);
+        setPendingPairsLoaded(true);
+      });
     }
   };
 
   const handleRevoke = async (deviceId: string) => {
     setBusyDeviceId(deviceId);
     try {
-      await paRevokeDevice(deviceId);
+      const ok = await paRevokeDevice(deviceId);
+      if (ok) setDevicesLoaded(true);
     } finally {
       setBusyDeviceId(null);
     }
@@ -392,14 +402,22 @@ export const PaWebSidebar: React.FC<PaWebSidebarProps> = ({
                       <div className="flex shrink-0 items-center gap-1">
                         <button
                           type="button"
-                          onClick={() => void paApprovePair(req.pairId)}
+                          onClick={() =>
+                            void paApprovePair(req.pairId).then((ok) => {
+                              if (ok) setPendingPairsLoaded(true);
+                            })
+                          }
                           className="rounded bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)]"
                         >
                           {selectByLocale(locale, "批准", "Allow")}
                         </button>
                         <button
                           type="button"
-                          onClick={() => void paRejectPair(req.pairId)}
+                          onClick={() =>
+                            void paRejectPair(req.pairId).then((ok) => {
+                              if (ok) setPendingPairsLoaded(true);
+                            })
+                          }
                           className="rounded bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-danger)]"
                         >
                           {selectByLocale(locale, "拒绝", "Deny")}

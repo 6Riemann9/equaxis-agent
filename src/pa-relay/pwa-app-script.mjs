@@ -110,7 +110,7 @@ const wsUrl=()=>{const u=new URL(baseUrl());u.protocol=u.protocol==="https:"?"ws
 const curN=()=>fleet.nodes.find(n=>n.nodeId===nid)||fleet.nodes[0]||null;
 const curCwd=()=>$("projectSelect")?.value||curN()?.projects?.[0]?.path||"";
 const eqMark=(s,k)=>'<svg viewBox="0 0 100 100" width="'+s+'" height="'+s+'" fill="none" aria-hidden="true"'+(k?' class="eq-mark-thinking"':"")+'>'+($("topLogo")?.innerHTML||"")+"</svg>";
-const dStat=(a,r)=>(a||r)?'<span class="mono">'+(a?'<span style="color:var(--diff-add-text)">+'+a+"</span> ":"")+(r?'<span style="color:var(--diff-del-text)">-'+r+"</span>":"")+"</span>":"";
+const dStat=(a,r)=>{const na=Number(a),nr=Number(r),sa=Number.isFinite(na)&&na>0?Math.trunc(na):0,sr=Number.isFinite(nr)&&nr>0?Math.trunc(nr):0;return (sa||sr)?'<span class="mono">'+(sa?'<span style="color:var(--diff-add-text)">+'+sa+"</span> ":"")+(sr?'<span style="color:var(--diff-del-text)">-'+sr+"</span>":"")+"</span>":"";};
 const stageLabel=st=>st==="received"?"电脑已接收":st==="preparing_runtime"?"正在准备运行时...":st==="queued"?"已入离线队列":st==="bound"?"运行中":st==="failed"?"发送失败":"正在发送...";
 
 function draftKey(){return (nid||"_")+":"+np(curCwd())+":"+(aSid||"__new__");}
@@ -126,8 +126,8 @@ function restoreDraft(){
   ta.value=v;ta.style.height="auto";if(v)ta.style.height=Math.min(136,ta.scrollHeight)+"px";
 }
 
-const sendRawCmd=(cmdId,action,payload,meta,timeoutMs=25000)=>{
-  const id=nid||curN()?.nodeId||"";if(!id)return "";
+const sendRawCmd=(cmdId,action,payload,meta,timeoutMs=25000,targetNodeId="")=>{
+  const id=targetNodeId||nid||curN()?.nodeId||"";if(!id)return "";
   const canRtc=Boolean(rtc&&rtc.open&&rtc.dc?.readyState==="open"&&rtc.nid===id&&RTC_READONLY.has(action));
   if(!canRtc&&(!ws||ws.readyState!==1))return "";
   const rec={action,nid:id,meta:meta||{},ts:Date.now(),tmr:null};
@@ -154,9 +154,26 @@ function sendCmd(action,payload,meta){
   const cmdId="c_"+Date.now().toString(36)+"_"+(++seq).toString(36);
   return sendRawCmd(cmdId,action,payload,meta,action==="dispatch_task"||action==="send_prompt"?25000:0);
 }
+function clearBusyAppIfIdle(id){
+  if(!id)return;
+  const still=Object.values(pCmds).some(p=>p.action==="resolve_approval"&&p.meta?.approvalId===id);
+  if(!still)delete busyA[id];
+}
 function sendApp(n,s,id,decision,rv){
+  if(!ws||ws.readyState!==1){toast("WebSocket 未就绪，请重连后重试");return;}
+  const cmdId="app_"+Date.now().toString(36)+"_"+(++seq).toString(36);
   busyA[id]=true;rApps();
-  ws?.send(JSON.stringify({type:"approve_action",nodeId:n,sessionId:s,approvalId:id,decision,...(rv!==undefined?{responseValue:rv}:{})}));
+  const tmr=setTimeout(()=>{
+    const p=pCmds[cmdId];if(!p)return;
+    delete pCmds[cmdId];clearBusyAppIfIdle(id);toast("审批响应超时，请重试");rApps();
+  },25000);
+  pCmds[cmdId]={action:"resolve_approval",nid:n,meta:{approvalId:id},ts:Date.now(),tmr};
+  try{
+    ws.send(JSON.stringify({type:"approve_action",cmdId,nodeId:n,sessionId:s,approvalId:id,decision,...(rv!==undefined?{responseValue:rv}:{})}));
+  }catch(err){
+    /* catch-ok: 审批发送异常时立即解除锁定并提示重试 */void err;
+    clearTimeout(tmr);delete pCmds[cmdId];clearBusyAppIfIdle(id);toast("审批发送失败，请重试");rApps();
+  }
 }
 function eTh(n,s){
   const k=n+":"+s;
@@ -574,6 +591,7 @@ function rDiff(){
   const sf=diff.sf,po=sf?diff.patches[sf]:null;
   if(!sf||!po){$("diffPatch").innerHTML='<div class="sub" style="padding:14px">'+(sf?"正在读取补丁 "+esc(sf)+"...":"点击上方文件查看代码变更")+"</div>";return;}
   if(po.loading){$("diffPatch").innerHTML='<div class="sub" style="padding:14px">加载补丁中...</div>';return;}
+  if(po.err){$("diffPatch").innerHTML='<div class="sub" style="color:var(--status-danger);padding:14px">'+esc(po.err)+"</div>";return;}
   const lns=String(po.patch||"").split(/\\r?\\n/),w=po.truncated?'<div class="sub" style="padding:6px 12px;background:var(--status-warn-soft);color:var(--status-warn)">补丁过大，已按 384 KiB 预算截断</div>':"";
   $("diffPatch").innerHTML=w+(po.patch?lns.map(l=>'<div class="dl '+(l.startsWith("+")&&!l.startsWith("+++")?"dl-add":l.startsWith("-")&&!l.startsWith("---")?"dl-del":l.startsWith("@@")?"dl-hunk":"dl-ctx")+'">'+esc(l||" ")+"</div>").join(""):'<div class="sub" style="padding:14px">（无文本差异或为未跟踪新文件）</div>');
 }
@@ -676,8 +694,10 @@ function onNodeEv(n,ev){
   const sid=String(ev.sessionId||"")||(n===nid?aSid:"")||"__node__";
   const th=eTh(n,sid),act=n===nid&&sid===aSid,tp=ev.type;
   if(ev.streamId&&typeof ev.seq==="number"){
-    if(th.streamId===ev.streamId&&ev.seq<=th.lastSeq)return;
-    th.streamId=String(ev.streamId);th.lastSeq=Math.max(th.lastSeq||0,ev.seq);
+    const nextStreamId=String(ev.streamId);
+    if(th.streamId===nextStreamId&&ev.seq<=th.lastSeq)return;
+    if(th.streamId!==nextStreamId){th.streamId=nextStreamId;th.lastSeq=ev.seq;}
+    else{th.lastSeq=Math.max(th.lastSeq||0,ev.seq);}
   }
   const getA=(mid,lbl)=>{
     let m=mid?th.messages.find(x=>x.id===mid):null;
@@ -705,7 +725,7 @@ function onNodeEv(n,ev){
     const {m}=getA(ev.messageId);if(!m.tools)m.tools=[];m.tools.push({id:tid||("t_"+Date.now()),name:String(ev.toolName||"tool"),argsSummary:"",status:st,output:out||""});if(act)rThread();return;
   }
   if(tp==="message_end"){const m=(ev.messageId&&th.messages.find(x=>x.id===ev.messageId))||[...th.messages].reverse().find(x=>x.role==="assistant"&&x.streaming);if(m){m.streaming=false;m._kS=false;if(ev.aborted)m.aborted=true;if(ev.planPending)m.planPending=true;if(act)patchMsg(m);}return;}
-  if(tp==="agent_end"){for(const m of th.messages)if(m.streaming){m.streaming=false;m._kS=false;}if(act){rThread();rTop();rComp();}return;}
+  if(tp==="agent_end"){if(ev.willRetry===true)return;for(const m of th.messages)if(m.streaming){m.streaming=false;m._kS=false;}if(act){rThread();rTop();rComp();}return;}
   if(tp==="approval_requested"&&ev.approval){if(!liveA[n])liveA[n]={};const a={...ev.approval,sessionId:ev.approval.sessionId||sid,_ts:Date.now()};liveA[n][a.id]=a;rTop();rApps();return;}
   if(tp==="approval_resolved"&&ev.id){if(liveA[n])delete liveA[n][ev.id];delete busyA[ev.id];resA[ev.id]=Date.now();rTop();rApps();return;}
   if(tp==="system_notice"&&ev.message&&!String(ev.message).includes("Approval requested")&&!String(ev.message).includes("Sandbox escalation")){th.messages.push({id:"sys_"+Date.now()+"_"+(++seq),role:"system",text:String(ev.message),isError:ev.level==="error",timestamp:Date.now()});if(act)rThread();return;}
@@ -713,9 +733,22 @@ function onNodeEv(n,ev){
 }
 
 function onCmdRes(f){
-  const req=f.cmdId?pCmds[f.cmdId]:null;
-  if(f.cmdId){if(pCmds[f.cmdId]?.tmr)clearTimeout(pCmds[f.cmdId].tmr);delete pCmds[f.cmdId];}
+  let req=f.cmdId?pCmds[f.cmdId]:null;
+  let reqKey=f.cmdId||"";
+  if(!req&&f.action==="resolve_approval"){
+    const fn=String(f.nodeId||"");
+    for(const k of Object.keys(pCmds)){
+      if(pCmds[k].action==="resolve_approval"&&(!fn||pCmds[k].nid===fn)){req=pCmds[k];reqKey=k;break;}
+    }
+  }
+  if(reqKey&&pCmds[reqKey]){if(pCmds[reqKey].tmr)clearTimeout(pCmds[reqKey].tmr);delete pCmds[reqKey];}
   const d=f.data||{},nodeId=f.nodeId||req?.nid||nid,ac=f.action;
+  if(ac==="resolve_approval"){
+    const aid=String(req?.meta?.approvalId||d.approvalId||f.approvalId||"");
+    if(aid)clearBusyAppIfIdle(aid);
+    if(!f.ok)toast("审批处理失败: "+(f.error||"请重试"),3200);
+    rApps();return;
+  }
   if(ac==="list_sessions"){if(f.ok&&Array.isArray(d.sessions))diskS[nodeId]={sessions:d.sessions,total:Number(d.total??d.sessions.length),loading:false};else if(diskS[nodeId])diskS[nodeId].loading=false;if(nodeId===nid)rSide();return;}
   if(ac==="get_models"){if(f.ok&&Array.isArray(d.models)){models[nodeId]={models:d.models,defaultProvider:d.defaultProvider||"",defaultModel:d.defaultModel||""};if(nodeId===nid)rComp();}return;}
   if(ac==="resume_session"){
@@ -919,7 +952,10 @@ function connectWs(){
   };
   nextWs.onclose=ev=>{
     if(myGen!==connGen)return;
-    stopKeepalive();closeRtc(false);conn="closed";rTop();
+    stopKeepalive();closeRtc(false);conn="closed";
+    for(const k of Object.keys(pCmds)){if(pCmds[k].action==="resolve_approval"){clearTimeout(pCmds[k].tmr);delete pCmds[k];}}
+    for(const k of Object.keys(busyA))delete busyA[k];
+    rTop();rApps();
     if(ev&&ev.code===1008){
       tok="";lsS("eq.pa.token","");toast("当前设备授权已失效或被撤销，请重新配对",3500);rAll();return;
     }
@@ -979,7 +1015,7 @@ function retryCmd(cmdId){
   else if(ob.sessionId){const th=eTh(ob.nodeId,ob.sessionId);th.messages=th.messages.filter(m=>m.retryCmdId!==cmdId);}
   rAll();
   const uMsg={id:ob.userMsgId||("u_"+cmdId),role:"user",text:ob.prompt,timestamp:ob.createdAt||Date.now(),cmdId};
-  const sent=sendRawCmd(cmdId,"dispatch_task",pl,{userMsg:uMsg,prevSid:ob.sessionId||"",cwd:ob.cwd,navGen});
+  const sent=sendRawCmd(cmdId,"dispatch_task",pl,{userMsg:uMsg,prevSid:ob.sessionId||"",cwd:ob.cwd,navGen},25000,ob.nodeId);
   if(!sent)onDispatchError(ob.nodeId,cmdId,{prevSid:ob.sessionId||"",cwd:ob.cwd},"WebSocket 未就绪");
 }
 

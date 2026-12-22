@@ -53,13 +53,11 @@ function readStoredAppearance(): {
 
 /** Equaxis PA Web 根容器：未认证展示配对页，已认证复用桌面同款 RemoteNodeWorkspace + 响应式侧栏 */
 export const PaWebApp: React.FC = () => {
-  const clientRef = useRef<PaRelayWebClient | null>(null);
-  if (!clientRef.current) {
+  const [client, setClient] = useState<PaRelayWebClient>(() => {
     const instance = new PaRelayWebClient();
     setDesktopClient(instance.api);
-    clientRef.current = instance;
-  }
-  const client = clientRef.current;
+    return instance;
+  });
 
   const [uiSnap, setUiSnap] = useState<WebUiSnapshot>(() => client.getUiSnapshot());
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -100,6 +98,12 @@ export const PaWebApp: React.FC = () => {
 
   // 初始化 Store、订阅事件、水合外观并启动配对或 WS 连接
   useEffect(() => {
+    if (client.isDisposed()) {
+      const next = new PaRelayWebClient();
+      setDesktopClient(next.api);
+      setClient(next);
+      return;
+    }
     setDesktopClient(client.api);
     const initialAppearance = readStoredAppearance();
     syncThemeColorMeta(initialAppearance.brandTheme);
@@ -131,6 +135,8 @@ export const PaWebApp: React.FC = () => {
     return () => {
       unsubUi();
       unsubPa();
+      bootStartedRef.current = false;
+      client.dispose();
     };
   }, [client]);
 
@@ -139,7 +145,7 @@ export const PaWebApp: React.FC = () => {
     syncThemeColorMeta(brandTheme);
   }, [brandTheme]);
 
-  // 已认证后自动选择上次节点或首个在线节点
+  // 已认证后自动选择上次在线节点、其他在线节点或离线兜底节点
   const rawNodes = paState?.fleet.nodes;
   const nodes = useMemo(() => rawNodes ?? [], [rawNodes]);
   useEffect(() => {
@@ -155,8 +161,9 @@ export const PaWebApp: React.FC = () => {
 
     const savedId = client.getSavedNodeId();
     const target =
-      (savedId ? nodes.find((n) => n.nodeId === savedId) : undefined) ??
+      (savedId ? nodes.find((n) => n.nodeId === savedId && n.online) : undefined) ??
       nodes.find((n) => n.online) ??
+      (savedId ? nodes.find((n) => n.nodeId === savedId) : undefined) ??
       nodes[0];
     if (target) {
       handleSelectNode(target.nodeId);
