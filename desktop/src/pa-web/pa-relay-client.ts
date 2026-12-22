@@ -197,6 +197,8 @@ export class PaRelayWebClient {
 
   private pendingPair: WebPendingPairState | null = null;
   private pairPollTimer: ReturnType<typeof setInterval> | null = null;
+  private pairGen = 0;
+  private pairClaimInFlight = false;
   private authError: string | null = null;
   private lastError: string | null = null;
   private settingsCache: DesktopSettings;
@@ -209,6 +211,7 @@ export class PaRelayWebClient {
     offlineQueue: []
   };
 
+  private readonly streamCursors = new Map<string, { streamId: string; lastSeq: number }>();
   private readonly pendingCommands = new Map<string, PendingRpcEntry>();
   private readonly offlineWaiters = new Set<OfflineWaiterEntry>();
   private readonly paListeners = new Set<(event: PaEventPayload) => void>();
@@ -599,6 +602,7 @@ export class PaRelayWebClient {
 
       if (ev?.code === 1008) {
         this.token = "";
+        this.streamCursors.clear();
         this.writeStore(PA_WEB_STORAGE_KEYS.token, "");
         this.authError = "设备授权已失效或被撤销，请重新配对";
         this.fleetState = { connected: false, connecting: false, nodes: [], offlineQueue: [] };
@@ -624,6 +628,35 @@ export class PaRelayWebClient {
       if (myGen !== this.wsGen) return;
       this.lastError = "Relay WebSocket error";
     };
+  }
+
+  private dedupNodeEvents(nodeId: string, events: PaStreamEvent[]): PaStreamEvent[] {
+    if (!nodeId || events.length === 0) return events;
+    const out: PaStreamEvent[] = [];
+    for (const ev of events) {
+      if (!ev || typeof ev !== "object") continue;
+      const raw = ev as unknown as Record<string, unknown>;
+      const streamId = typeof raw.streamId === "string" ? raw.streamId.trim() : "";
+      const seq = raw.seq;
+      if (streamId && typeof seq === "number" && Number.isFinite(seq)) {
+        const rawSid = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
+        const sid = rawSid || "__node__";
+        const key = `${nodeId}\0${sid}`;
+        const prev = this.streamCursors.get(key);
+        if (prev && prev.streamId === streamId && seq <= prev.lastSeq) {
+          continue;
+        }
+        this.streamCursors.delete(key);
+        this.streamCursors.set(key, { streamId, lastSeq: seq });
+        while (this.streamCursors.size > 256) {
+          const oldest = this.streamCursors.keys().next().value;
+          if (oldest === undefined) break;
+          this.streamCursors.delete(oldest);
+        }
+      }
+      out.push(ev);
+    }
+    return out;
   }
 
   private handleRelayFrame(frame: Record<string, unknown>): void {
@@ -687,7 +720,7 @@ export class PaRelayWebClient {
       return;
     }
     if (ftype === "rtc_signal_error") {
-      this.rtc.close(false);
+      this.rtc.handleSignalError(frame.connGen);
       return;
     }
     if (ftype === "pair_pending" && frame.request && typeof frame.request === "object") {
@@ -709,10 +742,14 @@ export class PaRelayWebClient {
       return;
     }
     if (ftype === "node_events") {
+      const nodeId = String(frame.nodeId ?? "");
+      const incoming = Array.isArray(frame.events) ? (frame.events as PaStreamEvent[]) : [];
+      const events = this.dedupNodeEvents(nodeId, incoming);
+      if (events.length === 0) return;
       this.emitPaEvent({
         type: "node_events",
-        nodeId: String(frame.nodeId ?? ""),
-        events: Array.isArray(frame.events) ? (frame.events as PaStreamEvent[]) : []
+        nodeId,
+        events
       });
       return;
     }
@@ -743,7 +780,10 @@ export class PaRelayWebClient {
     deviceName?: string;
     relayUrl?: string;
   }): Promise<void> {
+    if (this.pairClaimInFlight) return;
+    this.pairClaimInFlight = true;
     this.stopPairPolling();
+    const myPairGen = ++this.pairGen;
     this.authError = null;
     if (params.relayUrl !== undefined) {
       this.relayOverride = normalizeHttpOrigin(params.relayUrl);
@@ -771,6 +811,7 @@ export class PaRelayWebClient {
         },
         false
       );
+      if (this.disposed || myPairGen !== this.pairGen) return;
       this.pendingPair = {
         pairId: res.pairId,
         verifyCode: res.verifyCode,
@@ -781,11 +822,14 @@ export class PaRelayWebClient {
 
       const activePairId = res.pairId;
       const activeClaimSecret = typeof res.claimSecret === "string" ? res.claimSecret : "";
+      let pollInFlight = false;
       this.pairPollTimer = setInterval(() => {
-        if (!this.pendingPair || this.token) {
+        if (this.disposed || myPairGen !== this.pairGen || !this.pendingPair || this.token) {
           this.stopPairPolling();
           return;
         }
+        if (pollInFlight) return;
+        pollInFlight = true;
         void this.httpJson<{
           ok: boolean;
           status: string;
@@ -799,6 +843,7 @@ export class PaRelayWebClient {
           activeClaimSecret ? { "X-Equaxis-Claim-Secret": activeClaimSecret } : undefined
         )
           .then((st) => {
+            if (this.disposed || myPairGen !== this.pairGen) return;
             if (st.status === "approved" && st.deviceToken) {
               this.stopPairPolling();
               this.pendingPair = null;
@@ -810,33 +855,59 @@ export class PaRelayWebClient {
               this.connectWs();
               return;
             }
-            if (st.status === "rejected" || st.status === "expired") {
+            if (
+              st.status === "rejected" ||
+              st.status === "expired" ||
+              st.status === "consumed"
+            ) {
               this.stopPairPolling();
               this.pendingPair = null;
               this.authError =
-                st.status === "rejected" ? "电脑端已拒绝本次配对请求" : "配对票据已过期，请重试";
+                st.status === "rejected"
+                  ? "电脑端已拒绝本次配对请求"
+                  : st.status === "consumed"
+                    ? "配对票据已被使用，请重新生成"
+                    : "配对票据已过期，请重试";
               this.emitUiState();
             }
           })
           .catch((err) => {
+            if (this.disposed || myPairGen !== this.pairGen) return;
             const msg = err instanceof Error ? err.message : String(err);
-            if (msg.includes("pair_not_found")) {
+            if (
+              msg.includes("pair_not_found") ||
+              msg.includes("claim_secret_required") ||
+              msg.includes("invalid_claim_secret") ||
+              msg.includes("device_mismatch")
+            ) {
               this.stopPairPolling();
               this.pendingPair = null;
-              this.authError = "配对票据失效或不存在，请重新生成";
+              this.authError = msg.includes("pair_not_found")
+                ? "配对票据失效或不存在，请重新生成"
+                : "配对凭证校验失败，请重新生成配对码";
               this.emitUiState();
             }
+          })
+          .finally(() => {
+            pollInFlight = false;
           });
       }, PAIR_POLL_INTERVAL_MS);
     } catch (err) {
+      if (this.disposed || myPairGen !== this.pairGen) return;
       this.pendingPair = null;
       this.authError = err instanceof Error ? err.message : String(err);
       this.emitUiState();
       throw err;
+    } finally {
+      if (myPairGen === this.pairGen) {
+        this.pairClaimInFlight = false;
+      }
     }
   }
 
   cancelPairClaim(): void {
+    this.pairGen += 1;
+    this.pairClaimInFlight = false;
     this.stopPairPolling();
     this.pendingPair = null;
     this.authError = null;
@@ -850,6 +921,8 @@ export class PaRelayWebClient {
       this.emitUiState();
       return;
     }
+    this.pairGen += 1;
+    this.pairClaimInFlight = false;
     this.stopPairPolling();
     this.pendingPair = null;
     this.authError = null;
@@ -865,6 +938,8 @@ export class PaRelayWebClient {
   }
 
   logout(): void {
+    this.pairGen += 1;
+    this.pairClaimInFlight = false;
     this.stopPairPolling();
     this.stopKeepalive();
     if (this.reconnectTimer !== null) {
@@ -872,6 +947,8 @@ export class PaRelayWebClient {
       this.reconnectTimer = null;
     }
     this.wsGen += 1;
+    // 先通过仍存活的 WebSocket 发送 WebRTC bye，再关闭 WS 连接
+    this.rtc.close(true);
     const old = this.ws;
     this.ws = null;
     if (old) {
@@ -881,7 +958,7 @@ export class PaRelayWebClient {
         // catch-ok: 退出登录关闭 WebSocket 忽略异常
       }
     }
-    this.rtc.close(true);
+    this.streamCursors.clear();
     this.rejectPendingCommands(new Error("Logged out"));
     this.token = "";
     this.pendingPair = null;
@@ -892,6 +969,10 @@ export class PaRelayWebClient {
     this.writeStore(PA_WEB_STORAGE_KEYS.activeNodeId, "");
     this.emitUiState();
     this.emitPaEvent({ type: "state_changed", state: this.buildStateSnapshot() });
+  }
+
+  isDisposed(): boolean {
+    return this.disposed;
   }
 
   setRtcEnabled(enabled: boolean): void {
@@ -917,6 +998,8 @@ export class PaRelayWebClient {
 
   dispose(): void {
     this.disposed = true;
+    this.pairGen += 1;
+    this.pairClaimInFlight = false;
     this.stopPairPolling();
     this.stopKeepalive();
     if (this.reconnectTimer !== null) {
@@ -924,13 +1007,14 @@ export class PaRelayWebClient {
       this.reconnectTimer = null;
     }
     this.wsGen += 1;
+    this.rtc.close(true);
     try {
       this.ws?.close(1000, "Dispose");
     } catch {
       // catch-ok: 销毁客户端时关闭 WebSocket
     }
     this.ws = null;
-    this.rtc.close(true);
+    this.streamCursors.clear();
     this.rejectPendingCommands(new Error("Client disposed"));
     this.paListeners.clear();
     this.uiListeners.clear();
@@ -1260,7 +1344,15 @@ export class PaRelayWebClient {
           { ...(params?.ttlMs ? { ttlMs: params.ttlMs } : {}) },
           true
         );
-        return { ...data, relayUrl: this.getRelayUrl() };
+        const base = this.getRelayUrl();
+        const rawUrl = typeof data.pairUrl === "string" ? data.pairUrl.trim() : "";
+        const pairUrl =
+          base && rawUrl.startsWith("#")
+            ? `${base}/${rawUrl}`
+            : base && rawUrl.startsWith("/")
+              ? `${base}${rawUrl}`
+              : rawUrl;
+        return { ...data, pairUrl, relayUrl: base };
       },
 
       paPairClaim: async (params) => {

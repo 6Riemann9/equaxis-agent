@@ -483,7 +483,14 @@ class DefaultPaTransportClient implements PaTransportClient {
             ? _http.post(uri, headers: headers, body: jsonEncode(body ?? const {}))
             : _http.get(uri, headers: headers))
         .timeout(httpTimeout);
-    final decoded = res.body.isNotEmpty ? jsonDecode(res.body) : <String, dynamic>{};
+    dynamic decoded = <String, dynamic>{};
+    if (res.body.isNotEmpty) {
+      try {
+        decoded = jsonDecode(res.body);
+      } on FormatException {
+        decoded = <String, dynamic>{};
+      }
+    }
     final map = decoded is Map
         ? decoded.map((k, v) => MapEntry(k.toString(), v))
         : <String, dynamic>{};

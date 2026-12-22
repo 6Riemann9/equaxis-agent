@@ -854,6 +854,7 @@ export class PaFleetManager {
           this.nodeConnected = false;
           this.nodeConnecting = false;
           this.clearNodeTimers();
+          this.streamRingBuffer.clear();
           if (!settled) {
             this.nodeLastError = closeError;
           }
@@ -1201,7 +1202,8 @@ export class PaFleetManager {
       params,
       (sendFrame) => ({ ...this.createDownlinkContext(bound), sendNodeFrame: sendFrame }),
       (p) => this.emitEvent(p),
-      { relayEpoch: bound.epoch, nodeId: bound.nodeId }
+      { relayEpoch: bound.epoch, nodeId: bound.nodeId },
+      (outFrame) => this.sendNodeFrameForSocket(bound.ws, bound.epoch, outFrame)
     );
   }
 

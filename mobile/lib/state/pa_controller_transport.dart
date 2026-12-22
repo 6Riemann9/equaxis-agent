@@ -187,15 +187,14 @@ extension PaControllerTransport on PaController {
     if (_diffLoading) {
       _diffReqGen += 1;
       _diffLoading = false;
-      if (_diffOverview.files.isEmpty) {
-        _diffOverview = PaDiffOverview(
-          ok: false,
-          cwd: currentCwd,
-          branch: _diffOverview.branch,
-          files: const [],
-          error: '连接已断开，请重连后刷新',
-        );
-      }
+      final keepFiles = _diffOverview.cwd == currentCwd ? _diffOverview.files : const <PaDiffFileEntry>[];
+      _diffOverview = PaDiffOverview(
+        ok: false,
+        cwd: currentCwd,
+        branch: _diffOverview.cwd == currentCwd ? _diffOverview.branch : '',
+        files: keepFiles,
+        error: '连接已断开，请重连后刷新',
+      );
     }
 
     var hadLoadingPatch = false;
@@ -219,7 +218,7 @@ extension PaControllerTransport on PaController {
     if (_filesLoading) {
       _filesReqGen += 1;
       _filesLoading = false;
-      if (_filesOverview.nodes.isEmpty) {
+      if (_filesOverview.nodes.isEmpty || _filesOverview.dirPath != _currentFilesDirPath) {
         _filesOverview = PaRemoteFilesOverview(
           ok: false,
           root: _filesOverview.root,

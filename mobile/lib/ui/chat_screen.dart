@@ -71,6 +71,14 @@ class _ChatScreenState extends State<ChatScreen> {
       _lastDraftInjectVersion = nextInjectVer;
       _syncDraftBoxFromController();
     }
+    final activeAskIds = widget.controller.currentApprovals
+        .where((a) => a.isAskUser)
+        .map((a) => a.id)
+        .toSet();
+    final staleAskIds = _askInputs.keys.where((k) => !activeAskIds.contains(k)).toList();
+    for (final id in staleAskIds) {
+      _askInputs.remove(id)?.dispose();
+    }
     final msgs = widget.controller.visibleMessages;
     if (msgs.length != _lastMsgCount) {
       _lastMsgCount = msgs.length;
@@ -633,9 +641,33 @@ class _ChatScreenState extends State<ChatScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              a.reason.isNotEmpty ? a.reason : (a.summary.isNotEmpty ? a.summary : '请确认下一步操作'),
-              style: TextStyle(fontWeight: FontWeight.w600, color: p.textStrong),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Text(
+                    a.reason.isNotEmpty ? a.reason : (a.summary.isNotEmpty ? a.summary : '请确认下一步操作'),
+                    style: TextStyle(fontWeight: FontWeight.w600, color: p.textStrong),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    minimumSize: Size.zero,
+                  ),
+                  onPressed: busy
+                      ? null
+                      : () => c.resolveApproval(
+                            nodeId: nodeId,
+                            sessionId: a.sessionId,
+                            approvalId: a.id,
+                            decision: 'deny',
+                          ),
+                  child: const Text('跳过'),
+                ),
+              ],
             ),
             if (a.options.isNotEmpty) ...[
               const SizedBox(height: 6),
@@ -672,17 +704,23 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                   ),
                   const SizedBox(width: 6),
-                  FilledButton(
-                    onPressed: busy
-                        ? null
-                        : () => c.resolveApproval(
-                              nodeId: nodeId,
-                              sessionId: a.sessionId,
-                              approvalId: a.id,
-                              decision: 'approve',
-                              responseValue: askCtrl.text.trim(),
-                            ),
-                    child: const Text('提交'),
+                  ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: askCtrl,
+                    builder: (_, val, _) {
+                      final trimmed = val.text.trim();
+                      return FilledButton(
+                        onPressed: busy || trimmed.isEmpty
+                            ? null
+                            : () => c.resolveApproval(
+                                  nodeId: nodeId,
+                                  sessionId: a.sessionId,
+                                  approvalId: a.id,
+                                  decision: 'approve',
+                                  responseValue: trimmed,
+                                ),
+                        child: const Text('提交'),
+                      );
+                    },
                   ),
                 ],
               ),
@@ -692,22 +730,25 @@ class _ChatScreenState extends State<ChatScreen> {
       );
     }
 
+    final riskLower = a.risk.toLowerCase();
+    final isBlocked = riskLower == 'blocked';
+    final riskColor = (riskLower == 'high' || isBlocked) ? p.danger : p.warn;
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
         color: p.surface,
         borderRadius: BorderRadius.circular(kEquaxisCardRadius),
-        border: Border.all(color: p.borderStrong),
+        border: Border.all(color: isBlocked ? p.danger : p.borderStrong),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              _badge('审批 · ${a.toolName}', p, color: p.warn),
+              _badge('审批 · ${a.toolName}', p, color: isBlocked ? p.danger : p.warn),
               const SizedBox(width: 6),
-              _badge(a.risk.toUpperCase(), p, color: a.risk == 'high' ? p.danger : p.warn),
+              _badge(a.risk.toUpperCase(), p, color: riskColor),
             ],
           ),
           if (a.summary.isNotEmpty) ...[
@@ -719,7 +760,13 @@ class _ChatScreenState extends State<ChatScreen> {
             spacing: 8,
             children: [
               FilledButton.tonal(
-                onPressed: busy
+                style: isBlocked
+                    ? FilledButton.styleFrom(
+                        disabledBackgroundColor: p.danger.withValues(alpha: 0.14),
+                        disabledForegroundColor: p.danger,
+                      )
+                    : null,
+                onPressed: (busy || isBlocked)
                     ? null
                     : () => c.resolveApproval(
                           nodeId: nodeId,
@@ -749,7 +796,8 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _buildComposer(PaController c, EquaxisPalette p) {
     final running = c.isActiveSessionRunning;
-    final models = c.currentModels;
+    final seenModelKeys = <String>{};
+    final models = c.currentModels.where((m) => seenModelKeys.add(m.key)).toList();
     final wp = c.currentNode?.warmPool;
     final warmText = c.currentNode?.online != true
         ? '离线队列'
