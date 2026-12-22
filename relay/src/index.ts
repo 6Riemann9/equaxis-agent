@@ -126,6 +126,10 @@ const CLIENT_ONLY_FRAME_TYPES = new Set([
   "flush_offline_item",
   "drop_offline_item"
 ]);
+const CLIENT_RTC_SIGNAL_TYPES = new Set(["offer", "candidate", "bye"]);
+const NODE_RTC_SIGNAL_TYPES = new Set(["answer", "candidate", "bye"]);
+const PA_PWA_CSP =
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 class PayloadTooLargeError extends Error {
   readonly statusCode = 413;
@@ -341,9 +345,10 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
   }
 
-  private broadcastNodes(frame: unknown) {
+  private broadcastNodes(frame: unknown, predicate?: (tags: string[]) => boolean) {
     const raw = JSON.stringify(frame);
     for (const ws of this.ctx.getWebSockets("role:node")) {
+      if (predicate && !predicate(this.ctx.getTags(ws))) continue;
       try {
         ws.send(raw);
       } catch {
@@ -369,13 +374,14 @@ export class FleetRelayDO extends DurableObject<Env> {
     return sent;
   }
 
-  private sendToDevice(deviceId: string, frame: unknown): boolean {
+  private sendToDeviceWithRole(deviceId: string, roleTag: "role:node" | "role:client", frame: unknown): boolean {
     if (!deviceId) return false;
     const sockets = this.ctx.getWebSockets(`device:${deviceId}`);
     if (sockets.length === 0) return false;
     const raw = JSON.stringify(frame);
     let sent = false;
     for (const ws of sockets) {
+      if (!this.ctx.getTags(ws).includes(roleTag)) continue;
       try {
         ws.send(raw);
         sent = true;
@@ -384,6 +390,11 @@ export class FleetRelayDO extends DurableObject<Env> {
       }
     }
     return sent;
+  }
+
+  private hasDeviceSocketWithRole(deviceId: string, roleTag: "role:node" | "role:client"): boolean {
+    if (!deviceId) return false;
+    return this.ctx.getWebSockets(`device:${deviceId}`).some((ws) => this.ctx.getTags(ws).includes(roleTag));
   }
 
   private sendToNode(nodeId: string, frame: unknown): boolean {
@@ -412,13 +423,13 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
   }
 
-  private settleOfflineByAck(cmdId: string): void {
-    if (!cmdId) return;
+  private settleOfflineByAck(nodeId: string, cmdId: string): void {
+    if (!nodeId || !cmdId) return;
     const existing = this.ctx.storage.sql
-      .exec<{ id: string }>("SELECT id FROM offline_queue WHERE id = ?", cmdId)
+      .exec<{ id: string }>("SELECT id FROM offline_queue WHERE id = ? AND node_id = ?", cmdId, nodeId)
       .toArray();
     if (existing.length === 0) return;
-    this.ctx.storage.sql.exec("DELETE FROM offline_queue WHERE id = ?", cmdId);
+    this.ctx.storage.sql.exec("DELETE FROM offline_queue WHERE id = ? AND node_id = ?", cmdId, nodeId);
     this.broadcastClients(this.buildFleetState());
   }
 
@@ -442,13 +453,39 @@ export class FleetRelayDO extends DurableObject<Env> {
   }
 
   private relayRtcSignal(senderWs: WebSocket, senderDeviceId: string, frame: Record<string, unknown>) {
+    const tags = this.ctx.getTags(senderWs);
+    const senderRole = tags.includes("role:node")
+      ? "node"
+      : tags.includes("role:client")
+        ? "client"
+        : "";
     const connGen = String(frame.connGen ?? "");
     const targetDeviceId = String(frame.targetDeviceId ?? "").trim();
     const targetNodeId = String(frame.targetNodeId ?? "").trim();
+    const signalType = String(frame.signalType ?? "").trim();
     const expiresAt = Number(frame.expiresAt ?? 0);
 
+    const sendErr = (reason: string) => {
+      senderWs.send(JSON.stringify({ type: "rtc_signal_error", connGen, reason }));
+    };
+
+    if (senderRole === "client") {
+      if (!CLIENT_RTC_SIGNAL_TYPES.has(signalType)) {
+        sendErr("forbidden_node_role");
+        return;
+      }
+    } else if (senderRole === "node") {
+      if (!NODE_RTC_SIGNAL_TYPES.has(signalType) || targetNodeId) {
+        sendErr("forbidden_node_role");
+        return;
+      }
+    } else {
+      sendErr("forbidden_node_role");
+      return;
+    }
+
     if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
-      senderWs.send(JSON.stringify({ type: "rtc_signal_error", connGen, reason: "expired" }));
+      sendErr("expired");
       return;
     }
 
@@ -458,7 +495,7 @@ export class FleetRelayDO extends DurableObject<Env> {
         .map((d) => d.deviceId)
     );
     if ((targetDeviceId && revoked.has(targetDeviceId)) || (targetNodeId && revoked.has(targetNodeId))) {
-      senderWs.send(JSON.stringify({ type: "rtc_signal_error", connGen, reason: "target_revoked" }));
+      sendErr("target_revoked");
       return;
     }
 
@@ -468,16 +505,33 @@ export class FleetRelayDO extends DurableObject<Env> {
       fromDeviceId: senderDeviceId,
       targetDeviceId: targetDeviceId || targetNodeId,
       ...(targetNodeId ? { targetNodeId } : {}),
-      signalType: String(frame.signalType ?? ""),
+      signalType,
       payload: frame.payload ?? null,
       expiresAt
     };
 
     let delivered = false;
-    if (targetDeviceId) delivered = this.sendToDevice(targetDeviceId, out);
-    if (!delivered && targetNodeId) delivered = this.sendToNode(targetNodeId, out);
+    if (senderRole === "client") {
+      if (targetDeviceId) delivered = this.sendToDeviceWithRole(targetDeviceId, "role:node", out);
+      if (!delivered && targetNodeId) delivered = this.sendToNode(targetNodeId, out);
+      if (
+        !delivered &&
+        targetDeviceId &&
+        !targetNodeId &&
+        this.hasDeviceSocketWithRole(targetDeviceId, "role:client")
+      ) {
+        sendErr("forbidden_node_role");
+        return;
+      }
+    } else {
+      if (targetDeviceId) delivered = this.sendToDeviceWithRole(targetDeviceId, "role:client", out);
+      if (!delivered && targetDeviceId && this.hasDeviceSocketWithRole(targetDeviceId, "role:node")) {
+        sendErr("forbidden_node_role");
+        return;
+      }
+    }
     if (!delivered) {
-      senderWs.send(JSON.stringify({ type: "rtc_signal_error", connGen, reason: "target_unavailable" }));
+      sendErr("target_unavailable");
     }
   }
 
@@ -553,6 +607,7 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
 
     if (frame.type === "list_devices") {
+      if (!requireManager()) return true;
       replyCtl(true, {
         devices: listCloudDevices(this.ctx.storage.sql, this.isDeviceOnline),
         pendingPairs: listCloudPendingPairs(this.ctx.storage.sql)
@@ -585,14 +640,18 @@ export class FleetRelayDO extends DurableObject<Env> {
     if (url.pathname === "/api/pair/claim" && request.method === "POST") {
       try {
         const body = await readJsonRequest(request);
-        const claimed = await claimCloudPairTicket(this.ctx.storage.sql, body);
+        const clientIp = request.headers.get("CF-Connecting-IP") ?? "";
+        const claimed = await claimCloudPairTicket(this.ctx.storage.sql, body, { clientIp });
         if (!claimed.ok) {
           return jsonNoStore({ ok: false, error: claimed.error }, claimed.statusCode || 400);
         }
         this.broadcastClients(this.buildFleetState());
         const notice = { type: "pair_pending", request: claimed.request };
         this.broadcastClients(notice);
-        this.broadcastNodes(notice);
+        this.broadcastNodes(
+          notice,
+          (tags) => tags.includes("auth:master") || tags.includes("auth:desktop")
+        );
         return jsonNoStore({
           ok: true,
           pairId: claimed.pairId,
@@ -622,7 +681,7 @@ export class FleetRelayDO extends DurableObject<Env> {
 
     const auth = await authorizeCloudCredential(this.ctx.storage.sql, masterToken, reqToken);
     if (!auth.ok) {
-      return new Response("Unauthorized", { status: 401, headers: SECURITY_HEADERS });
+      return jsonNoStore({ ok: false, error: "Unauthorized" }, 401);
     }
 
     if (url.pathname === "/api/pair/create" && request.method === "POST") {
@@ -676,6 +735,9 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
 
     if (url.pathname === "/api/devices" && request.method === "GET") {
+      if (!canManageFleetDevices(auth)) {
+        return jsonNoStore({ ok: false, error: "forbidden_node_role" }, 403);
+      }
       return jsonNoStore({
         ok: true,
         devices: listCloudDevices(this.ctx.storage.sql, this.isDeviceOnline),
@@ -873,7 +935,7 @@ export class FleetRelayDO extends DurableObject<Env> {
 
       if (frame.type === "dispatch_ack" || frame.type === "turn_bound") {
         if (frame.type === "dispatch_ack" && frame.stage === "received") {
-          this.settleOfflineByAck(String(frame.cmdId ?? ""));
+          this.settleOfflineByAck(nodeId, String(frame.cmdId ?? ""));
         }
         const out = { ...frame, nodeId };
         const targetClientId =
@@ -886,7 +948,7 @@ export class FleetRelayDO extends DurableObject<Env> {
       }
 
       if (frame.type === "cmd_result") {
-        this.settleOfflineByAck(String(frame.cmdId ?? ""));
+        this.settleOfflineByAck(nodeId, String(frame.cmdId ?? ""));
         const out = { ...frame, nodeId };
         const targetClientId =
           typeof frame.requestClientId === "string" && frame.requestClientId.trim()
@@ -978,12 +1040,25 @@ export class FleetRelayDO extends DurableObject<Env> {
           return;
         }
         const existingQueueRow = this.ctx.storage.sql
-          .exec<{ id: string }>(
-            "SELECT id FROM offline_queue WHERE id = ? AND node_id = ?",
-            cmdId,
-            nodeId
+          .exec<{ id: string; node_id: string }>(
+            "SELECT id, node_id FROM offline_queue WHERE id = ?",
+            cmdId
           )
           .toArray()[0];
+        if (existingQueueRow && existingQueueRow.node_id !== nodeId) {
+          ws.send(
+            JSON.stringify({
+              type: "cmd_result",
+              nodeId,
+              cmdId,
+              action,
+              ...(requestClientId ? { requestClientId } : {}),
+              ok: false,
+              error: "cmd_id_conflict"
+            })
+          );
+          return;
+        }
         if (!existingQueueRow) {
           const totalCount =
             this.ctx.storage.sql
@@ -1011,7 +1086,7 @@ export class FleetRelayDO extends DurableObject<Env> {
             return;
           }
           this.ctx.storage.sql.exec(
-            `INSERT OR IGNORE INTO offline_queue (id, node_id, action, payload_json, status, request_client_id, queued_at)
+            `INSERT INTO offline_queue (id, node_id, action, payload_json, status, request_client_id, queued_at)
              VALUES (?, ?, ?, ?, 'queued', ?, ?)`,
             cmdId,
             nodeId,
@@ -1121,9 +1196,18 @@ export class FleetRelayDO extends DurableObject<Env> {
 
     if (frame.type === "flush_offline_item") {
       const id = String(frame.id ?? "");
-      const rows = this.ctx.storage.sql
-        .exec<StoredOfflineRow>("SELECT * FROM offline_queue WHERE id = ?", id)
-        .toArray();
+      const targetNodeId = typeof frame.nodeId === "string" ? frame.nodeId.trim() : "";
+      const rows = targetNodeId
+        ? this.ctx.storage.sql
+            .exec<StoredOfflineRow>(
+              "SELECT * FROM offline_queue WHERE id = ? AND node_id = ?",
+              id,
+              targetNodeId
+            )
+            .toArray()
+        : this.ctx.storage.sql
+            .exec<StoredOfflineRow>("SELECT * FROM offline_queue WHERE id = ?", id)
+            .toArray();
       const row = rows[0];
       if (!row) return;
       let payload: Record<string, unknown> = {};
@@ -1154,9 +1238,17 @@ export class FleetRelayDO extends DurableObject<Env> {
         })
       ) {
         if (supportsAckDelete) {
-          this.ctx.storage.sql.exec("UPDATE offline_queue SET status = 'delivering' WHERE id = ?", id);
+          this.ctx.storage.sql.exec(
+            "UPDATE offline_queue SET status = 'delivering' WHERE id = ? AND node_id = ?",
+            id,
+            row.node_id
+          );
         } else {
-          this.ctx.storage.sql.exec("DELETE FROM offline_queue WHERE id = ?", id);
+          this.ctx.storage.sql.exec(
+            "DELETE FROM offline_queue WHERE id = ? AND node_id = ?",
+            id,
+            row.node_id
+          );
         }
         this.broadcastClients(this.buildFleetState());
       }
@@ -1164,7 +1256,17 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
 
     if (frame.type === "drop_offline_item") {
-      this.ctx.storage.sql.exec("DELETE FROM offline_queue WHERE id = ?", String(frame.id ?? ""));
+      const id = String(frame.id ?? "");
+      const targetNodeId = typeof frame.nodeId === "string" ? frame.nodeId.trim() : "";
+      if (targetNodeId) {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM offline_queue WHERE id = ? AND node_id = ?",
+          id,
+          targetNodeId
+        );
+      } else {
+        this.ctx.storage.sql.exec("DELETE FROM offline_queue WHERE id = ?", id);
+      }
       this.broadcastClients(this.buildFleetState());
     }
   }
@@ -1230,19 +1332,28 @@ export default {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
           "X-Equaxis-Pwa": "legacy-deprecated",
+          "Content-Security-Policy": PA_PWA_CSP,
           ...SECURITY_HEADERS
         }
       });
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {
       if (env.ASSETS) {
-        return withSecurityHeaders(await env.ASSETS.fetch(request));
+        const assetRes = withSecurityHeaders(await env.ASSETS.fetch(request));
+        const headers = new Headers(assetRes.headers);
+        headers.set("Content-Security-Policy", PA_PWA_CSP);
+        return new Response(assetRes.body, {
+          status: assetRes.status,
+          statusText: assetRes.statusText,
+          headers
+        });
       }
       return new Response(buildPaPwaHtml(), {
         headers: {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
           "X-Equaxis-Pwa": "legacy-deprecated",
+          "Content-Security-Policy": PA_PWA_CSP,
           ...SECURITY_HEADERS
         }
       });

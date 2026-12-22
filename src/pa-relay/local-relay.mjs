@@ -40,6 +40,10 @@ const CLIENT_ONLY_FRAME_TYPES = new Set([
   "flush_offline_item",
   "drop_offline_item"
 ]);
+const CLIENT_RTC_SIGNAL_TYPES = new Set(["offer", "candidate", "bye"]);
+const NODE_RTC_SIGNAL_TYPES = new Set(["answer", "candidate", "bye"]);
+const PA_PWA_CSP =
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 function sendJsonError(res, err) {
   if (err instanceof Error && (err.message === "Payload too large" || err.message === "payload_too_large")) {
@@ -261,11 +265,15 @@ export async function startLocalPaRelay({
     }
   };
 
-  const broadcastToNodes = (obj) => {
+  const broadcastToNodes = (obj, predicate = null) => {
     const raw = JSON.stringify(obj);
     for (const [nid, ws] of [...nodeSockets.entries()]) {
-      if (ws.readyState === 1) ws.send(raw);
-      else nodeSockets.delete(nid);
+      if (ws.readyState !== 1) {
+        nodeSockets.delete(nid);
+        continue;
+      }
+      if (predicate && !predicate(socketMeta.get(ws) || {})) continue;
+      ws.send(raw);
     }
   };
 
@@ -281,27 +289,37 @@ export async function startLocalPaRelay({
     return false;
   };
 
-  const sendToDevice = (deviceId, obj) => {
+  const sendToDeviceWithRole = (deviceId, role, obj) => {
     const set = deviceSockets.get(deviceId);
     if (!set || set.size === 0) return false;
     const raw = JSON.stringify(obj);
     let sent = false;
     for (const ws of [...set]) {
-      if (ws.readyState === 1) {
-        ws.send(raw);
-        sent = true;
-      } else {
+      if (ws.readyState !== 1) {
         set.delete(ws);
+        continue;
       }
+      if ((socketMeta.get(ws) || {}).role !== role) continue;
+      ws.send(raw);
+      sent = true;
     }
     return sent;
   };
 
+  const hasDeviceSocketWithRole = (deviceId, role) => {
+    const set = deviceSockets.get(deviceId);
+    if (!set) return false;
+    for (const ws of set) {
+      if (ws.readyState === 1 && (socketMeta.get(ws) || {}).role === role) return true;
+    }
+    return false;
+  };
+
   const broadcastFleet = () => broadcastToClients(buildFleetPayload());
 
-  const settleOfflineByAck = (cmdId) => {
-    if (!cmdId) return false;
-    const idx = offlineQueue.findIndex((x) => x.id === cmdId);
+  const settleOfflineByAck = (nodeId, cmdId) => {
+    if (!nodeId || !cmdId) return false;
+    const idx = offlineQueue.findIndex((x) => x.id === cmdId && x.nodeId === nodeId);
     if (idx < 0) return false;
     offlineQueue.splice(idx, 1);
     persist();
@@ -311,16 +329,37 @@ export async function startLocalPaRelay({
 
   const relayRtcSignal = (senderWs, frame) => {
     const meta = socketMeta.get(senderWs) || {};
+    const senderRole = meta.role === "node" ? "node" : meta.role === "client" ? "client" : "";
     const fromDeviceId = meta.deviceId || meta.nodeId || meta.clientId || "";
     const connGen = String(frame.connGen ?? "");
     const targetDeviceId = String(frame.targetDeviceId ?? "").trim();
     const targetNodeId = String(frame.targetNodeId ?? "").trim();
+    const signalType = String(frame.signalType ?? "").trim();
     const expiresAt = Number(frame.expiresAt ?? 0);
 
-    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+    const sendErr = (reason) => {
       if (senderWs.readyState === 1) {
-        senderWs.send(JSON.stringify({ type: "rtc_signal_error", connGen, reason: "expired" }));
+        senderWs.send(JSON.stringify({ type: "rtc_signal_error", connGen, reason }));
       }
+    };
+
+    if (senderRole === "client") {
+      if (!CLIENT_RTC_SIGNAL_TYPES.has(signalType)) {
+        sendErr("forbidden_node_role");
+        return;
+      }
+    } else if (senderRole === "node") {
+      if (!NODE_RTC_SIGNAL_TYPES.has(signalType) || targetNodeId) {
+        sendErr("forbidden_node_role");
+        return;
+      }
+    } else {
+      sendErr("forbidden_node_role");
+      return;
+    }
+
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+      sendErr("expired");
       return;
     }
 
@@ -328,9 +367,7 @@ export async function startLocalPaRelay({
       pairingStore.listDevices().filter((d) => d.revokedAt).map((d) => d.deviceId)
     );
     if ((targetDeviceId && revokedSet.has(targetDeviceId)) || (targetNodeId && revokedSet.has(targetNodeId))) {
-      if (senderWs.readyState === 1) {
-        senderWs.send(JSON.stringify({ type: "rtc_signal_error", connGen, reason: "target_revoked" }));
-      }
+      sendErr("target_revoked");
       return;
     }
 
@@ -340,22 +377,34 @@ export async function startLocalPaRelay({
       fromDeviceId,
       targetDeviceId: targetDeviceId || targetNodeId,
       ...(targetNodeId ? { targetNodeId } : {}),
-      signalType: String(frame.signalType ?? ""),
+      signalType,
       payload: frame.payload ?? null,
       expiresAt
     };
 
     let delivered = false;
-    if (targetDeviceId) delivered = sendToDevice(targetDeviceId, out);
-    if (!delivered && targetNodeId) {
-      const nodeWs = nodeSockets.get(targetNodeId);
-      if (nodeWs && nodeWs.readyState === 1) {
-        nodeWs.send(JSON.stringify(out));
-        delivered = true;
+    if (senderRole === "client") {
+      if (targetDeviceId) delivered = sendToDeviceWithRole(targetDeviceId, "node", out);
+      if (!delivered && targetNodeId) {
+        const nodeWs = nodeSockets.get(targetNodeId);
+        if (nodeWs && nodeWs.readyState === 1) {
+          nodeWs.send(JSON.stringify(out));
+          delivered = true;
+        }
+      }
+      if (!delivered && targetDeviceId && !targetNodeId && hasDeviceSocketWithRole(targetDeviceId, "client")) {
+        sendErr("forbidden_node_role");
+        return;
+      }
+    } else {
+      if (targetDeviceId) delivered = sendToDeviceWithRole(targetDeviceId, "client", out);
+      if (!delivered && targetDeviceId && hasDeviceSocketWithRole(targetDeviceId, "node")) {
+        sendErr("forbidden_node_role");
+        return;
       }
     }
-    if (!delivered && senderWs.readyState === 1) {
-      senderWs.send(JSON.stringify({ type: "rtc_signal_error", connGen, reason: "target_unavailable" }));
+    if (!delivered) {
+      sendErr("target_unavailable");
     }
   };
 
@@ -460,6 +509,7 @@ export async function startLocalPaRelay({
     }
 
     if (frame.type === "list_devices") {
+      if (!requireManager()) return true;
       replyCtl(true, {
         devices: pairingStore.listDevices(isDeviceOnline),
         pendingPairs: pairingStore.listPendingPairs()
@@ -532,7 +582,7 @@ export async function startLocalPaRelay({
 
     if (frame.type === "dispatch_ack" || frame.type === "turn_bound") {
       if (frame.type === "dispatch_ack" && frame.stage === "received") {
-        settleOfflineByAck(String(frame.cmdId ?? ""));
+        settleOfflineByAck(nodeId, String(frame.cmdId ?? ""));
       }
       const out = { ...frame, nodeId };
       const targetClientId =
@@ -545,7 +595,7 @@ export async function startLocalPaRelay({
     }
 
     if (frame.type === "cmd_result") {
-      settleOfflineByAck(String(frame.cmdId ?? ""));
+      settleOfflineByAck(nodeId, String(frame.cmdId ?? ""));
       const out = { ...frame, nodeId };
       const targetClientId =
         typeof frame.requestClientId === "string" && frame.requestClientId.trim()
@@ -597,6 +647,21 @@ export async function startLocalPaRelay({
             ...(requestClientId ? { requestClientId } : {}),
             ok: false,
             error: "payload_too_large"
+          })
+        );
+        return;
+      }
+      const crossNodeExisting = offlineQueue.find((x) => x.id === cmdId && x.nodeId !== nodeId);
+      if (crossNodeExisting) {
+        clientWs?.send(
+          JSON.stringify({
+            type: "cmd_result",
+            nodeId,
+            cmdId,
+            action,
+            ...(requestClientId ? { requestClientId } : {}),
+            ok: false,
+            error: "cmd_id_conflict"
           })
         );
         return;
@@ -756,7 +821,10 @@ export async function startLocalPaRelay({
 
     if (frame.type === "flush_offline_item") {
       const id = String(frame.id ?? "");
-      const idx = offlineQueue.findIndex((x) => x.id === id);
+      const targetNodeId = typeof frame.nodeId === "string" ? frame.nodeId.trim() : "";
+      const idx = offlineQueue.findIndex(
+        (x) => x.id === id && (!targetNodeId || x.nodeId === targetNodeId)
+      );
       if (idx < 0) return;
       const item = offlineQueue[idx];
       const nodeWs = nodeSockets.get(item.nodeId);
@@ -789,7 +857,10 @@ export async function startLocalPaRelay({
 
     if (frame.type === "drop_offline_item") {
       const id = String(frame.id ?? "");
-      const idx = offlineQueue.findIndex((x) => x.id === id);
+      const targetNodeId = typeof frame.nodeId === "string" ? frame.nodeId.trim() : "";
+      const idx = offlineQueue.findIndex(
+        (x) => x.id === id && (!targetNodeId || x.nodeId === targetNodeId)
+      );
       if (idx >= 0) {
         offlineQueue.splice(idx, 1);
         persist();
@@ -848,6 +919,7 @@ export async function startLocalPaRelay({
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
         "X-Equaxis-Pwa": "legacy-deprecated",
+        "Content-Security-Policy": PA_PWA_CSP,
         ...SECURITY_HEADERS
       });
       res.end(buildPaPwaHtml({ defaultRelayUrl: publicRelayUrl }));
@@ -857,7 +929,8 @@ export async function startLocalPaRelay({
     if (parsedUrl.pathname === "/api/pair/claim" && req.method === "POST") {
       try {
         const body = await readJsonBody(req);
-        const claimed = pairingStore.claimTicket(body);
+        const clientIp = req.socket?.remoteAddress || "";
+        const claimed = pairingStore.claimTicket(body, { clientIp });
         if (!claimed.ok) {
           sendJson(res, claimed.statusCode || 400, { ok: false, error: claimed.error });
           return;
@@ -865,7 +938,7 @@ export async function startLocalPaRelay({
         broadcastFleet();
         const notice = { type: "pair_pending", request: claimed.request };
         broadcastToClients(notice);
-        broadcastToNodes(notice);
+        broadcastToNodes(notice, (m) => m.authKind === "master" || m.authRole === "desktop");
         sendJson(res, 200, {
           ok: true,
           pairId: claimed.pairId,
@@ -972,6 +1045,10 @@ export async function startLocalPaRelay({
       }
 
       if (parsedUrl.pathname === "/api/devices" && req.method === "GET") {
+        if (!canManageFleetDevices(auth)) {
+          sendJson(res, 403, { ok: false, error: "forbidden_node_role" });
+          return;
+        }
         sendJson(res, 200, {
           ok: true,
           devices: pairingStore.listDevices(isDeviceOnline),
@@ -1059,8 +1136,8 @@ export async function startLocalPaRelay({
       registerDeviceSocket(deviceId, ws);
 
       const prev = nodeSockets.get(nodeId);
-      if (prev && prev !== ws) prev.close(1000, "Replaced by new connection");
       nodeSockets.set(nodeId, ws);
+      if (prev && prev !== ws) prev.close(1000, "Replaced by new connection");
 
       const existing = nodes.get(nodeId);
       nodes.set(nodeId, {

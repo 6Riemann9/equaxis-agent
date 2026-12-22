@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { buildPaPwaJs } from "../src/pa-relay/pwa-html.mjs";
 import { createHubDaemonManager } from "../src/hub-daemon.mjs";
 import { createManagedEventBuffer } from "../src/hub-daemon/event-buffer.mjs";
 import { createManagedSessionRegistry } from "../src/hub-daemon/managed-sessions.mjs";
@@ -604,7 +606,7 @@ test("共享磁盘会话引擎 session-store：授权根解析、路径越界拦
   assert.equal(hist.total, 2);
   assert.equal(hist.hasMore, false);
   assert.equal(hist.thinkingLevel, "high");
-  assert.deepEqual(hist.model, { provider: "anthropic", modelId: "claude-sonnet-4-6" });
+  assert.deepEqual(hist.model, { provider: "anthropic", id: "claude-sonnet-4-6", modelId: "claude-sonnet-4-6" });
   assert.equal(hist.messages.some((m) => m.text.includes("DEAD_BRANCH_MESSAGE")), false);
   assert.ok(!hist.messages[0].text.includes("sk-ant-secretkey1234567890"));
   assert.ok(!hist.messages[0].text.includes("<equaxis_user_preferences>"));
@@ -1037,4 +1039,121 @@ test("M3 PWA 版本化静态资源与 Service Worker：三主题、#pair= 自动
   for (const excluded of ["/ws/", "/api/", "/healthz", "/sw.js"]) {
     assert.ok(sw.includes(excluded), `Service Worker 必须显式排除: ${excluded}`);
   }
+});
+
+test("Wave 2 回归：uplink 能力收敛、assertAuthorizedCwd 根与软链拦截、eventTimer 后置及 1008 停止重连", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-uplink-w2-"));
+  const projDir = path.join(tmpDir, "proj");
+  const outsideDir = path.join(tmpDir, "outside");
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  const escapeLink = path.join(projDir, "escape-link");
+  fs.symlinkSync(outsideDir, escapeLink, "dir");
+
+  const hubCalls = [];
+  const hubServer = http.createServer((req, res) => {
+    hubCalls.push({ url: req.url, at: Date.now() });
+    res.setHeader("Content-Type", "application/json");
+    if (req.url?.startsWith("/events?since=0&limit=1")) {
+      // 延迟返回初始 cursor，确认 eventTimer 不会在此之前抢跑轮询
+      setTimeout(() => res.end(JSON.stringify({ ok: true, latestCursor: 42, events: [] })), 120);
+      return;
+    }
+    if (req.url?.startsWith("/events?since=")) {
+      res.end(JSON.stringify({ ok: true, latestCursor: 42, events: [] }));
+      return;
+    }
+    if (req.url === "/status") {
+      res.end(JSON.stringify({ ok: true, managedSessions: [], warmPool: { ready: false, warming: false, hits: 0, misses: 0 } }));
+      return;
+    }
+    res.end(JSON.stringify({ ok: true, approvals: [] }));
+  });
+  await new Promise((resolve) => hubServer.listen(0, "127.0.0.1", resolve));
+  const hubPort = hubServer.address().port;
+
+  const createdSockets = [];
+  const wsFactory = (url) => {
+    const listeners = new Map();
+    const sock = {
+      url,
+      readyState: 0,
+      sent: [],
+      addEventListener(type, fn) {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      send(raw) {
+        sock.sent.push(JSON.parse(String(raw)));
+      },
+      close(code = 1000, reason = "") {
+        sock.readyState = 3;
+        for (const fn of listeners.get("close") ?? []) fn({ code, reason });
+      },
+      emit(type, evt = {}) {
+        if (type === "open") sock.readyState = 1;
+        if (type === "close") sock.readyState = 3;
+        for (const fn of listeners.get(type) ?? []) fn(evt);
+      }
+    };
+    createdSockets.push(sock);
+    return sock;
+  };
+
+  const uplink = createNodeUplink({
+    relayUrl: "http://127.0.0.1:19999",
+    token: "tok-test",
+    nodeId: "uplink-w2",
+    hubUrl: `http://127.0.0.1:${hubPort}`,
+    hubToken: "hub-tok",
+    cwd: projDir,
+    projects: [{ name: "proj", path: projDir }],
+    eventPollMs: 40,
+    wsFactory
+  });
+  t.after(async () => {
+    await uplink.stop();
+    await new Promise((resolve) => hubServer.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  uplink.start();
+  const s1 = createdSockets[0];
+  s1.emit("open");
+  // 在初始 cursor 返回前，pollHubEvents 不得提前请求 since=0&limit=100
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(hubCalls.some((c) => c.url?.includes("limit=100")), false, "eventTimer must wait for initial cursor");
+
+  await new Promise((r) => setTimeout(r, 150));
+  const hello = s1.sent.find((f) => f.type === "node_hello");
+  assert.ok(hello, "node_hello must be sent after initial cursor sync");
+  assert.equal(hello.capabilities.includes("rtc_signal_v1"), false);
+  assert.equal(hello.capabilities.includes("stream_seq_v1"), false);
+  assert.equal(hello.capabilities.includes("desktop_prewarm_v1"), false);
+
+  // 根路径与逃逸软链必须被 assertAuthorizedCwd 拒绝
+  s1.emit("message", { data: JSON.stringify({ type: "cmd_dispatch", cmdId: "c-root", action: "get_diff", payload: { cwd: path.parse(projDir).root } }) });
+  s1.emit("message", { data: JSON.stringify({ type: "cmd_dispatch", cmdId: "c-sym", action: "get_diff", payload: { cwd: escapeLink } }) });
+  await new Promise((r) => setTimeout(r, 80));
+  const rootRes = s1.sent.find((f) => f.cmdId === "c-root");
+  const symRes = s1.sent.find((f) => f.cmdId === "c-sym");
+  assert.equal(rootRes?.ok, false);
+  assert.equal(symRes?.ok, false);
+
+  // 收到 1008 吊销关闭码后必须永久停止重连
+  s1.emit("close", { code: 1008, reason: "Revoked" });
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(createdSockets.length, 1, "uplink must not reconnect after close code 1008");
+});
+
+test("Wave 2 回归：PWA 脚本 dStat 强转、streamId 轮换重置、willRetry、busyA 防锁死、retryCmd nodeId 与 rDiff po.err", () => {
+  const js = buildPaPwaJs();
+  assert.ok(js.includes("Number.isFinite(na)&&na>0?Math.trunc(na):0"));
+  assert.ok(js.includes("if(th.streamId!==nextStreamId){th.streamId=nextStreamId;th.lastSeq=ev.seq;}"));
+  assert.ok(js.includes('if(tp==="agent_end"){if(ev.willRetry===true)return;'));
+  assert.ok(js.includes('if(po.err){$("diffPatch").innerHTML='));
+  assert.ok(js.includes("25000,ob.nodeId"));
+  assert.ok(js.includes('if(!ws||ws.readyState!==1){toast("WebSocket 未就绪，请重连后重试");return;}'));
+  assert.ok(js.includes('if(ac==="resolve_approval")'));
 });
