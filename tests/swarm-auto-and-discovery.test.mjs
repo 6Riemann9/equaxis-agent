@@ -237,7 +237,7 @@ test("A1: /mode auto 同步环境变量并让 swarm add Worker 继承 auto 权�
   assert.ok(swarmEvents.length >= 1, "应广播 swarm.update 事件");
   const latestUpdate = swarmEvents[swarmEvents.length - 1];
   assert.match(latestUpdate.swarmId ?? "", /^s-/, "默认协调方 swarmId 必须按会话隔离为 s-<id>");
-  assert.equal(path.resolve(latestUpdate.cwd ?? ""), path.resolve(workspace), "swarm.update 必须携带 cwd");
+  assert.equal(fs.realpathSync.native(latestUpdate.cwd ?? ""), fs.realpathSync.native(workspace), "swarm.update 必须携带 cwd");
   assert.equal(latestUpdate.workers.length, 2);
   assert.ok(latestUpdate.workers[0].sessionId, "swarm.update worker 必须携带 sessionId");
 

@@ -1866,18 +1866,25 @@ test("Wave2 regressions: warm-pool sync/async create failure clears warming stat
   const { createDefaultPiRpcSessionBackend } = await import("../src/hub-daemon/pi-rpc-backend.mjs");
 
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eq-wave2-hub-"));
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  let pool = null;
+  let reg = null;
+  let backend = null;
+  t.after(async () => {
+    if (backend) await backend.stop().catch(() => { /* catch-ok: 测试收尾忽略已退出子进程 */ });
+    if (reg) await reg.stopAllManagedSessions().catch(() => { /* catch-ok: 测试收尾忽略已清理会话 */ });
+    if (pool) await pool.dispose().catch(() => { /* catch-ok: 测试收尾忽略已释放热池 */ });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
 
   // 1) warm-pool: both synchronous throw and async rejection in createBackend must clear warming state
   let mode = "sync-throw";
-  const pool = createWarmStandbyPool({
+  pool = createWarmStandbyPool({
     createBackend: (ctx) => {
       if (mode === "sync-throw") throw new Error("sync boom");
       if (mode === "async-reject") return Promise.reject(new Error("async boom"));
       return createFakeBackend({ sessionId: ctx.sessionId });
     }
   });
-  t.after(() => pool.dispose());
 
   assert.equal(await pool.prewarm({ cwd }), false);
   assert.equal(pool.status().warming, false);
@@ -1893,7 +1900,7 @@ test("Wave2 regressions: warm-pool sync/async create failure clears warming stat
   assert.equal(pool.status().ready, true);
 
   // 2) prewarmSession validates cwd, executionEnv, and permissionMode (while preserving zen)
-  const reg = createManagedSessionRegistry({
+  reg = createManagedSessionRegistry({
     sessionBackendFactory: async (ctx) => createFakeBackend({ sessionId: ctx.sessionId }),
     eventBuffer: createManagedEventBuffer(),
     runtimeState: { detachedSessions: [] },
@@ -1901,7 +1908,6 @@ test("Wave2 regressions: warm-pool sync/async create failure clears warming stat
     token: "tok-validate",
     isSandboxed: () => false
   });
-  t.after(() => reg.stopAllManagedSessions());
 
   await assert.rejects(() => reg.prewarmSession({ cwd: "" }), (err) => err?.statusCode === 400);
   await assert.rejects(() => reg.prewarmSession({ cwd, executionEnv: "invalid-env" }), (err) => err?.statusCode === 400);
@@ -1947,9 +1953,8 @@ rl.on("line", (line) => {
     `.trim(),
     "utf8"
   );
-  const backend = createDefaultPiRpcSessionBackend({ cliPath: fakeCli });
+  backend = createDefaultPiRpcSessionBackend({ cliPath: fakeCli });
   assert.equal(typeof backend.setSessionId, "function");
-  t.after(() => backend.stop());
   const events = [];
   backend.onEvent((ev) => events.push(ev));
   await backend.start({ cwd, sessionId: "warm-orig" });

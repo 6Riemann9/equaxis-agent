@@ -306,12 +306,47 @@ export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
   }
 
   const fullHead = args.length > 0 ? `${cmdName} ${argTexts.join(" ")}` : cmdName;
-  const dotnetMatch = /\[(?:system\.)?io\.file\]::(?:writeall|appendall|create|openwrite|copy|move|delete|replace)[a-z]*\(((?:"[^"]*"|'[^']*'|[^)])+)\)/i.exec(fullHead);
+  const dotnetMatch = /\[(?:system\.)?io\.file\]::(?:writeall|appendall|create|openwrite|copy|move|delete|replace)[a-z]*\(/i.exec(fullHead);
   if (dotnetMatch) {
-    const argParts = dotnetMatch[1].match(/(?:"[^"]*"|'[^']*'|[^,])+/g) ?? [];
+    const argParts = extractDotnetParenArgs(fullHead, dotnetMatch.index + dotnetMatch[0].length);
     for (const rawPart of argParts) {
       const cleaned = rawPart.trim().replace(/^["']|["']$/g, "");
       if (cleaned) pushTarget(cleaned, "dotnet-io");
     }
   }
+}
+
+function extractDotnetParenArgs(text, startIdx) {
+  const parts = [];
+  let quote = null;
+  let depth = 1;
+  let segStart = startIdx;
+  for (let i = startIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      continue;
+    }
+    if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        parts.push(text.slice(segStart, i));
+        return parts;
+      }
+      continue;
+    }
+    if (ch === "," && depth === 1) {
+      parts.push(text.slice(segStart, i));
+      segStart = i + 1;
+    }
+  }
+  return [];
 }
