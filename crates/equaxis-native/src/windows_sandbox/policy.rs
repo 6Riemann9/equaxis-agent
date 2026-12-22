@@ -8,7 +8,7 @@ use super::ffi::{
 };
 use super::token::create_all_app_packages_sid;
 use super::types::SandboxExecParams;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
@@ -111,17 +111,14 @@ fn is_windows_system_or_root_path(path: &Path) -> bool {
     key == sys_key || key.starts_with(&format!("{}\\", sys_key))
 }
 
-fn find_env_case_insensitive(env: &HashMap<String, String>, target: &str) -> Option<String> {
+fn find_env_case_insensitive(env: &[(String, String)], target: &str) -> Option<String> {
     env.iter()
+        .rev()
         .find(|(k, _)| k.eq_ignore_ascii_case(target))
         .map(|(_, v)| v.clone())
 }
 
-fn resolve_executable_path(
-    command: &str,
-    env: &HashMap<String, String>,
-    cwd: &Path,
-) -> Option<PathBuf> {
+fn resolve_executable_path(command: &str, env: &[(String, String)], cwd: &Path) -> Option<PathBuf> {
     let trimmed = command.trim().trim_matches('"');
     if trimmed.is_empty() {
         return None;

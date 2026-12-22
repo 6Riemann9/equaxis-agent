@@ -1,6 +1,7 @@
 pub use crate::git_diff_parser::parse_unified_diff;
 use crate::git_diff_parser::{
     build_untracked_diff_file, count_untracked_file_lines, extract_single_hunk_patch,
+    parse_hunk_header,
 };
 use crate::path_guard;
 use serde::{Deserialize, Serialize};
@@ -190,6 +191,9 @@ fn build_git_command(cwd: &Path, args: &[&str]) -> Command {
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("LC_ALL", "C");
     cmd.arg("-c").arg("core.quotepath=false");
+    cmd.arg("-c").arg("diff.noprefix=false");
+    cmd.arg("-c").arg("diff.mnemonicPrefix=false");
+    cmd.arg("-c").arg("diff.relative=false");
     cmd.args(args);
     #[cfg(windows)]
     {
@@ -1307,6 +1311,54 @@ fn validate_hunk_diff_header(raw_diff: &[u8], op_label: &str) -> Result<(), Stri
     Ok(())
 }
 
+fn hunk_old_boundary_interval(old_start: usize, old_count: usize) -> (usize, usize) {
+    if old_count > 0 {
+        let start = old_start.saturating_sub(1);
+        (start, start.saturating_add(old_count))
+    } else {
+        (old_start, old_start)
+    }
+}
+
+fn hunk_intervals_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
+}
+
+fn hunk_is_unstaged_only(repo_root: &Path, rel_slash: &str, patch: &[u8]) -> bool {
+    let patch_text = String::from_utf8_lossy(patch);
+    let Some((t_old_start, t_old_count, _, _)) = patch_text.lines().find_map(parse_hunk_header)
+    else {
+        return false;
+    };
+    let target_interval = hunk_old_boundary_interval(t_old_start, t_old_count);
+    let Ok(staged_out) = run_git_checked(
+        repo_root,
+        &[
+            "diff",
+            "--cached",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+            "--",
+            rel_slash,
+        ],
+    ) else {
+        return false;
+    };
+    let staged_text = String::from_utf8_lossy(&staged_out.stdout);
+    let mut saw_staged_hunk = false;
+    for line in staged_text.lines() {
+        if let Some((s_old_start, s_old_count, _, _)) = parse_hunk_header(line) {
+            saw_staged_hunk = true;
+            let staged_interval = hunk_old_boundary_interval(s_old_start, s_old_count);
+            if hunk_intervals_overlap(target_interval, staged_interval) {
+                return false;
+            }
+        }
+    }
+    saw_staged_hunk
+}
+
 /// Discard uncommitted changes for a single diff hunk in a tracked text file inside the sandbox.
 pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String> {
     let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
@@ -1345,8 +1397,15 @@ pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String
                 .map(|o| !o.status.success())
                 .unwrap_or(false);
             if has_staged {
-                if run_git_apply_reverse(repo_root, Some("--index"), &patch).is_err() {
-                    run_git_apply_reverse(repo_root, None, &patch)?;
+                if let Err(index_err) = run_git_apply_reverse(repo_root, Some("--index"), &patch) {
+                    if hunk_is_unstaged_only(repo_root, rel_slash, &patch) {
+                        run_git_apply_reverse(repo_root, None, &patch)?;
+                    } else {
+                        return Err(format!(
+                            "Cannot discard hunk across index and working tree because staged and unstaged changes diverge on this hunk (discard staged/unstaged separately): {}",
+                            index_err
+                        ));
+                    }
                 }
             } else {
                 run_git_apply_reverse(repo_root, None, &patch)?;
@@ -2761,6 +2820,142 @@ index 1111111..2222222
         assert_eq!(
             fs::read_to_string(repo.join("big.txt")).unwrap().len(),
             payload.len()
+        );
+    }
+
+    #[test]
+    fn diff_config_overrides_noprefix_mnemonic_and_relative() {
+        let guard = init_temp_git_repo("equaxis-diff-cfg");
+        let repo = &guard.path;
+        let sub = repo.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("note.txt"), "before\n").unwrap();
+        run_git_checked(repo, &["add", "sub/note.txt"]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init note"]).unwrap();
+
+        run_git_checked(repo, &["config", "diff.noprefix", "true"]).unwrap();
+        run_git_checked(repo, &["config", "diff.mnemonicPrefix", "true"]).unwrap();
+        run_git_checked(repo, &["config", "diff.relative", "true"]).unwrap();
+
+        fs::write(sub.join("note.txt"), "after\n").unwrap();
+
+        let raw_diff = run_git_checked(&sub, &["diff", "--", "note.txt"]).unwrap();
+        let diff_text = String::from_utf8_lossy(&raw_diff.stdout);
+        assert!(
+            diff_text.contains("diff --git a/sub/note.txt b/sub/note.txt"),
+            "expected canonical a/ b/ repo-root paths, got:\n{}",
+            diff_text
+        );
+
+        let parsed = git_diff(GitDiffParams {
+            cwd: repo.to_string_lossy().into_owned(),
+            file_path: Some("sub/note.txt".to_string()),
+            staged: Some(false),
+        })
+        .unwrap();
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].path, "sub/note.txt");
+    }
+
+    #[test]
+    fn git_discard_hunk_staged_none_rejects_diverging_hunk_and_allows_unstaged_only() {
+        let guard = init_temp_git_repo("equaxis-hunk-diverge");
+        let repo = &guard.path;
+        let cwd_str = repo.to_string_lossy().into_owned();
+
+        let base_lines: Vec<String> = (1..=30).map(|n| format!("line {}", n)).collect();
+        let base = format!("{}\n", base_lines.join("\n"));
+        fs::write(repo.join("mix.txt"), &base).unwrap();
+        run_git_checked(repo, &["add", "mix.txt"]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init mix"]).unwrap();
+
+        // Case 1: staged hunk 0 + diverging unstaged change on hunk 0 + unstaged-only hunk 1
+        let mut staged_lines = base_lines.clone();
+        staged_lines[1] = "line 2 staged".to_string();
+        let staged_text = format!("{}\n", staged_lines.join("\n"));
+        fs::write(repo.join("mix.txt"), &staged_text).unwrap();
+        run_git_checked(repo, &["add", "mix.txt"]).unwrap();
+
+        let mut wt_lines = base_lines.clone();
+        wt_lines[1] = "line 2 both".to_string();
+        wt_lines[27] = "line 28 unstaged".to_string();
+        let wt_text = format!("{}\n", wt_lines.join("\n"));
+        fs::write(repo.join("mix.txt"), &wt_text).unwrap();
+
+        let diff = git_diff(GitDiffParams {
+            cwd: cwd_str.clone(),
+            file_path: Some("mix.txt".to_string()),
+            staged: None,
+        })
+        .unwrap();
+        assert_eq!(diff.files[0].hunks.len(), 2);
+
+        // Diverging hunk 0 MUST error and leave both index and worktree intact.
+        let h0 = &diff.files[0].hunks[0];
+        let err = git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "mix.txt".to_string(),
+            hunk_index: 0,
+            old_start: Some(h0.old_start),
+            new_start: Some(h0.new_start),
+            staged: None,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("diverge"),
+            "expected diverging staged/unstaged error, got: {}",
+            err
+        );
+        assert_eq!(fs::read_to_string(repo.join("mix.txt")).unwrap(), wt_text);
+        let staged_blob =
+            String::from_utf8(run_git_checked(repo, &["show", ":mix.txt"]).unwrap().stdout)
+                .unwrap();
+        assert!(staged_blob.contains("line 2 staged"));
+
+        // Unstaged-only hunk 1 MUST succeed while keeping staged hunk 0 intact.
+        let h1 = &diff.files[0].hunks[1];
+        git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str.clone(),
+            file_path: "mix.txt".to_string(),
+            hunk_index: 1,
+            old_start: Some(h1.old_start),
+            new_start: Some(h1.new_start),
+            staged: None,
+        })
+        .unwrap();
+        let after_wt = fs::read_to_string(repo.join("mix.txt")).unwrap();
+        assert!(after_wt.contains("line 2 both"));
+        assert!(!after_wt.contains("line 28 unstaged"));
+        let after_idx =
+            String::from_utf8(run_git_checked(repo, &["show", ":mix.txt"]).unwrap().stdout)
+                .unwrap();
+        assert!(after_idx.contains("line 2 staged"));
+
+        // Case 2: pure insertion overlap (staged +b, unstaged +c at same position) MUST error.
+        fs::write(repo.join("ins.txt"), "a\n1\n2\n3\n").unwrap();
+        run_git_checked(repo, &["add", "ins.txt"]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init ins"]).unwrap();
+        fs::write(repo.join("ins.txt"), "a\nb\n1\n2\n3\n").unwrap();
+        run_git_checked(repo, &["add", "ins.txt"]).unwrap();
+        fs::write(repo.join("ins.txt"), "a\nb\nc\n1\n2\n3\n").unwrap();
+
+        let ins_err = git_discard_hunk(GitDiscardHunkParams {
+            cwd: cwd_str,
+            file_path: "ins.txt".to_string(),
+            hunk_index: 0,
+            old_start: None,
+            new_start: None,
+            staged: None,
+        })
+        .unwrap_err();
+        assert!(
+            ins_err.contains("diverge"),
+            "expected diverging pure-insertion error, got: {}",
+            ins_err
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("ins.txt")).unwrap(),
+            "a\nb\nc\n1\n2\n3\n"
         );
     }
 }

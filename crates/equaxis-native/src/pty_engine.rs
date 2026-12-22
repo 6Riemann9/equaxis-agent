@@ -294,12 +294,70 @@ mod win_job {
     }
 }
 
+#[cfg(unix)]
+mod unix_pgid {
+    const SIGKILL: i32 = 9;
+
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn kill_remaining_session_members(sid: i32) {
+        let self_pid = std::process::id() as i32;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            if pid <= 0 || pid == self_pid {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(after_comm) = stat.rsplit(") ").next() else {
+                continue;
+            };
+            // After "<pid> (<comm>) ": 0=state, 1=ppid, 2=pgrp, 3=session
+            let mut fields = after_comm.split_whitespace();
+            let _state = fields.next();
+            let _ppid = fields.next();
+            let _pgrp = fields.next();
+            let Some(session_str) = fields.next() else {
+                continue;
+            };
+            if session_str.parse::<i32>().ok() == Some(sid) {
+                unsafe {
+                    let _ = kill(pid, SIGKILL);
+                }
+            }
+        }
+    }
+
+    pub(super) fn kill_process_group(pgid: i32) {
+        if pgid > 0 {
+            unsafe {
+                // portable-pty calls setsid() in the spawned child, so child PID == PGID == SID.
+                let _ = kill(-pgid, SIGKILL);
+            }
+            #[cfg(target_os = "linux")]
+            kill_remaining_session_members(pgid);
+        }
+    }
+}
+
 struct PtySession {
     master: Mutex<Box<dyn MasterPty + Send>>,
     write_tx: Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     #[cfg(windows)]
     job_object: Mutex<Option<win_job::WinJobObject>>,
+    #[cfg(unix)]
+    child_pgid: Mutex<Option<i32>>,
     killed: AtomicBool,
 }
 
@@ -313,6 +371,12 @@ impl PtySession {
             if let Ok(mut job_guard) = self.job_object.lock() {
                 if let Some(mut job) = job_guard.take() {
                     job.terminate_and_close();
+                }
+            }
+            #[cfg(unix)]
+            if let Ok(mut pgid_guard) = self.child_pgid.lock() {
+                if let Some(pgid) = pgid_guard.take() {
+                    unix_pgid::kill_process_group(pgid);
                 }
             }
             if let Ok(mut killer) = self.killer.lock() {
@@ -685,6 +749,12 @@ impl PtyManager {
             }
         };
 
+        #[cfg(unix)]
+        let child_pgid = child
+            .process_id()
+            .and_then(|pid| i32::try_from(pid).ok())
+            .filter(|&pid| pid > 0);
+
         let killer = child.clone_killer();
         let mut reader = pair
             .master
@@ -704,6 +774,8 @@ impl PtyManager {
             killer: Mutex::new(killer),
             #[cfg(windows)]
             job_object: Mutex::new(job_object),
+            #[cfg(unix)]
+            child_pgid: Mutex::new(child_pgid),
             killed: AtomicBool::new(false),
         });
 
@@ -745,6 +817,10 @@ impl PtyManager {
             .name(format!("pty-wait-{}", &id_waiter[..8]))
             .spawn(move || {
                 let code = child.wait().ok().map(|s| s.exit_code());
+                #[cfg(unix)]
+                if let Ok(mut pgid_guard) = session_waiter.child_pgid.lock() {
+                    *pgid_guard = None;
+                }
                 if let Ok(mut tx_guard) = session_waiter.write_tx.lock() {
                     *tx_guard = None;
                 }
@@ -1178,6 +1254,8 @@ mod tests {
                     killer: Mutex::new(killer),
                     #[cfg(windows)]
                     job_object: Mutex::new(None),
+                    #[cfg(unix)]
+                    child_pgid: Mutex::new(None),
                     killed: AtomicBool::new(false),
                 }),
             );
@@ -1576,5 +1654,123 @@ mod tests {
                 output
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_terminates_grandchild_process_group_and_unblocks_reader() {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        fn is_pid_running(pid: i32) -> bool {
+            if unsafe { kill(pid, 0) } != 0 {
+                return false;
+            }
+            #[cfg(target_os = "linux")]
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
+                if let Some(after_comm) = stat.rsplit(") ").next() {
+                    if after_comm.starts_with("Z ") {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!("equaxis-pty-pgid-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let (tx, rx) = mpsc::channel::<PtyEvent>();
+        let sink: PtyEventSink = Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        });
+        let manager = PtyManager::new(sink);
+        let spawned = manager
+            .spawn(PtySpawnParams {
+                cwd: temp_dir.to_string_lossy().into_owned(),
+                cols: 80,
+                rows: 24,
+                shell: Some("/bin/sh".to_string()),
+            })
+            .expect("spawn pty shell");
+
+        let cmd = "sleep 30 &\nprintf '\\nGPID_MARK=%s\\n' \"$!\"\nwait\n";
+        manager
+            .write(PtyWriteParams {
+                id: spawned.id.clone(),
+                data_base64: STANDARD.encode(cmd.as_bytes()),
+            })
+            .expect("write grandchild spawn command");
+
+        let mut collected = String::new();
+        let mut grandchild_pid: Option<i32> = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && grandchild_pid.is_none() {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(PtyEvent::Data(ev)) if ev.id == spawned.id => {
+                    if let Ok(bytes) = STANDARD.decode(ev.data_base64.as_bytes()) {
+                        collected.push_str(&String::from_utf8_lossy(&bytes));
+                        for seg in collected.split("GPID_MARK=").skip(1) {
+                            let digits: String =
+                                seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+                            if let Ok(pid) = digits.parse::<i32>() {
+                                if pid > 0 {
+                                    grandchild_pid = Some(pid);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let gpid = grandchild_pid.unwrap_or_else(|| {
+            panic!(
+                "must capture grandchild pid from PTY output: {:?}",
+                collected
+            )
+        });
+        assert!(
+            is_pid_running(gpid),
+            "grandchild pid {} should be alive before kill",
+            gpid
+        );
+
+        let kill_start = Instant::now();
+        manager
+            .kill(PtyKillParams {
+                id: spawned.id.clone(),
+            })
+            .expect("kill pty session");
+
+        let mut got_exit = false;
+        let exit_deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < exit_deadline && !got_exit {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(PtyEvent::Exit(ev)) if ev.id == spawned.id => got_exit = true,
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            got_exit,
+            "pty-read must unblock and emit Exit promptly after kill (elapsed {:?})",
+            kill_start.elapsed()
+        );
+
+        let reap_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < reap_deadline && is_pid_running(gpid) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !is_pid_running(gpid),
+            "grandchild pid {} must be dead after pty kill",
+            gpid
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

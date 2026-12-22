@@ -306,24 +306,64 @@ impl RpcJobSink for &mpsc::SyncSender<RpcJob> {
     }
 }
 
-struct InlineOneshotSink<'a> {
-    writer: &'a RpcWriter,
-    pty: &'a PtyManager,
-    sandbox: &'a SandboxManager,
-    cancel_registry: &'a CancelRegistry,
+fn is_cancellable_long_running_method(method: &str) -> bool {
+    matches!(method, "sandbox.exec" | "fs.grep" | "fs.grepBatch")
 }
 
-impl RpcJobSink for InlineOneshotSink<'_> {
+struct InlineOneshotSink {
+    writer: RpcWriter,
+    pty: Arc<PtyManager>,
+    sandbox: Arc<SandboxManager>,
+    cancel_registry: CancelRegistry,
+    cancel_pool: Option<LazyRpcPool>,
+}
+
+impl InlineOneshotSink {
+    fn new(
+        writer: RpcWriter,
+        pty: Arc<PtyManager>,
+        sandbox: Arc<SandboxManager>,
+        cancel_registry: CancelRegistry,
+    ) -> Self {
+        Self {
+            writer,
+            pty,
+            sandbox,
+            cancel_registry,
+            cancel_pool: None,
+        }
+    }
+
+    fn shutdown(mut self) {
+        if let Some(pool) = self.cancel_pool.take() {
+            pool.shutdown();
+        }
+    }
+}
+
+impl RpcJobSink for &mut InlineOneshotSink {
     fn submit(&mut self, job: RpcJob) -> Result<(), (Value, &'static str)> {
+        if is_cancellable_long_running_method(&job.method) {
+            let pool = self.cancel_pool.get_or_insert_with(|| {
+                LazyRpcPool::new(
+                    self.writer.clone(),
+                    Arc::clone(&self.pty),
+                    Arc::clone(&self.sandbox),
+                    self.cancel_registry.clone(),
+                    1,
+                )
+            });
+            return (&mut *pool).submit(job);
+        }
         let res = dispatch_request_with_cancel(
             &job.method,
             job.params,
-            self.pty,
-            self.sandbox,
-            self.cancel_registry,
+            &self.pty,
+            &self.sandbox,
+            &self.cancel_registry,
             job.cancel_flag,
         );
-        respond_with_result(self.writer, job.id, res);
+        respond_with_result(&self.writer, job.id, res);
         Ok(())
     }
 }
@@ -447,6 +487,7 @@ struct LazyRpcPool {
     sandbox: Arc<SandboxManager>,
     cancel_registry: CancelRegistry,
     idle_workers: Arc<AtomicUsize>,
+    shutting_down: Arc<AtomicBool>,
     spawned_workers: usize,
     max_workers: usize,
     handles: Vec<std::thread::JoinHandle<()>>,
@@ -469,6 +510,7 @@ impl LazyRpcPool {
             sandbox,
             cancel_registry,
             idle_workers: Arc::new(AtomicUsize::new(0)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             spawned_workers: 0,
             max_workers: max_workers.max(1),
             handles: Vec::new(),
@@ -476,6 +518,9 @@ impl LazyRpcPool {
     }
 
     fn ensure_worker_for_job(&mut self) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
         if self.spawned_workers >= self.max_workers {
             return;
         }
@@ -489,6 +534,7 @@ impl LazyRpcPool {
         let sandbox_clone = Arc::clone(&self.sandbox);
         let cancel_clone = self.cancel_registry.clone();
         let idle_clone = Arc::clone(&self.idle_workers);
+        let shutting_down_clone = Arc::clone(&self.shutting_down);
         if let Ok(handle) = std::thread::Builder::new()
             .name(format!("rpc-worker-{}", idx))
             .spawn(move || loop {
@@ -501,6 +547,10 @@ impl LazyRpcPool {
                     match guard.recv() {
                         Ok(j) => {
                             idle_clone.fetch_sub(1, Ordering::AcqRel);
+                            if shutting_down_clone.load(Ordering::Acquire) {
+                                drop(j);
+                                break;
+                            }
                             j
                         }
                         Err(_) => {
@@ -509,6 +559,10 @@ impl LazyRpcPool {
                         }
                     }
                 };
+                if shutting_down_clone.load(Ordering::Acquire) {
+                    drop(job);
+                    break;
+                }
                 let res = dispatch_request_with_cancel(
                     &job.method,
                     job.params,
@@ -526,6 +580,8 @@ impl LazyRpcPool {
     }
 
     fn shutdown(mut self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.cancel_registry.cancel_all();
         self.tx.take();
         for handle in self.handles {
             let _ = handle.join();
@@ -535,6 +591,9 @@ impl LazyRpcPool {
 
 impl RpcJobSink for &mut LazyRpcPool {
     fn submit(&mut self, job: RpcJob) -> Result<(), (Value, &'static str)> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err((job.id, "Native RPC worker pool stopped"));
+        }
         self.ensure_worker_for_job();
         match self.tx.as_ref() {
             Some(tx) => tx.try_send(job).map_err(|err| match err {
@@ -596,21 +655,25 @@ fn main() {
     let reader = BufReader::new(stdin.lock());
 
     if oneshot {
-        // 短命单次调用模式：零额外 OS 线程，主线程同步直通并在 EOF 立即退出。
-        let inline_sink = InlineOneshotSink {
-            writer: &writer,
-            pty: &pty,
-            sandbox: &sandbox,
-            cancel_registry: &cancel_registry,
-        };
+        // 短命单次调用模式：快路径与非取消 RPC 主线程同步直通，可取消长耗时 RPC 懒派生单工作线程以免阻塞 cancel/kill。
+        let mut inline_sink = InlineOneshotSink::new(
+            writer.clone(),
+            Arc::clone(&pty),
+            Arc::clone(&sandbox),
+            cancel_registry.clone(),
+        );
         run_ndjson_loop(
             reader,
             &writer,
-            inline_sink,
+            &mut inline_sink,
             &pty,
             &sandbox,
             &cancel_registry,
         );
+        cancel_registry.cancel_all();
+        pty.kill_all();
+        sandbox.kill_all();
+        inline_sink.shutdown();
         pty.kill_all();
         sandbox.kill_all();
     } else {
@@ -622,10 +685,13 @@ fn main() {
             MAX_RPC_WORKERS,
         );
         run_ndjson_loop(reader, &writer, &mut pool, &pty, &sandbox, &cancel_registry);
-        // 父进程关闭 stdin 时先终止在途 PTY 与沙箱作业，再退出并等待已派生线程池排空。
+        // 父进程关闭 stdin 时先终止在途 PTY 与沙箱作业并取消在途检索，再等待线程池排空；排空后补杀一次封闭启动竞态。
+        cancel_registry.cancel_all();
         pty.kill_all();
         sandbox.kill_all();
         pool.shutdown();
+        pty.kill_all();
+        sandbox.kill_all();
     }
 }
 
@@ -1121,6 +1187,16 @@ mod tests {
             "expected on-demand worker count 1..=2, got {}",
             pool.spawned_workers
         );
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < wait_deadline {
+            let count = String::from_utf8_lossy(&out_lazy.lock().unwrap())
+                .lines()
+                .count();
+            if count >= 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         pool.shutdown();
         let lazy_lines: Vec<Value> = String::from_utf8(out_lazy.lock().unwrap().clone())
             .unwrap()
@@ -1130,23 +1206,25 @@ mod tests {
         assert_eq!(lazy_lines.len(), 2);
         assert!(lazy_lines.iter().all(|v| v["ok"] == Value::Bool(true)));
 
-        // 2) InlineOneshotSink 同步在当前线程执行全部请求（零额外线程）
+        // 2) InlineOneshotSink 同步在当前线程执行非取消请求（零额外线程）
         let out_one = Arc::new(Mutex::new(Vec::<u8>::new()));
         let writer_one = RpcWriter::from_writer(SharedBuf(Arc::clone(&out_one)));
-        let inline_sink = InlineOneshotSink {
-            writer: &writer_one,
-            pty: &pty,
-            sandbox: &sbx,
-            cancel_registry: &reg,
-        };
+        let mut inline_sink = InlineOneshotSink::new(
+            writer_one.clone(),
+            Arc::clone(&pty),
+            Arc::clone(&sbx),
+            reg.clone(),
+        );
         run_ndjson_loop(
             BufReader::new(std::io::Cursor::new(&req_payload[..])),
             &writer_one,
-            inline_sink,
+            &mut inline_sink,
             &pty,
             &sbx,
             &reg,
         );
+        assert!(inline_sink.cancel_pool.is_none());
+        inline_sink.shutdown();
         let one_lines: Vec<Value> = String::from_utf8(out_one.lock().unwrap().clone())
             .unwrap()
             .lines()
@@ -1156,6 +1234,132 @@ mod tests {
         assert_eq!(one_lines[0]["id"], Value::from(1));
         assert_eq!(one_lines[1]["id"], Value::from(2));
         assert_eq!(one_lines[1]["ok"], Value::Bool(true));
+    }
+
+    #[test]
+    fn oneshot_dispatches_cancellable_rpc_off_stdin_and_shutdown_skips_queued_jobs() {
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("equaxis-oneshot-cxl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("a.txt"), "needle\n").unwrap();
+        let cwd = tmp.to_string_lossy().into_owned();
+
+        let pty = Arc::new(test_pty());
+        let sbx = Arc::new(test_sandbox());
+        let reg = CancelRegistry::default();
+        let out_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = RpcWriter::from_writer(SharedBuf(Arc::clone(&out_bytes)));
+        let mut inline_sink = InlineOneshotSink::new(
+            writer.clone(),
+            Arc::clone(&pty),
+            Arc::clone(&sbx),
+            reg.clone(),
+        );
+
+        let batch_req = serde_json::json!({
+            "id": 10,
+            "method": "fs.grepBatch",
+            "params": {
+                "root": cwd,
+                "cancelId": "oneshot-cxl-1",
+                "queries": [{ "id": "q1", "pattern": "needle", "literal": true }]
+            }
+        });
+        let cancel_req = serde_json::json!({
+            "id": 11,
+            "method": "rpc.cancel",
+            "params": { "cancelId": "oneshot-cxl-1" }
+        });
+        let payload = format!("{}\n{}\n", batch_req, cancel_req);
+        run_ndjson_loop(
+            BufReader::new(std::io::Cursor::new(payload.into_bytes())),
+            &writer,
+            &mut inline_sink,
+            &pty,
+            &sbx,
+            &reg,
+        );
+        let spawned = inline_sink
+            .cancel_pool
+            .as_ref()
+            .map(|p| p.spawned_workers)
+            .unwrap_or(0);
+        assert_eq!(
+            spawned, 1,
+            "oneshot must lazily spawn exactly 1 worker for cancellable RPC"
+        );
+        let cancel_out = String::from_utf8(out_bytes.lock().unwrap().clone()).unwrap();
+        let responses: Vec<Value> = cancel_out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            responses
+                .iter()
+                .any(|v| v["id"] == 11 && v["ok"] == Value::Bool(true)),
+            "fast-path rpc.cancel must respond on stdin immediately, got: {:?}",
+            responses
+        );
+        inline_sink.shutdown();
+
+        // Now verify queued-job skipping when shutting_down is set before worker dequeues.
+        let out_skip = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer_skip = RpcWriter::from_writer(SharedBuf(Arc::clone(&out_skip)));
+        let reg_skip = CancelRegistry::default();
+        let (cxl_flag, _cxl_guard) = reg_skip.register(Some("shutdown-cxl"));
+        let mut pool = LazyRpcPool::new(
+            writer_skip,
+            Arc::clone(&pty),
+            Arc::clone(&sbx),
+            reg_skip.clone(),
+            1,
+        );
+        {
+            let rx_clone = Arc::clone(&pool.shared_rx);
+            let rx_guard = rx_clone.lock().unwrap();
+            let job1 = RpcJob {
+                id: Value::from(201),
+                method: "health.ping".to_string(),
+                params: Value::Null,
+                cancel_flag: None,
+                _cancel_guard: None,
+            };
+            let job2 = RpcJob {
+                id: Value::from(202),
+                method: "sandbox.probe".to_string(),
+                params: Value::Null,
+                cancel_flag: None,
+                _cancel_guard: None,
+            };
+            (&mut pool).submit(job1).expect("enqueue job1");
+            (&mut pool).submit(job2).expect("enqueue job2");
+            assert_eq!(pool.spawned_workers, 1);
+
+            pool.shutting_down.store(true, Ordering::SeqCst);
+            reg_skip.cancel_all();
+            assert!(cxl_flag.unwrap().load(Ordering::SeqCst));
+            pool.tx.take();
+            drop(rx_guard);
+        }
+        pool.shutdown();
+        assert!(
+            out_skip.lock().unwrap().is_empty(),
+            "queued jobs must be skipped during shutdown, got: {}",
+            String::from_utf8_lossy(&out_skip.lock().unwrap())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

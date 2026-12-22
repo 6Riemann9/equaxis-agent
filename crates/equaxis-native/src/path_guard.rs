@@ -446,8 +446,18 @@ pub fn resolve_sandboxed_leaf_no_follow(root: &Path, rel_path: &str) -> Result<P
                             rel_path
                         ));
                     }
+                    if !meta.is_dir() {
+                        break;
+                    }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    break;
+                }
                 Err(e) => {
                     return Err(format!(
                         "Failed to inspect parent component '{}' of '{}': {}",
@@ -460,19 +470,19 @@ pub fn resolve_sandboxed_leaf_no_follow(root: &Path, rel_path: &str) -> Result<P
         }
     }
 
-    let leaf_name = clean_rel
+    let _leaf_name = clean_rel
         .file_name()
         .ok_or_else(|| format!("Invalid relative file path '{}'", rel_path))?;
-    cursor.push(leaf_name);
+    let full_target = canon_root.join(&clean_rel);
 
-    if !is_within_root(&canon_root, &cursor) {
+    if !is_within_root(&canon_root, &full_target) {
         return Err(format!(
             "Sandbox violation: '{}' resolves outside workspace root",
             rel_path
         ));
     }
 
-    Ok(cursor)
+    Ok(full_target)
 }
 
 /// Read from a pipe/stream up to `max_bytes`, returning `(bytes, truncated)`.
@@ -1076,6 +1086,45 @@ mod tests {
                 Err(e) if e.raw_os_error() == Some(1314) => {}
                 Err(e) => panic!("unexpected error creating symlink_file: {}", e),
             }
+        }
+    }
+
+    #[test]
+    fn resolve_sandboxed_leaf_no_follow_handles_missing_and_file_parents() {
+        let root_guard = TempDirGuard::new("equaxis-leaf-missing");
+        let root = &root_guard.path;
+        let canon_root = canonical_path(root).unwrap();
+
+        let missing = resolve_sandboxed_leaf_no_follow(root, "a/b/c.txt").unwrap();
+        assert_eq!(missing, canon_root.join("a").join("b").join("c.txt"));
+
+        fs::create_dir_all(root.join("existing")).unwrap();
+        let partial =
+            resolve_sandboxed_leaf_no_follow(root, "existing/missing_sub/leaf.txt").unwrap();
+        assert_eq!(
+            partial,
+            canon_root
+                .join("existing")
+                .join("missing_sub")
+                .join("leaf.txt")
+        );
+
+        // Regular file in an intermediate segment must trigger break and preserve the full relative path.
+        fs::write(root.join("as_file"), "content").unwrap();
+        let under_file = resolve_sandboxed_leaf_no_follow(root, "as_file/sub/leaf.txt").unwrap();
+        assert_eq!(
+            under_file,
+            canon_root.join("as_file").join("sub").join("leaf.txt")
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = TempDirGuard::new("equaxis-leaf-outside");
+            let sym = root.join("sym_parent");
+            std::os::unix::fs::symlink(&outside.path, &sym).unwrap();
+            let err =
+                resolve_sandboxed_leaf_no_follow(root, "sym_parent/sub/leaf.txt").unwrap_err();
+            assert!(err.contains("symlink"), "unexpected error: {}", err);
         }
     }
 }

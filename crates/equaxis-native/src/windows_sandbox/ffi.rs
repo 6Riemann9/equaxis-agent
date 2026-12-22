@@ -82,7 +82,13 @@ pub(super) const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 pub(super) const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 pub(super) const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
 pub(super) const HRESULT_ERROR_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
+pub(super) const WAIT_OBJECT_0: u32 = 0x0000_0000;
+pub(super) const WAIT_ABANDONED: u32 = 0x0000_0080;
 pub(super) const WAIT_TIMEOUT: u32 = 0x0000_0102;
+pub(super) const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+pub(super) const SYNCHRONIZE: u32 = 0x0010_0000;
+pub(super) const STILL_ACTIVE: u32 = 259;
+pub(super) const ERROR_ACCESS_DENIED: u32 = 5;
 
 pub(super) const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: u32 = 9;
 pub(super) const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
@@ -369,6 +375,18 @@ extern "system" {
     ) -> i32;
     pub(super) fn ResumeThread(h_thread: *mut c_void) -> u32;
     pub(super) fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    pub(super) fn CreateMutexW(
+        lp_mutex_attributes: *const SecurityAttributes,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+    pub(super) fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
+    pub(super) fn OpenProcess(
+        dw_desired_access: u32,
+        b_inherit_handle: i32,
+        dw_process_id: u32,
+    ) -> *mut c_void;
+    pub(super) fn GetCurrentProcessId() -> u32;
     pub(super) fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
     pub(super) fn GetFileInformationByHandle(
         h_file: *mut c_void,

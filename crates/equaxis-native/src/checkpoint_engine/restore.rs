@@ -37,6 +37,50 @@ fn check_replaced_dir(root: &Path, dir: &Path, deletions: &[String]) -> Result<(
     Ok(())
 }
 
+fn collect_subdirs_postorder_no_follow(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if !path_guard::is_within_root(root, dir) || dir == root {
+        return Err(PREVIEW_CHANGED.into());
+    }
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.is_dir() || path_guard::is_symlink_or_reparse(&meta) {
+            return Err(PREVIEW_CHANGED.into());
+        }
+        collect_subdirs_postorder_no_follow(root, &path, out)?;
+    }
+    out.push(dir.to_path_buf());
+    Ok(())
+}
+
+fn remove_empty_dir_tree_no_follow(root: &Path, dir: &Path) -> Result<(), String> {
+    if !path_guard::is_within_root(root, dir) || dir == root {
+        return Err(PREVIEW_CHANGED.into());
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || path_guard::is_symlink_or_reparse(&meta) {
+        return Err(PREVIEW_CHANGED.into());
+    }
+    check_replaced_dir(root, dir, &[])?;
+    let mut dirs_postorder = Vec::new();
+    collect_subdirs_postorder_no_follow(root, dir, &mut dirs_postorder)?;
+    for sub in dirs_postorder {
+        fs::remove_dir(&sub).map_err(|e| {
+            format!(
+                "Failed to remove empty directory '{}' before restore: {}",
+                sub.display(),
+                e
+            )
+        })?;
+    }
+    Ok(())
+}
+
 // 额外校验实际文件字节，覆盖 .gitattributes 归一化、同名替换以及未纳入索引的冲突。
 fn restore_leaf_state(
     root: &Path,
@@ -299,12 +343,7 @@ pub fn checkpoint_restore(
                     if path_guard::is_symlink_or_reparse(&meta) {
                         let _ = path_guard::remove_unfollowed_entry(&safe_target, false);
                     } else if meta.is_dir() {
-                        let is_empty = fs::read_dir(&safe_target)
-                            .map(|mut it| it.next().is_none())
-                            .unwrap_or(false);
-                        if is_empty {
-                            let _ = fs::remove_dir(&safe_target);
-                        }
+                        remove_empty_dir_tree_no_follow(&canon_cwd, &safe_target)?;
                     }
                 }
             }

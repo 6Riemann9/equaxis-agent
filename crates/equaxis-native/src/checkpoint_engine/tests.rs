@@ -697,4 +697,93 @@ mod suite {
             assert_eq!(fs::read_to_string(&target_file).unwrap(), "keep-me\n");
         }
     }
+
+    #[test]
+    fn restore_removes_nested_empty_dir_tree_replacing_tracked_file() {
+        let guard = TempDirGuard::new("equaxis-chk-nested-empty");
+        let root = &guard.path;
+        let cwd_str = root.to_string_lossy().into_owned();
+
+        fs::write(root.join("slot"), "restored-file-body\n").unwrap();
+        let snap = checkpoint_snapshot(CheckpointSnapshotParams {
+            cwd: cwd_str.clone(),
+            shadow_dir: None,
+            label: Some("before-dir-replace".to_string()),
+            max_file_bytes: None,
+        })
+        .expect("snapshot ok");
+
+        fs::remove_file(root.join("slot")).unwrap();
+        fs::create_dir_all(root.join("slot/level1/level2/level3")).unwrap();
+
+        let res = restore_after_preview(CheckpointRestoreParams {
+            cwd: cwd_str.clone(),
+            shadow_dir: None,
+            id: Some(snap.id.clone()),
+            commit: None,
+            dry_run: Some(false),
+            preview_hash: None,
+            max_file_bytes: None,
+        })
+        .expect("restore over nested empty dir tree must succeed");
+        assert!(res.ok);
+        assert!(res.restored_files.contains(&"slot".to_string()));
+        assert!(fs::symlink_metadata(root.join("slot")).unwrap().is_file());
+        assert_eq!(
+            fs::read_to_string(root.join("slot")).unwrap(),
+            "restored-file-body\n"
+        );
+
+        // Verify shadow_git diff ignores user diff.noprefix / mnemonicPrefix / relative settings.
+        let shadow_dir = PathBuf::from(&res.shadow_dir);
+        let cfg_cmd = crate::checkpoint_engine::shadow_git::prepare_shadow_git_command(
+            root,
+            Some(&shadow_dir),
+            None,
+            None,
+            &["diff"],
+        );
+        let cfg_args: Vec<String> = cfg_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(cfg_args.contains(&"diff.noprefix=false".to_string()));
+        assert!(cfg_args.contains(&"diff.mnemonicPrefix=false".to_string()));
+        assert!(cfg_args.contains(&"diff.relative=false".to_string()));
+
+        // Verify TOCTOU safety: placing a file or symlink inside the nested dir after dryRun fails cleanly.
+        let outside = TempDirGuard::new("equaxis-chk-nested-outside");
+        let keep_file = outside.path.join("keep.txt");
+        fs::write(&keep_file, "safe\n").unwrap();
+        fs::remove_file(root.join("slot")).unwrap();
+        fs::create_dir_all(root.join("slot/a/b")).unwrap();
+        let dry = checkpoint_restore(CheckpointRestoreParams {
+            cwd: cwd_str.clone(),
+            shadow_dir: None,
+            id: Some(snap.id.clone()),
+            commit: None,
+            dry_run: Some(true),
+            preview_hash: None,
+            max_file_bytes: None,
+        })
+        .expect("dry run over empty nested dir ok");
+        assert!(!dry.preview_hash.is_empty());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&keep_file, root.join("slot/a/b/link")).unwrap();
+            let err = checkpoint_restore(CheckpointRestoreParams {
+                cwd: cwd_str,
+                shadow_dir: None,
+                id: Some(snap.id),
+                commit: None,
+                dry_run: Some(false),
+                preview_hash: Some(dry.preview_hash),
+                max_file_bytes: None,
+            })
+            .unwrap_err();
+            assert_eq!(err, "CHECKPOINT_PREVIEW_CHANGED");
+            assert_eq!(fs::read_to_string(&keep_file).unwrap(), "safe\n");
+            assert!(fs::symlink_metadata(root.join("slot/a/b/link")).is_ok());
+        }
+    }
 }

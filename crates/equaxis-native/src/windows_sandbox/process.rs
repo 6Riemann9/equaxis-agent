@@ -20,7 +20,9 @@ use super::token::{
     allocate_capability_sid, configure_restricted_token, create_world_sid_bytes,
     query_logon_sid_bytes, query_user_sid_bytes, AppContainerProfile, PrivateDesktop,
 };
-use super::types::{SandboxEventSink, SandboxExecParams, SandboxExecResult};
+use super::types::{
+    normalize_sandbox_exit_code, SandboxEventSink, SandboxExecParams, SandboxExecResult,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::Path;
@@ -225,10 +227,15 @@ fn run_spawned_process(
 
     let timeout_val = timeout_ms.unwrap_or(60_000).clamp(50, u32::MAX as u64 - 1) as u32;
     let wait_res = unsafe { WaitForSingleObject(child_proc.raw(), timeout_val) };
-    let timed_out = wait_res == WAIT_TIMEOUT && !aborted_flag.load(Ordering::SeqCst);
-    if timed_out {
+    let mut timed_out = false;
+    if wait_res == WAIT_TIMEOUT {
+        if !aborted_flag.load(Ordering::SeqCst) {
+            timed_out = true;
+            unsafe {
+                TerminateJobObject(job.raw(), 124);
+            }
+        }
         unsafe {
-            TerminateJobObject(job.raw(), 124);
             WaitForSingleObject(child_proc.raw(), 3000);
         }
     }
@@ -274,7 +281,7 @@ fn run_spawned_process(
 
     Ok(SandboxExecResult {
         run_id,
-        exit_code: if timed_out { 124 } else { exit_code_u32 as i32 },
+        exit_code: normalize_sandbox_exit_code(timed_out, aborted, exit_code_u32),
         stdout,
         stderr,
         timed_out,
@@ -410,22 +417,15 @@ pub(super) fn exec_app_container(
         "USERPROFILE",
         "APPDATA",
     ] {
-        let has_key = ac_env.keys().any(|k| k.eq_ignore_ascii_case(key));
+        let has_key = ac_env.iter().any(|(k, _)| k.eq_ignore_ascii_case(key));
         if !has_key {
             if let Ok(val) = std::env::var(key) {
-                ac_env.insert(key.to_string(), val);
-            }
-        }
-    }
-    if let Some(ref tmp_dir) = params.isolated_temp_dir {
-        for tmp_key in ["TEMP", "TMP", "TMPDIR"] {
-            if !ac_env.keys().any(|k| k.eq_ignore_ascii_case(tmp_key)) {
-                ac_env.insert(tmp_key.to_string(), tmp_dir.clone());
+                ac_env.push((key.to_string(), val));
             }
         }
     }
     let mut cmdline = build_command_line(&params.command, &params.args);
-    let env_block = build_env_block(&ac_env);
+    let env_block = build_env_block(&ac_env, params.isolated_temp_dir.as_deref());
     let cwd_wide = to_wide_z(&params.cwd);
 
     if take_if_cancelled(registry, run_id) {
@@ -658,7 +658,7 @@ pub(super) fn exec_restricted_token(
     };
 
     let mut cmdline = build_command_line(&params.command, &params.args);
-    let env_block = build_env_block(&params.env);
+    let env_block = build_env_block(&params.env, params.isolated_temp_dir.as_deref());
     let cwd_wide = to_wide_z(&params.cwd);
 
     let creation_flags = CREATE_SUSPENDED

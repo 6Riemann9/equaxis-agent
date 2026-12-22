@@ -56,7 +56,7 @@ fn parse_hunk_range_part(token: &str, prefix: char) -> Option<(usize, usize)> {
     }
 }
 
-fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
+pub(crate) fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
     let inner = line.strip_prefix("@@ ")?;
     let end_idx = inner.find(" @@")?;
     let range_str = &inner[..end_idx];
