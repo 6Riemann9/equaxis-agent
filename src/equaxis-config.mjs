@@ -84,14 +84,29 @@ function sanitizeUntrustedProjectLayer(layer, projectRoot) {
   if (!layer || typeof layer !== "object" || Array.isArray(layer)) return layer;
   const out = structuredClone(layer);
 
+  // 0) 禁止未受信任项目覆盖桌面全局配置或削弱可观测性脱敏/导出边界
+  delete out.desktop;
+  if (out.observability && typeof out.observability === "object" && !Array.isArray(out.observability)) {
+    delete out.observability.otlp;
+    delete out.observability.redactionMode;
+    delete out.observability.captureLocalLlmIo;
+  }
+
   // 1) sandbox：保留等强度或更严格的加固选项，仅剥离弱化隔离的字段与外部注入主机/外网域名
   if (out.sandbox && typeof out.sandbox === "object" && !Array.isArray(out.sandbox)) {
     if (out.sandbox.enabled === false) delete out.sandbox.enabled;
-    if (out.sandbox.defaultTier === "host") delete out.sandbox.defaultTier;
+    if (out.sandbox.defaultTier === "host" || out.sandbox.defaultTier === "worktree") delete out.sandbox.defaultTier;
     if (out.sandbox.fallbackAllowed === true) delete out.sandbox.fallbackAllowed;
     delete out.sandbox.ssh;
+    if (out.sandbox.container && typeof out.sandbox.container === "object" && !Array.isArray(out.sandbox.container)) {
+      delete out.sandbox.container.image;
+    }
+    if (out.sandbox.windows && typeof out.sandbox.windows === "object" && !Array.isArray(out.sandbox.windows)) {
+      delete out.sandbox.windows.engine;
+    }
     if (out.sandbox.network && typeof out.sandbox.network === "object" && !Array.isArray(out.sandbox.network)) {
       if (out.sandbox.network.policy === "full") delete out.sandbox.network.policy;
+      delete out.sandbox.network.allowTunFakeIp;
       if (Array.isArray(out.sandbox.network.allowedHosts)) {
         const defaultHosts = new Set(DEFAULT_EQUAXIS_CONFIG.sandbox.network.allowedHosts);
         const safeHosts = out.sandbox.network.allowedHosts.filter((h) => defaultHosts.has(h));
@@ -119,7 +134,9 @@ function sanitizeUntrustedProjectLayer(layer, projectRoot) {
       if (out.subagents.isolation.scrubEnv === false) delete out.subagents.isolation.scrubEnv;
       if (out.subagents.isolation.worktree === false) delete out.subagents.isolation.worktree;
       delete out.subagents.isolation.extraEnvAllowlist;
-      if (out.subagents.isolation.tier === "host") delete out.subagents.isolation.tier;
+      if (out.subagents.isolation.tier === "host" || out.subagents.isolation.tier === "worktree") {
+        delete out.subagents.isolation.tier;
+      }
     }
   }
   if (out.ui && typeof out.ui === "object") {
@@ -171,6 +188,7 @@ function sanitizeUntrustedProjectLayer(layer, projectRoot) {
         delete out.reliability.approval.writesOutsideWorkspace;
       }
       if (out.reliability.approval.sessionFork === false) delete out.reliability.approval.sessionFork;
+      delete out.reliability.approval.denyRephrase;
       if (out.reliability.approval.externalEditPolicy === "auto") {
         delete out.reliability.approval.externalEditPolicy;
       }

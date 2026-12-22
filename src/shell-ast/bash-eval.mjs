@@ -1,6 +1,7 @@
 import {
   BASH_SHELL_HOSTS,
   KNOWN_POWERSHELL_DEOBFUSCATED_WORDS,
+  MAX_AST_DEPTH,
   SCRIPT_INTERPRETERS,
   WRAPPER_COMMANDS,
   normalizeCommandBasename
@@ -86,27 +87,42 @@ export function analyzeShellAst(command, options = {}) {
     if (subAnalysis.hasDynamicWriteTarget) analysis.hasDynamicWriteTarget = true;
   };
 
+  const visitSubNode = (subNode, subCtx) => {
+    if (Array.isArray(subNode.substitutions) && subNode.substitutions.length > 0) {
+      for (const innerSub of subNode.substitutions) {
+        if (innerSub?.body) visitNode(innerSub.body, subCtx);
+      }
+      return;
+    }
+    if (subNode.body) visitNode(subNode.body, subCtx);
+  };
+
   const visitWordParts = (word, ctx) => {
     if (!word || !Array.isArray(word.parts)) return;
+    let visitedSub = false;
     for (const part of word.parts) {
       if (part.type === "DoubleQuoted") {
         for (const inner of part.parts) {
           if (inner.type === "CommandSubstitution" || inner.type === "PowerShellSubExpr") {
             analysis.hasCommandSubstitution = true;
-            if (inner.body) visitNode(inner.body, { ...ctx, inSubstitution: true, inDoubleQuotes: true });
+            visitedSub = true;
+            visitSubNode(inner, { ...ctx, inSubstitution: true, inDoubleQuotes: true });
           } else if (inner.type === "VarExpansion" && inner.nestedSubs) {
             for (const ns of inner.nestedSubs) {
               analysis.hasCommandSubstitution = true;
-              if (ns.body) visitNode(ns.body, { ...ctx, inSubstitution: true, inDoubleQuotes: true });
+              visitedSub = true;
+              visitSubNode(ns, { ...ctx, inSubstitution: true, inDoubleQuotes: true });
             }
           }
         }
       } else if (part.type === "CommandSubstitution" || part.type === "PowerShellSubExpr") {
         if (part.type === "CommandSubstitution") analysis.hasCommandSubstitution = true;
         else analysis.hasScriptBlock = true;
-        if (part.body) visitNode(part.body, { ...ctx, inSubstitution: true });
+        visitedSub = true;
+        visitSubNode(part, { ...ctx, inSubstitution: true });
       } else if (part.type === "ProcessSubstitution") {
         analysis.hasProcessSubstitution = true;
+        visitedSub = true;
         if (part.body) visitNode(part.body, { ...ctx, inSubstitution: true });
       } else if (part.type === "PowerShellScriptBlock" || part.type === "Subshell") {
         analysis.hasScriptBlock = true;
@@ -115,14 +131,26 @@ export function analyzeShellAst(command, options = {}) {
       } else if (part.type === "HereDoc" && Array.isArray(part.substitutions)) {
         for (const sub of part.substitutions) {
           analysis.hasCommandSubstitution = true;
-          if (sub.body) visitNode(sub.body, { ...ctx, inSubstitution: true });
+          visitedSub = true;
+          visitSubNode(sub, { ...ctx, inSubstitution: true });
         }
       } else if (part.type === "VarExpansion" && part.nestedSubs) {
         for (const ns of part.nestedSubs) {
           analysis.hasCommandSubstitution = true;
-          if (ns.body) visitNode(ns.body, { ...ctx, inSubstitution: true });
+          visitedSub = true;
+          visitSubNode(ns, { ...ctx, inSubstitution: true });
         }
       }
+    }
+    if (word.hasCommandSubstitution && !visitedSub) {
+      analysis.hasCommandSubstitution = true;
+      analysis.dynamicEvaluations.push({
+        kind: "opaque-substitution",
+        operator: "substitution",
+        target: word.raw ?? word.text ?? "",
+        isDynamicTarget: true,
+        depth: ctx.depth
+      });
     }
   };
 
@@ -199,13 +227,80 @@ export function analyzeShellAst(command, options = {}) {
       }
     }
 
-    if (WRAPPER_COMMANDS.has(cmdName) && args.length > 0) {
+    if (WRAPPER_COMMANDS.has(cmdName) && args.length > 0 && ctx.depth < MAX_AST_DEPTH) {
       let idx = 0;
-      while (idx < args.length && argTexts[idx].startsWith("-")) {
-        if ((argTexts[idx] === "-u" || argTexts[idx] === "-g" || argTexts[idx] === "-n") && idx + 1 < args.length) idx += 2;
-        else idx += 1;
+      let handledEnvSplitString = false;
+      while (idx < args.length) {
+        const cur = argTexts[idx];
+        if (cur === "--") {
+          idx += 1;
+          break;
+        }
+        if (cmdName === "env") {
+          if (cur === "-i" || cur === "--ignore-environment" || cur === "-0" || cur === "--null" || cur === "-v" || cur === "--debug" || cur === "-") {
+            idx += 1;
+            continue;
+          }
+          if ((cur === "-u" || cur === "--unset" || cur === "-C" || cur === "--chdir" || cur === "-a") && idx + 1 < args.length) {
+            idx += 2;
+            continue;
+          }
+          if (cur === "-S" || cur === "--split-string") {
+            if (idx + 1 < args.length) {
+              mergeInnerScript(argTexts[idx + 1], "bash", ctx.depth, Boolean(args[idx + 1]?.hasDoubleQuotes));
+              handledEnvSplitString = true;
+              idx += 2;
+              continue;
+            }
+            idx += 1;
+            continue;
+          }
+          if (cur.startsWith("--split-string=")) {
+            mergeInnerScript(cur.slice("--split-string=".length), "bash", ctx.depth, Boolean(args[idx]?.hasDoubleQuotes));
+            handledEnvSplitString = true;
+            idx += 1;
+            continue;
+          }
+          if (cur.startsWith("-S") && cur.length > 2) {
+            mergeInnerScript(cur.slice(2), "bash", ctx.depth, Boolean(args[idx]?.hasDoubleQuotes));
+            handledEnvSplitString = true;
+            idx += 1;
+            continue;
+          }
+          if (cur.startsWith("--unset=") || cur.startsWith("--chdir=") || (cur.startsWith("-u") && cur.length > 2) || (cur.startsWith("-C") && cur.length > 2)) {
+            idx += 1;
+            continue;
+          }
+        }
+        if (cur.startsWith("-")) {
+          if ((cur === "-u" || cur === "-g" || cur === "-n") && idx + 1 < args.length) idx += 2;
+          else idx += 1;
+          continue;
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(cur)) {
+          const eq = cur.indexOf("=");
+          const k = cur.slice(0, eq).trim();
+          const v = cur.slice(eq + 1).trim();
+          envMap.set(k, v);
+          envMap.set(k.toUpperCase(), v);
+          analysis.assignments.push({ name: k, value: v });
+          idx += 1;
+          continue;
+        }
+        break;
       }
-      if (idx < args.length && !args[idx].hasCommandSubstitution) {
+      if (cmdName === "env") {
+        while (idx < args.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argTexts[idx])) {
+          const eq = argTexts[idx].indexOf("=");
+          const k = argTexts[idx].slice(0, eq).trim();
+          const v = argTexts[idx].slice(eq + 1).trim();
+          envMap.set(k, v);
+          envMap.set(k.toUpperCase(), v);
+          analysis.assignments.push({ name: k, value: v });
+          idx += 1;
+        }
+      }
+      if (!handledEnvSplitString && idx < args.length && !args[idx].hasCommandSubstitution) {
         const innerName = normalizeCommandBasename(argTexts[idx]);
         const innerArgs = args.slice(idx + 1);
         if (innerName) {
@@ -221,6 +316,7 @@ export function analyzeShellAst(command, options = {}) {
             inInlineShell: ctx.inInlineShell,
             inDoubleQuotes: ctx.inDoubleQuotes
           });
+          handleSpecialCommandSemantics(innerName, innerArgs, { ...ctx, depth: ctx.depth + 1 });
           extractCommandWriteTargets(innerName, innerArgs, envMap, analysis);
         }
       }
@@ -237,11 +333,12 @@ export function analyzeShellAst(command, options = {}) {
           }
           if (subArgs.length > 0) {
             const subName = normalizeCommandBasename(subArgs[0].normalizedText || subArgs[0].text);
+            const subRest = subArgs.slice(1);
             analysis.commands.push({
               name: subName,
               rawName: subArgs[0].raw,
-              args: subArgs.slice(1).map((w) => w.normalizedText || w.text),
-              rawArgs: subArgs.slice(1),
+              args: subRest.map((w) => w.normalizedText || w.text),
+              rawArgs: subRest,
               assignments: [],
               redirects: [],
               depth: ctx.depth + 1,
@@ -249,7 +346,10 @@ export function analyzeShellAst(command, options = {}) {
               inInlineShell: ctx.inInlineShell,
               inDoubleQuotes: ctx.inDoubleQuotes
             });
-            handleSpecialCommandSemantics(subName, subArgs.slice(1), { ...ctx, depth: ctx.depth + 1 });
+            if (ctx.depth < MAX_AST_DEPTH) {
+              handleSpecialCommandSemantics(subName, subRest, { ...ctx, depth: ctx.depth + 1 });
+            }
+            extractCommandWriteTargets(subName, subRest, envMap, analysis);
           }
         }
       }
@@ -350,7 +450,11 @@ export function analyzeShellAst(command, options = {}) {
         if (node.type === "ProcessSubstitution") analysis.hasProcessSubstitution = true;
         else if (node.type === "CommandSubstitution") analysis.hasCommandSubstitution = true;
         else analysis.hasScriptBlock = true;
-        if (node.body) visitNode(node.body, { ...ctx, depth: ctx.depth + 1 });
+        if (node.type === "CommandSubstitution" || node.type === "PowerShellSubExpr") {
+          visitSubNode(node, { ...ctx, depth: ctx.depth + 1, inSubstitution: true });
+        } else if (node.body) {
+          visitNode(node.body, { ...ctx, depth: ctx.depth + 1 });
+        }
         visitPostfixEffects(node, ctx);
         break;
       case "PowerShellCall": {

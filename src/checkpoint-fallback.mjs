@@ -281,25 +281,33 @@ export function diffFallbackCheckpoint({ cwd, traceDir, fromId, toId, maxDiffByt
   }
   const fromSnap = loadFallbackMeta(cwd, fromId.trim(), traceDir);
   const toSnap = toId ? loadFallbackMeta(cwd, String(toId).trim(), traceDir) : null;
+  const fromByPath = new Map((fromSnap?.meta.files ?? []).map((item) => [item.relPath, item]));
   const toByPath = new Map((toSnap?.meta.files ?? []).map((item) => [item.relPath, item]));
   const files = [];
   let added = 0;
   let removed = 0;
   let unifiedDiff = "";
   let truncated = false;
-  const entries = toSnap ? fromSnap.meta.files ?? [] : checkpointEntries({ projectRoot: cwd, ...fromSnap });
-  for (const entry of entries) {
+  const entries = toSnap
+    ? [...new Set([...fromByPath.keys(), ...toByPath.keys()])]
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+        .map((relPath) => ({ relPath, fromEntry: fromByPath.get(relPath) ?? null, toEntry: toByPath.get(relPath) ?? null }))
+    : checkpointEntries({ projectRoot: cwd, ...fromSnap }).map((entry) => ({
+        relPath: entry.relPath,
+        fromEntry: entry,
+        toEntry: null
+      }));
+  for (const { relPath, fromEntry, toEntry } of entries) {
     const beforeBuf =
-      entry.existed && entry.backupRel
-        ? readBufferSafe(assertPathInside(entry.backupRel, fromSnap.chkDir).absPath)
+      fromEntry?.existed && fromEntry?.backupRel
+        ? readBufferSafe(assertPathInside(fromEntry.backupRel, fromSnap.chkDir).absPath)
         : null;
-    const toEntry = toByPath.get(entry.relPath);
     const afterBuf = toSnap
       ? (toEntry?.existed && toEntry?.backupRel
           ? readBufferSafe(assertPathInside(toEntry.backupRel, toSnap.chkDir).absPath)
           : null)
-      : readBufferSafe(assertPathInside(entry.relPath, cwd).absPath);
-    const diffed = diffBuffersSimple(entry.relPath, beforeBuf, afterBuf);
+      : readBufferSafe(assertPathInside(relPath, cwd).absPath);
+    const diffed = diffBuffersSimple(relPath, beforeBuf, afterBuf);
     if (!diffed) continue;
     files.push(diffed.file);
     added += diffed.file.added;

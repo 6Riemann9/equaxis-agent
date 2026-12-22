@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { assertPathInsideBase } from "#protocol/path-safety";
+import { createPinnedFetch, readResponseText } from "./web-crawler/pinned-fetch.mjs";
 import { assertUrlAllowed } from "./web-crawler/ssrf.mjs";
 
 export const MARKETPLACE_SCHEMA_VERSION = 1;
@@ -311,17 +313,56 @@ export function validateMarketplaceRegistry(registry) {
   };
 }
 
+const DEFAULT_MAX_REGISTRY_BYTES = 2 * 1024 * 1024;
+
 export async function fetchRemoteMarketplaceRegistry(registryUrl, options = {}) {
-  const allowedUrl = await assertUrlAllowed(registryUrl, { resolveHost: options.resolveHost });
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const maxBytes = Number.isInteger(options.maxBytes) && options.maxBytes > 0 ? options.maxBytes : DEFAULT_MAX_REGISTRY_BYTES;
+  const allowedUrl = await assertUrlAllowed(registryUrl, { resolveHost: options.resolveHost, allowTunFakeIp: options.allowTunFakeIp });
+  const customFetch = options.fetchImpl;
+  const fetchImpl = customFetch ?? createPinnedFetch({
+    resolveHost: options.resolveHost,
+    httpRequest: options.httpRequest,
+    httpsRequest: options.httpsRequest,
+    allowTunFakeIp: options.allowTunFakeIp,
+    maxResponseBytes: maxBytes + 1,
+    maxRedirects: 0
+  });
   if (typeof fetchImpl !== "function") throw new Error("Fetch implementation unavailable");
   const timeoutMs = Number.isFinite(options.timeoutMs) ? Math.max(500, Number(options.timeoutMs)) : 10_000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error("Marketplace registry fetch timed out")), timeoutMs);
   try {
     const response = await fetchImpl(allowedUrl.href, { method: "GET", redirect: "error", headers: { Accept: "application/json" }, signal: controller.signal });
-    if (!response.ok) throw new Error(`Marketplace registry HTTP ${response.status}`);
-    return validateMarketplaceRegistry(await response.json());
+    if (response.redirected || (response.status >= 300 && response.status < 400)) {
+      await response.body?.cancel?.();
+      throw new Error(`Marketplace registry refused redirect (${response.status})`);
+    }
+    if (response.url && response.url !== allowedUrl.href) {
+      await assertUrlAllowed(response.url, { resolveHost: options.resolveHost, allowTunFakeIp: options.allowTunFakeIp });
+    }
+    if (!response.ok) {
+      await response.body?.cancel?.();
+      throw new Error(`Marketplace registry HTTP ${response.status}`);
+    }
+    const declared = Number(response.headers?.get?.("content-length") ?? 0);
+    if (declared > maxBytes) {
+      await response.body?.cancel?.();
+      throw new Error(`Marketplace registry exceeds maxBytes (${maxBytes})`);
+    }
+    let parsed;
+    if (!response.body?.getReader && typeof response.text !== "function" && typeof response.json === "function") {
+      parsed = await response.json();
+      if (Buffer.byteLength(JSON.stringify(parsed ?? null), "utf8") > maxBytes) {
+        throw new Error(`Marketplace registry exceeds maxBytes (${maxBytes})`);
+      }
+    } else {
+      const { text, truncated } = await readResponseText(response, maxBytes);
+      if (truncated || Buffer.byteLength(text, "utf8") > maxBytes) {
+        throw new Error(`Marketplace registry exceeds maxBytes (${maxBytes})`);
+      }
+      parsed = JSON.parse(text);
+    }
+    return validateMarketplaceRegistry(parsed);
   } finally {
     clearTimeout(timer);
   }
@@ -510,7 +551,31 @@ export function rollbackMarketplacePackage({ projectRoot, packageId, targetVersi
   const idx = targetVersion ? history.findIndex((item) => item.version === targetVersion) : history.length - 1;
   if (idx === -1) return { ok: false, code: "VERSION_NOT_FOUND", reason: `Rollback target "${targetVersion}" not found`, packageId, activeVersion: entry.activeVersion };
   const targetRecord = history.splice(idx, 1)[0];
-  if (!fs.existsSync(path.resolve(resolvedRoot, targetRecord.installDir))) {
+  let installPath;
+  try {
+    if (typeof targetRecord?.installDir !== "string" || !targetRecord.installDir.trim()) {
+      throw new Error("installDir must be a non-empty relative path");
+    }
+    installPath = assertPathInsideBase(targetRecord.installDir, resolvedRoot, { allowAbsolute: false }).absPath;
+    const primaryPackagesRoot = path.join(resolvedRoot, ".equaxis", "marketplace", "packages");
+    const legacyPackagesRoot = path.join(resolvedRoot, ".pi", "marketplace", "packages");
+    let insidePackages = false;
+    for (const pkgRoot of [primaryPackagesRoot, legacyPackagesRoot]) {
+      try {
+        assertPathInsideBase(installPath, pkgRoot);
+        insidePackages = true;
+        break;
+      } catch {
+        // catch-ok: 回滚目标未落在当前 packages 目录时继续检查 legacy 目录
+      }
+    }
+    if (!insidePackages) {
+      throw new Error(`installDir must reside inside marketplace packages directory: ${targetRecord.installDir}`);
+    }
+  } catch (err) {
+    return { ok: false, code: "INVALID_PACKAGE", reason: `Unsafe rollback installDir: ${err instanceof Error ? err.message : String(err)}`, packageId, activeVersion: entry.activeVersion };
+  }
+  if (!fs.existsSync(installPath)) {
     return { ok: false, code: "MISSING_PACKAGE_FILES", reason: `Missing package files: ${targetRecord.installDir}`, packageId, activeVersion: entry.activeVersion };
   }
   const previousVersion = entry.activeVersion;

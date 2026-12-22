@@ -89,10 +89,25 @@ function isBlockedHostname(hostname) {
     normalized.endsWith(".home.arpa");
 }
 
+function normalizeTunFakeIpOption(value) {
+  if (value === undefined || value === null) {
+    return process.env.EQUAXIS_WEB_BLOCK_TUN_FAKE_IP === "1" ? "off" : "dns";
+  }
+  if (value === true) return "dns";
+  if (value === false) return "off";
+  if (typeof value === "string") {
+    const low = value.trim().toLowerCase();
+    if (low === "off" || low === "false" || low === "0") return "off";
+    if (low === "all") return "all";
+    if (low === "dns" || low === "true" || low === "1") return "dns";
+  }
+  return "off";
+}
+
 /**
  * 校验目标 URL 的协议、凭据、本地域名、端口及字面量 IP 安全性，供直连与代理路径共用。
  */
-export function assertSafeUrlSyntaxAndHost(rawUrl) {
+export function assertSafeUrlSyntaxAndHost(rawUrl, options = {}) {
   const parsed = rawUrl instanceof URL ? rawUrl : new URL(String(rawUrl));
   const hostname = parsed.hostname.replace(/^\[(.*)\]$/, "$1");
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -110,9 +125,11 @@ export function assertSafeUrlSyntaxAndHost(rawUrl) {
     throw new Error(`Invalid URL port: ${parsed.port}`);
   }
 
+  const fakeIpMode = normalizeTunFakeIpOption(options.allowTunFakeIp);
   const directIpVersion = net.isIP(hostname);
   const flexibleIpv4 = parseIpv4Bytes(hostname);
-  if ((directIpVersion || flexibleIpv4) && isBlockedIpAddress(hostname)) {
+  const literalFakeIpAllowed = fakeIpMode === "all" && isTunFakeIpAddress(hostname);
+  if ((directIpVersion || flexibleIpv4) && !literalFakeIpAllowed && isBlockedIpAddress(hostname)) {
     throw new Error(`Blocked private or reserved network address: ${hostname}`);
   }
 
@@ -124,7 +141,7 @@ export function assertSafeUrlSyntaxAndHost(rawUrl) {
  * 返回固定可用于连接阶段 Pinning 的目标信息 `{ url, hostname, port, pinnedAddresses }`。
  */
 export async function resolveAndPinUrl(rawUrl, options = {}) {
-  const { url: parsed, hostname, port, directIpVersion, flexibleIpv4 } = assertSafeUrlSyntaxAndHost(rawUrl);
+  const { url: parsed, hostname, port, directIpVersion, flexibleIpv4 } = assertSafeUrlSyntaxAndHost(rawUrl, options);
 
   if (directIpVersion || flexibleIpv4) {
     const pinnedAddresses = flexibleIpv4
@@ -138,14 +155,15 @@ export async function resolveAndPinUrl(rawUrl, options = {}) {
     throw new Error(`DNS resolution returned no addresses for host: ${hostname}`);
   }
 
-  const allowTunFakeIp = options.allowTunFakeIp ?? (process.env.EQUAXIS_WEB_BLOCK_TUN_FAKE_IP !== "1");
+  const fakeIpMode = normalizeTunFakeIpOption(options.allowTunFakeIp);
+  const allowDnsFakeIp = fakeIpMode === "dns" || fakeIpMode === "all";
   const normalizedHost = hostname.toLowerCase().replace(/\.+$/, "");
   const isFqdn = normalizedHost.includes(".");
 
   const pinnedAddresses = [];
   for (const entry of addresses) {
     const rawAddr = String(entry?.address ?? "").trim();
-    const tunFakeIpAllowed = Boolean(allowTunFakeIp && isFqdn && rawAddr && isTunFakeIpAddress(rawAddr));
+    const tunFakeIpAllowed = Boolean(allowDnsFakeIp && isFqdn && rawAddr && isTunFakeIpAddress(rawAddr));
     if (!rawAddr || (!tunFakeIpAllowed && isBlockedIpAddress(rawAddr))) {
       throw new Error(`Blocked private or reserved network address: ${hostname} -> ${entry?.address ?? "invalid"}`);
     }

@@ -6,7 +6,7 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 import { resolveNativeAccelerator } from "#sandbox/native-accelerator";
 import { killProcessTree, spawnTracked } from "#sandbox/process-tree";
 import { assertPathInsideBase } from "#protocol/path-safety";
-import { inspectHostCredentialPath, isOutsideWorkspace, matchesProtectedPath } from "./policy.mjs";
+import { inspectHostCredentialPath, isOutsideWorkspace, matchProtectedPathWithRealpath, matchesProtectedPath } from "./policy.mjs";
 import { ensurePiManagedToolBinary } from "./pi-adapter/index.mjs";
 
 const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -342,8 +342,8 @@ export function validateBatchQueryGovernance(query, { cwd, protectPaths = [] } =
       };
     }
     const cleanCheck = str.replace(/^!+/, "");
-    if (cleanCheck && !ENV_TEMPLATE_RE.test(cleanCheck)) {
-      const protHit = matchesProtectedPath(cleanCheck, protectPaths);
+    if (cleanCheck) {
+      const protHit = matchProtectedPathWithRealpath(cleanCheck, protectPaths, cwd, { exemptEnvTemplate: true });
       if (protHit) {
         return {
           allowed: false,
@@ -363,6 +363,33 @@ export function validateBatchQueryGovernance(query, { cwd, protectPaths = [] } =
         ruleId: "fs.outside_workspace",
         reason: safeCheck.reason || `Search path escapes workspace root: ${rawPath}`
       };
+    }
+    if (safeCheck.realPath) {
+      const realCredHit = inspectHostCredentialPath(safeCheck.realPath, cwd);
+      if (realCredHit) {
+        return {
+          allowed: false,
+          ruleId: "policy.credential_path_blocked",
+          reason: `Host credential path access blocked: ${realCredHit.pattern}`
+        };
+      }
+      let realRoot = path.resolve(cwd);
+      try {
+        realRoot = fs.realpathSync.native(realRoot);
+      } catch {
+        // catch-ok: 工作区根目录不可解析 realpath 时回退到 path.resolve
+      }
+      const realRel = path.relative(realRoot, safeCheck.realPath);
+      if (realRel && realRel !== "." && !ENV_TEMPLATE_RE.test(realRel)) {
+        const realProtHit = matchesProtectedPath(realRel, protectPaths);
+        if (realProtHit) {
+          return {
+            allowed: false,
+            ruleId: "fs.protected_path",
+            reason: `Protected path access denied: ${realProtHit}`
+          };
+        }
+      }
     }
   }
 
@@ -447,8 +474,40 @@ export class ResidentNativeSearchClient {
         // catch-ok: 关闭已销毁子进程的 stdout readline 忽略流关闭错误
       }
     }
-    if (proc?.pid && proc.exitCode === null) {
+    const exitWait =
+      proc && proc.exitCode === null && proc.signalCode === null && typeof proc.once === "function"
+        ? new Promise((resolve) => {
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              resolve();
+            };
+            const timer = setTimeout(done, 500);
+            proc.once("exit", done);
+            proc.once("close", done);
+          })
+        : Promise.resolve();
+    if (proc) {
+      try {
+        proc.stdin?.end?.();
+        proc.stdin?.destroy?.();
+      } catch {
+        // catch-ok: 停止常驻搜索子进程时 stdin 可能已关闭
+      }
+    }
+    if (proc?.pid && proc.exitCode === null && proc.signalCode === null) {
       await killProcessTree(proc.pid);
+    }
+    await exitWait;
+    if (proc) {
+      try {
+        proc.stdout?.destroy?.();
+        proc.stderr?.destroy?.();
+      } catch {
+        // catch-ok: 停止常驻搜索子进程后销毁 stdio 流忽略已关闭错误
+      }
     }
   }
 

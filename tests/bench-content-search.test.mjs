@@ -215,9 +215,24 @@ test(
     const emptyHome = path.join(tmp, "home");
     fs.mkdirSync(emptyHome, { recursive: true });
 
+    const exeName = process.platform === "win32" ? "rg.exe" : "rg";
+    const nodeDir = path.dirname(process.execPath);
+    let noRgBinDir = nodeDir;
+    if (fs.existsSync(path.join(nodeDir, exeName))) {
+      noRgBinDir = path.join(tmp, "no-rg-bin");
+      fs.mkdirSync(noRgBinDir, { recursive: true });
+      const nodeLink = path.join(noRgBinDir, path.basename(process.execPath));
+      fs.symlinkSync(process.execPath, nodeLink);
+    }
+    const noRgPathDirs = [noRgBinDir];
+    if (process.platform === "win32") {
+      const sysDir = path.join(process.env.SystemRoot || "C:\\Windows", "System32");
+      if (!fs.existsSync(path.join(sysDir, exeName))) noRgPathDirs.push(sysDir);
+    }
+
     const noRgEnv = {
       ...process.env,
-      PATH: buildMinimalSystemPath([]),
+      PATH: noRgPathDirs.join(path.delimiter),
       HOME: emptyHome,
       USERPROFILE: emptyHome,
       EQUAXIS_HOME: path.join(emptyHome, ".equaxis"),

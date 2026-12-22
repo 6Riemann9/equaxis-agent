@@ -1,12 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { assertPathInsideBase } from "#protocol/path-safety";
 import { serializeSkill } from "./skill-store.mjs";
 import { VersionStore } from "./version-store.mjs";
 
 function assertInside(root, target, label) {
-  const relative = path.relative(root, target);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error(`${label} must stay inside the workspace: ${relative}`);
+  try {
+    return assertPathInsideBase(target, root).absPath;
+  } catch (err) {
+    throw new Error(`${label} must stay inside the workspace: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 function safeName(value) {
@@ -157,7 +161,10 @@ export function retireSkill(options = {}) {
   assertInside(projectRoot, filePath, "skill path");
   if (!fs.existsSync(filePath)) throw new Error(`skill not found: ${options.name}`);
   const existing = fs.readFileSync(filePath, "utf8");
-  const reason = String(options.reason ?? "retired by evidence-driven governance").replace(/\n/g, " ");
+  const reason = String(options.reason ?? "retired by evidence-driven governance")
+    .replace(/[\r\n\0\u2028\u2029]+/g, " ")
+    .replace(/---+/g, " ")
+    .trim();
   const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(existing);
   let content;
   if (!fmMatch) {

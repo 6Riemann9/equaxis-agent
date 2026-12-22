@@ -738,3 +738,42 @@ test("createPinnedFetch handles AbortSignal timeouts, gzip/deflate/br decompress
   assert.equal(crawlResult.pages[0].ok, true);
   assert.equal(crawlResult.pages[0].textTruncated, true);
 });
+
+test("Wave1 regression: allowTunFakeIp normalizes off/false/dns/true/all and proxy CONNECT brackets IPv6 literals", async (t) => {
+  const resolveFakeIp = async () => [{ address: "198.18.0.42", family: 4 }];
+  // "off" and false MUST fail closed for DNS-resolved Fake-IPs
+  await assert.rejects(() => resolveAndPinUrl("https://api.example.com/", { resolveHost: resolveFakeIp, allowTunFakeIp: "off" }), /Blocked private or reserved/);
+  await assert.rejects(() => resolveAndPinUrl("https://api.example.com/", { resolveHost: resolveFakeIp, allowTunFakeIp: false }), /Blocked private or reserved/);
+  // "off" and "dns" MUST reject literal Fake-IPs
+  await assert.rejects(() => resolveAndPinUrl("http://198.18.0.42/", { allowTunFakeIp: "off" }), /Blocked private or reserved/);
+  await assert.rejects(() => resolveAndPinUrl("http://198.18.0.42/", { allowTunFakeIp: "dns" }), /Blocked private or reserved/);
+  // "dns" and true permit FQDN DNS-resolved Fake-IPs
+  const dnsOk = await resolveAndPinUrl("https://api.example.com/", { resolveHost: resolveFakeIp, allowTunFakeIp: "dns" });
+  assert.equal(dnsOk.pinnedAddresses[0].address, "198.18.0.42");
+  const boolOk = await resolveAndPinUrl("https://api.example.com/", { resolveHost: resolveFakeIp, allowTunFakeIp: true });
+  assert.equal(boolOk.pinnedAddresses[0].address, "198.18.0.42");
+  // "all" permits literal Fake-IPs, still blocks real private IPs
+  const allOk = await resolveAndPinUrl("http://198.18.0.42/", { allowTunFakeIp: "all" });
+  assert.equal(allOk.pinnedAddresses[0].address, "198.18.0.42");
+  await assert.rejects(() => resolveAndPinUrl("http://127.0.0.1/", { allowTunFakeIp: "all" }), /Blocked private or reserved/);
+
+  // CONNECT request-target and Host header bracket IPv6 literals
+  let seenConnectUrl = "";
+  let seenConnectHost = "";
+  const proxyServer = http.createServer();
+  proxyServer.on("connect", (req, clientSocket) => {
+    seenConnectUrl = req.url ?? "";
+    seenConnectHost = req.headers.host ?? "";
+    clientSocket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+    clientSocket.end();
+  });
+  await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => proxyServer.close(resolve)));
+  const proxyPort = proxyServer.address().port;
+
+  const proxiedFetch = createPinnedFetch({ proxyUrl: `http://127.0.0.1:${proxyPort}` });
+  await assert.rejects(() => proxiedFetch("https://[2001:4860:4860::8888]:8443/path"), /CONNECT tunnel failed/);
+  assert.equal(seenConnectUrl, "[2001:4860:4860::8888]:8443");
+  assert.equal(seenConnectHost, "[2001:4860:4860::8888]:8443");
+});
+

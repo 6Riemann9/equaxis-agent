@@ -770,3 +770,39 @@ test("P0-9: Windows os-sandbox bash classification evaluates PowerShell semantic
   assert.equal(classifyToolCall("bash", { command: "ls -la" }, winConfig, "C:\\ws").risk, RISK.LOW);
   assert.equal(classifyToolCall("bash", { command: "git status --short" }, winConfig, "C:\\ws").risk, RISK.LOW);
 });
+
+test("Wave1 regression: symlink and dangling-parent realpath targets cannot bypass protectPaths in write/multi_edit/grep_batch", (t) => {
+  const ws = makeTempDir();
+  fs.writeFileSync(path.join(ws, ".env"), "SECRET=1\n", "utf8");
+  fs.mkdirSync(path.join(ws, ".git"), { recursive: true });
+  const linkEnv = path.join(ws, "innocent.txt");
+  const linkFakeTemplate = path.join(ws, "fake.env.example");
+  const linkGitDir = path.join(ws, "git-alias");
+  try {
+    fs.symlinkSync(path.join(ws, ".env"), linkEnv);
+    fs.symlinkSync(path.join(ws, ".env"), linkFakeTemplate);
+    fs.symlinkSync(path.join(ws, ".git"), linkGitDir, "dir");
+  } catch {
+    t.skip("symlink creation unavailable in current environment");
+    return;
+  }
+
+  // Direct write / multi_edit through symlinks -> BLOCKED
+  for (const rel of ["innocent.txt", "fake.env.example", "git-alias/new-hook"]) {
+    assert.equal(classifyToolCall("write", { path: rel }, CONFIG, ws).risk, RISK.BLOCKED, `write ${rel}`);
+    assert.equal(
+      classifyToolCall("multi_edit", { files: [{ path: rel, edits: [{ oldText: "a", newText: "b" }] }] }, CONFIG, ws).risk,
+      RISK.BLOCKED,
+      `multi_edit ${rel}`
+    );
+  }
+  // Batch grep through symlinks (including fake .env.example template!) -> BLOCKED
+  for (const rel of ["innocent.txt", "fake.env.example", "git-alias/nonexistent"]) {
+    assert.equal(
+      classifyToolCall("grep_batch", { queries: [{ pattern: "SECRET", path: rel }] }, CONFIG, ws).risk,
+      RISK.BLOCKED,
+      `grep_batch ${rel}`
+    );
+  }
+});
+

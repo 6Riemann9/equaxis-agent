@@ -10,7 +10,7 @@ const STRICTNESS_RANKS = {
   "reliability.approval.externalEditPolicy": { auto: 0, prompt: 1, deny: 2 },
   "reliability.promptInjection.mode": { off: 0, audit: 1, warn: 2, quarantine: 3, block: 4 },
   "reliability.promptInjection.minSeverity": { high: 0, medium: 1, low: 2 },
-  "sandbox.defaultTier": { host: 0, worktree: 1, "os-sandbox": 2, container: 3 },
+  "sandbox.defaultTier": { host: 0, worktree: 1, "os-sandbox": 2, container: 3, ssh: 4 },
   "sandbox.network.policy": { full: 0, allowlist: 1, loopback: 2, none: 3 },
   "sandbox.escalation.mode": { prompt: 0, deny: 1 },
   "observability.redactionMode": { disabled: 0, preview: 1, full: 2 },
@@ -19,15 +19,16 @@ const STRICTNESS_RANKS = {
 
 const TRUE_STRICTER_PATHS = [
   "reliability.checkpoints.enabled", "reliability.approval.highRiskBash",
-  "reliability.approval.writesOutsideWorkspace", "reliability.approval.denyRephrase",
-  "reliability.approval.batchPerTurn", "reliability.costBrake.enabled",
-  "reliability.commandAllowlist.enabled", "reliability.promptInjection.enabled",
-  "sandbox.enabled", "subagents.isolation.enabled", "subagents.isolation.scrubEnv",
+  "reliability.approval.writesOutsideWorkspace", "reliability.approval.sessionFork",
+  "reliability.approval.denyRephrase", "reliability.approval.batchPerTurn",
+  "reliability.costBrake.enabled", "reliability.commandAllowlist.enabled",
+  "reliability.promptInjection.enabled", "sandbox.enabled",
+  "subagents.isolation.enabled", "subagents.isolation.scrubEnv",
   "observability.enabled", "observability.persist", "runtime.gates.enabled"
 ];
 
 const FALSE_STRICTER_PATHS = [
-  "reliability.approval.sessionFork", "sandbox.fallbackAllowed",
+  "sandbox.fallbackAllowed",
   "protocols.lsp.allowCommandOverride", "protocols.dap.allowCommandOverride",
   "sandbox.escalation.rememberApprovedHosts"
 ];
@@ -52,11 +53,15 @@ export function canonicalizeJson(value, seen = new WeakSet()) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (seen.has(value)) throw new Error("Cannot canonicalize circular structure");
   seen.add(value);
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => (item === undefined ? "null" : canonicalizeJson(item, seen))).join(",")}]`;
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => (item === undefined ? "null" : canonicalizeJson(item, seen))).join(",")}]`;
+    }
+    const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJson(value[k], seen)}`).join(",")}}`;
+  } finally {
+    seen.delete(value);
   }
-  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJson(value[k], seen)}`).join(",")}}`;
 }
 
 function computePackDigest(pack) {
@@ -184,8 +189,12 @@ export function verifyTeamPolicyPack(pack, { trustedSigners, minRevision, now = 
       return { ok: false, valid: false, reason: "pack_expired", error: "Team policy pack is expired or has invalid expiresAt" };
     }
   }
-  if (minRevision !== undefined && Number.isFinite(Number(minRevision)) && Number(pack.revision) < Number(minRevision)) {
-    return { ok: false, valid: false, reason: "revision_rollback", error: `Pack revision ${pack.revision} is below minimum ${minRevision}` };
+  if (minRevision !== undefined) {
+    const minRev = Number(minRevision);
+    const packRev = Number(pack.revision);
+    if (!Number.isFinite(minRev) || !Number.isFinite(packRev) || packRev < minRev) {
+      return { ok: false, valid: false, reason: "revision_rollback", error: `Pack revision ${pack.revision} is below minimum ${minRevision}` };
+    }
   }
 
   const pubKey = resolveTrustedPublicKey(trustedSigners, pack.signerKeyId);

@@ -168,3 +168,13 @@ test("persistence round-trips and rejects corrupt files", (t) => {
   fs.writeFileSync(file, JSON.stringify({ schemaVersion: 9, pages: [] }));
   assert.equal(loadDocIndex(file), null);
 });
+
+test("Wave1 regression: buildDocIndex preserves distinct linkEdges when multiple docs share the same heading", () => {
+  const index = buildDocIndex([
+    { text: "# Overview\n\nSee [[Alpha Target]].\n\n# Alpha Target\n\nA", path: "a.md" },
+    { text: "# Overview\n\nSee [[Beta Target]].\n\n# Beta Target\n\nB", path: "b.md" }
+  ]);
+  const edges = index.linkEdges.map((e) => `${e.from}->${e.to}`);
+  assert.deepEqual(edges, ["overview->alpha-target", "overview-2->beta-target"]);
+});
+

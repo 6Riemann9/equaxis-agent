@@ -228,6 +228,13 @@ test("assertPackFiles requires .pi runtime files and rejects leaked runtime arti
 test("packFilePaths parses npm pack --dry-run --json output", () => {
   const output = JSON.stringify([{ files: [{ path: "README.md", size: 10 }, { path: ".pi/equaxis.json", size: 20 }] }]);
   assert.deepEqual(packFilePaths(output), ["README.md", ".pi/equaxis.json"]);
+  const npm12Output = JSON.stringify({
+    "equaxis-agent": {
+      filename: "equaxis-agent-1.5.0.tgz",
+      files: [{ path: "README.md", size: 10 }, { path: ".pi/equaxis.json", size: 20 }]
+    }
+  });
+  assert.deepEqual(packFilePaths(npm12Output), ["README.md", ".pi/equaxis.json"]);
   assert.equal(packFilePaths("not json"), null);
   assert.equal(packFilePaths(""), null);
 });

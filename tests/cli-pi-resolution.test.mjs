@@ -339,7 +339,12 @@ test.before(() => {
   const packRes = runNpm(["pack", "--pack-destination", packDest, "--json"], repoRoot);
   assert.equal(packRes.status, 0, `npm pack failed: ${packRes.stderr || packRes.stdout}`);
   const parsed = JSON.parse(packRes.stdout);
-  const filename = Array.isArray(parsed) ? parsed[0]?.filename : parsed?.filename;
+  const entry = Array.isArray(parsed)
+    ? parsed[0]
+    : typeof parsed?.filename === "string"
+      ? parsed
+      : Object.values(parsed ?? {}).find((v) => v && typeof v === "object" && typeof v.filename === "string");
+  const filename = entry?.filename;
   assert.ok(filename, `unexpected npm pack output: ${packRes.stdout}`);
   packedTarballPath = path.join(packDest, filename);
   assert.equal(fs.existsSync(packedTarballPath), true);

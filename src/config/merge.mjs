@@ -179,7 +179,11 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
       baseCursor = baseCursor && typeof baseCursor === "object" ? baseCursor[seg] : undefined;
     }
     if (customCursor && typeof customCursor === "object" && !Array.isArray(customCursor)) {
-      assertKnownKeys(customCursor, `custom.${pathSegments.join(".")}`, baseCursor, configPath);
+      const extra =
+        pathSegments.length === 2 && pathSegments[0] === "subagents" && pathSegments[1] === "isolation"
+          ? ["tier"]
+          : [];
+      assertKnownKeys(customCursor, `custom.${pathSegments.join(".")}`, baseCursor, configPath, extra);
     }
   }
 

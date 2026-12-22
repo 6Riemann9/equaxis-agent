@@ -903,3 +903,39 @@ test("M18-8 sync targets: real Git remote, S3 mock fetch + SSRF guards, and Hub 
   assert.equal(appliedC.restored.sessionSummaries[0].sessionId, "s-git-1");
   assert.equal(appliedC.restored.shortcuts.commandPalette, "Mod+K");
 });
+
+test("Wave1 regression: sanitizeSyncValue keeps shared non-circular refs and S3 pull enforces streaming byte cap & redirect check", async () => {
+  const { sanitizeSyncValue } = await import("../src/sync-vault.mjs");
+  const shared = { theme: "obsidian", token: "sk-proj-should-be-stripped-123456" };
+  const cleaned = sanitizeSyncValue({ primary: shared, mirror: shared });
+  assert.deepEqual(cleaned, { primary: { theme: "obsidian" }, mirror: { theme: "obsidian" } });
+
+  // S3 streaming response exceeding maxBytes cancels and throws
+  let cancelled = false;
+  const bigStream = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(64).fill(65));
+    },
+    cancel() {
+      cancelled = true;
+    }
+  });
+  const s3Capped = createS3CompatibleSyncTarget({
+    endpoint: "https://s3.example.com",
+    bucket: "equaxis-sync",
+    maxBytes: 100,
+    resolveHost: async () => [{ address: "93.184.216.34", family: 4 }],
+    fetch: async () => new Response(bigStream, { status: 200 })
+  });
+  await assert.rejects(() => s3Capped.pull(), /exceeds maxBytes/);
+  assert.equal(cancelled, true);
+
+  // Default pinnedFetch path blocks DNS rebinding to private IP
+  const s3DefaultPinned = createS3CompatibleSyncTarget({
+    endpoint: "https://rebind-default.example.com",
+    bucket: "equaxis-sync",
+    resolveHost: async () => [{ address: "10.0.0.5", family: 4 }]
+  });
+  await assert.rejects(() => s3DefaultPinned.pull(), /Blocked private or reserved/);
+});
+

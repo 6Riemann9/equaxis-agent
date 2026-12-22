@@ -306,9 +306,9 @@ export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
   }
 
   const fullHead = args.length > 0 ? `${cmdName} ${argTexts.join(" ")}` : cmdName;
-  const dotnetMatch = /\[(?:system\.)?io\.file\]::(?:writeall|appendall|create|openwrite|copy|move|delete|replace)[a-z]*\(([^)]+)\)/i.exec(fullHead);
+  const dotnetMatch = /\[(?:system\.)?io\.file\]::(?:writeall|appendall|create|openwrite|copy|move|delete|replace)[a-z]*\(((?:"[^"]*"|'[^']*'|[^)])+)\)/i.exec(fullHead);
   if (dotnetMatch) {
-    const argParts = dotnetMatch[1].split(",");
+    const argParts = dotnetMatch[1].match(/(?:"[^"]*"|'[^']*'|[^,])+/g) ?? [];
     for (const rawPart of argParts) {
       const cleaned = rawPart.trim().replace(/^["']|["']$/g, "");
       if (cleaned) pushTarget(cleaned, "dotnet-io");

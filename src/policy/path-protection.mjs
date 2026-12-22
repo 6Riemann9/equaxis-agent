@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { normalizeMsysDrivePath, resolveSafeRealPath } from "#protocol/path-safety";
 import { analyzeShellAst } from "../shell-ast.mjs";
@@ -26,6 +27,7 @@ function canonicalizeSegmentsForPolicy(value) {
 }
 
 const ENV_TEMPLATE_SUFFIXES = [".env.example", ".env.sample", ".env.template"];
+const ENV_TEMPLATE_PATH_RE = /(?:^|[\\/])[^\\/]*\.env\.(?:example|sample|template)$/i;
 
 function isEnvTemplateSegment(part) {
   return ENV_TEMPLATE_SUFFIXES.some((suffix) => part === suffix || part.endsWith(suffix));
@@ -54,6 +56,67 @@ export function matchesProtectedPath(targetPath, patterns) {
     }
     return parts.includes(literal);
   }) ?? null;
+}
+
+/**
+ * 解析目标路径最近存在祖先的真实路径（含悬空符号链接解引用），用于防 symlink/junction 绕过受保护路径检查。
+ */
+export function resolveNearestExistingRealPath(targetPath, cwd) {
+  if (typeof targetPath !== "string" || !targetPath.trim() || targetPath.includes("\0")) return null;
+  const base = typeof cwd === "string" && cwd.trim() ? path.resolve(normalizeMsysDrivePath(cwd)) : process.cwd();
+  const normTarget = normalizeMsysDrivePath(targetPath);
+  let cursor = path.resolve(isPortableAbsolute(normTarget) ? normTarget : path.resolve(base, normTarget));
+  const tail = [];
+  const seen = new Set();
+  for (let depth = 0; depth < 64; depth += 1) {
+    try {
+      const real = fs.realpathSync.native(cursor);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch (err) {
+      if (err?.code === "ELOOP") return null;
+      try {
+        const st = fs.lstatSync(cursor);
+        if (st.isSymbolicLink() && !seen.has(cursor)) {
+          seen.add(cursor);
+          const rawLink = fs.readlinkSync(cursor);
+          cursor = path.resolve(path.dirname(cursor), normalizeMsysDrivePath(rawLink));
+          continue;
+        }
+      } catch {
+        // catch-ok: 目标或祖先尚不存在/无权限时继续向父目录回溯
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return null;
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+  return null;
+}
+
+/**
+ * 同时对词法路径与最近存在真实路径解析后的工作区相对路径执行受保护路径匹配。
+ */
+export function matchProtectedPathWithRealpath(targetPath, patterns, cwd, { exemptEnvTemplate = false } = {}) {
+  if (!targetPath || !Array.isArray(patterns)) return null;
+  if (String(targetPath).includes("\0")) return patterns[0] ?? "null-byte";
+  if (!exemptEnvTemplate || !ENV_TEMPLATE_PATH_RE.test(targetPath)) {
+    const lexicalHit = matchesProtectedPath(targetPath, patterns);
+    if (lexicalHit) return lexicalHit;
+  }
+  const realTarget = resolveNearestExistingRealPath(targetPath, cwd);
+  if (!realTarget) return null;
+  const base = typeof cwd === "string" && cwd.trim() ? path.resolve(normalizeMsysDrivePath(cwd)) : process.cwd();
+  let realBase = base;
+  try {
+    realBase = fs.realpathSync.native(base);
+  } catch {
+    // catch-ok: 工作区根目录不可解析 realpath 时回退到 path.resolve
+  }
+  const relReal = path.relative(realBase, realTarget);
+  if (!relReal || relReal === ".") return null;
+  if (exemptEnvTemplate && ENV_TEMPLATE_PATH_RE.test(relReal)) return null;
+  return matchesProtectedPath(relReal, patterns);
 }
 
 /**

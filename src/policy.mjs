@@ -12,10 +12,12 @@ import {
   inspectProtectedShellTarget,
   isOutsideWorkspace,
   isWithinConfiguredRoot,
+  matchProtectedPathWithRealpath,
   matchesProtectedPath,
   normalizeForPolicy,
   protectedShellWriteTarget,
-  protectedShellWriteTargetLegacy
+  protectedShellWriteTargetLegacy,
+  resolveNearestExistingRealPath
 } from "./policy/path-protection.mjs";
 
 export {
@@ -25,12 +27,14 @@ export {
   containsSecretLikeInput,
   isOutsideWorkspace,
   isWithinConfiguredRoot,
+  matchProtectedPathWithRealpath,
   matchesProtectedPath,
   normalizeForPolicy,
   parseConnectorToolTarget,
   protectedShellWriteTarget,
   protectedShellWriteTargetLegacy,
   resolveConnectorToolPolicy,
+  resolveNearestExistingRealPath,
   validateToolInput
 };
 
@@ -521,8 +525,8 @@ function classifyBatchReadInspectionTool(ruleId, input, config, cwd) {
     const credHit = inspectHostCredentialPath(raw, cwd);
     if (credHit) return credentialBlockVerdict(credHit);
     const cleaned = raw.replace(/^!+/, "");
-    if (cleaned && !/(?:^|[\\/])[^\\/]*\.env\.(?:example|sample|template)$/i.test(cleaned)) {
-      const protHit = matchesProtectedPath(cleaned, protectPaths);
+    if (cleaned) {
+      const protHit = matchProtectedPathWithRealpath(cleaned, protectPaths, cwd, { exemptEnvTemplate: true });
       if (protHit) {
         return {
           risk: RISK.BLOCKED,
@@ -564,7 +568,12 @@ function classifyFileMutation(input, config, cwd) {
   if (credHit) {
     return credentialBlockVerdict(credHit);
   }
-  const protectedPattern = matchesProtectedPath(targetPath, config?.protectPaths);
+  const realTarget = resolveNearestExistingRealPath(targetPath, cwd);
+  if (realTarget) {
+    const realCredHit = inspectHostCredentialPath(realTarget, cwd);
+    if (realCredHit) return credentialBlockVerdict(realCredHit);
+  }
+  const protectedPattern = matchProtectedPathWithRealpath(targetPath, config?.protectPaths, cwd);
   if (protectedPattern) {
     return {
       risk: RISK.BLOCKED,

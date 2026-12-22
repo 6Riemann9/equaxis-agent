@@ -292,3 +292,67 @@ test("M19-1: 远程索引 SSRF 防护与内置签名演示库全量验签通过"
   assert.equal(fetched.registryId, builtin.registryId);
   assert.equal(fetched.packages.length, 4);
 });
+
+test("Wave1 regression: fetchRemoteMarketplaceRegistry stream-caps/blocks redirects and rollbackMarketplacePackage rejects escaping installDir", async () => {
+  await assert.rejects(
+    () =>
+      fetchRemoteMarketplaceRegistry("https://registry.equaxis.example/index.json", {
+        resolveHost: async () => [{ address: "93.184.216.34", family: 4 }],
+        fetchImpl: async () => ({ ok: false, status: 302, redirected: true })
+      }),
+    /redirect/i
+  );
+
+  let cancelled = false;
+  const bigStream = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(64).fill(65));
+    },
+    cancel() {
+      cancelled = true;
+    }
+  });
+  await assert.rejects(
+    () =>
+      fetchRemoteMarketplaceRegistry("https://registry.equaxis.example/index.json", {
+        maxBytes: 100,
+        resolveHost: async () => [{ address: "93.184.216.34", family: 4 }],
+        fetchImpl: async () => new Response(bigStream, { status: 200 })
+      }),
+    /exceeds maxBytes/
+  );
+  assert.equal(cancelled, true);
+
+  // Tampered lockfile installDir escaping projectRoot or outside packages dir must fail
+  const projectRoot = makeTempDir("equaxis-mkt-rb-");
+  const lockDir = path.join(projectRoot, ".equaxis", "marketplace");
+  fs.mkdirSync(lockDir, { recursive: true });
+  fs.writeFileSync(path.join(projectRoot, "README.md"), "not a package\n", "utf8");
+  fs.writeFileSync(
+    path.join(lockDir, "installed.lock.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      updatedAt: "2026-12-21T00:00:00.000Z",
+      packages: {
+        "safe-pkg": {
+          id: "safe-pkg",
+          kind: "skill",
+          activeVersion: "2.0.0",
+          installDir: ".equaxis/marketplace/packages/safe-pkg/2.0.0",
+          history: [
+            { version: "1.0.0", installDir: "../../etc" },
+            { version: "0.9.0", installDir: "README.md" }
+          ]
+        }
+      }
+    }),
+    "utf8"
+  );
+  const esc = rollbackMarketplacePackage({ projectRoot, packageId: "safe-pkg", targetVersion: "1.0.0" });
+  assert.equal(esc.ok, false);
+  assert.equal(esc.code, "INVALID_PACKAGE");
+  const nonPkg = rollbackMarketplacePackage({ projectRoot, packageId: "safe-pkg", targetVersion: "0.9.0" });
+  assert.equal(nonPkg.ok, false);
+  assert.equal(nonPkg.code, "INVALID_PACKAGE");
+});
+

@@ -8,6 +8,7 @@ import {
 import {
   drainPendingHereDocs,
   extractBalancedParen,
+  findClosingBacktick,
   parseBacktickCommandSubstitutionNode,
   parseDollarParenNode,
   parseParenExprNode,
@@ -307,7 +308,7 @@ export class ShellAstLexer {
         const isPsMemberCall =
           (this.dialect === "powershell" || rawSoFar.startsWith("$")) &&
           /\.[A-Za-z_][A-Za-z0-9_]*$/.test(rawSoFar);
-        if (rawSoFar.includes("::") || /^[A-Za-z_][A-Za-z0-9_]*=$/.test(rawSoFar) || isPsMemberCall) {
+        if (rawSoFar.includes("::") || /^[A-Za-z_][A-Za-z0-9_]*\+?=$/.test(rawSoFar) || isPsMemberCall) {
           if (isPsMemberCall) this.dialect = "powershell";
           const inner = this.extractBalancedParen(this.input, this.pos + 1);
           if (!inner.closed) {
@@ -317,18 +318,28 @@ export class ShellAstLexer {
           }
           const span = this.input.slice(this.pos, inner.endPos);
           parts.push({ type: "Literal", value: span });
-          if (isPsMemberCall || rawSoFar.includes("::")) {
-            const embeddedSubs = scanEmbeddedSubstitutions(this, inner.content, { respectSingleQuotes: true });
-            for (const sub of embeddedSubs) {
-              parts.push(sub);
-              hasCommandSubstitution = true;
-            }
+          const embeddedSubs = scanEmbeddedSubstitutions(this, inner.content, { respectSingleQuotes: true });
+          for (const sub of embeddedSubs) {
+            parts.push(sub);
+            hasCommandSubstitution = true;
           }
           text += span;
           windowsText += span;
           this.pos = inner.endPos;
           continue;
         }
+      }
+      if (ch === "{" && !stopTokens.has("{") && !(this.pos === wordStart && isWordBoundaryTerminator(this.peek(1)) && this.peek(1) !== "}")) {
+        const braceSpan = this.consumeWordBrace();
+        parts.push({ type: "Literal", value: braceSpan.raw });
+        if (braceSpan.substitutions.length > 0) {
+          parts.push(...braceSpan.substitutions);
+          hasCommandSubstitution = true;
+        }
+        text += braceSpan.raw;
+        windowsText += braceSpan.raw;
+        if (braceSpan.hasCommandSubstitution) hasCommandSubstitution = true;
+        continue;
       }
       if (isWordBoundaryTerminator(ch) || stopTokens.has(ch)) break;
       if (ch === "#" && this.pos === wordStart) break;
@@ -465,15 +476,6 @@ export class ShellAstLexer {
         }
       }
 
-      if (ch === "{") {
-        const braceSpan = this.consumeWordBrace();
-        parts.push({ type: "Literal", value: braceSpan.raw });
-        text += braceSpan.raw;
-        windowsText += braceSpan.raw;
-        if (braceSpan.hasCommandSubstitution) hasCommandSubstitution = true;
-        continue;
-      }
-
       if (ch === "$" && /[A-Za-z_?]/.test(this.peek(1) ?? "")) {
         const startVar = this.pos;
         this.pos += 1;
@@ -548,12 +550,29 @@ export class ShellAstLexer {
     let depth = 1;
     let quote = null;
     let hasCommandSubstitution = false;
+    let endContent = this.len;
     while (this.pos < this.len && depth > 0) {
       const ch = this.input[this.pos];
       if (quote) {
         if (ch === "\\" && quote === '"' && this.pos + 1 < this.len) {
           this.pos += 2;
           continue;
+        }
+        if (quote === '"' && ch === "$" && this.peek(1) === "(") {
+          hasCommandSubstitution = true;
+          const inner = extractBalancedParen(this.input, this.pos + 2);
+          if (inner.closed) {
+            this.pos = inner.endPos;
+            continue;
+          }
+        }
+        if (quote === '"' && ch === "`") {
+          hasCommandSubstitution = true;
+          const endBt = findClosingBacktick(this.input, this.pos + 1);
+          if (endBt !== -1) {
+            this.pos = endBt + 1;
+            continue;
+          }
         }
         if (ch === quote) quote = null;
         this.pos += 1;
@@ -565,14 +584,39 @@ export class ShellAstLexer {
         continue;
       } else if (ch === "$" && this.peek(1) === "(") {
         hasCommandSubstitution = true;
+        const inner = extractBalancedParen(this.input, this.pos + 2);
+        if (inner.closed) {
+          this.pos = inner.endPos;
+          continue;
+        }
+      } else if (ch === "`" && this.dialect !== "powershell") {
+        hasCommandSubstitution = true;
+        const endBt = findClosingBacktick(this.input, this.pos + 1);
+        if (endBt !== -1) {
+          this.pos = endBt + 1;
+          continue;
+        }
       } else if (ch === "{") depth += 1;
-      else if (ch === "}") depth -= 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) endContent = this.pos;
+      }
       this.pos += 1;
     }
     if (depth > 0) {
       this.addError("UNCLOSED_BRACE", "Unclosed '{' in word", start);
+      endContent = this.pos;
     }
-    return { raw: this.input.slice(start, this.pos), hasCommandSubstitution };
+    const raw = this.input.slice(start, this.pos);
+    const innerContent = this.input.slice(start + 1, endContent);
+    const substitutions = hasCommandSubstitution
+      ? scanEmbeddedSubstitutions(this, innerContent, { respectSingleQuotes: true })
+      : [];
+    return {
+      raw,
+      substitutions,
+      hasCommandSubstitution: hasCommandSubstitution || substitutions.length > 0
+    };
   }
 
   parseSingleQuoted() {

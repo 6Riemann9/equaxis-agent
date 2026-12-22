@@ -120,6 +120,18 @@ export function assertPackFiles(files = []) {
   return { ok: issues.length === 0, issues, missing, leaked };
 }
 
+function extractNpmPackEntry(parsed) {
+  if (Array.isArray(parsed)) return parsed[0] ?? null;
+  if (!parsed || typeof parsed !== "object") return null;
+  if (Array.isArray(parsed.files) || typeof parsed.filename === "string") return parsed;
+  for (const value of Object.values(parsed)) {
+    if (value && typeof value === "object" && (Array.isArray(value.files) || typeof value.filename === "string")) {
+      return value;
+    }
+  }
+  return null;
+}
+
 /** Extract packed file paths from npm pack --dry-run --json stdout. */
 export function packFilePaths(output) {
   let parsed;
@@ -128,7 +140,7 @@ export function packFilePaths(output) {
   } catch {
     return null;
   }
-  const first = Array.isArray(parsed) ? parsed[0] : parsed;
+  const first = extractNpmPackEntry(parsed);
   return Array.isArray(first?.files) ? first.files.map((file) => String(file?.path ?? "")) : null;
 }
 

@@ -56,6 +56,55 @@ export function findClosingBacktick(str, startIdx) {
   return -1;
 }
 
+function scanArithmeticOrSubshell(input, startPos) {
+  let i = startPos + 3;
+  let parenDepth = 2;
+  let hasSub = false;
+  let droppedToOne = false;
+  let quote = null;
+  while (i < input.length && parenDepth > 0) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < input.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < input.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      hasSub = true;
+      const endBt = findClosingBacktick(input, i + 1);
+      if (endBt !== -1) {
+        i = endBt + 1;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "$" && input[i + 1] === "(") hasSub = true;
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 1 && input[i + 1] !== ")") {
+        droppedToOne = true;
+      }
+    }
+    i += 1;
+  }
+  return { closed: parenDepth === 0, endPos: i, hasSub, droppedToOne };
+}
+
 /** 对非引用 HereDoc 或内嵌表达式文本扫描可执行 `$(...)` 与反引号命令替换。 */
 export function scanEmbeddedSubstitutions(parser, text, options = {}) {
   const subs = [];
@@ -79,8 +128,15 @@ export function scanEmbeddedSubstitutions(parser, text, options = {}) {
     }
     if (ch === "$" && text[i + 1] === "(") {
       if (!isPs && text[i + 2] === "(") {
-        i += 3;
-        continue;
+        const arith = scanArithmeticOrSubshell(text, i);
+        if (!arith.droppedToOne) {
+          if (arith.closed && !arith.hasSub) {
+            i = arith.endPos;
+            continue;
+          }
+          i += 3;
+          continue;
+        }
       }
       const inner = extractBalancedParen(text, i + 2);
       if (inner.closed) {
@@ -225,36 +281,30 @@ export function parseDollarParenNode(parser) {
       parser.dialect = "powershell";
     }
   }
-  // `$(( ... ))` 算术展开（若内嵌 `$(...)` 仍检查替换）
+  // `$(( ... ))` 算术展开（若实为 `$( (cmd); cmd2 )` 则回退按命令替换解析；若内嵌替换则保留全部子替换）
   if (parser.peek(2) === "(" && parser.dialect !== "powershell") {
-    let i = parser.pos + 3;
-    let parenDepth = 2;
-    let hasSub = false;
-    while (i < parser.len && parenDepth > 0) {
-      if (parser.input[i] === "$" && parser.input[i + 1] === "(") hasSub = true;
-      if (parser.input[i] === "`") hasSub = true;
-      if (parser.input[i] === "(") parenDepth += 1;
-      else if (parser.input[i] === ")") parenDepth -= 1;
-      i += 1;
-    }
-    if (parenDepth === 0) {
-      const raw = parser.input.slice(start, i);
-      parser.pos = i;
-      if (hasSub) {
-        const innerSubs = scanEmbeddedSubstitutions(parser, raw.slice(3, -2));
-        return {
-          type: "CommandSubstitution",
-          style: "$()",
-          raw,
-          body: innerSubs[0]?.body ?? null,
-          parseError: innerSubs[0]?.parseError ?? null
-        };
+    const arith = scanArithmeticOrSubshell(parser.input, start);
+    if (!arith.droppedToOne) {
+      if (arith.closed) {
+        const raw = parser.input.slice(start, arith.endPos);
+        parser.pos = arith.endPos;
+        if (arith.hasSub) {
+          const innerSubs = scanEmbeddedSubstitutions(parser, raw.slice(3, -2), { respectSingleQuotes: true });
+          return {
+            type: "CommandSubstitution",
+            style: "$()",
+            raw,
+            body: innerSubs[0]?.body ?? null,
+            substitutions: innerSubs,
+            parseError: innerSubs.find((s) => s.parseError)?.parseError ?? null
+          };
+        }
+        return { type: "Literal", value: raw };
       }
-      return { type: "Literal", value: raw };
+      parser.addError("UNCLOSED_PAREN", "Unclosed arithmetic expansion $((...))", start);
+      parser.pos = parser.len;
+      return { type: "Literal", value: parser.input.slice(start) };
     }
-    parser.addError("UNCLOSED_PAREN", "Unclosed arithmetic expansion $((...))", start);
-    parser.pos = parser.len;
-    return { type: "Literal", value: parser.input.slice(start) };
   }
 
   parser.pos += 2; // 跳过 `$(`
