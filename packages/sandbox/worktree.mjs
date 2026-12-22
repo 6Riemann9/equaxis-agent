@@ -12,9 +12,12 @@ const MAX_DIFF_PATCH_CHARS = 256 * 1024;
 
 function execGit(execImpl, args, cwd, extraEnv) {
   return new Promise((resolve, reject) => {
-    const opts = extraEnv
-      ? { cwd, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, ...extraEnv } }
-      : { cwd, windowsHide: true };
+    const opts = {
+      cwd,
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {})
+    };
     execImpl("git", args, opts, (error, stdout, stderr) => {
       if (error) {
         const detail = String(stderr ?? error?.message ?? error).trim().slice(0, 300);
@@ -69,11 +72,18 @@ export function validateGitBranchName(rawBranch) {
 }
 
 export function worktreePath(projectRoot, id) {
-  const safeId = String(id).replace(/[^A-Za-z0-9_.-]/g, "_");
-  return path.join(
-    resolveProjectRuntimeDir(projectRoot, { defaultSubdir: "worktrees" }),
-    safeId
-  );
+  const worktreesDir = resolveProjectRuntimeDir(projectRoot, { defaultSubdir: "worktrees" });
+  const raw = String(id ?? "").trim();
+  const safeId = raw.replace(/[^A-Za-z0-9_.-]/g, "_");
+  if (!raw || !safeId || safeId === "." || safeId === ".." || safeId.startsWith(".") || safeId.includes("..")) {
+    throw new Error(`Invalid or unsafe worktree id: "${id}"`);
+  }
+  const target = path.join(worktreesDir, safeId);
+  const { absPath, relPath } = assertPathInside(target, worktreesDir);
+  if (!relPath || relPath === "." || relPath.includes("/") || relPath.includes("\\")) {
+    throw new Error(`Worktree path must be a direct child of worktrees directory: "${id}"`);
+  }
+  return absPath;
 }
 
 export async function isGitRepository(projectRoot, options = {}) {
@@ -431,7 +441,19 @@ export async function inspectWorktreeDirty(targetWorktree, options = {}) {
 
 export async function removeWorktree(projectRoot, id, options = {}) {
   const execImpl = options.execImpl ?? execFile;
+  const worktreesDir = resolveProjectRuntimeDir(projectRoot, { defaultSubdir: "worktrees" });
   const target = worktreePath(projectRoot, id);
+  const checked = assertPathInside(target, worktreesDir);
+  const realWorktreesDir = assertPathInside(worktreesDir, worktreesDir).realPath;
+  if (
+    !checked.relPath ||
+    checked.relPath === "." ||
+    checked.relPath.includes("/") ||
+    checked.relPath.includes("\\") ||
+    checked.realPath === realWorktreesDir
+  ) {
+    throw new Error(`Refusing to remove path outside worktrees directory: ${target}`);
+  }
   // 删除 worktree 前先安全解除依赖目录 junction/symlink，杜绝任何跟随删除主仓依赖的可能
   unlinkWorktreeDependencyLinks(target);
   let gitRemoveErr = null;
@@ -614,14 +636,29 @@ export async function diffWorktree(projectRoot, targetOrId, options = {}) {
     if (statRes.stdout.trim()) statParts.push(statRes.stdout.trim());
   }
 
-  const porcelainRes = await execGit(execImpl, ["status", "--porcelain", "-uall"], targetWorktree);
-  const statusLines = porcelainRes.stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const porcelainRes = await execGit(
+    execImpl,
+    ["-c", "core.quotepath=false", "status", "--porcelain", "-uall", "-z"],
+    targetWorktree
+  );
+  const statusRecords = porcelainRes.stdout.split("\0");
+  const statusEntries = [];
+  for (let i = 0; i < statusRecords.length; i += 1) {
+    const record = statusRecords[i];
+    if (!record || record.length < 4) continue;
+    const xy = record.slice(0, 2);
+    const rel = record.slice(3);
+    if (xy[0] === "R" || xy[0] === "C" || xy[1] === "R" || xy[1] === "C") {
+      // -z 格式下 rename/copy 紧跟第二个 NUL 分隔的源路径，跳过避免重复计入变更条目
+      i += 1;
+    }
+    statusEntries.push({ xy, rel });
+  }
   const untrackedFiles = [];
   let hasTrackedWorkingChanges = false;
-  for (const line of statusLines) {
-    const rel = line.slice(3).trim();
-    if (line.startsWith("??")) {
-      if (rel) untrackedFiles.push(rel);
+  for (const entry of statusEntries) {
+    if (entry.xy === "??") {
+      if (entry.rel) untrackedFiles.push(entry.rel);
     } else {
       hasTrackedWorkingChanges = true;
     }
@@ -656,7 +693,7 @@ export async function diffWorktree(projectRoot, targetOrId, options = {}) {
   const files = [...fileMap.values()].sort((a, b) => a.path.localeCompare(b.path));
   const totalIns = files.reduce((sum, f) => sum + f.insertions, 0);
   const totalDel = files.reduce((sum, f) => sum + f.deletions, 0);
-  const dirty = statusLines.length > 0;
+  const dirty = statusEntries.length > 0;
   const hasChanges = dirty || aheadCommits > 0 || files.length > 0;
   let patch = patchParts.join("\n");
   if (patch.length > MAX_DIFF_PATCH_CHARS) {
@@ -675,7 +712,7 @@ export async function diffWorktree(projectRoot, targetOrId, options = {}) {
     baseSha,
     headSha,
     dirty,
-    modified: statusLines.length - untrackedFiles.length,
+    modified: statusEntries.length - untrackedFiles.length,
     untracked: untrackedFiles.length,
     aheadCommits,
     hasChanges,

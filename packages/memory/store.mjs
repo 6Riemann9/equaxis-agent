@@ -113,6 +113,26 @@ export function isProtectedMemoryTarget(relPath) {
   return segments.some((seg) => seg.startsWith("."));
 }
 
+function checkMemoryTargetSafety(resolvedRoot, target, { rejectSymlinkLeaf = true } = {}) {
+  const realRoot = assertMemoryPathInside(resolvedRoot, "").realPath;
+  const realRelPath = path.relative(realRoot, target.realPath).replaceAll("\\", "/");
+  const leafStat = fs.lstatSync(target.absPath, { throwIfNoEntry: false });
+  if (
+    realRelPath === "" ||
+    realRelPath === ".." ||
+    realRelPath.startsWith("../") ||
+    path.isAbsolute(realRelPath) ||
+    isProtectedMemoryTarget(target.relPath) ||
+    isProtectedMemoryTarget(realRelPath)
+  ) {
+    return { ok: false, code: "FORBIDDEN", reason: "protected", realRelPath, leafStat };
+  }
+  if (rejectSymlinkLeaf && leafStat?.isSymbolicLink()) {
+    return { ok: false, code: "FORBIDDEN", reason: "symlink", realRelPath, leafStat };
+  }
+  return { ok: true, realRoot, realRelPath, leafStat };
+}
+
 /**
  * 判断相对路径是否计入记忆文件数配额（排除 MEMORY.md、隐藏文件与 transcripts/ 会话日志）。
  */
@@ -290,7 +310,7 @@ export function executeMemoryCommand(
       return fail("INVALID_RANGE", `view_range start line ${startLine} exceeds file length (${lines.length}).`);
     }
     const rendered = formatLineNumbered(lines, startLine, endLine);
-    const age = describeMemoryAge(stat.mtimeMs, now());
+    const age = describeMemoryAge(stat.mtimeMs, resolveNowMs(now));
     const header = `File /memories/${target.relPath} (lines ${rendered.from}-${rendered.to} of ${lines.length}, updated ${age.label}):`;
     const parsed = parseFrontmatter(raw,target.relPath);
     const {drift} = detectMemoryDrift([{...parsed,age}],cwd)[0];
@@ -320,8 +340,14 @@ export function executeMemoryCommand(
     if (target.relPath === "") {
       return fail("INVALID_PATH", "Cannot overwrite memory root directory as a file.");
     }
-    if (isProtectedMemoryTarget(target.relPath)) {
-      return fail("FORBIDDEN", `Writing to protected memory path /memories/${target.relPath} is forbidden.`);
+    const targetSafety = checkMemoryTargetSafety(resolvedRoot, target, { rejectSymlinkLeaf: true });
+    if (!targetSafety.ok) {
+      return fail(
+        "FORBIDDEN",
+        targetSafety.reason === "symlink"
+          ? `Refusing to write through symlink /memories/${target.relPath}.`
+          : `Writing to protected memory path /memories/${target.relPath} is forbidden.`
+      );
     }
     const byteCheck = checkMemoryFileByteLimit(input.file_text, maxFileBytes);
     if (!byteCheck.ok) {
@@ -336,6 +362,15 @@ export function executeMemoryCommand(
 
     return withMemoryWriteLock(resolvedRoot, () => {
       const checked = assertMemoryPathInside(resolvedRoot, target.relPath);
+      const checkedSafety = checkMemoryTargetSafety(resolvedRoot, checked, { rejectSymlinkLeaf: true });
+      if (!checkedSafety.ok) {
+        return fail(
+          "FORBIDDEN",
+          checkedSafety.reason === "symlink"
+            ? `Refusing to write through symlink /memories/${target.relPath}.`
+            : `Writing to protected memory path /memories/${target.relPath} is forbidden.`
+        );
+      }
       const alreadyExists = fs.existsSync(checked.realPath);
       if (alreadyExists) {
         if (fs.statSync(checked.realPath).isDirectory()) {
@@ -398,6 +433,15 @@ export function executeMemoryCommand(
 
       ensureMemoryLayout(resolvedRoot);
       const finalTarget = assertMemoryPathInside(resolvedRoot, target.relPath);
+      const finalSafety = checkMemoryTargetSafety(resolvedRoot, finalTarget, { rejectSymlinkLeaf: true });
+      if (!finalSafety.ok) {
+        return fail(
+          "FORBIDDEN",
+          finalSafety.reason === "symlink"
+            ? `Refusing to write through symlink /memories/${target.relPath}.`
+            : `Writing to protected memory path /memories/${target.relPath} is forbidden.`
+        );
+      }
       atomicWriteFile(finalTarget.realPath, effectiveText);
       return {
         ok: true,
@@ -418,8 +462,14 @@ export function executeMemoryCommand(
     } catch (err) {
       return fail("INVALID_PATH", err instanceof Error ? err.message : String(err));
     }
-    if (isProtectedMemoryTarget(target.relPath)) {
-      return fail("FORBIDDEN", `Modifying protected memory path /memories/${target.relPath} is forbidden.`);
+    const targetSafety = checkMemoryTargetSafety(resolvedRoot, target, { rejectSymlinkLeaf: true });
+    if (!targetSafety.ok) {
+      return fail(
+        "FORBIDDEN",
+        targetSafety.reason === "symlink"
+          ? `Refusing to modify symlink /memories/${target.relPath}.`
+          : `Modifying protected memory path /memories/${target.relPath} is forbidden.`
+      );
     }
     if (!fs.existsSync(target.realPath) || !fs.statSync(target.realPath).isFile()) {
       return fail("ENOENT", `File /memories/${target.relPath} does not exist.`);
@@ -429,10 +479,20 @@ export function executeMemoryCommand(
     }
 
     return withMemoryWriteLock(resolvedRoot, () => {
-      if (!fs.existsSync(target.realPath) || !fs.statSync(target.realPath).isFile()) {
+      const lockedTarget = assertMemoryPathInside(resolvedRoot, target.relPath);
+      const lockedSafety = checkMemoryTargetSafety(resolvedRoot, lockedTarget, { rejectSymlinkLeaf: true });
+      if (!lockedSafety.ok) {
+        return fail(
+          "FORBIDDEN",
+          lockedSafety.reason === "symlink"
+            ? `Refusing to modify symlink /memories/${target.relPath}.`
+            : `Modifying protected memory path /memories/${target.relPath} is forbidden.`
+        );
+      }
+      if (!fs.existsSync(lockedTarget.realPath) || !fs.statSync(lockedTarget.realPath).isFile()) {
         return fail("ENOENT", `File /memories/${target.relPath} does not exist.`);
       }
-      const content = fs.readFileSync(target.realPath, "utf8");
+      const content = fs.readFileSync(lockedTarget.realPath, "utf8");
       const occurrenceLines = findOccurrenceLines(content, input.old_str);
       if (occurrenceLines.length === 0) {
         return fail("NO_MATCH", `No occurrence of old_str found in /memories/${target.relPath}.`);
@@ -454,7 +514,7 @@ export function executeMemoryCommand(
         );
       }
 
-      atomicWriteFile(target.realPath, nextContent);
+      atomicWriteFile(lockedTarget.realPath, nextContent);
       return {
         ok: true,
         command: "str_replace",
@@ -473,8 +533,14 @@ export function executeMemoryCommand(
     } catch (err) {
       return fail("INVALID_PATH", err instanceof Error ? err.message : String(err));
     }
-    if (isProtectedMemoryTarget(target.relPath)) {
-      return fail("FORBIDDEN", `Modifying protected memory path /memories/${target.relPath} is forbidden.`);
+    const targetSafety = checkMemoryTargetSafety(resolvedRoot, target, { rejectSymlinkLeaf: true });
+    if (!targetSafety.ok) {
+      return fail(
+        "FORBIDDEN",
+        targetSafety.reason === "symlink"
+          ? `Refusing to modify symlink /memories/${target.relPath}.`
+          : `Modifying protected memory path /memories/${target.relPath} is forbidden.`
+      );
     }
     if (!fs.existsSync(target.realPath) || !fs.statSync(target.realPath).isFile()) {
       return fail("ENOENT", `File /memories/${target.relPath} does not exist.`);
@@ -484,14 +550,24 @@ export function executeMemoryCommand(
     }
 
     return withMemoryWriteLock(resolvedRoot, () => {
-      if (!fs.existsSync(target.realPath) || !fs.statSync(target.realPath).isFile()) {
+      const lockedTarget = assertMemoryPathInside(resolvedRoot, target.relPath);
+      const lockedSafety = checkMemoryTargetSafety(resolvedRoot, lockedTarget, { rejectSymlinkLeaf: true });
+      if (!lockedSafety.ok) {
+        return fail(
+          "FORBIDDEN",
+          lockedSafety.reason === "symlink"
+            ? `Refusing to modify symlink /memories/${target.relPath}.`
+            : `Modifying protected memory path /memories/${target.relPath} is forbidden.`
+        );
+      }
+      if (!fs.existsSync(lockedTarget.realPath) || !fs.statSync(lockedTarget.realPath).isFile()) {
         return fail("ENOENT", `File /memories/${target.relPath} does not exist.`);
       }
-      const content = fs.readFileSync(target.realPath, "utf8");
+      const content = fs.readFileSync(lockedTarget.realPath, "utf8");
       const hasTrailingNewline = content.endsWith("\n");
       const lines = content === ""
         ? []
-        : (hasTrailingNewline ? content.slice(0, -1) : content).split(/\r?\n/);
+        : content.replace(/\r?\n$/, "").split(/\r?\n/);
 
       if (input.insert_line > lines.length) {
         return fail(
@@ -511,7 +587,7 @@ export function executeMemoryCommand(
         );
       }
 
-      atomicWriteFile(target.realPath, nextContent);
+      atomicWriteFile(lockedTarget.realPath, nextContent);
       return {
         ok: true,
         command: "insert",
@@ -533,17 +609,34 @@ export function executeMemoryCommand(
     if (target.relPath === "") {
       return fail("FORBIDDEN", "Deleting the /memories root directory is forbidden.");
     }
-    if (isProtectedMemoryTarget(target.relPath)) {
+    const targetSafety = checkMemoryTargetSafety(resolvedRoot, target, { rejectSymlinkLeaf: false });
+    if (!targetSafety.ok) {
       return fail("FORBIDDEN", `Deleting protected memory path /memories/${target.relPath} is forbidden.`);
     }
-    if (!fs.existsSync(target.realPath)) {
+    if (!targetSafety.leafStat && !fs.existsSync(target.realPath)) {
       return fail("ENOENT", `Path /memories/${target.relPath} does not exist.`);
     }
     return withMemoryWriteLock(resolvedRoot, () => {
-      if (!fs.existsSync(target.realPath)) {
+      const lockedTarget = assertMemoryPathInside(resolvedRoot, target.relPath);
+      const lockedSafety = checkMemoryTargetSafety(resolvedRoot, lockedTarget, { rejectSymlinkLeaf: false });
+      if (!lockedSafety.ok) {
+        return fail("FORBIDDEN", `Deleting protected memory path /memories/${target.relPath} is forbidden.`);
+      }
+      if (!lockedSafety.leafStat && !fs.existsSync(lockedTarget.realPath)) {
         return fail("ENOENT", `Path /memories/${target.relPath} does not exist.`);
       }
-      const isMarkdownNote = /^(?:notes|wiki)\/.+\.md$/i.test(target.relPath) && fs.statSync(target.realPath).isFile();
+      if (lockedSafety.leafStat?.isSymbolicLink()) {
+        fs.unlinkSync(lockedTarget.absPath);
+        return {
+          ok: true,
+          command: "delete",
+          path: `/memories/${target.relPath}`,
+          relPath: target.relPath,
+          affectedBacklinks: [],
+          output: `Deleted symlink /memories/${target.relPath}.`
+        };
+      }
+      const isMarkdownNote = /^(?:notes|wiki)\/.+\.md$/i.test(target.relPath) && fs.statSync(lockedTarget.realPath).isFile();
       let affectedBacklinks = [];
       if (isMarkdownNote) {
         const graph = buildWikiGraph(resolvedRoot, { limit: 1000, maxFiles: Infinity, now: resolveNowMs(now) });
@@ -551,7 +644,7 @@ export function executeMemoryCommand(
           ...new Set(graph.edges.filter((edge) => edge.target === target.relPath).map((edge) => edge.source))
         ].sort();
       }
-      fs.rmSync(target.realPath, { recursive: true, force: false });
+      fs.rmSync(lockedTarget.realPath, { recursive: true, force: false });
       const backlinkWarning =
         affectedBacklinks.length > 0
           ? ` Warning: remaining references found in: ${affectedBacklinks.join(", ")}.`
@@ -579,8 +672,15 @@ export function executeMemoryCommand(
     if (source.relPath === "" || destination.relPath === "") {
       return fail("FORBIDDEN", "Cannot rename the /memories root directory.");
     }
-    if (isProtectedMemoryTarget(source.relPath) || isProtectedMemoryTarget(destination.relPath)) {
-      return fail("FORBIDDEN", "Renaming protected memory directories or internal lock/state files is forbidden.");
+    const sourceSafety = checkMemoryTargetSafety(resolvedRoot, source, { rejectSymlinkLeaf: true });
+    const destSafety = checkMemoryTargetSafety(resolvedRoot, destination, { rejectSymlinkLeaf: true });
+    if (!sourceSafety.ok || !destSafety.ok) {
+      return fail(
+        "FORBIDDEN",
+        sourceSafety.reason === "symlink" || destSafety.reason === "symlink"
+          ? "Refusing to rename through a symlink."
+          : "Renaming protected memory directories or internal lock/state files is forbidden."
+      );
     }
     if (!fs.existsSync(source.realPath)) {
       return fail("ENOENT", `Source path /memories/${source.relPath} does not exist.`);
@@ -593,13 +693,25 @@ export function executeMemoryCommand(
     }
 
     return withMemoryWriteLock(resolvedRoot, () => {
-      if (!fs.existsSync(source.realPath)) {
+      const lockedSource = assertMemoryPathInside(resolvedRoot, source.relPath);
+      const lockedDest = assertMemoryPathInside(resolvedRoot, destination.relPath);
+      const lockedSourceSafety = checkMemoryTargetSafety(resolvedRoot, lockedSource, { rejectSymlinkLeaf: true });
+      const lockedDestSafety = checkMemoryTargetSafety(resolvedRoot, lockedDest, { rejectSymlinkLeaf: true });
+      if (!lockedSourceSafety.ok || !lockedDestSafety.ok) {
+        return fail(
+          "FORBIDDEN",
+          lockedSourceSafety.reason === "symlink" || lockedDestSafety.reason === "symlink"
+            ? "Refusing to rename through a symlink."
+            : "Renaming protected memory directories or internal lock/state files is forbidden."
+        );
+      }
+      if (!fs.existsSync(lockedSource.realPath)) {
         return fail("ENOENT", `Source path /memories/${source.relPath} does not exist.`);
       }
-      if (fs.existsSync(destination.realPath)) {
+      if (fs.existsSync(lockedDest.realPath)) {
         return fail("EEXIST", `Destination path /memories/${destination.relPath} already exists.`);
       }
-      const srcStat = fs.statSync(source.realPath);
+      const srcStat = fs.statSync(lockedSource.realPath);
       if (srcStat.isFile() && srcStat.size > maxFileBytes) {
         return fail(
           "LIMIT_EXCEEDED",
@@ -623,7 +735,7 @@ export function executeMemoryCommand(
       let oldKeys = null;
       let incomingSources = [];
       if (isMarkdownMove) {
-        const oldRaw = fs.readFileSync(source.realPath, "utf8");
+        const oldRaw = fs.readFileSync(lockedSource.realPath, "utf8");
         const parsedOld = parseFrontmatter(oldRaw, source.relPath);
         oldKeys = collectFileTargetKeys(source.relPath, parsedOld.name);
         const graph = buildWikiGraph(resolvedRoot, { limit: 1000, maxFiles: Infinity, now: resolveNowMs(now) });
@@ -638,12 +750,21 @@ export function executeMemoryCommand(
 
       ensureMemoryLayout(resolvedRoot);
       const checkedDest = assertMemoryPathInside(resolvedRoot, destination.relPath);
+      const checkedDestSafety = checkMemoryTargetSafety(resolvedRoot, checkedDest, { rejectSymlinkLeaf: true });
+      if (!checkedDestSafety.ok) {
+        return fail(
+          "FORBIDDEN",
+          checkedDestSafety.reason === "symlink"
+            ? "Refusing to rename through a symlink."
+            : "Renaming protected memory directories or internal lock/state files is forbidden."
+        );
+      }
       fs.mkdirSync(path.dirname(checkedDest.realPath), { recursive: true });
-      fs.renameSync(source.realPath, checkedDest.realPath);
+      fs.renameSync(lockedSource.realPath, checkedDest.realPath);
 
       const updatedBacklinks = [];
       if (isMarkdownMove && oldKeys && incomingSources.length > 0) {
-        const newStem = path.posix.basename(destination.relPath, ".md");
+        const newStem = path.posix.basename(destination.relPath).replace(/\.md$/i, "");
         for (const srcRel of incomingSources) {
           const srcChecked = assertMemoryPathInside(resolvedRoot, srcRel);
           if (!fs.existsSync(srcChecked.realPath)) continue;

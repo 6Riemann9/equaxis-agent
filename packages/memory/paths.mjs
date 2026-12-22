@@ -1,7 +1,6 @@
 import { resolveEquaxisHomeDir, resolveGitDirectoriesPure, resolveProjectCanonicalRoot } from "#protocol/equaxis-paths";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { assertSafePathSegments, isSameOrInside, resolveSafeRealPath } from "#protocol/path-safety";
@@ -43,6 +42,14 @@ function isContainedBelowNodeModules(cwd, ancestorRoot) {
   return !/(?:^|[\\/])node_modules(?:[\\/]|$)/i.test(String(ancestorRoot ?? ""));
 }
 
+function stripWindowsExtendedPrefix(p) {
+  const str = String(p ?? "");
+  if (str.slice(0, 8).toLowerCase() === "\\\\?\\unc\\") {
+    return `\\\\${str.slice(8)}`;
+  }
+  return str.replace(/^\\\\\?\\/, "");
+}
+
 /**
  * 解析当前工作区的 Git 公共根目录，确保同一仓库下的所有 worktree 共享同一份项目记忆。
  * 非 Git 目录、位于 `node_modules` 沙箱子目录内或命令失败时回退为解析后的 cwd。
@@ -67,7 +74,7 @@ export function resolveGitCommonRoot(cwd, { execFileSyncImpl = execFileSync } = 
       if (!isContainedBelowNodeModules(resolvedCwd, baseRoot)) {
         if (fs.existsSync(baseRoot)) {
           try {
-            return fs.realpathSync.native(baseRoot);
+            return stripWindowsExtendedPrefix(fs.realpathSync.native(baseRoot));
           } catch {
             return baseRoot;
           }
@@ -80,7 +87,7 @@ export function resolveGitCommonRoot(cwd, { execFileSyncImpl = execFileSync } = 
   }
   if (fs.existsSync(resolvedCwd)) {
     try {
-      return fs.realpathSync.native(resolvedCwd);
+      return stripWindowsExtendedPrefix(fs.realpathSync.native(resolvedCwd));
     } catch {
       return resolvedCwd;
     }
@@ -145,13 +152,10 @@ export function resolveMemoryRoot({
     return path.resolve(resolvedCwd, rawRoot);
   }
 
-  const resolvedHome =
-    (homeDir && String(homeDir).trim()) ||
-    (env?.EQUAXIS_HOME && String(env.EQUAXIS_HOME).trim()) ||
-    os.homedir();
+  const equaxisHome = resolveEquaxisHomeDir(homeDir, env);
   const commonRoot = resolveGitCommonRoot(resolvedCwd, { execFileSyncImpl });
   const slug = projectSlugForRoot(commonRoot);
-  return path.join(resolvedHome, ".equaxis", "projects", slug, "memory");
+  return path.join(equaxisHome, "projects", slug, "memory");
 }
 
 /**

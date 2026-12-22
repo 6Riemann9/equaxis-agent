@@ -404,3 +404,85 @@ test(
     assert.equal(customList.checkpoints[0].label, "custom-dir");
   }
 );
+
+test("shadow-checkpoint and native-accelerator flush trailing buffered stdout line on close and validateShadowDir honors runtime.env/symlinks", async (t) => {
+  const { createSandboxAccelerator } = await import("#sandbox");
+  const { resolveEquaxisProjectDataDir } = await import("#protocol/equaxis-paths");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-shadow-reg-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ws = path.join(root, "ws");
+  const outside = path.join(root, "outside");
+  const customHome = path.join(root, "custom-home");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.mkdirSync(customHome, { recursive: true });
+
+  // 1) shadow-checkpoint flushes stdout line without trailing newline on "close" (not premature "exit")
+  const shadowRuntime = {
+    explicitPath: "/mock/equaxis-native",
+    existsSyncImpl: () => true,
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.pid = 61001;
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.stdin.on("data", (chunk) => {
+        const req = JSON.parse(chunk.toString("utf8").trim());
+        child.emit("exit", 0);
+        queueMicrotask(() => {
+          child.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { checkpoints: [], shadowDir: "/s.git", elapsedMs: 1 } }));
+          child.stdout.end();
+          child.emit("close", 0);
+        });
+      });
+      return child;
+    }
+  };
+  const listRes = await listShadowCheckpoints({ cwd: ws }, shadowRuntime);
+  assert.deepEqual(listRes.checkpoints, []);
+
+  // 2) native-accelerator also waits for "close" and parses final unterminated stdout line
+  const acc = createSandboxAccelerator({
+    explicitPath: "/mock/equaxis-native",
+    existsSyncImpl: () => true,
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.pid = 61002;
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.stdin.on("data", (chunk) => {
+        const req = JSON.parse(chunk.toString("utf8").trim());
+        child.emit("exit", 0);
+        queueMicrotask(() => {
+          child.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { ok: true, version: "0.9.9" } }));
+          child.stdout.end();
+          child.emit("close", 0);
+        });
+      });
+      return child;
+    }
+  });
+  const health = await acc.health();
+  assert.equal(health.mode, "rust");
+  assert.equal(health.version, "0.9.9");
+
+  // 3) validateShadowDir honors runtime.env (EQUAXIS_HOME) and rejects symlink escape inside cwd
+  const projectDataDir = resolveEquaxisProjectDataDir(ws, { env: { EQUAXIS_HOME: customHome } });
+  const envShadow = path.join(projectDataDir, "shadow-checkpoints", "ok.git");
+  const envRes = await listShadowCheckpoints(
+    { cwd: ws, shadowDir: envShadow },
+    { ...shadowRuntime, env: { EQUAXIS_HOME: customHome } }
+  );
+  assert.ok(envRes);
+
+  const symShadow = path.join(ws, "escape-shadow.git");
+  fs.symlinkSync(outside, symShadow);
+  await assert.rejects(
+    () => listShadowCheckpoints({ cwd: ws, shadowDir: symShadow }, shadowRuntime),
+    (err) => err instanceof ShadowCheckpointError && err.code === "INVALID_PARAMS"
+  );
+});
+

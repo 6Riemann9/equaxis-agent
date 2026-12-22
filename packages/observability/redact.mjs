@@ -36,8 +36,11 @@ function redactStringWithStats(raw, mode, stats, structuralKey = false) {
     // 构造局部 RegExp 避免全局 lastIndex 在多次或并发脱敏间产生状态污染
     const re = new RegExp(item.pattern.source, item.pattern.flags);
     out = out.replace(re, (match, ...args) => {
-      const captures = typeof args[args.length - 1] === "string" ? args.slice(0, -2) : args.slice(0, -3);
-      const replaced = item.replace(match, mode, ...captures);
+      const metaLen = typeof args[args.length - 1] === "string" ? 2 : 3;
+      const captures = args.slice(0, -metaLen);
+      const offset = args[args.length - metaLen];
+      const fullText = args[args.length - metaLen + 1];
+      const replaced = item.replace(match, mode, ...captures, offset, fullText);
       if (replaced === null || replaced === undefined || replaced === match) return match;
       recordHit(stats, item.rule);
       return replaced;

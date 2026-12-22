@@ -39,6 +39,7 @@ import {
   scanMemoryFiles,
   searchMemories
 } from "#memory";
+import { tokenizeText } from "../packages/memory/retriever.mjs";
 
 const FAKE_SECRET_SK = ["sk", "proj", "abcdefghijklmnop123456"].join("-");
 const FAKE_BEARER = ["Bearer", "token_abcdef_1234567890"].join(" ");
@@ -1248,3 +1249,148 @@ test("memory mechanism fixes: hard-wrapped paragraph summary, frontmatter normal
   );
   assert.equal(dreamResult.stats.brokenLinks, 1);
 });
+
+test("memory regression: symlink leaf/protected target guards, numeric now, CRLF insert, .MD rename, CJK stopwords, wiki >200 files, and home/prefix paths", (t) => {
+  const root = tempDir(t, "equaxis-mem-swarm-reg-");
+  const memRoot = path.join(root, "mem");
+  fs.mkdirSync(path.join(memRoot, "notes"), { recursive: true });
+  fs.mkdirSync(path.join(memRoot, "wiki"), { recursive: true });
+  const targetAbs = path.join(memRoot, "notes", "target.md");
+  fs.writeFileSync(targetAbs, "line1\r\nline2\r\n", "utf8");
+  const lockAbs = path.join(memRoot, ".dream-state.json");
+  fs.writeFileSync(lockAbs, "{}", "utf8");
+
+  // 1) numeric now in view + CRLF insert without stray \r
+  const viewed = executeMemoryCommand(memRoot, { command: "view", path: "notes/target.md" }, { now: 1_750_000_000_000 });
+  assert.equal(viewed.ok, true);
+  const inserted = executeMemoryCommand(memRoot, {
+    command: "insert",
+    path: "notes/target.md",
+    insert_line: 2,
+    insert_text: "line3"
+  });
+  assert.equal(inserted.ok, true);
+  assert.equal(fs.readFileSync(targetAbs, "utf8"), "line1\nline2\nline3\n");
+
+  // 2) case-insensitive .MD rename strips extension cleanly in rewritten wikilinks
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/source-upper.md",
+    file_text: "---\nname: SourceUpper\ndescription: upper ext\ntype: project\n---\nbody"
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/linker.md",
+    file_text: "---\nname: Linker\ndescription: links upper\ntype: project\n---\nSee [[source-upper]]."
+  });
+  const renRes = executeMemoryCommand(memRoot, {
+    command: "rename",
+    old_path: "notes/source-upper.md",
+    new_path: "notes/TargetUpper.MD"
+  });
+  assert.equal(renRes.ok, true);
+  const linkerContent = fs.readFileSync(path.join(memRoot, "notes", "linker.md"), "utf8");
+  assert.match(linkerContent, /\[\[TargetUpper\]\]/);
+  assert.equal(linkerContent.includes("TargetUpper.MD"), false);
+
+  // 3) symlink leaves & realRelPath protected checks
+  const linkToTarget = path.join(memRoot, "notes", "link-target.md");
+  const linkToLock = path.join(memRoot, "notes", "link-lock.md");
+  const linkToRoot = path.join(memRoot, "notes", "link-root");
+  const linkToNotes = path.join(memRoot, "notes", "link-notes");
+  const danglingLink = path.join(memRoot, "notes", "dangling-link.md");
+  fs.symlinkSync(targetAbs, linkToTarget);
+  fs.symlinkSync(lockAbs, linkToLock);
+  fs.symlinkSync(memRoot, linkToRoot);
+  fs.symlinkSync(path.join(memRoot, "notes"), linkToNotes);
+  fs.symlinkSync(path.join(memRoot, "notes", "missing-target.md"), danglingLink);
+
+  assert.equal(
+    executeMemoryCommand(memRoot, { command: "create", path: "notes/link-target.md", file_text: "overwrite" }, { overwrite: true }).code,
+    "FORBIDDEN"
+  );
+  assert.equal(
+    executeMemoryCommand(memRoot, { command: "str_replace", path: "notes/link-target.md", old_str: "line1", new_str: "hack" }).code,
+    "FORBIDDEN"
+  );
+  assert.equal(
+    executeMemoryCommand(memRoot, { command: "insert", path: "notes/link-target.md", insert_line: 0, insert_text: "hack" }).code,
+    "FORBIDDEN"
+  );
+  assert.equal(
+    executeMemoryCommand(memRoot, { command: "rename", old_path: "notes/link-target.md", new_path: "notes/moved-link.md" }).code,
+    "FORBIDDEN"
+  );
+  assert.equal(
+    executeMemoryCommand(memRoot, { command: "rename", old_path: "notes/TargetUpper.MD", new_path: "notes/dangling-link.md" }).code,
+    "FORBIDDEN"
+  );
+  assert.equal(executeMemoryCommand(memRoot, { command: "delete", path: "notes/link-lock.md" }).code, "FORBIDDEN");
+  assert.equal(executeMemoryCommand(memRoot, { command: "delete", path: "notes/link-root" }).code, "FORBIDDEN");
+  assert.equal(executeMemoryCommand(memRoot, { command: "delete", path: "notes/link-notes" }).code, "FORBIDDEN");
+  assert.equal(fs.existsSync(lockAbs), true);
+  assert.equal(fs.readFileSync(targetAbs, "utf8"), "line1\nline2\nline3\n");
+
+  // delete on symlink to normal note unlinks only the symlink
+  const delLink = executeMemoryCommand(memRoot, { command: "delete", path: "notes/link-target.md" });
+  assert.equal(delLink.ok, true);
+  assert.equal(fs.lstatSync(linkToTarget, { throwIfNoEntry: false }), undefined);
+  assert.equal(fs.existsSync(targetAbs), true);
+
+  // delete on dangling symlink cleans the symlink itself
+  const delDangling = executeMemoryCommand(memRoot, { command: "delete", path: "notes/dangling-link.md" });
+  assert.equal(delDangling.ok, true);
+  assert.equal(fs.lstatSync(danglingLink, { throwIfNoEntry: false }), undefined);
+
+  // 4) CJK multi-char stopwords do not leak orphaned single chars; all-stopword queries return []
+  for (const greeting of ["你好", "您好", "早安", "午安", "晚安", "谢谢", "好的", "你好早安", "the and of"]) {
+    assert.deepEqual(tokenizeText(greeting, { isQuery: true }), [], `expected [] for query "${greeting}"`);
+  }
+  assert.ok(tokenizeText("偏好").includes("好"), "non-stopword bigram constituent should remain");
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/pref-note.md",
+    file_text: "---\nname: 用户偏好\ndescription: 喜欢早起安静工作\ntype: user\n---\n偏好记录"
+  });
+  assert.deepEqual(searchMemories(memRoot, "你好"), []);
+  assert.deepEqual(searchMemories(memRoot, "早安"), []);
+  assert.deepEqual(searchMemories(memRoot, "好的"), []);
+  assert.deepEqual(searchMemories(memRoot, "the and"), []);
+
+  // 5) queryWikiEntity passes maxFiles: Infinity (>200 notes)
+  const bigMem = path.join(root, "big-mem");
+  fs.mkdirSync(path.join(bigMem, "notes"), { recursive: true });
+  const oldWiki = path.join(bigMem, "notes", "oldest-entity.md");
+  fs.writeFileSync(
+    oldWiki,
+    "---\nname: UniqueOldEntity\ndescription: old wiki node\ntype: project\n---\nLinks [[TargetEntity]].",
+    "utf8"
+  );
+  const oldTs = new Date(1_700_000_000_000);
+  fs.utimesSync(oldWiki, oldTs, oldTs);
+  for (let i = 0; i < 205; i += 1) {
+    const p = path.join(bigMem, "notes", `pad-${String(i).padStart(3, "0")}.md`);
+    fs.writeFileSync(p, `---\nname: Pad${i}\ndescription: filler\ntype: project\n---\nfiller ${i}`, "utf8");
+    const ts = new Date(1_700_010_000_000 + i * 1000);
+    fs.utimesSync(p, ts, ts);
+  }
+  const entityHit = queryWikiEntity(bigMem, "UniqueOldEntity");
+  assert.ok(entityHit, "queryWikiEntity must find oldest node beyond 200 files");
+  assert.equal(entityHit.entity, "UniqueOldEntity");
+
+  // 6) resolveMemoryRoot delegates home resolution to resolveEquaxisHomeDir & resolveGitCommonRoot strips \\?\ prefix
+  const e2eHome = path.join(root, "e2e-home");
+  const wsDir = path.join(root, "ws-e2e");
+  fs.mkdirSync(wsDir, { recursive: true });
+  const resolvedMemRoot = resolveMemoryRoot({ cwd: wsDir, env: { EQUAXIS_E2E_HOME: e2eHome } });
+  assert.ok(resolvedMemRoot.startsWith(path.join(e2eHome, ".equaxis", "projects")));
+
+  const origRealpathNative = fs.realpathSync.native;
+  fs.realpathSync.native = () => `\\\\?\\${wsDir}`;
+  try {
+    assert.equal(resolveGitCommonRoot(wsDir, { execFileSyncImpl: () => { throw new Error("no git"); } }), wsDir);
+  } finally {
+    fs.realpathSync.native = origRealpathNative;
+  }
+});
+

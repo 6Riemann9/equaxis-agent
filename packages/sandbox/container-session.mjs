@@ -43,7 +43,9 @@ export function createContainerSession({
 
   let containerId = null;
   let startPromise = null;
+  let disposePromise = null;
   let disposed = false;
+  const HOST_SYSTEM_ENV_KEYS = new Set(["PATH", "Path", "COMSPEC", "ComSpec", "SYSTEMROOT", "SystemRoot"]);
 
   function runCli(args, timeout = 15_000) {
     return new Promise((resolve, reject) => {
@@ -126,7 +128,16 @@ export function createContainerSession({
       startPromise = (async () => {
         const id = await runCli(buildRunDaemonArgs(), 20_000);
         if (!id) throw new Error(`${engine} run -d did not return container ID`);
-        containerId = id.split(/\r?\n/)[0].trim();
+        const resolvedId = id.split(/\r?\n/)[0].trim();
+        if (disposed) {
+          try {
+            await runCli(["rm", "-f", resolvedId], 8000);
+          } catch {
+            // catch-ok: dispose 竞态窗口下容器已提前移除或停止时忽略清理报错
+          }
+          throw new Error("ContainerSession was disposed during startup");
+        }
+        containerId = resolvedId;
         return containerId;
       })().finally(() => {
         startPromise = null;
@@ -161,12 +172,18 @@ export function createContainerSession({
     const execRunId = `eqx_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 8)}`;
     cleanEnv.EQUAXIS_CONTAINER_EXEC_ID = execRunId;
 
+    const allowlistSet = new Set(Array.isArray(spec?.envPolicy?.allowlist) ? spec.envPolicy.allowlist : []);
+    const extraEnv = spec?.envPolicy?.extra && typeof spec.envPolicy.extra === "object" ? spec.envPolicy.extra : null;
     const spawnEnv = { ...baseEnv };
     const execArgs = ["exec", "-w", pathMapper.toContainerPath(cwd || spec.cwd)];
     for (const [k, v] of Object.entries(cleanEnv)) {
       if (v === undefined) continue;
-      // 避免覆盖容器内部 PATH 与 HOME 基础系统变量（除非用户显式 allowlist/extra）
-      if ((k === "PATH" || k === "Path" || k === "COMSPEC" || k === "ComSpec" || k === "SYSTEMROOT" || k === "SystemRoot") && !env?.[k]) {
+      // 避免覆盖容器内部 PATH 与 Windows 系统变量（除非调用方在 env/extra/allowlist 中显式指定）
+      const isExplicitHostKey =
+        Boolean(env && Object.prototype.hasOwnProperty.call(env, k) && env[k] !== undefined) ||
+        Boolean(extraEnv && Object.prototype.hasOwnProperty.call(extraEnv, k) && extraEnv[k] !== undefined) ||
+        allowlistSet.has(k);
+      if (HOST_SYSTEM_ENV_KEYS.has(k) && !isExplicitHostKey) {
         continue;
       }
       spawnEnv[k] = String(v);
@@ -281,16 +298,27 @@ export function createContainerSession({
   }
 
   async function dispose() {
-    if (disposed) return;
+    if (disposePromise) return disposePromise;
     disposed = true;
-    const id = containerId;
-    containerId = null;
-    if (!id) return;
-    try {
-      await runCli(["rm", "-f", id], 8000);
-    } catch {
-      // catch-ok: 容器已提前移除或停止时安全忽略清理报错
-    }
+    disposePromise = (async () => {
+      const pendingStart = startPromise;
+      if (pendingStart) {
+        try {
+          await pendingStart;
+        } catch {
+          // catch-ok: dispose 期间启动失败或因 disposed 中止属预期，继续清理已登记 containerId
+        }
+      }
+      const id = containerId;
+      containerId = null;
+      if (!id) return;
+      try {
+        await runCli(["rm", "-f", id], 8000);
+      } catch {
+        // catch-ok: 容器已提前移除或停止时安全忽略清理报错
+      }
+    })();
+    return disposePromise;
   }
 
   return {

@@ -244,6 +244,31 @@ export function classifySandboxDenial({
 
     const latest = proxyDenials[proxyDenials.length - 1];
     const blockedHost = String(latest.host ?? "").trim();
+    const normalizedBlockedHost = blockedHost.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+    const resolvedIp = String(latest.resolvedIp ?? "").trim();
+    const isNonEscalateDenial =
+      latest?.code === "DNS_FAILED" ||
+      Boolean(
+        (normalizedBlockedHost && (isTunFakeIp(normalizedBlockedHost) || isNonEscalatePrivateTarget(normalizedBlockedHost))) ||
+        (resolvedIp && (isTunFakeIp(resolvedIp) || isNonEscalatePrivateTarget(resolvedIp)))
+      );
+    if (isNonEscalateDenial) {
+      return createEscalationRequest({
+        kind: "network",
+        reason:
+          latest.reason ||
+          (latest?.code === "DNS_FAILED"
+            ? `DNS lookup failed for "${blockedHost || latest.target || "unknown"}"`
+            : `Blocked non-escalatable network target "${blockedHost || latest.target}"`),
+        blockedTarget: latest.target || blockedHost,
+        currentTier: spec.tier,
+        requestedTier: spec.tier,
+        escalatable: false,
+        command,
+        toolCallId,
+        suggestedSpec: null
+      });
+    }
     const nextHosts = blockedHost
       ? [...new Set([...(spec.allowedHosts ?? []), blockedHost])]
       : [...(spec.allowedHosts ?? [])];

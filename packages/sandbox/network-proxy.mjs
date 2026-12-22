@@ -165,9 +165,10 @@ export async function resolveAndValidateTarget(
   }
 
   const loopbackExplicit = policy === "loopback" || policy === "full" || allowLoopback === true;
+  const explicitlyAllowedByHostList = matchAllowedHost(cleanHost, port, allowedHosts);
 
   if (policy === "loopback") {
-    if (!isLoopbackHost(cleanHost) && !matchAllowedHost(cleanHost, port, allowedHosts)) {
+    if (!isLoopbackHost(cleanHost) && !explicitlyAllowedByHostList) {
       return {
         allowed: false,
         code: "HOST_NOT_ALLOWED",
@@ -175,7 +176,7 @@ export async function resolveAndValidateTarget(
       };
     }
   } else if (policy === "allowlist") {
-    if (!matchAllowedHost(cleanHost, port, allowedHosts)) {
+    if (!explicitlyAllowedByHostList) {
       return {
         allowed: false,
         code: "HOST_NOT_ALLOWED",
@@ -214,6 +215,14 @@ export async function resolveAndValidateTarget(
     const addr = String(rec?.address ?? "").trim();
     if (!addr) continue;
     const isLoop = isLoopbackIp(addr);
+    if (policy === "loopback" && !explicitlyAllowedByHostList && !isLoop) {
+      return {
+        allowed: false,
+        code: "HOST_NOT_ALLOWED",
+        reason: `Host ${cleanHost}:${port} resolved to non-loopback IP ${addr} under network=loopback`,
+        resolvedIp: addr
+      };
+    }
     if (isLoop && loopbackExplicit) {
       continue;
     }
@@ -396,6 +405,7 @@ export function createNetworkFilterProxy({
   }
 
   async function handleHttpRequest(req, res) {
+    if (req.socket) trackSocket(req.socket);
     let urlObj;
     try {
       urlObj = new URL(req.url);
@@ -421,6 +431,10 @@ export function createNetworkFilterProxy({
       allowTunFakeIp: currentAllowTunFakeIp,
       lookupImpl
     });
+
+    if (req.destroyed || res.destroyed) {
+      return;
+    }
 
     if (!verdict.allowed) {
       recordDenial({
@@ -458,12 +472,27 @@ export function createNetworkFilterProxy({
         headers: forwardHeaders
       },
       (upstreamRes) => {
+        upstreamRes.on("error", () => {
+          if (!res.headersSent) {
+            res.writeHead(502, { "Content-Type": "text/plain" });
+            res.end("Upstream response error");
+          } else if (!res.destroyed) {
+            res.destroy();
+          }
+        });
         res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
         upstreamRes.pipe(res);
       }
     );
 
+    res.once("close", () => {
+      if (!res.writableEnded && !upstreamReq.destroyed) {
+        upstreamReq.destroy();
+      }
+    });
+
     upstreamReq.on("error", (err) => {
+      if (res.destroyed || res.writableEnded) return;
       if (!res.headersSent) {
         res.writeHead(502, { "Content-Type": "text/plain" });
       }

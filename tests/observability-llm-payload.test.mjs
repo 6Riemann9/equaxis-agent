@@ -18,6 +18,7 @@ import {
   getWorkspaceTelemetryHub,
   resetTelemetryHubs
 } from "../src/extension-runtime-services.mjs";
+import { trustWorkspace } from "../src/workspace-trust.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -59,7 +60,9 @@ test("config defaults, merge, and validation for captureLocalLlmIo, maxPayloadDi
       }),
       "utf8"
     );
-    const loaded = loadEquaxisConfig(root);
+    const untrustedLoaded = loadEquaxisConfig(root, { trustProjectConfig: false });
+    assert.equal(untrustedLoaded.observability.captureLocalLlmIo, "off");
+    const loaded = loadEquaxisConfig(root, { trustProjectConfig: true });
     assert.equal(loaded.observability.captureLocalLlmIo, mode);
     assert.equal(loaded.observability.maxPayloadDirBytes, 25 * 1024 * 1024);
     assert.equal(loaded.observability.maxPayloadFiles, 350);
@@ -77,7 +80,7 @@ test("config defaults, merge, and validation for captureLocalLlmIo, maxPayloadDi
   ];
   for (const [obsOverride, pattern] of invalidCases) {
     fs.writeFileSync(cfgPath, JSON.stringify({ schemaVersion: 1, observability: obsOverride }), "utf8");
-    assert.throws(() => loadEquaxisConfig(root), pattern, JSON.stringify(obsOverride));
+    assert.throws(() => loadEquaxisConfig(root, { trustProjectConfig: true }), pattern, JSON.stringify(obsOverride));
   }
 
   assert.equal(normalizeLocalLlmIoMode("off"), "off");
@@ -575,6 +578,7 @@ test("runtime integration: harness-panel + reliability-harness capture sidecar p
   const prevCwd = process.cwd();
   process.env.EQUAXIS_HOME = homeDir;
   process.chdir(workspace);
+  trustWorkspace(workspace, { homeDir });
 
   t.after(async () => {
     await resetTelemetryHubs();
@@ -1000,3 +1004,36 @@ test("Wave 4: payload store prunes during same-file appends, enforces single-fil
     assert.match(chatSpan.statusMessage ?? "", /ECONNRESET before headers/);
   }
 });
+
+test("llm-payload-store resets writtenSystemPromptsByTrace when payload JSONL file is removed externally", (t) => {
+  const dir = makeTmpDir(t, "equaxis-llm-reset-sys-");
+  const store = createLlmPayloadStore({ dir, mode: "redacted" });
+  const traceId = "trace-reset-sys-01";
+  const payload = {
+    system: "You are a concise verification assistant.",
+    messages: [{ role: "user", content: "hello" }]
+  };
+
+  const first = store.recordRequest({ traceId, sessionId: "s1", provider: "openai", model: "gpt-4o", payload });
+  assert.equal(first.ok, true);
+  assert.ok(first.systemPromptSha);
+
+  const traceFile = path.join(dir, "payloads", `${traceId}.jsonl`);
+  assert.equal(fs.existsSync(traceFile), true);
+  const firstLines = fs.readFileSync(traceFile, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+  assert.equal(firstLines.some((entry) => entry.kind === "system_prompt"), true);
+
+  // Delete the payload file to simulate external pruning/rotation
+  fs.unlinkSync(traceFile);
+  assert.equal(fs.existsSync(traceFile), false);
+
+  const second = store.recordRequest({ traceId, sessionId: "s1", provider: "openai", model: "gpt-4o", payload });
+  assert.equal(second.ok, true);
+  const secondLines = fs.readFileSync(traceFile, "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+  assert.equal(
+    secondLines.some((entry) => entry.kind === "system_prompt" && entry.sha256 === first.systemPromptSha),
+    true,
+    "recreated payload file must re-emit system_prompt record"
+  );
+});
+

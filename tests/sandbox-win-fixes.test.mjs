@@ -691,14 +691,15 @@ test("sandbox.network.allowTunFakeIp 默认 dns 策略、单标签主机拦截�
     JSON.stringify({ schemaVersion: 1, sandbox: { network: { allowTunFakeIp: "off" } } }),
     "utf8"
   );
-  assert.equal(loadEquaxisConfig(ws).sandbox.network.allowTunFakeIp, "off");
+  assert.equal(loadEquaxisConfig(ws, { trustProjectConfig: false }).sandbox.network.allowTunFakeIp, "dns");
+  assert.equal(loadEquaxisConfig(ws, { trustProjectConfig: true }).sandbox.network.allowTunFakeIp, "off");
 
   fs.writeFileSync(
     path.join(ws, ".pi", "equaxis.json"),
     JSON.stringify({ schemaVersion: 1, sandbox: { network: { allowTunFakeIp: "invalid-mode" } } }),
     "utf8"
   );
-  assert.throws(() => loadEquaxisConfig(ws), /allowTunFakeIp/);
+  assert.throws(() => loadEquaxisConfig(ws, { trustProjectConfig: true }), /allowTunFakeIp/);
 });
 
 test("sandbox.network.policy=full 注入 SSRF 过滤代理、放行公网/回环且阻断私网/云元数据", async (t) => {

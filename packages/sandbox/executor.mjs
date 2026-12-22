@@ -315,6 +315,16 @@ function buildInvocationForTier(tier, probe, spec, command, args, options) {
       };
     }
     if (options.containerSession) {
+      const hostSysKeys = new Set(["PATH", "Path", "COMSPEC", "ComSpec", "SYSTEMROOT", "SystemRoot"]);
+      const allowlistSet = new Set(Array.isArray(spec.envPolicy?.allowlist) ? spec.envPolicy.allowlist : []);
+      const extraEnv = spec.envPolicy?.extra && typeof spec.envPolicy.extra === "object" ? spec.envPolicy.extra : null;
+      const sanitizedEnv = buildToolSubprocessEnv(baseEnv, spec.envPolicy);
+      for (const k of hostSysKeys) {
+        const isExplicit =
+          Boolean(extraEnv && Object.prototype.hasOwnProperty.call(extraEnv, k) && extraEnv[k] !== undefined) ||
+          allowlistSet.has(k);
+        if (!isExplicit) delete sanitizedEnv[k];
+      }
       return {
         mode: "container-session",
         effectiveTier: "container",
@@ -324,7 +334,7 @@ function buildInvocationForTier(tier, probe, spec, command, args, options) {
         invocation: {
           command,
           args: [...args],
-          env: buildToolSubprocessEnv(baseEnv, spec.envPolicy)
+          env: sanitizedEnv
         }
       };
     }
@@ -495,7 +505,7 @@ export async function executeInSandbox(
     if (mode === "container-session" && containerSession) {
       runOutcome = await containerSession.exec(command, args, {
         cwd: spec.cwd,
-        env: invocation.env,
+        env: undefined,
         timeoutMs: spec.timeoutMs,
         signal,
         onData,

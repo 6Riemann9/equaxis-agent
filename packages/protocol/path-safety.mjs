@@ -222,8 +222,191 @@ function mapAliasIntoRealRoot(candidateAbs, resolvedRoot, realRoot) {
   return candidateAbs;
 }
 
+function parsePathWalkStart(rawPath, defaultCursor, defaultInSandbox, resolvedRoot, realRoot, errorMsg) {
+  const stripped = normalizeMsysDrivePath(stripWinExtendedPrefix(rawPath));
+  const normSlashed = normalizeSlashes(stripped);
+  const isAbs =
+    PORTABLE_ABSOLUTE_RE.test(stripped) || stripped.startsWith("/") || stripped.startsWith("\\");
+
+  if (!isAbs) {
+    return { cursor: defaultCursor, inSandbox: defaultInSandbox, rawSegs: normSlashed.split("/") };
+  }
+  if (PORTABLE_ABSOLUTE_RE.test(stripped) && process.platform !== "win32" && !stripped.startsWith("/")) {
+    throw new Error(errorMsg);
+  }
+
+  const normResolvedRoot = normalizeForPlatform(resolvedRoot);
+  const normRealRoot = normalizeForPlatform(realRoot);
+  let cursor;
+  let rawSegs;
+
+  if (UNC_PREFIX_RE.test(stripped)) {
+    const uncParts = normalizeSlashes(stripped.slice(2)).split("/").filter(Boolean);
+    if (uncParts.length < 2) {
+      throw new Error(errorMsg);
+    }
+    cursor = `\\\\${uncParts[0]}\\${uncParts[1]}`;
+    rawSegs = uncParts.slice(2);
+  } else if (WINDOWS_DRIVE_PREFIX_RE.test(stripped)) {
+    cursor = `${stripped.slice(0, 2).toUpperCase()}${path.sep}`;
+    rawSegs = normalizeSlashes(stripped.slice(2).replace(/^[\\/]+/, "")).split("/");
+  } else {
+    cursor = path.parse(resolvedRoot).root;
+    rawSegs = normalizeSlashes(stripped.replace(/^[\\/]+/, "")).split("/");
+  }
+
+  const normCursor = normalizeForPlatform(cursor);
+  const inSandbox = normCursor === normResolvedRoot || normCursor === normRealRoot;
+  if (inSandbox) cursor = realRoot;
+  return { cursor, inSandbox, rawSegs };
+}
+
+function walkSegmentsFromCursor(
+  rawSegs,
+  startCursor,
+  startInSandbox,
+  resolvedRoot,
+  realRoot,
+  rawForError,
+  state,
+  { allowOutsideWalk = false, isSymlinkTarget = false } = {}
+) {
+  const normResolvedRoot = normalizeForPlatform(resolvedRoot);
+  const normRealRoot = normalizeForPlatform(realRoot);
+  const escapeMsg = `${isSymlinkTarget ? "Symlink" : "Path"} escapes sandbox root: ${rawForError}`;
+
+  let cursor = startCursor;
+  let inSandbox = startInSandbox;
+
+  for (const seg of rawSegs) {
+    if (!seg || seg === ".") continue;
+
+    if (!inSandbox) {
+      if (seg === "..") {
+        if (!allowOutsideWalk) {
+          throw new Error(escapeMsg);
+        }
+        cursor = path.dirname(cursor);
+      } else {
+        const nextPath = path.join(cursor, seg);
+        if (normalizeForPlatform(nextPath) === normResolvedRoot) {
+          cursor = realRoot;
+          inSandbox = true;
+          continue;
+        }
+        const st = lstatOrMissing(nextPath);
+        if (!allowOutsideWalk) {
+          if (!st) {
+            throw new Error(escapeMsg);
+          }
+          let canonicalNext;
+          try {
+            canonicalNext = stripWinExtendedPrefix(fs.realpathSync.native(nextPath));
+          } catch {
+            // catch-ok: realpath failure on outside symlink prefix fails closed as escape
+            throw new Error(escapeMsg);
+          }
+          if (normalizeForPlatform(canonicalNext) === normRealRoot) {
+            // 仅当该节点本身非符号链接/junction 时才视为同一真实根目录（阻断 sibling-alias -> realRoot 绕过）
+            if (st.isSymbolicLink()) {
+              throw new Error(escapeMsg);
+            }
+            cursor = realRoot;
+            inSandbox = true;
+            continue;
+          }
+          if (!isSameOrInside(canonicalNext, realRoot)) {
+            throw new Error(escapeMsg);
+          }
+          cursor = nextPath;
+          continue;
+        }
+
+        if (st) {
+          let canonicalNext = null;
+          try {
+            canonicalNext = stripWinExtendedPrefix(fs.realpathSync.native(nextPath));
+          } catch {
+            // catch-ok: unreadable or dangling segment outside root falls back to lexical path
+            canonicalNext = null;
+          }
+          if (canonicalNext) {
+            if (st.isSymbolicLink() && isSameOrInside(realRoot, canonicalNext)) {
+              throw new Error(escapeMsg);
+            }
+            cursor = canonicalNext;
+          } else {
+            cursor = nextPath;
+          }
+        } else {
+          cursor = nextPath;
+        }
+      }
+      const normCursor = normalizeForPlatform(cursor);
+      if (normCursor === normResolvedRoot || normCursor === normRealRoot) {
+        cursor = realRoot;
+        inSandbox = true;
+      } else if (isSameOrInside(realRoot, cursor)) {
+        inSandbox = true;
+      }
+      continue;
+    }
+
+    if (seg === "..") {
+      const parentDir = path.dirname(cursor);
+      if (!isSameOrInside(realRoot, parentDir)) {
+        throw new Error(escapeMsg);
+      }
+      cursor = parentDir;
+      continue;
+    }
+
+    const nextPath = path.join(cursor, seg);
+    if (!isSameOrInside(realRoot, nextPath)) {
+      throw new Error(escapeMsg);
+    }
+    const st = lstatOrMissing(nextPath);
+    if (!st) {
+      cursor = nextPath;
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      state.depth += 1;
+      if (state.depth > state.maxDepth) {
+        throw new Error(`Symlink resolution exceeded maximum depth: ${rawForError}`);
+      }
+      // 即使目标不存在（悬空符号链接 / junction），readlinkSync 仍会返回真实目标并逐段验边界
+      const rawLink = stripWinExtendedPrefix(fs.readlinkSync(nextPath));
+      cursor = resolveSymlinkTargetInsideRoot(rawLink, cursor, resolvedRoot, realRoot, rawForError, state);
+    } else {
+      cursor = nextPath;
+    }
+  }
+
+  if (!inSandbox || !isSameOrInside(realRoot, cursor)) {
+    throw new Error(escapeMsg);
+  }
+  return cursor;
+}
+
+function resolveSymlinkTargetInsideRoot(rawLink, baseDir, resolvedRoot, realRoot, rawForError, state) {
+  const escapeMsg = `Symlink escapes sandbox root: ${rawForError}`;
+  const start = parsePathWalkStart(rawLink, baseDir, true, resolvedRoot, realRoot, escapeMsg);
+  return walkSegmentsFromCursor(
+    start.rawSegs,
+    start.cursor,
+    start.inSandbox,
+    resolvedRoot,
+    realRoot,
+    rawForError,
+    state,
+    { allowOutsideWalk: false, isSymlinkTarget: true }
+  );
+}
+
 function resolveInsideRealRoot(candidateAbs, realRoot, rawForError, state) {
-  const mappedCandidate = mapAliasIntoRealRoot(candidateAbs, state?.resolvedRoot, realRoot);
+  const resolvedRoot = state?.resolvedRoot ?? realRoot;
+  const mappedCandidate = mapAliasIntoRealRoot(candidateAbs, resolvedRoot, realRoot);
   if (!isSameOrInside(realRoot, mappedCandidate)) {
     throw new Error(`Symlink escapes sandbox root: ${rawForError}`);
   }
@@ -250,14 +433,9 @@ function resolveInsideRealRoot(candidateAbs, realRoot, rawForError, state) {
       if (state.depth > state.maxDepth) {
         throw new Error(`Symlink resolution exceeded maximum depth: ${rawForError}`);
       }
-      // 即使目标不存在（悬空符号链接 / junction），readlinkSync 仍会返回真实目标并递归验边界
+      // 即使目标不存在（悬空符号链接 / junction），readlinkSync 仍会返回真实目标并逐段验边界（防 sub/out/../target 词法折叠绕过）
       const rawTarget = stripWinExtendedPrefix(fs.readlinkSync(nextPath));
-      const linkedAbs = path.resolve(path.dirname(nextPath), rawTarget);
-      const mappedLinked = mapAliasIntoRealRoot(linkedAbs, state?.resolvedRoot, realRoot);
-      if (!isSameOrInside(realRoot, mappedLinked)) {
-        throw new Error(`Symlink escapes sandbox root: ${rawForError}`);
-      }
-      cursor = resolveInsideRealRoot(mappedLinked, realRoot, rawForError, state);
+      cursor = resolveSymlinkTargetInsideRoot(rawTarget, cursor, resolvedRoot, realRoot, rawForError, state);
     } else {
       cursor = nextPath;
     }
@@ -270,99 +448,22 @@ function validateDotDotIntermediateSegments(rawTarget, resolvedRoot, realRoot, m
   const stripped = normalizeMsysDrivePath(stripWinExtendedPrefix(rawTarget));
   const normSlashed = normalizeSlashes(stripped);
   if (!normSlashed.split("/").includes("..")) {
-    return;
+    return null;
   }
 
-  const isAbs =
-    PORTABLE_ABSOLUTE_RE.test(stripped) || stripped.startsWith("/") || stripped.startsWith("\\");
   const state = { depth: 0, maxDepth, resolvedRoot };
-
-  let cursor = realRoot;
-  let inSandbox = !isAbs;
-  let rawSegs;
-
-  if (!isAbs) {
-    rawSegs = normSlashed.split("/");
-  } else if (UNC_PREFIX_RE.test(stripped)) {
-    const uncParts = normalizeSlashes(stripped.slice(2)).split("/").filter(Boolean);
-    if (uncParts.length < 2) {
-      throw new Error(`Path escapes sandbox root: ${rawTarget}`);
-    }
-    cursor = `\\\\${uncParts[0]}\\${uncParts[1]}`;
-    rawSegs = uncParts.slice(2);
-    inSandbox = normalizeForPlatform(cursor) === normalizeForPlatform(resolvedRoot) || normalizeForPlatform(cursor) === normalizeForPlatform(realRoot);
-    if (inSandbox) cursor = realRoot;
-  } else if (WINDOWS_DRIVE_PREFIX_RE.test(stripped)) {
-    cursor = `${stripped.slice(0, 2).toUpperCase()}${path.sep}`;
-    rawSegs = normalizeSlashes(stripped.slice(2).replace(/^[\\/]+/, "")).split("/");
-    inSandbox = normalizeForPlatform(cursor) === normalizeForPlatform(resolvedRoot) || normalizeForPlatform(cursor) === normalizeForPlatform(realRoot);
-    if (inSandbox) cursor = realRoot;
-  } else {
-    cursor = path.parse(resolvedRoot).root;
-    rawSegs = normalizeSlashes(stripped.replace(/^[\\/]+/, "")).split("/");
-    inSandbox = normalizeForPlatform(cursor) === normalizeForPlatform(resolvedRoot) || normalizeForPlatform(cursor) === normalizeForPlatform(realRoot);
-    if (inSandbox) cursor = realRoot;
-  }
-
-  for (const seg of rawSegs) {
-    if (!seg || seg === ".") continue;
-
-    if (!inSandbox) {
-      if (seg === "..") {
-        cursor = path.dirname(cursor);
-      } else {
-        const nextPath = path.join(cursor, seg);
-        const st = lstatOrMissing(nextPath);
-        if (st) {
-          try {
-            cursor = stripWinExtendedPrefix(fs.realpathSync.native(nextPath));
-          } catch {
-            cursor = nextPath;
-          }
-        } else {
-          cursor = nextPath;
-        }
-      }
-      const normCursor = normalizeForPlatform(cursor);
-      if (
-        normCursor === normalizeForPlatform(resolvedRoot) ||
-        normCursor === normalizeForPlatform(realRoot)
-      ) {
-        cursor = realRoot;
-        inSandbox = true;
-      } else if (isSameOrInside(realRoot, cursor)) {
-        inSandbox = true;
-      }
-      continue;
-    }
-
-    if (seg === "..") {
-      const parentDir = path.dirname(cursor);
-      if (!isSameOrInside(realRoot, parentDir)) {
-        throw new Error(`Path escapes sandbox root: ${rawTarget}`);
-      }
-      cursor = parentDir;
-      continue;
-    }
-
-    const nextPath = path.join(cursor, seg);
-    const st = lstatOrMissing(nextPath);
-    if (!st) {
-      cursor = nextPath;
-      continue;
-    }
-    if (st.isSymbolicLink()) {
-      state.depth += 1;
-      if (state.depth > state.maxDepth) {
-        throw new Error(`Symlink resolution exceeded maximum depth: ${rawTarget}`);
-      }
-      const rawLink = stripWinExtendedPrefix(fs.readlinkSync(nextPath));
-      const linkedAbs = path.resolve(path.dirname(nextPath), rawLink);
-      cursor = resolveInsideRealRoot(linkedAbs, realRoot, rawTarget, state);
-    } else {
-      cursor = nextPath;
-    }
-  }
+  const escapeMsg = `Path escapes sandbox root: ${rawTarget}`;
+  const start = parsePathWalkStart(stripped, realRoot, true, resolvedRoot, realRoot, escapeMsg);
+  return walkSegmentsFromCursor(
+    start.rawSegs,
+    start.cursor,
+    start.inSandbox,
+    resolvedRoot,
+    realRoot,
+    rawTarget,
+    state,
+    { allowOutsideWalk: true, isSymlinkTarget: false }
+  );
 }
 
 /**
@@ -388,9 +489,12 @@ export function resolveSafeRealPath(targetAbs, rootAbs, options = {}) {
   const resolvedTarget = path.resolve(resolvedRoot, normalizedTarget);
   const { realRoot, rootExists } = resolveRootRealState(resolvedRoot);
 
-  // 含 `..` 的原始路径必须先逐级核验已存在中间段不得经 symlink 出界，阻断 lexical fold 先消解 `..`
+  // 含 `..` 的原始路径必须先逐级核验已存在中间段不得经 symlink 出界，并直接复用真实解析出的 cursor
   if (rootExists) {
-    validateDotDotIntermediateSegments(normalizedTarget, resolvedRoot, realRoot, maxDepth);
+    const walkedRealPath = validateDotDotIntermediateSegments(normalizedTarget, resolvedRoot, realRoot, maxDepth);
+    if (walkedRealPath !== null) {
+      return walkedRealPath;
+    }
   }
 
   const candidateInsideRealRoot = mapAliasIntoRealRoot(resolvedTarget, resolvedRoot, realRoot);
@@ -442,15 +546,17 @@ export function assertPathInsideBase(targetPath, rootDir, options = {}) {
   }
 
   // 在传给 resolveSafeRealPath(resolvedTarget, ...)（已词法折叠 `..`）之前，先按原始 targetPath 逐段核验 `..` 前置 symlink
+  let realPath = null;
   if (rootExists) {
     const maxDepth =
       Number.isInteger(options.maxSymlinkDepth) && options.maxSymlinkDepth > 0
         ? options.maxSymlinkDepth
         : DEFAULT_MAX_SYMLINK_DEPTH;
-    validateDotDotIntermediateSegments(normalizedTarget, resolvedRoot, realRoot, maxDepth);
+    realPath = validateDotDotIntermediateSegments(normalizedTarget, resolvedRoot, realRoot, maxDepth);
   }
-
-  const realPath = resolveSafeRealPath(resolvedTarget, resolvedRoot, options);
+  if (realPath === null) {
+    realPath = resolveSafeRealPath(resolvedTarget, resolvedRoot, options);
+  }
   const rel = isSameOrInside(resolvedRoot, resolvedTarget)
     ? normalizeSlashes(path.relative(resolvedRoot, resolvedTarget))
     : normalizeSlashes(path.relative(realRoot, mappedTarget));

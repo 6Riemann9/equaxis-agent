@@ -42,7 +42,7 @@ export function normalizeWfpAppContainerEval(raw, { appContainer = false, defaul
       wfpRulesActive
     });
     const supported = status.active;
-    const mode = supported ? "kernel-wfp" : String(raw.mode || "proxy-env");
+    const mode = supported ? "kernel-wfp" : String(status.mode || "proxy-env");
     const reason =
       String(raw.reason ?? "").trim() ||
       defaultReason ||
@@ -207,7 +207,8 @@ function invokeSandboxRpc({
 
     let child;
     try {
-      child = spawnImpl(binaryPath, ["--stdio", "--oneshot"], {
+      const rpcArgs = method === "sandbox.exec" ? ["--stdio"] : ["--stdio", "--oneshot"];
+      child = spawnImpl(binaryPath, rpcArgs, {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true
       });

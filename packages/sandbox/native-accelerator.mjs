@@ -129,23 +129,28 @@ function invokeRustRpcOnce(binaryPath, method, params, { spawnImpl = spawn, time
     }, timeoutMs);
     timer.unref?.();
 
+    const handleStdoutLine = (line) => {
+      if (!line.trim()) return false;
+      try {
+        const msg = JSON.parse(line);
+        if (msg && msg.id === reqId) {
+          if (msg.ok) finish(null, msg.result);
+          else finish(new Error(String(msg.error || `Native RPC "${method}" failed`)));
+          return true;
+        }
+      } catch {
+        // catch-ok: 忽略原生加速器 stdout 中的非 JSON 行输出
+      }
+      return false;
+    };
+
     child.stdout?.setEncoding?.("utf8");
     child.stdout?.on?.("data", (chunk) => {
       stdout += String(chunk);
       const lines = stdout.split(/\r?\n/);
       stdout = lines.pop() ?? "";
       for (const line of lines) {
-        if (!line.trim()) continue;
-        try {
-          const msg = JSON.parse(line);
-          if (msg && msg.id === reqId) {
-            if (msg.ok) finish(null, msg.result);
-            else finish(new Error(String(msg.error || `Native RPC "${method}" failed`)));
-            return;
-          }
-        } catch {
-          // catch-ok: 忽略原生加速器 stdout 中的非 JSON 行输出
-        }
+        if (handleStdoutLine(line)) return;
       }
     });
 
@@ -155,7 +160,11 @@ function invokeRustRpcOnce(binaryPath, method, params, { spawnImpl = spawn, time
     });
 
     child.once?.("error", (err) => finish(err));
-    child.once?.("exit", (code) => {
+    child.once?.("close", (code) => {
+      if (!settled && stdout.trim()) {
+        handleStdoutLine(stdout);
+        stdout = "";
+      }
       if (!settled) {
         finish(new Error(`Native accelerator exited (${code})${stderr ? `: ${stderr.trim()}` : ""}`));
       }

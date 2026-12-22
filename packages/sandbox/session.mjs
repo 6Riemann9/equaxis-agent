@@ -215,6 +215,7 @@ export function createSandboxSession(options = {}) {
     return await new Promise((resolve, reject) => {
       let settled = false;
       let timedOut = false;
+      let idleTimedOut = false;
       let aborted = false;
 
       const child = spawnTracked({
@@ -233,9 +234,34 @@ export function createSandboxSession(options = {}) {
 
       let stdout = "";
       let stderr = "";
+      const idleLimitMs =
+        typeof spec.outputIdleTimeoutMs === "number" &&
+        Number.isFinite(spec.outputIdleTimeoutMs) &&
+        spec.outputIdleTimeoutMs > 0 &&
+        spec.outputIdleTimeoutMs < spec.timeoutMs
+          ? Math.floor(spec.outputIdleTimeoutMs)
+          : 0;
+      let idleTimer = null;
+
+      const armIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        if (idleLimitMs <= 0 || settled) return;
+        idleTimer = setTimeout(() => {
+          if (settled) return;
+          timedOut = true;
+          idleTimedOut = true;
+          if (child?.pid) {
+            void killProcessTree(child.pid, { platform }).catch(() => {
+              // catch-ok: 输出静默超时清理子进程树容错
+            });
+          }
+        }, idleLimitMs);
+        idleTimer.unref?.();
+      };
 
       const cleanupListeners = () => {
         clearTimeout(timer);
+        if (idleTimer) clearTimeout(idleTimer);
         if (execOpts.signal && onAbort) {
           execOpts.signal.removeEventListener("abort", onAbort);
         }
@@ -248,6 +274,7 @@ export function createSandboxSession(options = {}) {
         }
       }, spec.timeoutMs);
       timer.unref?.();
+      armIdleTimer();
 
       const onAbort = () => {
         aborted = true;
@@ -281,12 +308,14 @@ export function createSandboxSession(options = {}) {
       };
 
       child.stdout?.on?.("data", (chunk) => {
+        armIdleTimer();
         emitDecoded(stdoutDecoder, chunk, (text) => {
           stdout += text;
         });
       });
 
       child.stderr?.on?.("data", (chunk) => {
+        armIdleTimer();
         emitDecoded(stderrDecoder, chunk, (text) => {
           stderr += text;
         });
@@ -317,6 +346,7 @@ export function createSandboxSession(options = {}) {
           exitCode: typeof code === "number" ? code : 1,
           signal: sig ?? null,
           timedOut,
+          ...(idleTimedOut ? { idleTimedOut: true } : {}),
           aborted,
           durationMs: Date.now() - startMs,
           stdout,

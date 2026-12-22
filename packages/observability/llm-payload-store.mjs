@@ -819,7 +819,7 @@ export function createLlmPayloadStore({
     try {
       const normalized = normalizeProviderRequestPayload(payload, { maxMessageChars: msgCap });
       const existedBefore = fs.existsSync(resolved.filePath);
-      let knownShas = writtenSystemPromptsByTrace.get(resolved.safe);
+      let knownShas = existedBefore ? writtenSystemPromptsByTrace.get(resolved.safe) : undefined;
       if (!knownShas) {
         knownShas = existedBefore ? readExistingSystemPromptShas(resolved.filePath) : new Set();
         setBoundedMap(writtenSystemPromptsByTrace, resolved.safe, knownShas, MAX_CACHED_TRACES);

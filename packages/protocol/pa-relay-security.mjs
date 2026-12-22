@@ -156,12 +156,15 @@ export function normalizePaCmdId(rawCmdId, { prefix = "app", randomSuffix = "" }
 export function normalizePaProjects(rawProjects) {
   if (!Array.isArray(rawProjects)) return [];
   const out = [];
+  const seenPaths = new Set();
   for (const p of rawProjects) {
     if (out.length >= 64) break;
     if (!p || typeof p !== "object" || Array.isArray(p)) continue;
     const rawPath = typeof p.path === "string" ? p.path.trim() : "";
     if (!rawPath) continue;
     const safePath = rawPath.slice(0, 512);
+    if (seenPaths.has(safePath)) continue;
+    seenPaths.add(safePath);
     const fallbackName = safePath.split(/[\\/]/).filter(Boolean).pop() ?? safePath;
     const rawName = typeof p.name === "string" && p.name.trim() ? p.name.trim() : fallbackName;
     out.push({

@@ -307,6 +307,7 @@ const LINUX_NETNS_UDS_BRIDGE_SCRIPT = [
   "srv.listen(0,'127.0.0.1',()=>{",
   "  const port=srv.address().port,url='http://127.0.0.1:'+port;",
   "  const noProxy=process.env.EQUAXIS_SANDBOX_ALLOW_LOOPBACK==='1'?'localhost,127.0.0.1,::1':'';const env={...process.env,HTTP_PROXY:url,HTTPS_PROXY:url,ALL_PROXY:url,http_proxy:url,https_proxy:url,all_proxy:url,NO_PROXY:noProxy,no_proxy:noProxy,EQUAXIS_SANDBOX_PROXY:'1'};",
+  "  if(cmd!==process.execPath)delete env.ELECTRON_RUN_AS_NODE;",
   "  const ch=spawn(cmd,args,{stdio:'inherit',env});",
   "  const fwd=(s)=>{try{if(ch.pid)ch.kill(s);}catch{}};",
   "  process.on('SIGTERM',()=>fwd('SIGTERM'));process.on('SIGINT',()=>fwd('SIGINT'));",
@@ -714,6 +715,9 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
     );
   } else if (useKernelProxyBridge && guestSocketPath) {
     env.EQUAXIS_SANDBOX_UDS_BRIDGE = guestSocketPath;
+    if (bridgeNodeBin === process.execPath) {
+      env.ELECTRON_RUN_AS_NODE = "1";
+    }
     if (spec.network === "loopback") {
       env.EQUAXIS_SANDBOX_ALLOW_LOOPBACK = "1";
     }
