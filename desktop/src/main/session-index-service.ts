@@ -133,12 +133,23 @@ export class SessionIndexService {
     return null;
   }
 
+  private syncWorkerRef(): void {
+    const active = this.worker;
+    if (!active) return;
+    if (this.pending.size > 0) {
+      active.ref?.();
+    } else {
+      active.unref?.();
+    }
+  }
+
   private rejectAllPending(reason: Error): void {
     for (const [id, entry] of this.pending) {
       clearTimeout(entry.timer);
       entry.reject(reason);
       this.pending.delete(id);
     }
+    this.syncWorkerRef();
   }
 
   private ensureWorker(): Worker | null {
@@ -188,6 +199,7 @@ export class SessionIndexService {
           if (!call) return;
           clearTimeout(call.timer);
           this.pending.delete(msg.id);
+          this.syncWorkerRef();
           if (msg.ok) {
             call.resolve(msg.result);
           } else {
@@ -234,14 +246,15 @@ export class SessionIndexService {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        this.syncWorkerRef();
         reject(new Error(`Session index worker timeout (${op})`));
       }, timeoutMs);
-      timer.unref?.();
       this.pending.set(id, {
         resolve: resolve as (v: unknown) => void,
         reject,
         timer
       });
+      this.syncWorkerRef();
       worker.postMessage({ id, op, ...payload });
     });
   }
@@ -335,10 +348,10 @@ export class SessionIndexService {
     this.syncedListeners.clear();
 
     if (activeWorker) {
+      activeWorker.ref?.();
       try {
         const closePromise = new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, 1000);
-          timer.unref?.();
           activeWorker.once("exit", () => {
             clearTimeout(timer);
             resolve();
