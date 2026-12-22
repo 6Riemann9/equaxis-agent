@@ -72,6 +72,36 @@ function projectEvidence(run, issues, cwd) {
   if (failed.size) issues.push("有测试失败或执行证据不完整，请按原范围重跑。");
 }
 
+function mutatedRecordPaths(r) {
+  const args = r?.args && typeof r.args === "object" ? r.args : {};
+  const out = [];
+  const primary = args.path ?? args.file_path;
+  if (typeof primary === "string" && primary.trim()) out.push(primary.trim());
+  if (Array.isArray(args.files)) {
+    for (const entry of args.files) {
+      const p = typeof entry === "string" ? entry : (entry?.path ?? entry?.file_path);
+      if (typeof p === "string" && p.trim()) out.push(p.trim());
+    }
+  }
+  if (Array.isArray(args.paths)) {
+    for (const p of args.paths) {
+      if (typeof p === "string" && p.trim()) out.push(p.trim());
+    }
+  }
+  if (
+    r?.tool === "ast_rename" &&
+    args.apply === true &&
+    args.expectedHashes &&
+    typeof args.expectedHashes === "object" &&
+    !Array.isArray(args.expectedHashes)
+  ) {
+    for (const key of Object.keys(args.expectedHashes)) {
+      if (key.trim()) out.push(key.trim());
+    }
+  }
+  return [...new Set(out)];
+}
+
 export function packetIssues({critic}, run, cwd = process.cwd()) {
   const issues = [];
   if (!critic.request || critic.request.length > 8000) issues.push("需要明确、精简的任务描述。");
@@ -80,9 +110,9 @@ export function packetIssues({critic}, run, cwd = process.cwd()) {
   }
   const files = new Set([...critic.patch.matchAll(/^diff --git a\/(.+?) b\/(.+)$/gm)].flatMap(m=>m.slice(1)));
   for (const r of run.records.filter(r=>r.changed)) {
-    const file = r.args.path ?? r.args.file_path;
-    const relative = file && path.relative(cwd,path.resolve(cwd,file)).replaceAll("\\","/");
-    if (!relative || !files.has(relative)) {
+    const paths = mutatedRecordPaths(r);
+    const relatives = paths.map((p) => path.relative(cwd, path.resolve(cwd, p)).replaceAll("\\", "/"));
+    if (!relatives.length || relatives.some((rel) => !rel || !files.has(rel))) {
       issues.push("最终差异未覆盖所有修改，或存在路径不明的写入。");
       break;
     }

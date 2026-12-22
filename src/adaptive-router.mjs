@@ -283,7 +283,7 @@ function summarizeRuns(runs = []) {
   let successCount = 0;
 
   for (const r of list) {
-    if (r.success === true || r.status === "ok") successCount += 1;
+    if (r.success === true || (r.success === undefined && r.status === "ok")) successCount += 1;
     const tok = Number(r.tokens ?? r.totalTokens ?? r.usage?.totalTokens ?? ((r.usage?.inputTokens ?? 0) + (r.usage?.outputTokens ?? 0)));
     if (Number.isFinite(tok) && tok >= 0) tokens.push(tok);
     const lat = Number(r.latencyMs ?? r.durationMs);

@@ -9,6 +9,7 @@ import { PERMISSION_MODES, projectReliabilityConfigForMode } from "#protocol/per
 import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 import { initialHarnessState, stripEquaxisControlTags, updateMissionFromPrompt } from "../src/harness/session-state.mjs";
 import {
+  EQUAXIS_MODE_RESULT_STATUS_KEY,
   buildModeSelectOptions,
   buildPlanConfirmationOptions,
   buildPlanModeMessage,
@@ -16,6 +17,7 @@ import {
   formatPermissionModeStatus,
   normalizePermissionModeInput,
   parsePermissionModeSelection,
+  registerPermissionModeCommand,
   resolvePermissionModeTransition
 } from "../src/harness/permission-cli.mjs";
 
@@ -615,4 +617,59 @@ test("reliability-harness.ts stays within <= 350 lines architecture gate", () =>
     .readFileSync(path.join(repoRoot, ".pi", "extensions", "reliability-harness.ts"), "utf8")
     .split(/\r?\n/).length;
   assert.ok(lines <= 350, `expected reliability-harness.ts <= 350 lines, got ${lines}`);
+});
+
+test("interactive /mode reads top-level/approval allowBypassInSandbox and skips zen confirm when disableZen=true", async () => {
+  const commands = new Map();
+  let activeMode = "default";
+  let confirmCalls = 0;
+  let capturedOptions = [];
+  let configObj = {
+    allowBypassInSandbox: true,
+    permissionModeConstraints: { disableZen: true }
+  };
+  registerPermissionModeCommand(
+    { registerCommand: (name, def) => commands.set(name, def) },
+    {
+      getActiveMode: () => activeMode,
+      setActiveMode: (m) => { activeMode = m; },
+      getConfig: () => configObj,
+      isSandboxed: () => false,
+      trace: () => {},
+      updateStatus: () => {}
+    }
+  );
+  const modeCmd = commands.get("mode");
+  const statuses = new Map();
+  await modeCmd.handler("", {
+    hasUI: true,
+    mode: "tui",
+    ui: {
+      setStatus: (k, v) => statuses.set(k, v),
+      notify: () => {},
+      confirm: async () => { confirmCalls += 1; return true; },
+      select: async (_title, items) => {
+        capturedOptions = items;
+        return items.find((item) => item.startsWith("zen "));
+      }
+    }
+  });
+  const bypassOpt = capturedOptions.find((item) => item.startsWith("bypass "));
+  assert.ok(bypassOpt && !bypassOpt.includes("未启用 allowBypassInSandbox"));
+  assert.equal(confirmCalls, 0, "disableZen=true must skip confirmation prompt in interactive /mode");
+  assert.equal(activeMode, "default");
+  assert.equal(JSON.parse(statuses.get(EQUAXIS_MODE_RESULT_STATUS_KEY)).ok, false);
+
+  configObj = { approval: { allowBypassInSandbox: true } };
+  await modeCmd.handler("", {
+    hasUI: true,
+    mode: "tui",
+    ui: {
+      setStatus: () => {},
+      notify: () => {},
+      select: async (_title, items) => { capturedOptions = items; return undefined; }
+    }
+  });
+  const bypassOptApproval = capturedOptions.find((item) => item.startsWith("bypass "));
+  assert.ok(bypassOptApproval && !bypassOptApproval.includes("未启用 allowBypassInSandbox"));
 });

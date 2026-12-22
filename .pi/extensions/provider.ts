@@ -40,7 +40,15 @@ function resolvePiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
   const custom =
     (typeof env.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
     (typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "");
-  if (custom) return path.resolve(custom);
+  if (custom) {
+    const expanded =
+      custom === "~"
+        ? resolveUserHomeDir(env)
+        : custom.startsWith("~/") || custom.startsWith("~\\")
+          ? path.join(resolveUserHomeDir(env), custom.slice(2))
+          : custom;
+    return path.resolve(expanded);
+  }
   return path.join(resolveUserHomeDir(env), ".equaxis", "agent");
 }
 
@@ -225,6 +233,33 @@ function registerLocalLoopbackProviderFallbacks(
   }
 }
 
+function resolveInpriorApiKey(): string {
+  if (!process.versions?.electron) {
+    return `!node ${JSON.stringify(credentialScript)}`;
+  }
+  const fromEnv = process.env.OPENAI_API_KEY?.trim();
+  if (fromEnv) return "$OPENAI_API_KEY";
+  if (process.platform !== "win32") {
+    return `!ELECTRON_RUN_AS_NODE=1 ${JSON.stringify(process.execPath)} ${JSON.stringify(credentialScript)}`;
+  }
+  const installRoot = path.resolve(path.dirname(credentialScript), "..");
+  const keyPaths = [
+    path.resolve(process.cwd(), ".equaxis", "credentials", "openai.key"),
+    path.resolve(installRoot, ".equaxis", "credentials", "openai.key")
+  ];
+  for (const keyPath of keyPaths) {
+    try {
+      if (fs.existsSync(keyPath)) {
+        const key = fs.readFileSync(keyPath, "utf8").trim();
+        if (key) return key;
+      }
+    } catch {
+      // catch-ok: 打包态读取本地 openai.key 失败时回退下一候选或环境变量引用
+    }
+  }
+  return "$OPENAI_API_KEY";
+}
+
 export default function inpriorOpenAIProvider(pi: ExtensionAPI): void {
   const registeredIds = new Set<string>(["openai-inprior"]);
   const magpieProviderId = registerEquaxisMagpieProvider(pi);
@@ -234,7 +269,7 @@ export default function inpriorOpenAIProvider(pi: ExtensionAPI): void {
   registerLocalLoopbackProviderFallbacks(pi, registeredIds);
   pi.registerProvider("openai-inprior", {
     baseUrl: "https://api.inprior.com",
-    apiKey: `!node ${JSON.stringify(credentialScript)}`,
+    apiKey: resolveInpriorApiKey(),
     api: "openai-responses",
     authHeader: true,
     models: [

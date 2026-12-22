@@ -102,8 +102,8 @@ export function isBlockedByCostBrake(classification) {
 /**
  * 工具调用前的成本熔断校验（防止单轮内烧穿预算后继续放行写/变更与高风险操作）。
  */
-export function checkCostBrakeBeforeCall({ state, config, ctx, classification, effectiveMode }) {
-  if (!config?.costBrake?.enabled) {
+export function checkCostBrakeBeforeCall({ state, config, ctx, classification, effectiveMode, isZen = false }) {
+  if (isZen || !config?.costBrake?.enabled) {
     return { blocked: false, traceReason: null, reason: null };
   }
   const activeMode = effectiveMode ?? state.mode;
@@ -134,31 +134,37 @@ export function checkCostBrakeBeforeCall({ state, config, ctx, classification, e
 /**
  * turn_end 阶段的成本预警与熔断锁存。
  */
-export function applyCostBrakeAtTurnEnd({ state, config, ctx, trace, effectiveMode }) {
+export function applyCostBrakeAtTurnEnd({ state, config, ctx, trace, effectiveMode, isZen = false }) {
   const activeMode = effectiveMode ?? state.mode;
-  const brake = config.costBrake;
-  if (!brake?.enabled || activeMode === "off") return { warned: false, triggered: false, costUsd: 0 };
+  const brake = config?.costBrake;
+  if (isZen || !brake?.enabled || activeMode === "off") return { warned: false, triggered: false, costUsd: 0 };
   const cost = effectiveSessionCost(ctx, state);
   const limit = effectiveCostLimit(config, state);
-  if (state.costBrakeTriggered) return { warned: state.costWarned, triggered: true, costUsd: cost };
+  if (state.costBrakeTriggered && state.costBrakeEventEmitted) {
+    return { warned: state.costWarned, triggered: true, costUsd: cost };
+  }
 
   let warned = false;
-  let triggered = false;
+  let triggered = Boolean(state.costBrakeTriggered);
   if (!state.costWarned && limit > 0 && cost >= limit * brake.warnAtFraction) {
     state.costWarned = true;
     warned = true;
-    trace(ctx, "cost_brake_warning", { costUsd: Number(cost.toFixed(4)), limitUsd: limit });
+    trace(ctx, "cost_brake_warning", { costUsd: Number(cost.toFixed(4)), limitUsd: limit, mode: activeMode });
     if (ctx?.hasUI) {
       ctx.ui.notify(`Session cost ${cost.toFixed(4)} USD approaching the ${limit} USD budget.`, "warning");
     }
   }
-  if (limit > 0 && cost >= limit) {
-    state.costBrakeTriggered = true;
+  if (!state.costBrakeEventEmitted && limit > 0 && (cost >= limit || (activeMode === "enforce" && state.costBrakeTriggered))) {
+    const isEnforce = activeMode === "enforce";
+    if (isEnforce) state.costBrakeTriggered = true;
+    state.costBrakeEventEmitted = true;
     triggered = true;
-    trace(ctx, "cost_brake_triggered", { costUsd: Number(cost.toFixed(4)), limitUsd: limit });
+    trace(ctx, "cost_brake_triggered", { costUsd: Number(cost.toFixed(4)), limitUsd: limit, mode: activeMode });
     if (ctx?.hasUI) {
       ctx.ui.notify(
-        `Session cost ${cost.toFixed(4)} USD reached the ${limit} USD budget. Mutating and non-read-only tool calls are now blocked; run /equaxis-budget reset to resume.`,
+        isEnforce
+          ? `Session cost ${cost.toFixed(4)} USD reached the ${limit} USD budget. Mutating and non-read-only tool calls are now blocked; run /equaxis-budget reset to resume.`
+          : `Session cost ${cost.toFixed(4)} USD reached the ${limit} USD budget (audit mode: monitoring only).`,
         "error"
       );
     }
@@ -176,6 +182,7 @@ export function handleBudgetCommand({ args, ctx, state, config, saveState, trace
   if (action === "reset") {
     state.costBaselineUsd = rawCost;
     state.costBrakeTriggered = false;
+    state.costBrakeEventEmitted = false;
     state.costWarned = false;
     state.costWarnedThresholds = [];
     state.costBrakeNoticeSent = false;
@@ -195,6 +202,7 @@ export function handleBudgetCommand({ args, ctx, state, config, saveState, trace
       state.costLimitOverrideUsd = nextLimit;
       if (effectiveCost < nextLimit) {
         state.costBrakeTriggered = false;
+        state.costBrakeEventEmitted = false;
         state.costBrakeNoticeSent = false;
       }
       saveState();
@@ -209,10 +217,11 @@ export function handleBudgetCommand({ args, ctx, state, config, saveState, trace
   );
 }
 
-export function evaluateBudgetWatermark({ state, config, ctx, costUsd = effectiveSessionCost(ctx, state) }) {
-  const brake = config.costBrake;
+export function evaluateBudgetWatermark({ state, config, ctx, costUsd = effectiveSessionCost(ctx, state), effectiveMode, isZen = false }) {
+  const activeMode = effectiveMode ?? state.mode;
+  const brake = config?.costBrake;
   const limit = effectiveCostLimit(config, state);
-  if (!brake?.enabled || state.mode === "off" || !Number.isFinite(costUsd) || !(limit > 0)) return null;
+  if (isZen || !brake?.enabled || activeMode === "off" || !Number.isFinite(costUsd) || !(limit > 0)) return null;
   const ratio = costUsd / limit;
   const thresholds = brake.warnThresholds ?? [brake.warnAtFraction ?? 0.8];
   const seen = state.costWarnedThresholds ??= state.costWarned ? [0.8] : [];
@@ -222,11 +231,15 @@ export function evaluateBudgetWatermark({ state, config, ctx, costUsd = effectiv
   if (ratio >= 1) {
     if (state.costBrakeNoticeSent) return null;
     state.costBrakeNoticeSent = true;
-    state.costBrakeTriggered = true;
+    if (activeMode === "enforce") state.costBrakeTriggered = true;
   }
   const percent = ratio >= 1 ? 100 : Math.round(Math.max(...crossed) * 100);
+  const exhaustedText =
+    activeMode === "audit"
+      ? "Budget reached (audit mode: warning only)."
+      : "Budget exhausted. Stop mutating work; read-only diagnostics only.";
   return "[equaxis:budget] " + percent + "% reached (" + costUsd.toFixed(4) + "/" + limit +
-    " USD). " + (percent === 100 ? "Budget exhausted. Stop mutating work; read-only diagnostics only." : "Prioritize remaining work.");
+    " USD). " + (percent === 100 ? exhaustedText : "Prioritize remaining work.");
 }
 
 export function mergeBudgetMessage(plan, notice) {
@@ -236,15 +249,15 @@ export function mergeBudgetMessage(plan, notice) {
 }
 
 /**
- * @param {{ event: any; config: any; state: any; ctx: any; execDurationMs?: number | null; result?: any; aborted?: boolean; blocked?: boolean; loopGuidance?: string | null }} params
+ * @param {{ event: any; config: any; state: any; ctx: any; execDurationMs?: number | null; result?: any; aborted?: boolean; blocked?: boolean; loopGuidance?: string | null; effectiveMode?: string; isZen?: boolean }} params
  */
-export function annotateToolTiming({ event, config, state, ctx, execDurationMs, result, aborted, blocked, loopGuidance = null }) {
+export function annotateToolTiming({ event, config, state, ctx, execDurationMs, result, aborted, blocked, loopGuidance = null, effectiveMode, isZen = false }) {
   if (aborted || blocked) return result;
   const notes = [];
   const isErr = Boolean(result?.isError ?? event?.isError);
   const timedOut = Boolean(event?.details?.timedOut || event?.details?.equaxisExecution?.timedOut);
   if (!isErr) {
-    const notice = evaluateBudgetWatermark({ state, config, ctx });
+    const notice = evaluateBudgetWatermark({ state, config, ctx, effectiveMode, isZen });
     if (notice) notes.push(notice);
   }
   const slow = config.costBrake?.slowToolThresholdMs;

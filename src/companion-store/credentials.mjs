@@ -37,10 +37,25 @@ export class CompanionCredentialsStore {
 
   #flushCredentials() {
     const file = this.credentialFile();
-    const tmp = `${file}.tmp`;
+    const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+    let renamed = false;
     fs.mkdirSync(this.rootDir, { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify(this.#credentials ?? [], null, 2), "utf8");
-    fs.renameSync(tmp, file);
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(this.#credentials ?? [], null, 2), {
+        encoding: "utf8",
+        mode: 0o600
+      });
+      fs.renameSync(tmp, file);
+      renamed = true;
+    } finally {
+      if (!renamed) {
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {
+          // catch-ok: best-effort cleanup of temp credentials file after write/rename failure
+        }
+      }
+    }
     try {
       const stat = fs.statSync(file);
       this.#credentialsStamp = `${stat.mtimeMs}:${stat.size}`;

@@ -525,3 +525,51 @@ test("Swarm worker env injects EQUAXIS_REQUIRED_EXTENSIONS=swarm and equaxis CLI
   assert.equal(savedGlobal.extensions.disabled.includes("ast-tools"), false);
   assert.equal(savedGlobal.extensions.enabled.includes("ast-tools"), false);
 });
+
+test("provider.ts expands ~ in agent dir env vars and avoids bare !node under packaged Electron", async (t) => {
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-provider-tilde-"));
+  const agentDir = path.join(fakeHome, "custom-agent");
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(agentDir, "models.json"),
+    JSON.stringify({ providers: { "local-ollama": { baseUrl: "http://127.0.0.1:11434/v1" } } }),
+    "utf8"
+  );
+  const prevEnv = {
+    HOME: process.env.HOME,
+    EQUAXIS_HOME: process.env.EQUAXIS_HOME,
+    EQUAXIS_E2E_HOME: process.env.EQUAXIS_E2E_HOME,
+    EQUAXIS_AGENT_DIR: process.env.EQUAXIS_AGENT_DIR,
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY
+  };
+  const origElectronDesc = Object.getOwnPropertyDescriptor(process.versions, "electron");
+  t.after(() => {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    if (origElectronDesc) Object.defineProperty(process.versions, "electron", origElectronDesc);
+    else delete process.versions.electron;
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  });
+
+  process.env.HOME = fakeHome;
+  delete process.env.EQUAXIS_HOME;
+  delete process.env.EQUAXIS_E2E_HOME;
+  process.env.EQUAXIS_AGENT_DIR = "~/custom-agent";
+  delete process.env.PI_CODING_AGENT_DIR;
+  delete process.env.OPENAI_API_KEY;
+  Object.defineProperty(process.versions, "electron", { value: "35.0.0", configurable: true });
+
+  const { default: providerExt } = await import(`../.pi/extensions/provider.ts?v=${Date.now()}`);
+  const registered = new Map();
+  providerExt({ registerProvider: (id, cfg) => registered.set(id, cfg) });
+
+  assert.equal(registered.get("local-ollama")?.apiKey, "local", "tilde EQUAXIS_AGENT_DIR must expand against home dir");
+  const inpriorKey = registered.get("openai-inprior")?.apiKey ?? "";
+  assert.equal(inpriorKey.startsWith("!node "), false, `packaged Electron must not emit bare !node command: ${inpriorKey}`);
+  if (process.platform !== "win32") {
+    assert.match(inpriorKey, /^!ELECTRON_RUN_AS_NODE=1 /);
+  }
+});

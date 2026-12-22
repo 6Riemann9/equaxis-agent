@@ -98,7 +98,8 @@ export function persistSettingValue({ cwd, scope = "project", section, meta, val
     if (file === "settings") {
       validateSettingsEntry(dotPath, value);
       const targetPath = scope === "global" ? piLayers.globalPath : piLayers.projectPath;
-      const next = setAtPath(readJsonObject(targetPath, false), dotPath, value === null ? undefined : value);
+      const seedPath = scope === "global" ? piLayers.globalPath : (fs.existsSync(targetPath) ? targetPath : (piLayers.readProjectPath ?? targetPath));
+      const next = setAtPath(readJsonObject(seedPath, false), dotPath, value === null ? undefined : value);
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
       fs.writeFileSync(targetPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
       const nextPi = loadPiSettingsLayers(cwd, { ...options, projectSettingsPath: piLayers.projectPath, globalSettingsPath: piLayers.globalPath });

@@ -122,7 +122,19 @@ export function createProtocolAdapterExecutor({
   });
 }
 
-const stableRegistryJson = (value) => JSON.stringify(value, Object.keys(value ?? {}).sort());
+function canonicalJsonValue(value) {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((item) => canonicalJsonValue(item));
+  const sorted = {};
+  for (const key of Object.keys(value).sort()) {
+    if (value[key] !== undefined) {
+      sorted[key] = canonicalJsonValue(value[key]);
+    }
+  }
+  return sorted;
+}
+
+const stableRegistryJson = (value) => JSON.stringify(canonicalJsonValue(value));
 const schemaFingerprint = (schema) =>
   crypto.createHash("sha256").update(stableRegistryJson(schema ?? {})).digest("hex").slice(0, 12);
 const searchTokens = (value) => String(value ?? "").toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);

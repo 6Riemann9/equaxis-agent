@@ -863,3 +863,23 @@ test("方案 A: sandbox.defaultTier=os-sandbox 且未显式覆写 tier 时，sub
   assert.equal(payload.agentDir, path.join(ws, "fake-agent-dir"));
   assert.equal(payload.isolated, "1");
 });
+
+test("reconfigure isolates defaultReviewTimeoutMs and spawn respects explicit timeoutMs when defaultTimeoutMs is null", async () => {
+  const rt = new SubagentRuntime({
+    defaultTimeoutMs: 1000,
+    defaultReviewTimeoutMs: 4000,
+    executor: async () => ({ ok: true })
+  });
+  rt.reconfigure({ defaultTimeoutMs: null });
+  assert.equal(rt.defaultTimeoutMs, null);
+  assert.equal(rt.defaultReviewTimeoutMs, 4000, "reconfigure without defaultReviewTimeoutMs must preserve it");
+
+  rt.reconfigure({ defaultReviewTimeoutMs: 7500 });
+  assert.equal(rt.defaultReviewTimeoutMs, 7500);
+
+  const implicit = rt.spawn({ id: "t-null", prompt: "no timeout" });
+  assert.equal(implicit.timeoutMs, null);
+  const explicit = rt.spawn({ id: "t-exp", prompt: "explicit timeout", timeoutMs: 2500 });
+  assert.equal(explicit.timeoutMs, 2500);
+  await rt.waitAll(["t-null", "t-exp"]);
+});

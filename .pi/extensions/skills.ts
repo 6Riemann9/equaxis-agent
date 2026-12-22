@@ -332,7 +332,8 @@ async function ensureSkillMcpServers(
     }
   });
 
-  pi.on("agent_end", async (_event, ctx) => {
+  pi.on("agent_end", async (event, ctx) => {
+    if ((event as { willRetry?: boolean } | undefined)?.willRetry === true) return;
     syncWorkspace(ctx);
     if (!config.enabled || !turnSteps.length) return;
     const failed = turnSteps.filter((step) => step.status === "failed");

@@ -1385,7 +1385,22 @@ export function createManagedSessionRegistry({
     revokeManagedApprovalRule,
     markDetachedForClients,
     clearDetachedForAttach,
-    prewarmSession: (opts) => warmPool.prewarm(opts),
+    prewarmSession: async (opts = {}) => {
+      if (typeof opts?.cwd !== "string" || !opts.cwd.trim()) {
+        throw createHubError("cwd must be a non-empty string", "EINVAL", {
+          statusCode: 400,
+          publicMessage: "cwd must be a non-empty string"
+        });
+      }
+      const executionEnv = normalizeExecutionEnv(opts.executionEnv, "local");
+      const permissionMode = normalizePermissionMode(opts.permissionMode, "default", isSandboxed);
+      return await warmPool.prewarm({
+        ...opts,
+        cwd: opts.cwd.trim(),
+        executionEnv,
+        permissionMode
+      });
+    },
     getWarmPoolStatus: () => warmPool.status(),
     getManagedSessionCount: () => managedSessions.size
   };

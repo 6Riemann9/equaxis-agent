@@ -37,11 +37,34 @@ function normalizeHostname(raw) {
   return s.startsWith("[") && s.endsWith("]") ? s.slice(1, -1) : s;
 }
 
+function parseMappedIpv4(host) {
+  if (!host.startsWith("::ffff:")) return null;
+  const tail = host.slice("::ffff:".length);
+  if (net.isIPv4(tail)) return tail.split(".").map(Number);
+  const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+  if (!hexMatch) return null;
+  const hi = Number.parseInt(hexMatch[1], 16);
+  const lo = Number.parseInt(hexMatch[2], 16);
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
+
+function isUnspecifiedHostname(rawHost) {
+  const host = normalizeHostname(rawHost);
+  if (!host) return false;
+  if (host === "0.0.0.0" || host === "::" || host === "0:0:0:0:0:0:0:0") return true;
+  if (net.isIPv6(host) && /^(?:0+:){7}0+$/.test(host)) return true;
+  const mapped = parseMappedIpv4(host);
+  if (mapped && mapped[0] === 0 && mapped[1] === 0 && mapped[2] === 0 && mapped[3] === 0) return true;
+  return false;
+}
+
 export function isLoopbackHostname(rawHost) {
   const host = normalizeHostname(rawHost);
   if (!host) return false;
   if (LOOPBACK_HOSTS.has(host) || host.endsWith(".localhost")) return true;
   if (net.isIPv4(host) && host.startsWith("127.")) return true;
+  const mapped = parseMappedIpv4(host);
+  if (mapped && mapped[0] === 127) return true;
   return false;
 }
 
@@ -113,7 +136,7 @@ export function validateBrowserUrl(rawUrl, policy = {}) {
     }
   }
 
-  if (isLoopbackHostname(host)) {
+  if (isLoopbackHostname(host) || isUnspecifiedHostname(host)) {
     if (policy.allowLocalhost === false) {
       throw new Error(`Loopback / localhost navigation is disabled by browser policy: ${parsed.hostname}`);
     }

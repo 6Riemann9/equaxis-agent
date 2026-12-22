@@ -542,3 +542,27 @@ test("OBS-002 P1-1: CLI handlePlanModeAgentEnd 在 steer/followUp 后优先采�
   assert.equal(res?.skipped, "read_only_qa");
   assert.equal(selectCalls.length, 0);
 });
+
+test("handlePlanModeAgentEnd returns null without prompting when event.willRetry is true", async () => {
+  let selectCalls = 0;
+  const ctx = {
+    hasUI: true,
+    mode: "tui",
+    ui: {
+      select: async () => { selectCalls += 1; return undefined; },
+      setStatus: () => {},
+      notify: () => {}
+    }
+  };
+  const res = await handlePlanModeAgentEnd({
+    ctx,
+    activeMode: "plan",
+    setActiveMode: () => {},
+    event: { willRetry: true },
+    userPrompt: "请重构 src/policy.mjs 并输出实施方案",
+    assistantText: "## 实施方案\n1. 修改 `src/policy.mjs`\n2. 运行 `npm run check`",
+    hasTodoPlan: true
+  });
+  assert.equal(res, null);
+  assert.equal(selectCalls, 0);
+});

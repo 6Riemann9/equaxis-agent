@@ -73,9 +73,15 @@ export function parseResourceUri(value) {
   }
   const scheme = parsed.protocol.slice(0, -1).toLowerCase();
   if (!SUPPORTED.has(scheme)) return failure(value, `unsupported scheme: ${scheme || "<empty>"}`);
-  const segments = decodeSegments(parsed.pathname);
+  let segments;
+  let fragment;
+  try {
+    segments = decodeSegments(parsed.pathname);
+    fragment = parsed.hash ? decodeURIComponent(parsed.hash.slice(1)) : "";
+  } catch {
+    return failure(value, "malformed percent-encoding in URI");
+  }
   const query = queryObject(parsed.searchParams);
-  const fragment = parsed.hash ? decodeURIComponent(parsed.hash.slice(1)) : "";
   const normalized = scheme === "file"
     ? parsed.href
     : createResourceUri({ scheme, authority: parsed.host, segments, query, fragment });

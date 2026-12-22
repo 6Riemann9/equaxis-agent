@@ -263,6 +263,26 @@ function artifactLabel(counts) {
   return parts.join(", ") || "no file changes";
 }
 
+async function downloadAuthedLink(anchor) {
+  const href = anchor.getAttribute("href");
+  if (!href) return;
+  try {
+    const res = await fetch(href, { headers: { authorization: "Bearer " + token() } });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = anchor.dataset.filename || "download";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    toast("download failed: " + error.message);
+  }
+}
+
 async function showFiles(taskId) {
   const host = document.getElementById("files-" + taskId);
   if (!host) return;
@@ -273,9 +293,10 @@ async function showFiles(taskId) {
     const manifest = await api("/artifacts/" + encodeURIComponent(taskId));
     const rows = [];
     const add = (kind, item) => {
+      const baseName = String(item.path || "artifact").split(/[\\\\/]/).pop() || "artifact";
       rows.push('<div class="file"><span class="muted" style="width:64px">' + esc(kind) + "</span>"
         + '<span style="flex:1;overflow:hidden;text-overflow:ellipsis">' + esc(item.path) + "</span>"
-        + '<a href="/artifact/' + encodeURIComponent(taskId) + '/raw?path=' + encodeURIComponent(item.path) + '">get</a>'
+        + '<a data-auth-download="1" data-filename="' + esc(baseName) + '" href="/artifact/' + encodeURIComponent(taskId) + '/raw?path=' + encodeURIComponent(item.path) + '">get</a>'
         + (kind !== "deleted" && item.diffable ? ' <button class="ghost diff-btn" data-id="' + esc(taskId) + '" data-path="' + esc(item.path) + '">diff</button>' : "")
         + "</div>");
     };
@@ -284,7 +305,7 @@ async function showFiles(taskId) {
     (manifest.deleted || []).forEach((item) => add("deleted", item));
     host.innerHTML = '<div class="card" style="padding:8px 10px">' + (rows.join("") || '<span class="muted">no file changes</span>') + "</div>"
       + '<div class="actions" style="display:flex;gap:8px;margin-top:8px">'
-      + '<a class="chip" href="/patch/' + encodeURIComponent(taskId) + '">patch</a>'
+      + '<a class="chip" data-auth-download="1" data-filename="' + esc("task-" + taskId.slice(0, 8) + ".patch") + '" href="/patch/' + encodeURIComponent(taskId) + '">patch</a>'
       + '<button class="ghost patch-diff-btn" data-id="' + esc(taskId) + '">review diff</button>'
       + '<button class="ghost danger revert-task" data-id="' + esc(taskId) + '">revert task</button>'
       + "</div>"

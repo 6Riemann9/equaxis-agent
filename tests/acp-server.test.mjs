@@ -742,3 +742,96 @@ rl.on("line", (line) => {
     confirmed: true
   });
 });
+
+test("createAcpServer default Pi runner rejects on unexpected exit, clears stale lastErrorMessage, and rejects active prompt on setMode", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-reg-"));
+  const mockPiPath = path.join(tempDir, "mock-pi-reg.mjs");
+  fs.writeFileSync(
+    mockPiPath,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === "prompt") {
+    const promptText = String(msg.message ?? msg.prompt ?? msg.text ?? "");
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
+    if (promptText.includes("crash")) {
+      setTimeout(() => process.exit(2), 30);
+    } else if (promptText.includes("recover")) {
+      process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "transient boom" } }) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop" } }) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+    } else if (promptText.includes("hang")) {
+      process.stdout.write(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hanging" } }) + "\\n");
+    }
+    // "hang" intentionally never settles until setMode kills the process
+  } else {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: msg.type, success: true, data: {} }) + "\\n");
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+  let resolveHangStarted;
+  const hangStarted = new Promise((resolve) => {
+    resolveHangStarted = resolve;
+  });
+  const server = createAcpServer({
+    cliPath: mockPiPath,
+    onNotification: (note) => {
+      if (note?.params?.update?.content?.text === "hanging") {
+        resolveHangStarted();
+      }
+    }
+  });
+  t.after(async () => {
+    await server.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+  const s1 = await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: tempDir } });
+  const sid1 = s1.result.sessionId;
+
+  // 1) Transient error followed by succeeding assistant message_end must resolve end_turn
+  const recRes = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "session/prompt",
+    params: { sessionId: sid1, prompt: [{ type: "text", text: "recover" }] }
+  });
+  assert.deepEqual(recRes, { jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
+
+  // 2) Unexpected child exit rejects prompt promptly
+  const crashRes = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "session/prompt",
+    params: { sessionId: sid1, prompt: [{ type: "text", text: "crash" }] }
+  });
+  assert.ok(crashRes.error, "unexpected child exit must return RPC error");
+  assert.match(crashRes.error.message, /exited/i);
+
+  // 3) setMode rejects active hanging prompt before killing child
+  const s2 = await server.handleMessage({ jsonrpc: "2.0", id: 5, method: "session/new", params: { cwd: tempDir } });
+  const sid2 = s2.result.sessionId;
+  const hangP = server.handleMessage({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "session/prompt",
+    params: { sessionId: sid2, prompt: [{ type: "text", text: "hang" }] }
+  });
+  await hangStarted;
+  const modeRes = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "session/set_mode",
+    params: { sessionId: sid2, modeId: "plan" }
+  });
+  assert.equal(modeRes.result.modeId, "plan");
+  const hangRes = await hangP;
+  assert.ok(hangRes.error, "active prompt must reject when setMode kills runner");
+  assert.match(hangRes.error.message, /mode changed/i);
+});

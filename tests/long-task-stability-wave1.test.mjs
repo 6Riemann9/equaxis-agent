@@ -714,3 +714,230 @@ test("Wave 1 #80 (Hub & permission-cli): P0-5 setMode atomicity/policy-reject, P
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function createExtHarness() {
+  const handlers = new Map();
+  const tools = new Map();
+  const commands = new Map();
+  const statuses = new Map();
+  const notifications = [];
+  const pi = {
+    on: (ev, fn) => {
+      const list = handlers.get(ev) ?? [];
+      list.push(fn);
+      handlers.set(ev, list);
+    },
+    registerTool: (def) => tools.set(def.name, def),
+    registerToolRenderer: () => {},
+    registerCommand: (name, def) => commands.set(name, def),
+    registerFlag: () => {},
+    getFlag: () => undefined,
+    registerShortcut: () => {},
+    appendEntry: () => {},
+    events: new EventEmitter(),
+    getAllTools: () => [...tools.values()],
+    getActiveTools: () => [...tools.keys()],
+    setActiveTools: () => {}
+  };
+  const emit = async (ev, event, ctx) => {
+    let last;
+    for (const fn of handlers.get(ev) ?? []) {
+      const r = await fn(event, ctx);
+      if (r !== undefined) last = r;
+    }
+    return last;
+  };
+  const makeCtx = (cwd, extra = {}) => ({
+    cwd,
+    hasUI: true,
+    mode: "tui",
+    sessionManager: { getSessionId: () => "ext-reg-sess", getSessionFile: () => undefined, getBranch: () => [] },
+    ui: {
+      setStatus: (k, v) => statuses.set(k, v),
+      notify: (m, l) => notifications.push({ m, l }),
+      setWorkingMessage: () => {},
+      select: async () => undefined,
+      confirm: async () => false
+    },
+    ...extra
+  });
+  return { pi, tools, commands, statuses, notifications, emit, makeCtx };
+}
+
+test("Wave 2 extensions: willRetry guards, task-todos settle pending guard, sandbox session_start reset, web-crawler allowTunFakeIp, code-intelligence dynamic staleGuard, and empty CLI subcommands", async (t) => {
+  const ws1 = fs.mkdtempSync(path.join(os.tmpdir(), "eq-w2-ws1-"));
+  const ws2 = fs.mkdtempSync(path.join(os.tmpdir(), "eq-w2-ws2-"));
+  t.after(() => {
+    resetSharedStaleEditGuards();
+    fs.rmSync(ws1, { recursive: true, force: true });
+    fs.rmSync(ws2, { recursive: true, force: true });
+  });
+
+  // 1) memory.ts, skills.ts, equaxis-tui.ts, reliability-harness.ts skip finalization on willRetry=true
+  const { default: memoryExt } = await import("../.pi/extensions/memory.ts");
+  const memH = createExtHarness();
+  memoryExt(memH.pi);
+  const memCtx = memH.makeCtx(ws1);
+  await memH.emit("session_start", {}, memCtx);
+  await memH.emit("before_agent_start", { messageType: "user", prompt: "remember alpha", systemPrompt: "" }, memCtx);
+  const memEndRetry = await memH.emit("agent_end", { willRetry: true, messages: [{ role: "user", content: "remember alpha" }] }, memCtx);
+  assert.equal(memEndRetry, undefined);
+
+  const { default: skillsExt } = await import("../.pi/extensions/skills.ts");
+  const skillH = createExtHarness();
+  skillsExt(skillH.pi);
+  const skillCtx = skillH.makeCtx(ws1);
+  await skillH.emit("session_start", {}, skillCtx);
+  await skillH.emit("agent_start", {}, skillCtx);
+  await skillH.emit("tool_call", { toolCallId: "sc1", toolName: "bash" }, skillCtx);
+  await skillH.emit("tool_result", { toolCallId: "sc1", toolName: "bash", isError: true }, skillCtx);
+  await skillH.emit("agent_end", { willRetry: true, messages: [] }, skillCtx);
+  const candDir = path.join(ws1, ".equaxis", "skills");
+  assert.equal(fs.existsSync(candDir), false, "skills agent_end must not write candidates when willRetry=true");
+
+  const { default: tuiExt } = await import("../.pi/extensions/equaxis-tui.ts");
+  const tuiH = createExtHarness();
+  let workingMsgs = [];
+  tuiExt(tuiH.pi);
+  const tuiCtx = tuiH.makeCtx(ws1, {
+    ui: {
+      setStatus: () => {},
+      notify: () => {},
+      setWorkingMessage: (msg) => workingMsgs.push(msg ?? null)
+    }
+  });
+  await tuiH.emit("agent_start", {}, tuiCtx);
+  workingMsgs = [];
+  await tuiH.emit("agent_end", { willRetry: true, messages: [] }, tuiCtx);
+  assert.equal(workingMsgs.length, 0, "equaxis-tui must keep working message active during willRetry=true");
+  await tuiH.emit("agent_end", { willRetry: false, messages: [] }, tuiCtx);
+  assert.deepEqual(workingMsgs, [null], "equaxis-tui must clear working message on final agent_end");
+
+  const { default: harnessExt } = await import("../.pi/extensions/reliability-harness.ts");
+  const prevMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  t.after(() => {
+    if (prevMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+    else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevMode;
+  });
+  process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "default";
+  const rhH = createExtHarness();
+  harnessExt(rhH.pi);
+  const rhCtx = rhH.makeCtx(ws1);
+  await rhH.emit("session_start", { reason: "new" }, rhCtx);
+  await rhH.emit("before_agent_start", { messageType: "user", prompt: "Implement feature X", systemPrompt: "" }, rhCtx);
+  await rhH.emit("agent_end", { willRetry: true, messages: [] }, rhCtx);
+  assert.match(rhH.statuses.get("equaxis") ?? "", /Equaxis/, "harness stays active during retry");
+
+  // 2) task-todos.ts skips settle reminder when event.continue or ctx.hasPendingMessages() is true
+  const { default: taskTodosExt } = await import("../.pi/extensions/task-todos.ts");
+  const tdH = createExtHarness();
+  taskTodosExt(tdH.pi);
+  const tdCtx = tdH.makeCtx(ws1);
+  await tdH.emit("session_start", {}, tdCtx);
+  await tdH.tools.get("todo_write").execute(
+    "tw1",
+    { items: [{ id: "m1", title: "Step 1", status: "in_progress" }] },
+    undefined,
+    undefined,
+    tdCtx
+  );
+  assert.equal(await tdH.emit("agent_before_settle", { outcome: "completed", continue: true, entries: [] }, tdCtx), undefined);
+  assert.equal(
+    await tdH.emit("agent_before_settle", { outcome: "completed", continue: false, entries: [] }, { ...tdCtx, hasPendingMessages: () => true }),
+    undefined
+  );
+  const reminded = await tdH.emit("agent_before_settle", { outcome: "completed", continue: false, entries: [] }, { ...tdCtx, hasPendingMessages: () => false });
+  assert.equal(reminded?.continue, true);
+
+  // 3) sandbox.ts clears stale executions across session_start
+  const { default: sandboxExt } = await import("../.pi/extensions/sandbox.ts");
+  const sbxH = createExtHarness();
+  sandboxExt(sbxH.pi);
+  const sbxCtx = sbxH.makeCtx(ws1);
+  process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "zen";
+  await sbxH.emit("session_start", {}, sbxCtx);
+  await sbxH.tools.get("bash").execute("leak-tc", { command: "echo hi" }, undefined, undefined, sbxCtx);
+  await sbxH.emit("session_start", {}, sbxH.makeCtx(ws2));
+  const leakedRes = await sbxH.emit("tool_result", { toolCallId: "leak-tc", toolName: "bash", details: {} }, sbxH.makeCtx(ws2));
+  assert.equal(leakedRes?.details?.equaxisExecution, undefined, "session_start must clear previous session execution receipts");
+
+  // 4) web-crawler.ts forwards config.sandbox.network.allowTunFakeIp (untrusted project strips to default "dns"; global config "off" takes effect)
+  fs.mkdirSync(path.join(ws1, ".equaxis"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws1, ".equaxis", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, sandbox: { network: { allowTunFakeIp: "off" } } }),
+    "utf8"
+  );
+  const seenCrawlerOpts = [];
+  const { default: crawlerExt } = await import("../.pi/extensions/web-crawler.ts");
+  const wcH = createExtHarness();
+  crawlerExt(wcH.pi, {
+    loadCrawler: async () => ({
+      searchWeb: async (_p, deps) => { seenCrawlerOpts.push(["search", deps]); return { results: [] }; },
+      crawlWeb: async (_p, deps) => { seenCrawlerOpts.push(["crawl", deps]); return { pages: [] }; },
+      formatSearchResult: () => "ok",
+      formatCrawlResult: () => "ok"
+    })
+  });
+  const prevFakeIpEnv = process.env.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP;
+  const prevEqHome = process.env.EQUAXIS_HOME;
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "eq-w2-home-"));
+  delete process.env.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP;
+  t.after(() => {
+    if (prevFakeIpEnv === undefined) delete process.env.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP;
+    else process.env.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP = prevFakeIpEnv;
+    if (prevEqHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqHome;
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  });
+  process.env.EQUAXIS_HOME = fakeHome;
+  await wcH.tools.get("web_search").execute("ws-u", { query: "equaxis" }, undefined, undefined, wcH.makeCtx(ws1));
+  assert.equal(seenCrawlerOpts.at(-1)[1].allowTunFakeIp, "dns");
+  fs.mkdirSync(path.join(fakeHome, ".equaxis"), { recursive: true });
+  fs.writeFileSync(
+    path.join(fakeHome, ".equaxis", "config.json"),
+    JSON.stringify({ schemaVersion: 1, sandbox: { network: { allowTunFakeIp: "off" } } }),
+    "utf8"
+  );
+  seenCrawlerOpts.length = 0;
+  await wcH.tools.get("web_search").execute("ws-1", { query: "equaxis" }, undefined, undefined, wcH.makeCtx(ws1));
+  await wcH.tools.get("web_crawl").execute("wc-1", { url: "https://example.com" }, undefined, undefined, wcH.makeCtx(ws1));
+  assert.equal(seenCrawlerOpts[0][1].allowTunFakeIp, "off");
+  assert.equal(seenCrawlerOpts[1][1].allowTunFakeIp, "off");
+
+  // 5) code-intelligence.ts resolves staleGuard dynamically per ctx.cwd (not load-time process.cwd())
+  resetSharedStaleEditGuards();
+  const targetFile = path.join(ws2, "sample.txt");
+  fs.writeFileSync(targetFile, "hello\n", "utf8");
+  const { default: codeIntelExt } = await import("../.pi/extensions/code-intelligence.ts");
+  const ciH = createExtHarness();
+  codeIntelExt(ciH.pi);
+  const ciCtx = ciH.makeCtx(ws2);
+  await ciH.emit("session_start", {}, ciCtx);
+  await ciH.emit("tool_result", { toolCallId: "rd-1", toolName: "read", input: { path: "sample.txt" }, isError: false, content: [] }, ciCtx);
+  const ws2Guard = getSharedStaleEditGuard(ws2);
+  assert.equal(ws2Guard.validateBeforeEdit("edit", { path: "sample.txt" }, { cwd: ws2 }), null);
+  const editRes = await ciH.tools.get("multi_edit").execute(
+    "me-1",
+    { path: "sample.txt", edits: [{ oldText: "hello", newText: "world" }] },
+    undefined,
+    undefined,
+    ciCtx
+  );
+  assert.notEqual(editRes.isError, true);
+  assert.equal(fs.readFileSync(targetFile, "utf8"), "world\n");
+
+  // 6) goal-state.ts /equaxis-goal "" and companion.ts /companion "" default to status/list
+  const { default: goalExt } = await import("../.pi/extensions/goal-state.ts");
+  const gH = createExtHarness();
+  goalExt(gH.pi);
+  await gH.emit("session_start", {}, gH.makeCtx(ws1));
+  await gH.commands.get("equaxis-goal").handler("   ", gH.makeCtx(ws1));
+  assert.match(gH.notifications.at(-1)?.m ?? "", /No active goal|Active goal/);
+
+  const { default: companionExt } = await import("../.pi/extensions/companion.ts");
+  const cH = createExtHarness();
+  companionExt(cH.pi);
+  await cH.commands.get("companion").handler("   ", cH.makeCtx(ws1));
+  assert.match(cH.notifications.at(-1)?.m ?? "", /No teammates|—/);
+});

@@ -48,3 +48,57 @@ test("publishes refresh events for automatic Agent tool injection", async () => 
   assert.equal(events[0].tools[0].id, "http:nacos-service:lookup");
   assert.equal(registry.snapshot("nacos-service").length, 1);
 });
+
+test("computes recursive canonical schemaFingerprint independent of nested key order", async () => {
+  const registry = new CrossProtocolToolRegistry();
+  registry.registerSource({
+    id: "canon-a",
+    protocol: "mcp",
+    ttlMs: 1000,
+    discover: async () => [{
+      name: "query",
+      description: "Query A",
+      inputSchema: {
+        type: "object",
+        properties: { b: { type: "number", minimum: 1 }, a: { type: "string", enum: ["x", "y"] } },
+        required: ["a"]
+      }
+    }],
+    invoke: async () => ({})
+  });
+  registry.registerSource({
+    id: "canon-b",
+    protocol: "mcp",
+    ttlMs: 1000,
+    discover: async () => [{
+      name: "query",
+      description: "Query B",
+      inputSchema: {
+        required: ["a"],
+        properties: { a: { enum: ["x", "y"], type: "string" }, b: { minimum: 1, type: "number" } },
+        type: "object"
+      }
+    }],
+    invoke: async () => ({})
+  });
+  registry.registerSource({
+    id: "canon-c",
+    protocol: "mcp",
+    ttlMs: 1000,
+    discover: async () => [{
+      name: "query",
+      description: "Query C",
+      inputSchema: {
+        type: "object",
+        properties: { a: { type: "string", enum: ["x", "z"] }, b: { type: "number", minimum: 1 } },
+        required: ["a"]
+      }
+    }],
+    invoke: async () => ({})
+  });
+  const [a] = await registry.refresh("canon-a");
+  const [b] = await registry.refresh("canon-b");
+  const [c] = await registry.refresh("canon-c");
+  assert.equal(a.schemaFingerprint, b.schemaFingerprint);
+  assert.notEqual(a.schemaFingerprint, c.schemaFingerprint);
+});

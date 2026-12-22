@@ -111,3 +111,76 @@ test("definition sends the expected method and position", async () => {
   assert.equal(request.params.textDocument.uri, uriFor("/workspace/a.ts"));
   assert.deepEqual(request.params.position, { line: 4, character: 2 });
 });
+
+test("createLspSessionPool wakes pending diagWaiters on destroySession and unexpected transport close", async (t) => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { createLspSessionPool } = await import("../src/lsp-session-pool.mjs");
+
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-lsp-close-"));
+  const filePath = path.join(ws, "a.ts");
+  fs.writeFileSync(filePath, "export const x = 1;\n", "utf8");
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+
+  // 1) destroySession wakes waiting diagnostics() immediately instead of waiting 5s timeout
+  const mem1 = createMemoryLspTransport();
+  mem1.server.onMessage((msg) => {
+    if (msg.method === "initialize") {
+      mem1.server.send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } });
+    } else if (msg.method === "shutdown") {
+      mem1.server.send({ jsonrpc: "2.0", id: msg.id, result: null });
+    }
+  });
+  const pool1 = createLspSessionPool({
+    transportFactory: async () => mem1.client,
+    requestTimeoutMs: 500
+  });
+  const t0 = Date.now();
+  const diagP1 = pool1.diagnostics({ filePath, workspaceRoot: ws, waitMs: 5000 });
+  await new Promise((r) => setTimeout(r, 40));
+  await pool1.disposeAll();
+  const res1 = await diagP1;
+  assert.equal(res1.timedOut, true);
+  assert.ok(Date.now() - t0 < 2000, `expected prompt wakeup on dispose, took ${Date.now() - t0}ms`);
+
+  // 2) unexpected child exit via createStdioTransport wakes waiting diagnostics() promptly
+  const serverScript = path.join(ws, "exit-lsp.mjs");
+  fs.writeFileSync(
+    serverScript,
+    `
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  while (true) {
+    const idx = buf.indexOf("\\r\\n\\r\\n");
+    if (idx === -1) break;
+    const hdr = buf.slice(0, idx);
+    const m = /Content-Length:\\s*(\\d+)/i.exec(hdr);
+    if (!m) break;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) break;
+    const body = buf.slice(idx + 4, idx + 4 + len);
+    buf = buf.slice(idx + 4 + len);
+    const msg = JSON.parse(body);
+    if (msg.method === "initialize") {
+      const resp = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } });
+      process.stdout.write("Content-Length: " + Buffer.byteLength(resp) + "\\r\\n\\r\\n" + resp);
+    } else if (msg.method === "textDocument/didOpen") {
+      setTimeout(() => process.exit(1), 40);
+    }
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+  const pool2 = createLspSessionPool({
+    resolveServerSpec: () => ({ command: process.execPath, args: [serverScript], env: process.env }),
+    requestTimeoutMs: 1000
+  });
+  t.after(() => pool2.disposeAll());
+  const t1 = Date.now();
+  const res2 = await pool2.diagnostics({ filePath, workspaceRoot: ws, waitMs: 5000 });
+  assert.equal(res2.timedOut, true);
+  assert.ok(Date.now() - t1 < 2000, `expected prompt wakeup on unexpected exit, took ${Date.now() - t1}ms`);
+});

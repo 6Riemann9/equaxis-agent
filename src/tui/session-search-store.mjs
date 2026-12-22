@@ -9,6 +9,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { resolveEquaxisHomeDir } from "#protocol/equaxis-paths";
 import { redactSecretText } from "#protocol/secrets";
 
 const MAX_SEARCH_TEXT_CHARS = 65_536;
@@ -37,7 +38,7 @@ function normalizePathKey(target) {
 function resolveDefaultDbPath(env = process.env) {
   const override = String(env?.EQUAXIS_SESSION_INDEX_DB ?? "").trim();
   if (override) return override === ":memory:" ? ":memory:" : path.resolve(override);
-  return path.join(os.homedir(), ".equaxis", "session-index.sqlite");
+  return path.join(resolveEquaxisHomeDir(undefined, env), "session-index.sqlite");
 }
 
 function resolveSessionsRoot({ sessionsRootDir, piAgentHomeDir, env = process.env } = {}) {
@@ -357,10 +358,10 @@ function rowToRecord(row) {
 }
 
 /** 将 `.jsonl` 会话文件同步写入 SQLite FTS5 trigram 索引库。 */
-export function syncJsonlSessionsToSqlite({ dbPath, sessionsRootDir, piAgentHomeDir, sqliteLoader } = {}) {
+export function syncJsonlSessionsToSqlite({ dbPath, sessionsRootDir, piAgentHomeDir, sqliteLoader, env } = {}) {
   const sqlite = loadNodeSqliteSafe(sqliteLoader);
   if (!sqlite) return { ok: false, backend: "jsonl-scan", synced: 0 };
-  const targetDb = dbPath || resolveDefaultDbPath();
+  const targetDb = dbPath || resolveDefaultDbPath(env);
   if (targetDb !== ":memory:") fs.mkdirSync(path.dirname(path.resolve(targetDb)), { recursive: true });
   const db = new sqlite.DatabaseSync(targetDb);
   try {
@@ -399,7 +400,7 @@ export function syncJsonlSessionsToSqlite({ dbPath, sessionsRootDir, piAgentHome
       // catch-ok: 环境缺少 FTS5 trigram 时降级仅用主表索引
       ftsEnabled = false;
     }
-    const root = resolveSessionsRoot({ sessionsRootDir, piAgentHomeDir });
+    const root = resolveSessionsRoot({ sessionsRootDir, piAgentHomeDir, env });
     const files = collectJsonlFiles(root);
     const upsert = db.prepare(`
       INSERT INTO session_index (path_key, id, path, cwd, cwd_key, name, first_message, message_count, created_at, modified_at, modified_ms, file_size_bytes, mtime_ms, search_text, updated_at_ms)

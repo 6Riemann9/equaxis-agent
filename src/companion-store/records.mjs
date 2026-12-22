@@ -117,7 +117,7 @@ export function sanitizeMessage(input) {
   };
 }
 
-export function sanitizeRoutine(input, teammates) {
+export function sanitizeRoutine(input, teammates = null) {
   const teammate = String(input?.teammate ?? "").trim();
   const instruction = String(input?.instruction ?? "").trim();
   const everyMs = Number(input?.everyMs);

@@ -1062,3 +1062,77 @@ test("SwarmManager 去重 @name brief、截断工具返回 recentBoard 并在协
 
   await mgr.dispose();
 });
+
+test("Wave2 swarm regressions: pendingStart switchModel/sync, killWorker completed preservation & cascade-stop, canonical manager key", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { createSwarmRoutes } = await import("../src/hub-daemon/swarm-routes.mjs");
+  const { isDependencySatisfied } = await import("../src/swarm/swarm-manager-helpers.mjs");
+
+  const root = makeTempDir(t);
+  execFileSync("git", ["init", "-q"], { cwd: root });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: root });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: root });
+  fs.writeFileSync(path.join(root, "a.txt"), "hello\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: root });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: root });
+  const linkedWt = path.join(path.dirname(root), `${path.basename(root)}-linked-wt`);
+  execFileSync("git", ["worktree", "add", "-q", "-b", "wt-canon", linkedWt], { cwd: root });
+  t.after(() => {
+    try { execFileSync("git", ["worktree", "remove", "--force", linkedWt], { cwd: root }); } catch { /* catch-ok: test cleanup */ }
+  });
+
+  const sessions = createFakeSessionsRegistry();
+  const mgr = createSwarmManager({
+    projectRoot: root,
+    sessions,
+    modelCatalogLoader: () => [
+      { provider: "openai", id: "gpt-4o", name: "GPT-4o" },
+      { provider: "openai", id: "gpt-4.1", name: "GPT-4.1" }
+    ]
+  });
+  t.after(() => mgr.dispose());
+
+  // 1) Add chain: a -> b -> c; b and c are pendingStart with no sessionId
+  await mgr.add({ swarmId: "dag-kill", name: "a", brief: "step a", model: "openai/gpt-4o" });
+  await mgr.add({ swarmId: "dag-kill", name: "b", brief: "step b", dependsOn: ["a"], model: "openai/gpt-4o" });
+  await mgr.add({ swarmId: "dag-kill", name: "c", brief: "step c", dependsOn: ["b"], model: "openai/gpt-4o" });
+  const bBefore = mgr.getOverview("dag-kill").workers.find((w) => w.name === "b");
+  assert.equal(bBefore.pendingStart, true);
+
+  // switchModel on pendingStart worker updates roster model without calling setManagedSessionModel
+  const modelCallsBefore = sessions.modelCalls?.length ?? 0;
+  const sw = await mgr.switchModel({ swarmId: "dag-kill", name: "b", model: "openai/gpt-4.1" });
+  assert.equal(sw.ok, true);
+  assert.equal(mgr.getOverview("dag-kill").workers.find((w) => w.name === "b").model, "openai/gpt-4.1");
+  assert.equal(mgr.getOverview("dag-kill").workers.find((w) => w.name === "b").modelRef.modelId, "gpt-4.1");
+  assert.equal(sessions.modelCalls?.length ?? 0, modelCallsBefore);
+
+  // kill incomplete `a` -> transitively stops `b` and `c` with stoppedReason=dependency_killed
+  await mgr.killWorker({ swarmId: "dag-kill", name: "a" });
+  const afterKill = mgr.getOverview("dag-kill").workers;
+  assert.equal(afterKill.find((w) => w.name === "b").state, "stopped");
+  assert.equal(Boolean(afterKill.find((w) => w.name === "b").pendingStart), false);
+  assert.equal(afterKill.find((w) => w.name === "b").stoppedReason, "dependency_killed");
+  assert.equal(afterKill.find((w) => w.name === "c").state, "stopped");
+  assert.equal(Boolean(afterKill.find((w) => w.name === "c").pendingStart), false);
+  assert.equal(afterKill.find((w) => w.name === "c").stoppedReason, "dependency_killed");
+
+  // 2) Completed dependency remains satisfied after killWorker
+  await mgr.add({ swarmId: "dag-done", name: "done-a", brief: "finish" });
+  await mgr.postMessage({ swarmId: "dag-done", agent: "done-a", text: "finished", kind: "done" });
+  await mgr.killWorker({ swarmId: "dag-done", name: "done-a" });
+  const doneA = mgr.getOverview("dag-done").workers.find((w) => w.name === "done-a");
+  assert.equal(doneA.state, "killed");
+  assert.equal(doneA.completed, true);
+  assert.equal(
+    isDependencySatisfied({ store: { getMember: (n) => (n === "done-a" ? doneA : null) } }, "done-a"),
+    true
+  );
+
+  // 3) swarm-routes keys managers by canonical project root (linked worktree == main repo)
+  const routes = createSwarmRoutes({ sessions });
+  t.after(() => routes.dispose());
+  await routes.handlePost("/swarms/title", { projectRoot: root, swarmId: "canon", title: "Shared Title" });
+  const fromWt = await routes.handleGet("/swarms/overview", new URL(`http://127.0.0.1/swarms/overview?projectRoot=${encodeURIComponent(linkedWt)}&swarmId=canon`));
+  assert.equal(fromWt.overview?.title, "Shared Title");
+});

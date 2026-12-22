@@ -166,3 +166,16 @@ test("events are retained in order for auditing", () => {
   assert.deepEqual(client.events.map((event) => event.event), ["initialized", "stopped", "continued"]);
   assert.equal(client.getSessionState().eventCount, 3);
 });
+
+test("synchronous transport.send failure rejects promise and clears pending entry", async () => {
+  const transport = {
+    onMessage() {},
+    onClose() {},
+    send() {
+      throw new Error("broken pipe sync");
+    }
+  };
+  const client = new DapClient(transport, { rootPath: ROOT, requestTimeoutMs: 5000 });
+  await assert.rejects(() => client.request("threads"), /broken pipe sync/);
+  assert.equal(client.pending.size, 0);
+});

@@ -349,8 +349,24 @@ export function createLazyService(options = {}) {
         maxAutoRetries
       };
     }
+    const myGeneration = generation;
     try {
       const checkResult = await healthCheckImpl(instance);
+      if (myGeneration !== generation) {
+        return {
+          name,
+          status,
+          ok: false,
+          initialized: status === LAZY_SERVICE_STATES.READY && instance !== undefined,
+          reason: "superseded by lifecycle reset",
+          consecutiveFailures,
+          nextRetryAt,
+          retryAfterMs: computeRetryAfterMs(),
+          failedAt,
+          autoRetries,
+          maxAutoRetries
+        };
+      }
       const unhealthy = checkResult === false
         || (checkResult && typeof checkResult === "object" && checkResult.ok === false);
       if (unhealthy) {
@@ -389,6 +405,21 @@ export function createLazyService(options = {}) {
         ...(checkResult && typeof checkResult === "object" ? checkResult : {})
       };
     } catch (error) {
+      if (myGeneration !== generation) {
+        return {
+          name,
+          status,
+          ok: false,
+          initialized: status === LAZY_SERVICE_STATES.READY && instance !== undefined,
+          reason: "superseded by lifecycle reset",
+          consecutiveFailures,
+          nextRetryAt,
+          retryAfterMs: computeRetryAfterMs(),
+          failedAt,
+          autoRetries,
+          maxAutoRetries
+        };
+      }
       const prev = instance;
       enterDegraded(error);
       await safeDisposeInstance(prev).catch(() => {});

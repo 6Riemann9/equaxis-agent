@@ -10,7 +10,7 @@ import path from "node:path";
 import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { redactSecretText } from "#protocol/secrets";
 import { redactWorkspaceText } from "#protocol/workspace-events";
-import { goalStatePath, loadGoalState } from "./goal-state.mjs";
+import { goalStatePath, loadGoalState, openGates } from "./goal-state.mjs";
 
 export const HANDOFF_PACKET_SCHEMA_VERSION = 1;
 
@@ -92,7 +92,7 @@ export function buildHandoffPacket({
         id: g.id,
         objective: redactWorkspaceText(g.objective ?? "", 300),
         nextAction: redactWorkspaceText(g.nextAction ?? "", 240),
-        openGates: (g.gates ?? []).filter((gt) => gt.status === "open").map((gt) => gt.name),
+        openGates: openGates(g).map((gt) => gt.name),
         completedAt: g.completedAt ?? null
       };
     }
@@ -143,7 +143,7 @@ export function buildHandoffPacket({
 /** 将交接包渲染为紧凑的上下文前置块（受 3KB 预算限制）。 */
 export function formatHandoffContext(packet) {
   if (!packet || typeof packet !== "object") return "";
-  const lines = ["<equaxis_handoff_packet>"];
+  const lines = [];
   lines.push(`Previous run #${packet.runCount ?? 0} (${packet.lastStatus ?? "ok"} @ ${packet.updatedAt ?? "unknown"})`);
   if (packet.worktreeBranch) lines.push(`Persistent branch: ${packet.worktreeBranch}`);
   if (packet.goal) {
@@ -167,6 +167,9 @@ export function formatHandoffContext(packet) {
   if (packet.nextAction) {
     lines.push(`Recommended next action: ${packet.nextAction}`);
   }
-  lines.push("Continue from this state without repeating already completed work.", "</equaxis_handoff_packet>");
-  return lines.join("\n").slice(0, 3200);
+  lines.push("Continue from this state without repeating already completed work.");
+  const openTag = "<equaxis_handoff_packet>\n";
+  const closeTag = "\n</equaxis_handoff_packet>";
+  const body = lines.join("\n").slice(0, 3200 - openTag.length - closeTag.length);
+  return `${openTag}${body}${closeTag}`;
 }

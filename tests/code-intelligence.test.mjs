@@ -739,3 +739,39 @@ test("large JS reads and multi-file grep surface deferred tools once, without ch
   const json=await pi.emit("tool_result",{...event,content:[{type:"text",text:'{"k":1}'}]});
   assert.equal(json.content.length,1);
 });
+
+test("Wave1 regression: applyMultiEdit accepts targets inside allowedRoots and still rejects unapproved external paths", (t) => {
+  const cwd = makeTempWorkspace("me-ws-");
+  const extRoot = makeTempWorkspace("me-ext-");
+  const otherRoot = makeTempWorkspace("me-other-");
+  t.after(() => {
+    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(extRoot, { recursive: true, force: true });
+    fs.rmSync(otherRoot, { recursive: true, force: true });
+  });
+
+  const extFile = path.join(extRoot, "allowed.txt");
+  const otherFile = path.join(otherRoot, "denied.txt");
+  fs.writeFileSync(extFile, "hello allowed\n", "utf8");
+  fs.writeFileSync(otherFile, "hello denied\n", "utf8");
+
+  const res = applyMultiEdit({
+    cwd,
+    allowedRoots: [extRoot],
+    files: [{ path: extFile, edits: [{ oldText: "allowed", newText: "updated" }] }]
+  });
+  assert.equal(res.ok, true);
+  assert.equal(fs.readFileSync(extFile, "utf8"), "hello updated\n");
+
+  assert.throws(
+    () =>
+      applyMultiEdit({
+        cwd,
+        allowedRoots: [extRoot],
+        files: [{ path: otherFile, edits: [{ oldText: "denied", newText: "pwned" }] }]
+      }),
+    (err) => err instanceof MultiEditError && err.code === "PATH_OUTSIDE_WORKSPACE"
+  );
+  assert.equal(fs.readFileSync(otherFile, "utf8"), "hello denied\n");
+});
+

@@ -179,3 +179,42 @@ test("D9: reset() clears active cooldown mid-window and healthCheck() failure en
   assert.deepEqual(inst2, { id: 2 });
   assert.equal(loadCalls, 2);
 });
+
+test("stale healthCheck resolving unhealthy or rejecting after reset() never degrades new instance", async () => {
+  let loadCalls = 0;
+  let resolveCheck;
+  let rejectCheck;
+  let checkIdx = 0;
+  const disposed = [];
+  const service = createLazyService({
+    name: "gen-guard-svc",
+    load: async () => ({ id: ++loadCalls }),
+    dispose: async (inst) => { disposed.push(inst.id); },
+    healthCheck: () => {
+      checkIdx += 1;
+      if (checkIdx === 1) return new Promise((resolve) => { resolveCheck = resolve; });
+      return new Promise((_, reject) => { rejectCheck = reject; });
+    }
+  });
+
+  // 1) Stale unhealthy resolution after reset
+  assert.deepEqual(await service.ensure(), { id: 1 });
+  const staleResPromise = service.healthCheck();
+  await service.reset();
+  assert.deepEqual(await service.ensure(), { id: 2 });
+  resolveCheck({ ok: false, reason: "old socket closed" });
+  const staleRes = await staleResPromise;
+  assert.equal(staleRes.ok, false);
+  assert.equal(service.status, LAZY_SERVICE_STATES.READY);
+  assert.deepEqual(disposed, [1]);
+
+  // 2) Stale rejection after reset
+  const staleErrPromise = service.healthCheck();
+  await service.reset();
+  assert.deepEqual(await service.ensure(), { id: 3 });
+  rejectCheck(new Error("old boom"));
+  const staleErr = await staleErrPromise;
+  assert.equal(staleErr.ok, false);
+  assert.equal(service.status, LAZY_SERVICE_STATES.READY);
+  assert.deepEqual(disposed, [1, 2]);
+});

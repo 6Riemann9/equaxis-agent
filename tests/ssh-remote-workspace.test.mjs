@@ -759,3 +759,39 @@ test("inspectRemoteWorkspaceConnection composes #sandbox/ssh-backend config, pre
   assert.equal(unconfigured.runtime.dryRun, true);
   assert.equal(DEFAULT_EQUAXIS_PACKAGE, "equaxis-agent");
 });
+
+test("parseBootstrapProbeOutput respects explicit equaxis_ok=0 and native_ok=0 even when bin paths are present", () => {
+  const output = [
+    "__EQUAXIS_BOOTSTRAP_BEGIN__",
+    "os=Linux",
+    "arch=x86_64",
+    "node_version=v22.14.0",
+    "node_major=22",
+    "node_ok=1",
+    "equaxis_bin=/usr/local/bin/equaxis",
+    "equaxis_ok=0",
+    "native_bin=/usr/local/bin/equaxis-native",
+    "native_ok=0",
+    "__EQUAXIS_BOOTSTRAP_END__"
+  ].join("\n");
+  const parsed = parseBootstrapProbeOutput(output);
+  assert.equal(parsed.parsed, true);
+  assert.equal(parsed.equaxis.available, false);
+  assert.equal(parsed.equaxisNative.executable, false);
+  assert.equal(parsed.ready, false);
+  assert.deepEqual(parsed.missingRequirements, ["equaxis", "equaxis-native"]);
+
+  const fallback = parseBootstrapProbeOutput([
+    "__EQUAXIS_BOOTSTRAP_BEGIN__",
+    "os=Linux",
+    "arch=x86_64",
+    "node_version=v22.14.0",
+    "node_major=22",
+    "equaxis_bin=/usr/local/bin/equaxis",
+    "native_bin=/usr/local/bin/equaxis-native",
+    "__EQUAXIS_BOOTSTRAP_END__"
+  ].join("\n"));
+  assert.equal(fallback.equaxis.available, true);
+  assert.equal(fallback.equaxisNative.executable, true);
+  assert.equal(fallback.ready, true);
+});

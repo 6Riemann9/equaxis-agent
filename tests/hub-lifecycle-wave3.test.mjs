@@ -1860,3 +1860,101 @@ test("Step 3 F07: /equaxis-trace queue B 远端入队成功但 RPC 回执超时�
   assert.ok(turn2Span && turn2Span.traceId === traceA);
   assert.equal(turn2Span.parentSpanId, spanA, "回切空闲 Trace A 后 Turn 2 Span 必须重新继承 spanA");
 });
+
+test("Wave2 regressions: warm-pool sync/async create failure clears warming state, prewarmSession validates inputs, notification_dispatch forwards, and backend exposes setSessionId", async (t) => {
+  const { applyEquaxisStatusEvent } = await import("../src/hub-daemon/rpc-helpers.mjs");
+  const { createDefaultPiRpcSessionBackend } = await import("../src/hub-daemon/pi-rpc-backend.mjs");
+
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "eq-wave2-hub-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+
+  // 1) warm-pool: both synchronous throw and async rejection in createBackend must clear warming state
+  let mode = "sync-throw";
+  const pool = createWarmStandbyPool({
+    createBackend: (ctx) => {
+      if (mode === "sync-throw") throw new Error("sync boom");
+      if (mode === "async-reject") return Promise.reject(new Error("async boom"));
+      return createFakeBackend({ sessionId: ctx.sessionId });
+    }
+  });
+  t.after(() => pool.dispose());
+
+  assert.equal(await pool.prewarm({ cwd }), false);
+  assert.equal(pool.status().warming, false);
+  assert.equal(pool.status().cwd, null);
+
+  mode = "async-reject";
+  assert.equal(await pool.prewarm({ cwd }), false);
+  assert.equal(pool.status().warming, false);
+  assert.equal(pool.status().cwd, null);
+
+  mode = "ok";
+  assert.equal(await pool.prewarm({ cwd }), true);
+  assert.equal(pool.status().ready, true);
+
+  // 2) prewarmSession validates cwd, executionEnv, and permissionMode (while preserving zen)
+  const reg = createManagedSessionRegistry({
+    sessionBackendFactory: async (ctx) => createFakeBackend({ sessionId: ctx.sessionId }),
+    eventBuffer: createManagedEventBuffer(),
+    runtimeState: { detachedSessions: [] },
+    storage: { appendLog() {} },
+    token: "tok-validate",
+    isSandboxed: () => false
+  });
+  t.after(() => reg.stopAllManagedSessions());
+
+  await assert.rejects(() => reg.prewarmSession({ cwd: "" }), (err) => err?.statusCode === 400);
+  await assert.rejects(() => reg.prewarmSession({ cwd, executionEnv: "invalid-env" }), (err) => err?.statusCode === 400);
+  await assert.rejects(() => reg.prewarmSession({ cwd, permissionMode: "bogus" }), (err) => err?.statusCode === 400);
+  await assert.rejects(
+    () => reg.prewarmSession({ cwd, permissionMode: "bypass" }),
+    (err) => err?.statusCode === 403 && err?.code === "EFORBIDDENMODE"
+  );
+  assert.equal(await reg.prewarmSession({ cwd, permissionMode: "zen" }), true);
+
+  // 3) applyEquaxisStatusEvent forwards notification_dispatch
+  const forwarded = [];
+  applyEquaxisStatusEvent({
+    statusKey: "equaxis.event",
+    statusText: encodeWorkspaceEvent({ kind: "notification.dispatch", title: "Hi", body: "Ready" }),
+    stagedStructuredApprovals: [],
+    pendingApprovalDialogs: new Map(),
+    sessionApprovalRules: [],
+    sessionId: "sess-notif",
+    syncWatchdogHold() {},
+    emit: (ev) => forwarded.push(ev)
+  });
+  assert.deepEqual(forwarded, [{ sessionId: "sess-notif", type: "notification_dispatch", title: "Hi", body: "Ready" }]);
+
+  // 4) createDefaultPiRpcSessionBackend exposes mutable setSessionId(nextId)
+  const fakeCli = path.join(cwd, "fake-cli.mjs");
+  fs.writeFileSync(
+    fakeCli,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type === "get_state") {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "get_state", success: true, data: { isRunning: false } }) + "\\n");
+  } else if (msg.type === "prompt") {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");
+  } else {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: msg.type, success: true, data: {} }) + "\\n");
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+  const backend = createDefaultPiRpcSessionBackend({ cliPath: fakeCli });
+  assert.equal(typeof backend.setSessionId, "function");
+  t.after(() => backend.stop());
+  const events = [];
+  backend.onEvent((ev) => events.push(ev));
+  await backend.start({ cwd, sessionId: "warm-orig" });
+  backend.setSessionId("claimed-real-42");
+  await backend.prompt("ping");
+  assert.ok(events.some((ev) => ev.sessionId === "claimed-real-42"), "events after setSessionId must carry new sessionId");
+  assert.equal(events.some((ev) => ev.sessionId === "warm-orig"), false);
+});

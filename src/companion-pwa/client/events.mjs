@@ -56,6 +56,12 @@ function handleHunkDiffToggle(event) {
 
 $("messages").addEventListener("click", async (event) => {
   if (handleHunkDiffToggle(event)) return;
+  const authLink = event.target.closest('a[data-auth-download="1"]');
+  if (authLink) {
+    event.preventDefault();
+    await downloadAuthedLink(authLink);
+    return;
+  }
   const target = event.target;
   if (target.classList.contains("show-files")) { showFiles(target.dataset.id); return; }
   if (target.classList.contains("diff-btn")) { showDiff(target.dataset.id, target.dataset.path); return; }
@@ -111,6 +117,7 @@ $("panel-body").addEventListener("click", async (event) => {
     target.disabled = true;
     try {
       await post("/routine/" + encodeURIComponent(target.dataset.id) + "/remove", {});
+      await refresh();
       await loadRoutines();
     } catch (error) { toast(error.message); }
     return;

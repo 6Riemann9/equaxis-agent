@@ -1,4 +1,5 @@
 import path from "node:path";
+import { resolveProjectCanonicalRoot } from "#protocol/equaxis-paths";
 import { createSwarmManager } from "../swarm/swarm-manager.mjs";
 import { createHubError, sanitizeDiagnosticSummary } from "./security-utils.mjs";
 
@@ -114,9 +115,10 @@ export function createSwarmRoutes({ sessions, eventBuffer, stateDir = "", token 
 
   function managerKey(rawRoot) {
     const resolved = path.resolve(String(rawRoot || process.cwd()));
+    const canonical = resolveProjectCanonicalRoot(resolved);
     return {
-      resolved,
-      key: process.platform === "win32" ? resolved.toLowerCase() : resolved
+      resolved: canonical,
+      key: process.platform === "win32" ? canonical.toLowerCase() : canonical
     };
   }
 

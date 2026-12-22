@@ -526,6 +526,8 @@ export function registerPermissionModeCommand(pi, deps) {
         if (canUseInteractiveSelect(ctx, { allowRpc: true })) {
           const cfg = getConfig?.();
           const allowBypassInSandbox = Boolean(
+            cfg?.allowBypassInSandbox ??
+            cfg?.approval?.allowBypassInSandbox ??
             cfg?.reliability?.allowBypassInSandbox ??
             cfg?.reliability?.approval?.allowBypassInSandbox ??
             cfg?.sandbox?.allowBypassInSandbox
@@ -547,7 +549,14 @@ export function registerPermissionModeCommand(pi, deps) {
           }
           if (!selected) return;
           const targetMode = parsePermissionModeSelection(selected) ?? selected;
-          if (targetMode === "zen" && currentMode !== "zen" && canUseInteractiveSelect(ctx, { allowRpc: false })) {
+          const orgConstraints =
+            cfg && typeof cfg === "object" ? cfg.permissionModeConstraints : undefined;
+          if (
+            targetMode === "zen" &&
+            currentMode !== "zen" &&
+            isPermissionModeAllowed("zen", orgConstraints).allowed &&
+            canUseInteractiveSelect(ctx, { allowRpc: false })
+          ) {
             const confirmed = await ctx.ui.confirm?.(
               "⚠ 确认开启 Zen 模式（无视所有风险）",
               "Zen 模式将无视所有风险并放开全部权限：跳过审批、受保护路径（.env/.git）、明文密钥拦截、连接器限制与 OS 沙箱隔离。确定继续？"
@@ -562,7 +571,7 @@ export function registerPermissionModeCommand(pi, deps) {
             currentMode,
             targetMode,
             sandboxed,
-            baseConfig: getConfig?.(),
+            baseConfig: cfg,
             setActiveMode,
             trace,
             updateStatus,
@@ -644,6 +653,7 @@ export async function handlePlanModeAgentEnd({
   hasTodoPlan = false,
   aborted = false
 }) {
+  if (event?.willRetry === true) return null;
   if (activeMode !== "plan") return null;
   if (!canUseInteractiveSelect(ctx, { allowRpc: false })) return null;
 

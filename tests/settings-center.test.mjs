@@ -525,3 +525,33 @@ test("settings_panel 支持多词 OR 回退、AND 精度保护，且空命中返
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
   }
 });
+
+test("persistSettingValue seeds from legacy .pi/settings.json when .equaxis/settings.json does not exist", (t) => {
+  const { cwd, agentDir } = makeSandbox(t);
+  const legacyDir = path.join(cwd, ".pi");
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(legacyDir, "settings.json"),
+    JSON.stringify({ defaultProvider: "anthropic", customLegacyField: "keep-me" }, null, 2),
+    "utf8"
+  );
+  const storageOptions = { agentDir };
+  const piSettingsLayers = loadPiSettingsLayers(cwd, storageOptions);
+  assert.equal(fs.existsSync(path.join(cwd, ".equaxis", "settings.json")), false);
+
+  const res = persistSettingValue({
+    cwd,
+    scope: "project",
+    section: { file: "settings" },
+    meta: { key: "defaultThinkingLevel", file: "settings" },
+    value: "high",
+    equaxisLayers: {},
+    piSettingsLayers,
+    options: storageOptions
+  });
+  assert.equal(res.error, null);
+  const written = JSON.parse(fs.readFileSync(path.join(cwd, ".equaxis", "settings.json"), "utf8"));
+  assert.equal(written.defaultProvider, "anthropic");
+  assert.equal(written.customLegacyField, "keep-me");
+  assert.equal(written.defaultThinkingLevel, "high");
+});

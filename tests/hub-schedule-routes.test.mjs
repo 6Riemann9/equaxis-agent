@@ -47,3 +47,58 @@ test("a restarted runner respects the lease, user gate, token quota and cumulati
   assert.equal(readSchedules(home).tasks[2].pauseReason,"goal_completed");
   assert.equal(count,1);
 });
+
+test("runScheduleTick computes nextRunAt from finishedAt and removes ephemeral worktrees on timeout/failure", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { resolveProjectRuntimeDir } = await import("#protocol/equaxis-paths");
+
+  const projectRoot = temp(t);
+  const home = temp(t);
+  execFileSync("git", ["init", "-q"], { cwd: projectRoot });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: projectRoot });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: projectRoot });
+  fs.writeFileSync(path.join(projectRoot, "README.md"), "init\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: projectRoot });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: projectRoot });
+
+  // 1) nextRunAt is computed from post-execution finishedAt (not pre-execution `now`)
+  await manageSchedule(
+    { projectRoot, home, approved: true },
+    { action: "create", prompt: "delay check", name: "delay", schedule: "every 1m", maxBudgetUsd: 1, maxTotalBudgetUsd: 5 }
+  );
+  const pastNow = new Date(Date.now() - 10 * 60_000);
+  const beforeExec = Date.now();
+  await runScheduleTick({
+    home,
+    now: pastNow,
+    localOnly: true,
+    executor: async () => {
+      await new Promise((r) => setTimeout(r, 40));
+      return { costUsd: 0, inputTokens: 1, outputTokens: 1 };
+    }
+  });
+  const afterExec = Date.now();
+  const updated = readSchedules(home).tasks[0];
+  const nextMs = Date.parse(updated.nextRunAt);
+  assert.ok(nextMs >= beforeExec + 60_000 - 1000, `expected nextRunAt from finishedAt, got ${updated.nextRunAt}`);
+  assert.ok(nextMs <= afterExec + 60_000 + 2000);
+
+  // 2) default runTask cleans up ephemeral worktree even when CLI times out / fails
+  await manageSchedule(
+    { projectRoot, home, approved: true },
+    {
+      action: "create",
+      prompt: "ephemeral test",
+      name: "ephemeral",
+      schedule: "every 1m",
+      isolatedWorktree: true,
+      timeoutMs: 120,
+      maxBudgetUsd: 1,
+      maxTotalBudgetUsd: 5
+    }
+  );
+  await runScheduleTick({ home, now: new Date(Date.now() + 120_000), localOnly: true });
+  const wtDir = resolveProjectRuntimeDir(projectRoot, { defaultSubdir: "worktrees" });
+  const remaining = fs.existsSync(wtDir) ? fs.readdirSync(wtDir) : [];
+  assert.deepEqual(remaining, [], "ephemeral schedule worktree must be removed in finally");
+});

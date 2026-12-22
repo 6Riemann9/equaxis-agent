@@ -284,17 +284,43 @@ function createDefaultPiRunner(options = {}) {
       return await new Promise((resolve, reject) => {
         let settled = false;
         let lastErrorMessage = null;
+        const runnerState = session.runnerState;
+        const proc = rpc.process;
 
         const finish = (outcome, error) => {
           if (settled) return;
           settled = true;
           signal.removeEventListener("abort", onAbort);
+          proc?.off?.("exit", onProcExit);
+          proc?.off?.("error", onProcError);
+          if (runnerState?.activePrompt === activePrompt) {
+            runnerState.activePrompt = null;
+          }
           unsubscribe();
           if (error) {
             reject(error);
           } else {
             resolve(outcome);
           }
+        };
+
+        const activePrompt = {
+          rejectForModeChange: () => {
+            finish(null, new Error("Session mode changed while prompt was active"));
+          }
+        };
+        if (runnerState) runnerState.activePrompt = activePrompt;
+
+        const onProcExit = (code, exitSignal) => {
+          if (signal.aborted) {
+            finish({ stopReason: "cancelled" });
+          } else {
+            finish(null, new Error(`Pi RPC process exited unexpectedly (code=${code ?? "null"}${exitSignal ? `, signal=${exitSignal}` : ""})`));
+          }
+        };
+
+        const onProcError = (err) => {
+          finish(null, err instanceof Error ? err : new Error(String(err)));
         };
 
         const onAbort = () => {
@@ -395,6 +421,8 @@ function createDefaultPiRunner(options = {}) {
           if (type === "message_end" && raw.message?.role === "assistant") {
             if (raw.message.stopReason === "error" && raw.message.errorMessage) {
               lastErrorMessage = String(raw.message.errorMessage);
+            } else {
+              lastErrorMessage = null;
             }
             return;
           }
@@ -410,6 +438,8 @@ function createDefaultPiRunner(options = {}) {
           }
         });
 
+        proc?.once?.("exit", onProcExit);
+        proc?.once?.("error", onProcError);
         signal.addEventListener("abort", onAbort, { once: true });
 
         void rpc
@@ -434,7 +464,8 @@ function createDefaultPiRunner(options = {}) {
 
     async setMode({ session, mode }) {
       if (session.runnerState && session.runnerState.mode !== mode) {
-        // 权限模式变化时在下次 prompt 之前重启底层 Pi RPC 子进程以注入新模式环境变量
+        // 权限模式变化时先终止在途 prompt，再重启底层 Pi RPC 子进程以注入新模式环境变量
+        session.runnerState.activePrompt?.rejectForModeChange?.();
         await stopPiRpcProcessSafe(session.runnerState.rpc);
         session.runnerState = null;
       }

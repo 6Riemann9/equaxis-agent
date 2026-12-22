@@ -95,12 +95,13 @@ export function buildWorkerEnv({ resolvedRoot, hubStateDir }, ctx, member, trace
 export function isDependencySatisfied(ctx, depName) {
   const dep = ctx.store.getMember(depName);
   if (!dep || dep.pendingStart) return false;
-  if (dep.state === "working" || dep.state === "killed") return false;
-  if (dep.worktreeMerged === true) return true;
+  if (dep.state === "working") return false;
+  if (dep.worktreeMerged === true || dep.completed === true) return true;
+  if (dep.state === "killed") return false;
   if (dep.state === "stopped" && dep.stoppedReason && dep.stoppedReason !== "stopped") {
     return false;
   }
-  return dep.completed === true;
+  return false;
 }
 
 /** 校验待创建 Worker 规范与既有成员的 dependsOn 有向无环图，存在未知依赖或环时抛错 */

@@ -505,9 +505,11 @@ const PI_TOOL_ALIAS = {
           protectedPaths: Array.isArray(isolation.protectedPaths) ? isolation.protectedPaths : [],
           network: isolation.network ?? "allowlist",
           allowedHosts: isolation.allowedHosts ?? [],
-          timeoutMs: Number.isFinite(Number(task?.timeoutMs)) ? Number(task.timeoutMs) : 300_000,
-          outputIdleTimeoutMs: Number.isFinite(Number(isolation.outputIdleTimeoutMs))
-            ? Number(isolation.outputIdleTimeoutMs)
+          timeoutMs: typeof task?.timeoutMs === "number" && Number.isFinite(task.timeoutMs) && task.timeoutMs > 0
+            ? task.timeoutMs
+            : 300_000,
+          outputIdleTimeoutMs: typeof isolation.outputIdleTimeoutMs === "number" && Number.isFinite(isolation.outputIdleTimeoutMs) && isolation.outputIdleTimeoutMs > 0
+            ? isolation.outputIdleTimeoutMs
             : 180_000,
           containerImage: isolation.containerImage,
           ssh: isolation.ssh,
@@ -534,6 +536,13 @@ const PI_TOOL_ALIAS = {
           }
         });
         if (signal?.aborted || sbxOutcome.aborted) throw new Error("cancelled");
+        if (sbxOutcome.timedOut) {
+          const timeoutErr = new Error(
+            `subagent timed out${sbxOutcome.timeoutReason ? ` (${sbxOutcome.timeoutReason})` : ""}`
+          );
+          timeoutErr.code = "TIMEOUT";
+          throw timeoutErr;
+        }
         if (sbxOutcome.exitCode === 0) {
           const parsed = parsePiJsonStreamOutput(sbxOutcome.stdout);
           if (parsed.failed) {

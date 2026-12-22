@@ -1,5 +1,3 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -7,7 +5,9 @@ import { acquireFileLease } from "#protocol/file-lease";
 import { resolveEquaxisHomeDir } from "#protocol/equaxis-paths";
 import { computeNextRunAt, isScheduleDue } from "#protocol/schedule-spec";
 import { redactSecretText } from "#protocol/secrets";
-import { createWorktree } from "#sandbox/worktree";
+import { killProcessTree } from "#sandbox/process-tree";
+import { spawnManaged } from "#sandbox/spawn-managed";
+import { createWorktree, removeWorktree } from "#sandbox/worktree";
 import {
   buildHandoffPacket,
   formatHandoffContext,
@@ -17,7 +17,7 @@ import {
 } from "../handoff-packet.mjs";
 import { editSchedules, readSchedules, scheduleGuard, validateAgentSchedule } from "../scheduled-tasks-store.mjs";
 
-const executeFile = promisify(execFile);
+const MAX_SCHEDULE_STDOUT_BYTES = 16 * 1024 * 1024;
 
 function isPersistentWorktreeTask(task) {
   return Boolean(
@@ -47,48 +47,147 @@ export async function prepareScheduleWorktree(task, options = {}) {
   return { cwd, branch };
 }
 
-async function runTask(task, { signal }) {
-  const { cwd, branch } = await prepareScheduleWorktree(task);
-  const cli = fileURLToPath(new URL("../../scripts/equaxis.mjs", import.meta.url));
-  const pending = executeFile(process.execPath, [cli, "--no-banner", "--no-session", "--mode", "json", "--print"], {
-    cwd,
-    env: { ...process.env, EQUAXIS_DESKTOP_PERMISSION_MODE: "dontAsk" },
-    signal,
-    windowsHide: true,
-    timeout: Number(task.timeoutMs) > 0 ? Math.min(Number(task.timeoutMs), 900_000) : 300_000,
-    maxBuffer: 16 * 1024 * 1024
-  });
-  // Pi waits for EOF in non-interactive mode. Stdin also keeps task text out of process listings.
-  pending.child.stdin.on("error", () => { /* execFile reports the child failure */ });
-  pending.child.stdin.end(task.effectivePrompt ?? task.prompt);
-  const { stdout } = await pending;
-  const messages = stdout
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith("{"))
-    .map((line) => {
-      try { return JSON.parse(line); } catch { return null; }
-    })
-    .filter((e) => e && e.type === "message_end" && e.message?.role === "assistant")
-    .map((e) => e.message);
-  if (!messages.length || ["error", "aborted"].includes(messages.at(-1).stopReason)) {
-    throw new Error("Scheduled model turn failed");
+async function runScheduledCliProcess({ cli, cwd, prompt, signal, timeoutMs }) {
+  if (signal?.aborted) {
+    throw new Error("Scheduled task aborted");
   }
-  const sum = (pick) => messages.reduce((total, m) => total + Number(pick(m.usage ?? {}) ?? 0), 0);
-  const lastReply = (messages.at(-1).content ?? [])
-    .filter((c) => c.type === "text")
-    .map((c) => c.text)
-    .join("")
-    .trim();
-  return {
-    costUsd: sum((u) => u.cost?.total),
-    inputTokens: sum((u) => u.input),
-    outputTokens: sum((u) => u.output),
-    replyHash: createHash("sha256").update(lastReply).digest("hex"),
-    summary: lastReply.slice(0, 1500),
-    model: messages.at(-1).model,
-    provider: messages.at(-1).provider,
-    lastWorktreeBranch: branch
+  const child = spawnManaged(
+    process.execPath,
+    [cli, "--no-banner", "--no-session", "--mode", "json", "--print"],
+    {
+      cwd,
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: "1",
+        EQUAXIS_DESKTOP_PERMISSION_MODE: "dontAsk"
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      detached: process.platform !== "win32",
+      trackProcessTree: true,
+      processLabel: "schedule-task"
+    }
+  );
+  let killPromise = null;
+  const triggerKill = () => {
+    if (!killPromise && child?.pid) {
+      killPromise = killProcessTree(child.pid, { signal: "SIGKILL" }).catch(() => false);
+    }
+    return killPromise;
   };
+  try {
+    const stdout = await new Promise((resolve, reject) => {
+      const chunks = [];
+      let totalBytes = 0;
+      let settled = false;
+      const done = (err, output) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        if (err) reject(err);
+        else resolve(output);
+      };
+      const onAbort = () => {
+        void triggerKill();
+        done(new Error("Scheduled task aborted"));
+      };
+      const timer = setTimeout(() => {
+        void triggerKill();
+        done(new Error(`Scheduled task timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+      }
+      child.stdout?.on("data", (chunk) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_SCHEDULE_STDOUT_BYTES) {
+          void triggerKill();
+          done(new Error("Scheduled task output exceeded buffer limit"));
+          return;
+        }
+        chunks.push(buf);
+      });
+      child.stderr?.on("data", () => {
+        // Drain stderr so the child cannot deadlock on a full pipe.
+      });
+      child.once("error", (err) => done(err));
+      child.once("close", (code, exitSignal) => {
+        if (code !== 0) {
+          done(new Error(`Scheduled CLI exited with code ${code ?? "null"}${exitSignal ? ` (${exitSignal})` : ""}`));
+          return;
+        }
+        done(null, Buffer.concat(chunks).toString("utf8"));
+      });
+      // Pi waits for EOF in non-interactive mode. Stdin also keeps task text out of process listings.
+      child.stdin?.on("error", () => {
+        // catch-ok: child exit or spawn failure is reported via close/error handlers
+      });
+      child.stdin?.end(prompt);
+    });
+    return stdout;
+  } finally {
+    if (killPromise) {
+      await killPromise;
+    } else if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      await triggerKill();
+    }
+  }
+}
+
+async function runTask(task, { signal }) {
+  const persistent = isPersistentWorktreeTask(task);
+  let cwd = task.cwd;
+  let branch = null;
+  try {
+    ({ cwd, branch } = await prepareScheduleWorktree(task));
+    const cli = fileURLToPath(new URL("../../scripts/equaxis.mjs", import.meta.url));
+    const timeoutMs = Number(task.timeoutMs) > 0 ? Math.min(Number(task.timeoutMs), 900_000) : 300_000;
+    const stdout = await runScheduledCliProcess({
+      cli,
+      cwd,
+      prompt: task.effectivePrompt ?? task.prompt,
+      signal,
+      timeoutMs
+    });
+    const messages = stdout
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("{"))
+      .map((line) => {
+        try { return JSON.parse(line); } catch { return null; }
+      })
+      .filter((e) => e && e.type === "message_end" && e.message?.role === "assistant")
+      .map((e) => e.message);
+    if (!messages.length || ["error", "aborted"].includes(messages.at(-1).stopReason)) {
+      throw new Error("Scheduled model turn failed");
+    }
+    const sum = (pick) => messages.reduce((total, m) => total + Number(pick(m.usage ?? {}) ?? 0), 0);
+    const lastReply = (messages.at(-1).content ?? [])
+      .filter((c) => c.type === "text")
+      .map((c) => c.text)
+      .join("")
+      .trim();
+    return {
+      costUsd: sum((u) => u.cost?.total),
+      inputTokens: sum((u) => u.input),
+      outputTokens: sum((u) => u.output),
+      replyHash: createHash("sha256").update(lastReply).digest("hex"),
+      summary: lastReply.slice(0, 1500),
+      model: messages.at(-1).model,
+      provider: messages.at(-1).provider,
+      lastWorktreeBranch: branch
+    };
+  } finally {
+    if (branch && !persistent) {
+      await removeWorktree(task.cwd, branch, { force: true }).catch(() => null);
+    }
+  }
 }
 
 export async function runScheduleTick({
@@ -145,6 +244,7 @@ export async function runScheduleTick({
           { ...task, maxBudgetUsd: before.limit, effectivePrompt, previousHandoff: prevHandoff },
           { signal }
         );
+        const finishedAt = new Date();
         const costUsd = Number(result.costUsd ?? 0);
         if (!Number.isFinite(costUsd) || costUsd < 0) throw new Error("Invalid usage");
         const tokens = (result.inputTokens ?? 0) + (result.outputTokens ?? 0);
@@ -164,7 +264,7 @@ export async function runScheduleTick({
           runCount: nextRunCount,
           lastCostUsd: costUsd,
           totalCostUsd: nextTotalCostUsd,
-          nextRunAt: computeNextRunAt(task.schedule, now, started),
+          nextRunAt: computeNextRunAt(task.schedule, finishedAt, finishedAt.toISOString()),
           lastStatus: nextStatus,
           lastWorktreeBranch: result.lastWorktreeBranch,
           ...(pauseReason ? { pauseReason, ...(shouldDisable ? { enabled: false } : {}) } : {})
@@ -187,7 +287,9 @@ export async function runScheduleTick({
         } catch (err) {
           // 交接包写入失败不影响已完成的调度记账，记录脱敏告警便于排查
           console.warn(
-            `[Equaxis Hub] failed to save handoff packet (${task.id}): ${redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" })}`
+            "[Equaxis Hub] failed to save handoff packet",
+            task.id,
+            redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" })
           );
         }
 

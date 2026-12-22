@@ -32,3 +32,17 @@ test("consultAdvisor calls a supplied client only when triggered", async () => {
   assert.equal(result.consulted, true);
   assert.deepEqual(result.recommendation, { recommendation: "continue" });
 });
+
+test("advisor redactEvidence preserves shared DAG references and still marks true cycles", () => {
+  const shared = { path: "src/app.mjs", count: 2 };
+  const cycle = { name: "root" };
+  cycle.self = cycle;
+  const request = buildAdvisorRequest({
+    kind: "result",
+    needsReview: true,
+    evidence: { first: shared, second: shared, cycle }
+  }, { enabled: true, triggers: ["result_review"] });
+  assert.deepEqual(request.evidence.first, shared);
+  assert.deepEqual(request.evidence.second, shared);
+  assert.equal(request.evidence.cycle.self, "[CIRCULAR]");
+});

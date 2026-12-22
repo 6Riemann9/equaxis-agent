@@ -406,3 +406,33 @@ test("真实 Pi 1.8.0 严格 Theme 下双工作台跨宽度（68 / 98 列）零�
     }
   }
 });
+
+test("Wave2 customize-center regressions: seeds from legacy .pi/equaxis.json and toggleHookRuleState writes to target.scope", async (t) => {
+  const { updateSkillsSettings } = await import("../src/tui/customize-center.mjs");
+  const sb = createSandbox(t);
+  fs.mkdirSync(path.join(sb.cwd, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(sb.cwd, ".pi", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, skills: { enabled: true, autoInject: false } }, null, 2),
+    "utf8"
+  );
+  assert.equal(fs.existsSync(path.join(sb.cwd, ".equaxis", "equaxis.json")), false);
+
+  updateSkillsSettings({ ...sb, scope: "project", enabled: true });
+  const writtenCfg = JSON.parse(fs.readFileSync(path.join(sb.cwd, ".equaxis", "equaxis.json"), "utf8"));
+  assert.equal(writtenCfg.skills.autoInject, false, "must preserve legacy .pi/equaxis.json fields when seeding .equaxis/equaxis.json");
+  assert.equal(writtenCfg.skills.enabled, true);
+
+  // Global hook toggled when caller passes default scope="project" must write to globalHooksFile, not projectHooksWriteFile
+  fs.mkdirSync(path.dirname(sb.globalHooksFile), { recursive: true });
+  fs.writeFileSync(
+    sb.globalHooksFile,
+    JSON.stringify({ version: 1, hooks: [{ id: "global-only", event: "PreToolUse", matcher: "*", command: "echo ok", enabled: true }] }, null, 2),
+    "utf8"
+  );
+  const res = toggleHookRuleState({ ...sb, scope: "project", id: "global-only" });
+  assert.equal(res.ok, true);
+  assert.equal(res.file, sb.globalHooksFile);
+  assert.equal(JSON.parse(fs.readFileSync(sb.globalHooksFile, "utf8")).hooks[0].enabled, false);
+  assert.equal(fs.existsSync(sb.projectHooksFile), false);
+});

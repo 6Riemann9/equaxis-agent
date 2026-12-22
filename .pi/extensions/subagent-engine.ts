@@ -220,7 +220,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
 
   let stateStore = buildStateStore(workspaceRoot, config);
 
-  const verifyClaimedEvidence = (_task: unknown, result: unknown) => {
+  const verifyClaimedEvidence = (task: unknown, result: unknown) => {
     if (config?.evidence?.enabled === false) return { ok: true };
     if (!result || typeof result !== "object") return { ok: true };
     const record = result as { artifact?: unknown; artifacts?: unknown };
@@ -234,10 +234,15 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       }
     }
     if (!candidates.length) return { ok: true };
+    const rawWorktreePath = (task as { worktree?: { worktreePath?: unknown } } | null | undefined)?.worktree?.worktreePath;
+    const evidenceRoot =
+      typeof rawWorktreePath === "string" && rawWorktreePath.trim()
+        ? rawWorktreePath.trim()
+        : workspaceRoot;
     const issues: string[] = [];
     for (const rel of candidates) {
       try {
-        const checked = assertPathInsideBase(rel, workspaceRoot, { allowAbsolute: false, rejectTraversal: true });
+        const checked = assertPathInsideBase(rel, evidenceRoot, { allowAbsolute: false, rejectTraversal: true });
         if (!fs.existsSync(checked.realPath)) {
           issues.push(`claimed artifact missing: ${rel}`);
         }

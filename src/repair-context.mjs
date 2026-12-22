@@ -221,7 +221,18 @@ export function collect(messages) {
     const receipt = shell ? m.details?.equaxisExecution : undefined;
     const error = !!m.isError || receipt?.blockedBySandbox === true ||
       (Number.isSafeInteger(receipt?.exitCode) && receipt.exitCode !== 0);
-    const test = shell && testResult(cmd, out, error, call.name);
+    const preVerdict = shell ? m.details?.equaxisTestVerdict : undefined;
+    const test = shell
+      ? preVerdict && typeof preVerdict === "object" && Array.isArray(preVerdict.keys)
+        ? {
+            keys: preVerdict.keys.map(String),
+            failed: Boolean(preVerdict.failed),
+            incomplete: Boolean(preVerdict.incomplete),
+            names: Array.isArray(preVerdict.names) ? preVerdict.names.map(String) : [],
+            summary: Boolean(preVerdict.summary)
+          }
+        : testResult(cmd, out, error, call.name)
+      : false;
     const pathTarget = args.path ?? args.file_path;
     const temporary = isTemporaryPath(pathTarget) ||
       (Array.isArray(args.files) && args.files.length > 0 && args.files.every((f) => isTemporaryPath(f?.path ?? f?.file_path))) ||

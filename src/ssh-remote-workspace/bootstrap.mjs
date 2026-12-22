@@ -331,11 +331,15 @@ export function parseBootstrapProbeOutput(
 
   const equaxisBin = kv.get("equaxis_bin") || null;
   const equaxisVersion = kv.get("equaxis_version") || null;
-  const equaxisAvailable = parseBoolFlag(kv.get("equaxis_ok")) || Boolean(equaxisBin);
+  const equaxisAvailable = kv.has("equaxis_ok")
+    ? parseBoolFlag(kv.get("equaxis_ok"))
+    : Boolean(equaxisBin);
   const equaxisAction = kv.get("equaxis_action") || (equaxisAvailable ? "present" : "missing");
 
   const nativeBin = kv.get("native_bin") || null;
-  const nativeExecutable = parseBoolFlag(kv.get("native_ok")) || Boolean(nativeBin);
+  const nativeExecutable = kv.has("native_ok")
+    ? parseBoolFlag(kv.get("native_ok"))
+    : Boolean(nativeBin);
   const nativeAction = kv.get("native_action") || (nativeExecutable ? "present" : "missing");
 
   const missingRequirements = [];

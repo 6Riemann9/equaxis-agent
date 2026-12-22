@@ -249,14 +249,21 @@ export function createLspSessionPool(options = {}) {
     return unavailableCache.get(poolKey);
   }
 
+  function wakeAllDiagWaiters(session, reason) {
+    if (!session) return;
+    if (!session.closedReason) session.closedReason = reason;
+    for (const waiters of session.diagWaiters.values()) {
+      for (const wake of [...waiters]) wake();
+      waiters.clear();
+    }
+    session.diagWaiters.clear();
+  }
+
   async function destroySession(poolKey, reason = "disposed") {
     const session = sessions.get(poolKey);
     if (!session) return false;
     sessions.delete(poolKey);
-    for (const waiters of session.diagWaiters.values()) {
-      for (const wake of waiters) wake();
-      waiters.clear();
-    }
+    wakeAllDiagWaiters(session, reason);
     try {
       await session.client.request("shutdown", {}).catch(() => null);
       session.client.notify("exit", {});
@@ -264,7 +271,6 @@ export function createLspSessionPool(options = {}) {
       // catch-ok: shutdown/exit 为优雅退出尝试，失败后直接由传输层强杀进程树
     }
     await session.transport.close?.();
-    session.closedReason = reason;
     return true;
   }
 
@@ -276,11 +282,14 @@ export function createLspSessionPool(options = {}) {
     }
 
     let transport;
+    let session = null;
     try {
       transport = transportFactory
         ? await transportFactory({ language, workspaceRoot, poolKey })
         : createStdioTransport(serverSpec, { workspaceRoot, language, spawnImpl, onClose: () => {
-          if (sessions.get(poolKey)?.transport === transport) sessions.delete(poolKey);
+          const current = sessions.get(poolKey);
+          if (current?.transport === transport) sessions.delete(poolKey);
+          wakeAllDiagWaiters(session, "closed");
         } });
       if (!transport) {
         markUnavailable(poolKey, language, workspaceRoot, `LSP transport unavailable for ${language}`);
@@ -288,7 +297,7 @@ export function createLspSessionPool(options = {}) {
       }
 
       const client = new LspClient(transport, { rootPath: workspaceRoot, requestTimeoutMs, name: "equaxis-code-intelligence" });
-      const session = {
+      session = {
         key: poolKey, language, workspaceRoot, client, transport,
         documents: new Map(), diagSeqByUri: new Map(), diagWaiters: new Map(),
         lastUsedAt: nowFn(), closedReason: null
@@ -435,11 +444,18 @@ export function createLspSessionPool(options = {}) {
 
   async function waitForDiagnosticPulse(session, uriOrKey, sinceSeq, timeoutMs) {
     const uriKey = canonicalFileUri(uriOrKey);
+    if (session.closedReason) return false;
     if ((session.diagSeqByUri.get(uriKey) ?? 0) > sinceSeq) return true;
     return await new Promise((resolve) => {
       let settled = false;
       let timer = null;
-      const onUpdate = () => { if ((session.diagSeqByUri.get(uriKey) ?? 0) > sinceSeq) done(true); };
+      const onUpdate = () => {
+        if (session.closedReason) {
+          done(false);
+          return;
+        }
+        if ((session.diagSeqByUri.get(uriKey) ?? 0) > sinceSeq) done(true);
+      };
       const done = (arrived) => {
         if (settled) return;
         settled = true;

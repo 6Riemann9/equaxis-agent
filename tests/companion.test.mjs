@@ -344,3 +344,86 @@ test("companion runtime: aborted signal stops the idle loop", async () => {
   assert.equal(summary.stoppedBy, "aborted");
   assert.equal(summary.processed, 0);
 });
+
+test("Wave2 companion regressions: orphaned routines load/sync safely, deleteTeammate prunes, credentials 0o600, depth cap on named delegation, status context, PWA downloads", async () => {
+  const { MAX_DELEGATION_DEPTH } = await import("../src/companion-team.mjs");
+  const { handleAuthenticatedRoute } = await import("../src/companion-webhook/routes.mjs");
+  const { APP_JS } = await import("../src/companion-pwa.mjs");
+
+  const root = tmpRoot();
+  const store = CompanionStore.open(root);
+  store.createTeammate({ name: "alice", persona: "coder" });
+  store.createTeammate({ name: "bob", persona: "reviewer" });
+  store.addRoutine({ teammate: "alice", instruction: "check build", everyMs: 60_000 });
+  assert.throws(() => store.addRoutine({ teammate: "ghost", instruction: "nope", everyMs: 60_000 }), /not found/);
+
+  // Write an orphaned routine directly to disk: load() and sync() must succeed
+  const orphan = { id: "orphan-1", teammate: "deleted-bot", instruction: "stale", everyMs: 60_000, enabled: true, lastRunAt: null, lastTaskId: null, createdAt: new Date().toISOString() };
+  fs.writeFileSync(store.routinesFile, JSON.stringify({ routines: [...store.listRoutines(), orphan] }, null, 2), "utf8");
+  const reopened = CompanionStore.open(root);
+  assert.equal(reopened.listRoutines().length, 2);
+  reopened.sync();
+  assert.equal(reopened.listRoutines().length, 2);
+
+  // deleteTeammate prunes alice's routine from memory & disk
+  reopened.deleteTeammate("alice");
+  assert.equal(reopened.listRoutines().some((r) => r.teammate === "alice"), false);
+  const onDisk = JSON.parse(fs.readFileSync(store.routinesFile, "utf8"));
+  assert.equal(onDisk.routines.some((r) => r.teammate === "alice"), false);
+
+  // complete()/fail() bump stats and flush cleanly; credentials use 0o600 with no leftover tmp files
+  const t1 = reopened.enqueue("bob", "ok task");
+  reopened.next();
+  reopened.complete(t1.id, "done");
+  assert.equal(reopened.getTeammate("bob").stats.completed, 1);
+
+  const issued = reopened.issueTeammateCredential("bob", { label: "ci" });
+  assert.ok(issued.mint);
+  const credFile = reopened.credentialFile();
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(credFile).mode & 0o777, 0o600);
+  }
+  assert.equal(fs.readdirSync(root).some((f) => f.endsWith(".tmp")), false);
+
+  // Named delegation at depth >= MAX_DELEGATION_DEPTH is stopped
+  reopened.createTeammate({ name: "carol", persona: "helper" });
+  reopened.enqueue("bob", "trigger deep delegate", {
+    handoff: { from: "carol", fromTaskId: "prev", depth: MAX_DELEGATION_DEPTH, at: new Date().toISOString() }
+  });
+  const summary = await runCompanionWorker({
+    store: reopened,
+    routines: false,
+    maxTasks: 1,
+    executor: () => "RESULT: done\nDELEGATE @carol: keep looping"
+  });
+  assert.ok(summary.loopsStopped >= 1, `expected loopsStopped >= 1, got ${summary.loopsStopped}`);
+  assert.equal(
+    reopened.listTasks({ status: "pending" }).filter((t) => t.runSource?.startsWith("delegated:")).length,
+    0,
+    "outgoing named delegation at MAX_DELEGATION_DEPTH must not enqueue a pending delegated task"
+  );
+
+  // /status exposes context boolean per teammate
+  reopened.ensureTeammateSession("bob");
+  let statusRes = null;
+  const fakeRes = {
+    writeHead() {},
+    end(body) { statusRes = JSON.parse(body); }
+  };
+  await handleAuthenticatedRoute(
+    { method: "GET" },
+    fakeRes,
+    new URL("http://127.0.0.1/status"),
+    { principal: { type: "admin" } },
+    { store: reopened, projectRoot: root, traceDir: root, log: () => {}, sseHub: { pollGlobalEvents() {} } }
+  );
+  const bobDetail = statusRes.teammateDetails.find((d) => d.name === "bob");
+  const carolDetail = statusRes.teammateDetails.find((d) => d.name === "carol");
+  assert.equal(bobDetail.context, true);
+  assert.equal(carolDetail.context, false);
+
+  // PWA APP_JS intercepts auth downloads and refreshes before reloading routines after delete
+  assert.match(APP_JS, /function downloadAuthedLink/);
+  assert.match(APP_JS, /data-auth-download="1"/);
+  assert.match(APP_JS, /remove"[\s\S]{0,120}await refresh\(\);\s*await loadRoutines\(\);/);
+});
