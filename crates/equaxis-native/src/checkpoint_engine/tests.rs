@@ -767,6 +767,7 @@ mod suite {
             max_file_bytes: None,
         })
         .expect("dry run over empty nested dir ok");
+        assert!(!dry.preview_hash.is_empty());
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&keep_file, root.join("slot/a/b/link")).unwrap();

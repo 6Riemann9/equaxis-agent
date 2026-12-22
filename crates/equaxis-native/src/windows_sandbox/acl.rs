@@ -1,7 +1,7 @@
 use super::ffi::{
     AceHeader, AclSizeInformation, ByHandleFileInformation,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, CreateFileW, CreateMutexW, DeleteAce,
-    EqualSid, ExplicitAccessW, GetAce, GetAclInformation, GetCurrentProcessId,
+    EqualSid, ExplicitAccessW, GetAce, GetAclInformation, GetCurrentProcessId, GetExitCodeProcess,
     GetFileInformationByHandle, GetLastError, GetNamedSecurityInfoW, GetSecurityDescriptorSacl,
     GetSecurityInfo, InitializeSecurityDescriptor, IsValidSid, LocalFree, OpenProcess,
     ReleaseMutex, SetEntriesInAclW, SetKernelObjectSecurity, SetSecurityDescriptorDacl,
