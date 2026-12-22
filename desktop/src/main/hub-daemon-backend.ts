@@ -340,6 +340,7 @@ export class HubDaemonBackend implements AgentBackend {
         since: this.lastCursor,
         limit: 200
       });
+      if (!this.alive || this.detached) return;
 
       const prevCursor = this.lastCursor;
       const cursorRewound = page.latestCursor < prevCursor;
@@ -354,7 +355,7 @@ export class HubDaemonBackend implements AgentBackend {
           latestCursor: page.latestCursor
         });
         await this.syncSnapshotFallback().catch(() => {});
-        if (!this.alive) return;
+        if (!this.alive || this.detached) return;
         this.emit({
           sessionId: this.sessionId,
           type: "system_notice",
@@ -373,6 +374,7 @@ export class HubDaemonBackend implements AgentBackend {
       }
 
       for (const rawEv of page.events) {
+        if (!this.alive || this.detached) break;
         if (typeof rawEv.cursor === "number" && rawEv.cursor > this.lastCursor) {
           this.lastCursor = rawEv.cursor;
         }

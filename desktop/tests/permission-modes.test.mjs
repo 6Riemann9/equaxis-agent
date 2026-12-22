@@ -540,3 +540,111 @@ test("organization policy locks (disableZen, disableBypass, allowedPermissionMod
   assert.equal(deniedAutoEval.decision, "deny");
   assert.equal(deniedAutoEval.risk, "blocked");
 });
+
+test("resolveDefaultPermissionModeOperation excludes zen and gates project defaultPermissionMode on workspace trust; buildUserPreferencesBlock injects workRole", async (t) => {
+  const os = await import("node:os");
+  const { build: esbuild } = await import("esbuild");
+  const { getProtocolEsbuildAlias } = await import("../scripts/protocol-alias.mjs");
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-def-perm-"));
+  const outDir = path.join(tempDir, "bundle");
+  await esbuild({
+    entryPoints: [
+      path.join(repoRoot, "desktop/src/main/agent-bridge/runtime-controls.ts"),
+      path.join(repoRoot, "desktop/src/main/agent-bridge/session-helpers.ts")
+    ],
+    outdir: outDir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    alias: getProtocolEsbuildAlias(repoRoot),
+    external: ["electron", "ws", "@earendil-works/*", "fsevents"],
+    logLevel: "silent"
+  });
+  const { resolveDefaultPermissionModeOperation } = await import(
+    pathToFileURL(path.join(outDir, "runtime-controls.mjs")).href
+  );
+  const { buildUserPreferencesBlock } = await import(
+    pathToFileURL(path.join(outDir, "session-helpers.mjs")).href
+  );
+  const { setDesktopWorkspaceTrust } = await loadMainModule("workspace-trust-service");
+  const { EquaxisServices } = await loadMainModule("equaxis-services");
+  const { readDesktopSettings } = await loadMainModule("desktop-settings");
+
+  const equaxisDir = path.join(tempDir, ".equaxis");
+  const projectDir = path.join(tempDir, "proj");
+  const settingsFile = path.join(equaxisDir, "desktop-settings.json");
+  const trustFile = path.join(equaxisDir, "trust.json");
+  fs.mkdirSync(equaxisDir, { recursive: true });
+  fs.mkdirSync(path.join(projectDir, ".equaxis"), { recursive: true });
+  const prevEquaxisHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = tempDir;
+  t.after(() => {
+    if (prevEquaxisHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEquaxisHome;
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const services = new EquaxisServices({ repoRoot });
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({ version: 1, code: { defaultPermissionMode: "zen" } }),
+    "utf8"
+  );
+  // Global defaultPermissionMode="zen" must fall back to "default"
+  assert.equal(
+    resolveDefaultPermissionModeOperation({ settingsFile, services, trustFile }, projectDir),
+    "default"
+  );
+
+  // Untrusted project equaxis.json defaultPermissionMode must be ignored
+  fs.writeFileSync(
+    path.join(projectDir, ".equaxis", "equaxis.json"),
+    JSON.stringify({ desktop: { defaultPermissionMode: "acceptEdits" } }),
+    "utf8"
+  );
+  assert.equal(
+    resolveDefaultPermissionModeOperation({ settingsFile, services, trustFile }, projectDir),
+    "default"
+  );
+
+  // Once trusted, project defaultPermissionMode="acceptEdits" applies
+  setDesktopWorkspaceTrust(projectDir, true, { trustFile });
+  assert.equal(
+    resolveDefaultPermissionModeOperation({ settingsFile, services, trustFile }, projectDir),
+    "acceptEdits"
+  );
+
+  // Even when trusted, project defaultPermissionMode="zen" must be ignored
+  fs.writeFileSync(
+    path.join(projectDir, ".equaxis", "equaxis.json"),
+    JSON.stringify({ desktop: { defaultPermissionMode: "zen" } }),
+    "utf8"
+  );
+  assert.equal(
+    resolveDefaultPermissionModeOperation({ settingsFile, services, trustFile }, projectDir),
+    "default"
+  );
+
+  // buildUserPreferencesBlock includes trimmed workRole and skips empty/whitespace values
+  const baseSettings = readDesktopSettings(settingsFile);
+  const withRole = buildUserPreferencesBlock({
+    desktopSettings: {
+      ...baseSettings,
+      profile: { ...baseSettings.profile, workRole: "  architecture  " }
+    },
+    projectOverrides: { instructions: "", env: {}, envSignature: "" }
+  });
+  assert.ok(withRole.includes("User role: architecture"), `expected User role in: ${withRole}`);
+
+  const withoutRole = buildUserPreferencesBlock({
+    desktopSettings: {
+      ...baseSettings,
+      profile: { ...baseSettings.profile, workRole: "   " }
+    },
+    projectOverrides: { instructions: "", env: {}, envSignature: "" }
+  });
+  assert.equal(withoutRole.includes("User role:"), false);
+});
+

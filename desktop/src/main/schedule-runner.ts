@@ -713,9 +713,9 @@ export class DesktopScheduleRunner {
         }
 
         // 5. 执行后单次预算上限校验
-        if (budgetLimit !== undefined && costUsd > budgetLimit) {
+        if (budgetLimit !== undefined && costUsd >= budgetLimit) {
           runStatus = "budget_exceeded";
-          runError = `单次运行费用 $${costUsd.toFixed(4)} 超出预算上限 $${budgetLimit.toFixed(4)}（budget_exceeded）`;
+          runError = `单次运行费用 $${costUsd.toFixed(4)} 达到或超出预算上限 $${budgetLimit.toFixed(4)}（budget_exceeded）`;
         }
       } catch (err) {
         if (executorInvoked && (changedFilesCount === undefined || !diffStat || !patchPreview)) {

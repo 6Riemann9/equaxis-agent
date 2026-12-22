@@ -601,7 +601,7 @@ export class HubDaemonClient {
       "POST",
       "/sessions/prompt",
       tc ? { ...params, traceContext: tc } : params,
-      Math.max(this.requestTimeoutMs, 30_000),
+      Math.max(this.requestTimeoutMs, 70_000),
       buildTraceHttpHeaders(tc)
     );
   }
@@ -616,7 +616,12 @@ export class HubDaemonClient {
   }
 
   async setSessionMode(sessionId: string, mode: PermissionMode): Promise<void> {
-    await this.requestAuthenticated("POST", "/sessions/mode", { sessionId, mode });
+    await this.requestAuthenticated(
+      "POST",
+      "/sessions/mode",
+      { sessionId, mode },
+      Math.max(this.requestTimeoutMs, 15_000)
+    );
   }
 
   async setSessionModel(
@@ -628,7 +633,7 @@ export class HubDaemonClient {
       ok?: boolean;
       data?: { provider?: string; id?: string };
       model?: { provider?: string; modelId?: string };
-    }>("POST", "/sessions/model", { sessionId, provider, modelId }, Math.max(this.requestTimeoutMs, 20_000));
+    }>("POST", "/sessions/model", { sessionId, provider, modelId }, Math.max(this.requestTimeoutMs, 40_000));
     return {
       provider: res?.data?.provider ?? res?.model?.provider ?? provider,
       id: res?.data?.id ?? res?.model?.modelId ?? modelId
@@ -640,7 +645,7 @@ export class HubDaemonClient {
       "POST",
       "/sessions/thinking",
       { sessionId, level },
-      Math.max(this.requestTimeoutMs, 20_000)
+      Math.max(this.requestTimeoutMs, 40_000)
     );
     return typeof res?.thinkingLevel === "string" && res.thinkingLevel.trim()
       ? res.thinkingLevel.trim()
@@ -735,7 +740,7 @@ export class HubDaemonClient {
       ok: boolean;
       removed?: number;
       rules?: SessionApprovalRuleItem[];
-    }>("POST", "/approvals/rules/revoke", params);
+    }>("POST", "/approvals/rules/revoke", params, Math.max(this.requestTimeoutMs, 20_000));
     return {
       ok: true,
       removed: Number(res.removed ?? 0),

@@ -596,3 +596,105 @@ test("M14-6 UI: ChatThreadPane 与 ChatModeView 顶部分页哨兵 SSR 渲染验
     assert.equal(hiddenHtml.includes('data-testid="permission-mode-banner"'), false, `${mode}/${loc} 不应渲染顶部告警横幅`);
   }
 });
+
+test("sessionForkOperation clamps zen and unauthorized bypass to default while keeping valid inherited modes", async (t) => {
+  const forkOutDir = path.join(cacheDir, "fork-perm");
+  await build({
+    entryPoints: [
+      path.join(repoRoot, "desktop/src/main/agent-bridge/session-rewind-fork.ts"),
+      path.join(repoRoot, "desktop/src/main/equaxis-services.ts")
+    ],
+    outbase: path.join(repoRoot, "desktop/src/main"),
+    outdir: forkOutDir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    alias: getProtocolEsbuildAlias(repoRoot),
+    external: ["electron", "ws", "@earendil-works/*", "fsevents"],
+    logLevel: "silent"
+  });
+  const { sessionForkOperation } = await import(
+    pathToFileURL(path.join(forkOutDir, "agent-bridge", "session-rewind-fork.mjs")).href
+  );
+  const { EquaxisServices } = await import(
+    pathToFileURL(path.join(forkOutDir, "equaxis-services.mjs")).href
+  );
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-fork-perm-"));
+  const settingsFile = path.join(tempDir, "desktop-settings.json");
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const makeCtx = (parentId, parentMode, { sandboxed, allowBypass }) => {
+    fs.writeFileSync(
+      settingsFile,
+      JSON.stringify({ version: 1, code: { allowBypassInSandbox: allowBypass } }),
+      "utf8"
+    );
+    const sessionPath = path.join(tempDir, `${parentId}.jsonl`);
+    const nowIso = new Date().toISOString();
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: parentId, timestamp: nowIso, cwd: tempDir }),
+      JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: nowIso, message: { role: "user", content: [{ type: "text", text: "hi" }] } })
+    ];
+    fs.writeFileSync(sessionPath, `${lines.join("\n")}\n`, "utf8");
+    const authorizedSessionPaths = new Set([sessionPath]);
+    const sessionFiles = new Map([[parentId, sessionPath]]);
+    const sessionModes = new Map([[parentId, parentMode]]);
+    const services = new EquaxisServices({ repoRoot });
+    services.isSandboxed = () => sandboxed;
+    const ctx = {
+      repoRoot,
+      settingsFile,
+      services,
+      loadPiModule: async () => ({ SessionManager }),
+      inMemorySessions: new Map(),
+      authorizedSessionPaths,
+      sessionFiles,
+      sessionModes,
+      getSessionPermissionMode: (id) => sessionModes.get(id) ?? "default",
+      stopSessionRuntime: async () => {},
+      sessionsRead: async ({ sessionPath: p }) => {
+        const first = JSON.parse(fs.readFileSync(p, "utf8").split("\n")[0]);
+        return {
+          session: {
+            id: first.id,
+            path: p,
+            cwd: tempDir,
+            permissionMode: sessionModes.get(first.id) ?? "default",
+            name: "fork",
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            messageCount: 1,
+            firstMessage: "hi",
+            isRunning: false
+          },
+          messages: []
+        };
+      }
+    };
+    return { ctx, sessionPath, sessionModes };
+  };
+
+  const zenFork = makeCtx("p-zen", "zen", { sandboxed: true, allowBypass: true });
+  const zenRes = await sessionForkOperation(zenFork.ctx, { sessionPath: zenFork.sessionPath });
+  assert.equal(zenFork.sessionModes.get(zenRes.session.id), "default");
+
+  const bypassUnsandboxed = makeCtx("p-b1", "bypass", { sandboxed: false, allowBypass: true });
+  const b1Res = await sessionForkOperation(bypassUnsandboxed.ctx, { sessionPath: bypassUnsandboxed.sessionPath });
+  assert.equal(bypassUnsandboxed.sessionModes.get(b1Res.session.id), "default");
+
+  const bypassSettingOff = makeCtx("p-b2", "bypass", { sandboxed: true, allowBypass: false });
+  const b2Res = await sessionForkOperation(bypassSettingOff.ctx, { sessionPath: bypassSettingOff.sessionPath });
+  assert.equal(bypassSettingOff.sessionModes.get(b2Res.session.id), "default");
+
+  const bypassAllowed = makeCtx("p-b3", "bypass", { sandboxed: true, allowBypass: true });
+  const b3Res = await sessionForkOperation(bypassAllowed.ctx, { sessionPath: bypassAllowed.sessionPath });
+  assert.equal(bypassAllowed.sessionModes.get(b3Res.session.id), "bypass");
+
+  const planFork = makeCtx("p-plan", "plan", { sandboxed: false, allowBypass: false });
+  const planRes = await sessionForkOperation(planFork.ctx, { sessionPath: planFork.sessionPath });
+  assert.equal(planFork.sessionModes.get(planRes.session.id), "plan");
+});
+

@@ -575,3 +575,75 @@ test("symlinked workspace cwd matches canonical realpath task.cwd in listSchedul
   assert.equal(executed.some((item) => item.id === id), true, "tickLocked must execute realpath task when workspace is registered via symlink");
   assert.equal(ran.length, 1);
 });
+
+test("upsertScheduledTask preserves persistentWorktree/worktreeBranchStrategy and exact budget hit marks budget_exceeded", async (t) => {
+  const { DesktopScheduleRunner, cleanup } = await loadScheduleRunner();
+  const { upsertScheduledTask } = await loadMainModule("desktop-extras");
+  t.after(cleanup);
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sched-persist-budget-"));
+  const ws = path.join(tempDir, "ws");
+  const schedFile = path.join(tempDir, "schedules.json");
+  const histFile = path.join(tempDir, "history.json");
+  fs.mkdirSync(ws, { recursive: true });
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+
+  const services = new EquaxisServices({ repoRoot });
+  const inserted = await upsertScheduledTask(
+    {
+      cwd: ws,
+      task: {
+        id: "exact-budget-task",
+        name: "Exact Budget",
+        schedule: "every 5m",
+        prompt: "Check budget",
+        cwd: ws,
+        isolatedWorktree: false,
+        persistentWorktree: true,
+        worktreeBranchStrategy: "persistent",
+        maxBudgetUsd: 1.5,
+        enabled: true
+      }
+    },
+    services,
+    schedFile
+  );
+  const taskAfterInsert = inserted.find((x) => x.id === "exact-budget-task");
+  assert.equal(taskAfterInsert?.persistentWorktree, true);
+  assert.equal(taskAfterInsert?.worktreeBranchStrategy, "persistent");
+
+  // Updating without resending persistentWorktree/worktreeBranchStrategy preserves previous values
+  const updated = await upsertScheduledTask(
+    {
+      cwd: ws,
+      task: {
+        id: "exact-budget-task",
+        name: "Exact Budget Renamed",
+        schedule: "every 5m",
+        prompt: "Check budget",
+        cwd: ws,
+        isolatedWorktree: false,
+        maxBudgetUsd: 1.5,
+        enabled: true
+      }
+    },
+    services,
+    schedFile
+  );
+  const taskAfterUpdate = updated.find((x) => x.id === "exact-budget-task");
+  assert.equal(taskAfterUpdate?.persistentWorktree, true);
+  assert.equal(taskAfterUpdate?.worktreeBranchStrategy, "persistent");
+
+  const runner = new DesktopScheduleRunner({
+    services,
+    schedulesFile: schedFile,
+    historyFile: histFile,
+    getWorkspaces: () => [ws],
+    executor: async () => ({ costUsd: 1.5 })
+  });
+  await runner.runTaskNow(ws, "exact-budget-task");
+  const hist = JSON.parse(fs.readFileSync(histFile, "utf8"));
+  const run = hist.runs?.find((r) => r.taskId === "exact-budget-task");
+  assert.equal(run?.status, "budget_exceeded");
+});
+

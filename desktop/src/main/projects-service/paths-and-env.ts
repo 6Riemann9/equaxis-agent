@@ -21,11 +21,21 @@ const DANGEROUS_ENV_KEYS = new Set<string>([
   "PATH",
   "PATHEXT",
   "NODE_OPTIONS",
+  "NODE_TLS_REJECT_UNAUTHORIZED",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
   "LD_PRELOAD",
   "LD_LIBRARY_PATH",
   "ELECTRON_RUN_AS_NODE",
   "COMSPEC",
   "SHELL",
+  "BASH_ENV",
+  "ENV",
+  "ZDOTDIR",
+  "PYTHONPATH",
+  "RUBYOPT",
+  "PERL5OPT",
   "HOME",
   "USERPROFILE",
   "APPDATA",
@@ -33,10 +43,27 @@ const DANGEROUS_ENV_KEYS = new Set<string>([
   "PI_CODING_AGENT_DIR",
   "TEMP",
   "TMP",
-  "TMPDIR"
+  "TMPDIR",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "GIT_EXEC_PATH",
+  "GIT_CONFIG"
 ]);
 
-const DANGEROUS_ENV_PREFIXES = ["DYLD_", "EQUAXIS_", "LD_"] as const;
+const DANGEROUS_ENV_PREFIXES = [
+  "DYLD_",
+  "EQUAXIS_",
+  "LD_",
+  "GIT_SSH",
+  "GIT_CONFIG_"
+] as const;
+
+const DANGEROUS_ENV_PATTERNS = [
+  /(?:^|_)BASE_URL$/,
+  /(?:^|_)API_BASE/
+] as const;
 
 const INTERNAL_WORKTREE_PATH_RE =
   /(?:^|\/)(?:\.pi\/runtime\/worktrees|\.equaxis\/runtime\/worktrees|\.equaxis\/projects\/[^/]+\/runtime\/worktrees|\.worktrees|\.equaxis\/worktrees)(?:\/|$)/;
@@ -181,7 +208,8 @@ export function isDangerousEnvKey(key: string): boolean {
   const upper = key.trim().toUpperCase();
   if (!upper) return false;
   if (DANGEROUS_ENV_KEYS.has(upper)) return true;
-  return DANGEROUS_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
+  if (DANGEROUS_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))) return true;
+  return DANGEROUS_ENV_PATTERNS.some((pattern) => pattern.test(upper));
 }
 
 /**
@@ -196,6 +224,7 @@ export function sanitizeProjectEnvEntries(
     for (const item of raw) {
       if (item && typeof item === "object") {
         const rec = item as Record<string, unknown>;
+        if (rec.enabled === false) continue;
         list.push({ key: rec.key, value: rec.value });
       }
     }

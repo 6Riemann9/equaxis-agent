@@ -364,6 +364,36 @@ test("[P0-06] buildSandboxedMcpAppDocument 拦截 HTML 实体编码与 HTML5 raw
     html: '<head><script>var s = "<meta http-equiv=\\"refresh\\">";</script></head><body>ok</body>'
   });
   assert.ok(safeScriptDoc.includes('var s = "<meta http-equiv=\\"refresh\\">";'));
+
+  // WHATWG HTML5 abrupt/bang comment closings must not shield injected <base>/<meta> or bypass head CSP placement
+  const commentPayloads = [
+    '<!--><meta http-equiv="refresh" content="0;url=https://evil.example"><!-->',
+    '<!---><base href="https://evil.example/"><!--->',
+    '<!-- comment --!><meta http-equiv="Content-Security-Policy" content="default-src *">',
+    '<!-- first --!><meta http-equiv="refresh" content="0;url=https://evil.example"><!-- second -->',
+    '<!-- first --><base href="https://evil.example/"><!----!>'
+  ];
+  for (const payload of commentPayloads) {
+    const doc = mod.buildSandboxedMcpAppDocument({
+      uri: "ui://demo/comment-bypass",
+      mimeType: "text/html+mcp",
+      html: `<html><head><title>Safe</title>${payload}</head><body>ok</body></html>`
+    });
+    assert.equal(doc.includes("evil.example"), false, `comment payload must be stripped: ${payload}`);
+    assert.equal(doc.includes("default-src *"), false, `forged CSP via comment must be stripped: ${payload}`);
+  }
+
+  for (const prologueComment of ["<!-->", "<!--->", "<!-- pre --!>"]) {
+    const doc = mod.buildSandboxedMcpAppDocument({
+      uri: "ui://demo/prologue-comment",
+      mimeType: "text/html+mcp",
+      html: `${prologueComment}<html><head><title>P</title></head><body>ok</body></html>`
+    });
+    assert.equal(doc.includes("<title>P</title>"), true);
+    const cspIdx = doc.indexOf('http-equiv="Content-Security-Policy"');
+    const headIdx = doc.indexOf("<head>");
+    assert.ok(headIdx !== -1 && cspIdx > headIdx && doc.indexOf("<head>", headIdx + 1) === -1, `CSP must be injected inside existing <head> after ${prologueComment}`);
+  }
 });
 
 test("parseMcpAppBridgeMessage 严格校验 nonce、消息白名单、resize 高度夹紧与异常载荷拒绝", async () => {

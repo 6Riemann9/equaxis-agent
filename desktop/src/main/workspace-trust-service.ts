@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { WorkspaceTrustStatus } from "../shared/protocol.js";
 import { renameSyncWithRetry } from "./extras/shared.js";
+import { resolveRepoRoot } from "./paths.js";
 
 const TRUST_SCHEMA_VERSION = 1;
 const BUILTIN_EXTENSION_NAMES = new Set([
@@ -116,6 +117,86 @@ function computeGitFingerprint(cwd: string): string | null {
   return crypto.createHash("sha256").update(`${origin}|${firstCommit}`).digest("hex");
 }
 
+function resolveGitDirectories(
+  canonicalPath: string
+): { repoRoot: string; repoKey: string; gitDir: string; commonDir: string } | null {
+  let cursor = canonicalPath;
+  while (true) {
+    const dotGit = path.join(cursor, ".git");
+    try {
+      const st = fs.lstatSync(dotGit);
+      let gitDir = "";
+      if (st.isDirectory() || st.isSymbolicLink()) {
+        const resolved = st.isSymbolicLink() ? fs.realpathSync.native(dotGit) : dotGit;
+        if (fs.existsSync(path.join(resolved, "HEAD"))) {
+          gitDir = resolved;
+        }
+      } else if (st.isFile()) {
+        const raw = fs.readFileSync(dotGit, "utf8");
+        const match = raw.match(/^\s*gitdir:\s*(.+?)\s*$/im);
+        if (match?.[1]) {
+          const candidate = path.resolve(cursor, match[1]);
+          if (fs.existsSync(path.join(candidate, "HEAD"))) {
+            gitDir = candidate;
+          }
+        }
+      }
+      if (gitDir) {
+        let commonDir = gitDir;
+        const commonDirFile = path.join(gitDir, "commondir");
+        if (fs.existsSync(commonDirFile)) {
+          const rel = fs.readFileSync(commonDirFile, "utf8").trim();
+          if (rel) {
+            commonDir = path.resolve(gitDir, rel);
+          }
+        }
+        const { storageKey: repoKey } = normalizeTrustPath(cursor);
+        return { repoRoot: cursor, repoKey, gitDir, commonDir };
+      }
+    } catch {
+      // catch-ok: 无权访问或不存在 .git 时继续向父目录探测。
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return null;
+}
+
+function resolveLinkedWorktreeMainRoot(
+  canonicalPath: string,
+  storageKey: string
+): { canonicalPath: string; storageKey: string } | null {
+  if (!canonicalPath || !fs.existsSync(canonicalPath)) return null;
+  const gitDirs = resolveGitDirectories(canonicalPath);
+  if (!gitDirs || gitDirs.repoKey !== storageKey || gitDirs.gitDir === gitDirs.commonDir) {
+    return null;
+  }
+  if (path.basename(gitDirs.commonDir).toLowerCase() !== ".git") {
+    return null;
+  }
+  try {
+    const backlinkPath = path.join(gitDirs.gitDir, "gitdir");
+    if (!fs.existsSync(backlinkPath)) return null;
+    const st = fs.statSync(backlinkPath);
+    if (!st.isFile() || st.size > 4096) return null;
+    const backlinkRaw = fs.readFileSync(backlinkPath, "utf8").trim();
+    if (!backlinkRaw) return null;
+    const resolvedBacklink = path.resolve(gitDirs.gitDir, backlinkRaw);
+    const expectedDotGit = path.join(canonicalPath, ".git");
+    if (
+      normalizeTrustPath(resolvedBacklink).storageKey !==
+      normalizeTrustPath(expectedDotGit).storageKey
+    ) {
+      return null;
+    }
+    return normalizeTrustPath(path.dirname(gitDirs.commonDir));
+  } catch {
+    // catch-ok: worktree backlink 不可读时按未继承处理（Fail-Closed）。
+    return null;
+  }
+}
+
 function inspectExecutableRisks(cwd: string): { hasExecutableConfig: boolean; riskItems: string[] } {
   const { canonicalPath } = normalizeTrustPath(cwd);
   const riskItems: string[] = [];
@@ -129,12 +210,17 @@ function inspectExecutableRisks(cwd: string): { hasExecutableConfig: boolean; ri
       // catch-ok: 单文件探测失败跳过，不影响其余风险检查。
     }
   }
+  const ownPkgStorageKey = normalizeTrustPath(resolveRepoRoot(import.meta.url)).storageKey;
+  const isOwnPackageRoot = normalizeTrustPath(canonicalPath).storageKey === ownPkgStorageKey;
   for (const dirName of [".equaxis", ".pi"]) {
     const extDir = path.join(canonicalPath, dirName, "extensions");
     try {
       if (fs.existsSync(extDir) && fs.statSync(extDir).isDirectory()) {
         for (const entry of fs.readdirSync(extDir, { withFileTypes: true })) {
-          if (entry.name.startsWith(".") || entry.name === "vendor" || BUILTIN_EXTENSION_NAMES.has(entry.name)) {
+          if (entry.name.startsWith(".") || entry.name === "vendor") {
+            continue;
+          }
+          if (isOwnPackageRoot && dirName === ".pi" && BUILTIN_EXTENSION_NAMES.has(entry.name)) {
             continue;
           }
           if (entry.isDirectory() || /\.(?:ts|tsx|js|mjs|cjs)$/i.test(entry.name)) {
@@ -167,7 +253,10 @@ function writeTrustStore(trustFile: string, entries: Record<string, TrustRecord>
   const resolved = path.resolve(trustFile);
   const dir = path.dirname(resolved);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = path.join(dir, `.trust-tmp-${process.pid}-${Date.now()}.json`);
+  const tmpPath = path.join(
+    dir,
+    `.trust-tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.json`
+  );
   const payload = `${JSON.stringify({ schemaVersion: TRUST_SCHEMA_VERSION, entries }, null, 2)}\n`;
   try {
     fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
@@ -200,7 +289,14 @@ export function getDesktopWorkspaceTrustStatus(
   const { hasExecutableConfig, riskItems } = inspectExecutableRisks(canonicalPath);
   const gitFingerprint = computeGitFingerprint(canonicalPath);
   const entries = readTrustStore(trustFile);
-  const record = entries[storageKey] ?? null;
+  let record = entries[storageKey] ?? null;
+  if (!record || typeof record !== "object") {
+    const linkedMain = resolveLinkedWorktreeMainRoot(canonicalPath, storageKey);
+    const mainRecord = linkedMain ? entries[linkedMain.storageKey] : null;
+    if (mainRecord && typeof mainRecord === "object") {
+      record = mainRecord;
+    }
+  }
 
   let trusted = false;
   let reason: WorkspaceTrustStatus["reason"] = "untrusted";

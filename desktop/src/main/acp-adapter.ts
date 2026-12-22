@@ -8,6 +8,7 @@ import { StringDecoder } from "node:string_decoder";
 import { shouldRequestPlanConfirmation } from "#protocol/plan-mode";
 import type {
   AgentStreamEvent,
+  ApprovalDecision,
   ApprovalItem,
   PermissionMode,
   ToolExecutionCard
@@ -169,6 +170,7 @@ export class AcpAdapter implements AgentBackend {
   private readonly spawnImpl: NonNullable<AcpAdapterOptions["spawnImpl"]>;
 
   private child: ChildProcessWithoutNullStreams | null = null;
+  private lastChildPid?: number;
   private stopping = false;
   private stdoutBuffer = "";
   private stderrBuffer = "";
@@ -189,6 +191,7 @@ export class AcpAdapter implements AgentBackend {
   private currentUserPrompt = "";
   private currentAssistantText = "";
   private turnHasTodoPlan = false;
+  private turnGeneration = 0;
   private currentModelLabel?: string;
   private thinkingLevel?: string;
   private agentInfo?: { name?: string; title?: string; version?: string };
@@ -339,6 +342,7 @@ export class AcpAdapter implements AgentBackend {
     this.currentUserPrompt = "";
     this.currentAssistantText = "";
     this.turnHasTodoPlan = false;
+    this.turnGeneration = 0;
     this.currentModelLabel =
       options.model?.provider && options.model?.modelId
         ? `${options.model.provider}/${options.model.modelId}`
@@ -362,11 +366,13 @@ export class AcpAdapter implements AgentBackend {
       cwd: resolvedCwd,
       env,
       windowsHide: true,
+      detached: process.platform !== "win32",
       shell: false,
       stdio: ["pipe", "pipe", "pipe"]
     });
 
     this.child = child;
+    this.lastChildPid = child.pid;
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
     const decodeChunk = (decoder: StringDecoder, chunk: unknown): string => {
@@ -523,52 +529,53 @@ export class AcpAdapter implements AgentBackend {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.turnGeneration += 1;
     const child = this.child;
+    const pid = child?.pid ?? this.lastChildPid;
     this.child = null;
+    this.lastChildPid = undefined;
     this.remoteSessionId = undefined;
     this.activeTools.clear();
     this.toolMessageByCallId.clear();
     this.isRunning = false;
+    this.currentMessageId = null;
     this.currentUserPrompt = "";
     this.currentAssistantText = "";
     this.turnHasTodoPlan = false;
     this.rejectAllPending(new Error("ACP client stopped"));
 
-    if (!child) {
-      this.stopping = false;
-      return;
-    }
-
-    const pid = child.pid;
-    try {
-      if (!child.stdin.destroyed && child.stdin.writable) {
-        child.stdin.end();
+    if (child) {
+      try {
+        if (!child.stdin.destroyed && child.stdin.writable) {
+          child.stdin.end();
+        }
+      } catch {
+        // catch-ok: 停止后端时 stdin 可能已提前关闭
       }
-    } catch {
-      // catch-ok: 停止后端时 stdin 可能已提前关闭
-    }
 
-    if (child.exitCode === null && child.signalCode === null) {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 400);
-        timer.unref?.();
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
+      if (child.exitCode === null && child.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 400);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
         });
+      }
+
+      try {
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+      } catch {
+        // catch-ok: 销毁子进程 stdio 流句柄时可能已被回收
+      }
+    }
+
+    if (pid) {
+      await killProcessTreeSafe(pid, { repoRoot: this.repoRoot }).catch(() => {
+        // catch-ok: 子进程树可能已自然退出，忽略树清理异常
       });
-    }
-
-    try {
-      child.stdin.destroy();
-      child.stdout.destroy();
-      child.stderr.destroy();
-    } catch {
-      // catch-ok: 销毁子进程 stdio 流句柄时可能已被回收
-    }
-
-    if (child.exitCode === null && child.signalCode === null && pid) {
-      await killProcessTreeSafe(pid, { repoRoot: this.repoRoot }).catch(() => {});
     }
     this.stopping = false;
   }
@@ -589,6 +596,7 @@ export class AcpAdapter implements AgentBackend {
       }
     }
 
+    const turnGen = ++this.turnGeneration;
     this.currentMessageId = null;
     this.lastAssistantMessageId = null;
     this.currentUserPrompt = String(params.message ?? "");
@@ -609,8 +617,15 @@ export class AcpAdapter implements AgentBackend {
         this.promptTimeoutMs
       );
 
+      const stopReason = String(result?.stopReason ?? "end_turn");
+      if (this.turnGeneration !== turnGen) {
+        return {
+          disposition: "started",
+          stopReason: typeof result?.stopReason === "string" ? result.stopReason : "end_turn"
+        };
+      }
+
       if (this.currentMessageId) {
-        const stopReason = String(result?.stopReason ?? "end_turn");
         const aborted = stopReason === "cancelled" || stopReason === "refusal";
         const planPending =
           this.permissionMode === "plan" &&
@@ -625,6 +640,7 @@ export class AcpAdapter implements AgentBackend {
           sessionId: this.sessionId,
           type: "message_end",
           messageId: this.currentMessageId,
+          ...(aborted ? { aborted: true } : {}),
           ...(planPending ? { planPending: true } : {})
         });
         this.currentMessageId = null;
@@ -646,14 +662,17 @@ export class AcpAdapter implements AgentBackend {
         stopReason: typeof result?.stopReason === "string" ? result.stopReason : "end_turn"
       };
     } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      const formatted = isCredentialErrorText(raw) ? formatCredentialHint(raw) : raw;
+      if (this.turnGeneration !== turnGen) {
+        throw new Error(formatted);
+      }
       this.currentMessageId = null;
       this.currentUserPrompt = "";
       this.currentAssistantText = "";
       this.turnHasTodoPlan = false;
       this.activeTools.clear();
       this.toolMessageByCallId.clear();
-      const raw = err instanceof Error ? err.message : String(err);
-      const formatted = isCredentialErrorText(raw) ? formatCredentialHint(raw) : raw;
       this.emit({ sessionId: this.sessionId, type: "error", message: formatted });
       if (this.isRunning) {
         this.isRunning = false;
@@ -700,12 +719,15 @@ export class AcpAdapter implements AgentBackend {
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
-    this.permissionMode = mode;
-    if (!this.isAlive() || !this.remoteSessionId) return;
+    if (!this.isAlive() || !this.remoteSessionId) {
+      this.permissionMode = mode;
+      return;
+    }
     await this.sendRequest("session/set_mode", {
       sessionId: this.remoteSessionId,
       modeId: mode
     });
+    this.permissionMode = mode;
   }
 
   async getState(): Promise<AgentBackendState> {
@@ -719,7 +741,7 @@ export class AcpAdapter implements AgentBackend {
     };
   }
 
-  resolveApprovalDialog(approvalId: string, decision: "approve" | "deny"): boolean {
+  resolveApprovalDialog(approvalId: string, decision: ApprovalDecision): boolean {
     const entry = this.pendingPermissions.get(approvalId);
     if (!entry) return false;
 
@@ -727,24 +749,34 @@ export class AcpAdapter implements AgentBackend {
     this.pendingPermissions.delete(approvalId);
 
     const outcome =
-      decision === "approve"
+      decision === "approve_session"
         ? (() => {
             const chosen =
-              entry.options.find(
-                (opt) => opt.kind === "allow_once" || opt.kind === "allow_always"
-              ) ?? entry.options[0];
+              entry.options.find((opt) => opt.kind === "allow_always") ??
+              entry.options.find((opt) => opt.kind === "allow_once") ??
+              entry.options[0];
             return chosen?.optionId
               ? { outcome: "selected", optionId: chosen.optionId }
               : { outcome: "cancelled" };
           })()
-        : (() => {
-            const rejectOpt = entry.options.find(
-              (opt) => opt.kind === "reject_once" || opt.kind === "reject_always"
-            );
-            return rejectOpt?.optionId
-              ? { outcome: "selected", optionId: rejectOpt.optionId }
-              : { outcome: "cancelled" };
-          })();
+        : decision === "approve"
+          ? (() => {
+              const chosen =
+                entry.options.find(
+                  (opt) => opt.kind === "allow_once" || opt.kind === "allow_always"
+                ) ?? entry.options[0];
+              return chosen?.optionId
+                ? { outcome: "selected", optionId: chosen.optionId }
+                : { outcome: "cancelled" };
+            })()
+          : (() => {
+              const rejectOpt = entry.options.find(
+                (opt) => opt.kind === "reject_once" || opt.kind === "reject_always"
+              );
+              return rejectOpt?.optionId
+                ? { outcome: "selected", optionId: rejectOpt.optionId }
+                : { outcome: "cancelled" };
+            })();
 
     this.writeJsonLine({
       jsonrpc: "2.0",
@@ -927,7 +959,6 @@ export class AcpAdapter implements AgentBackend {
       }
 
       if (
-        this.permissionMode === "auto" ||
         this.permissionMode === "zen" ||
         (this.permissionMode === "bypass" && this.isSandboxedFn())
       ) {

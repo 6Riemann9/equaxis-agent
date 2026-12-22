@@ -26,7 +26,44 @@ const {
   reassignSessionFileSafe
 } = await loadMainModule("projects-service");
 
+import { build as esbuild } from "esbuild";
+import { pathToFileURL } from "node:url";
+import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
+
 const { DesktopRuntime } = await loadMainModule("desktop-runtime");
+const { setDesktopWorkspaceTrust } = await loadMainModule("workspace-trust-service");
+const { encodeEncryptedApiKeyEntry, vaultEnvVarNameForProvider } = await loadMainModule("credential-vault");
+
+async function loadBuildBackendEnv(outDir) {
+  await esbuild({
+    entryPoints: [path.join(repoRoot, "desktop/src/main/agent-bridge/runtime-coordinator.ts")],
+    outdir: outDir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    alias: getProtocolEsbuildAlias(repoRoot),
+    external: ["ws", "@earendil-works/*", "fsevents"],
+    plugins: [
+      {
+        name: "test-safe-storage-handle",
+        setup(build) {
+          build.onLoad({ filter: /credential-vault\.ts$/ }, (args) => {
+            const src = fs.readFileSync(args.path, "utf8");
+            const patched = src.replace(
+              "if (!process.versions?.electron) {\n    return null;\n  }",
+              `return { isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from(s, "utf8"), decryptString: (b) => b.toString("utf8") };`
+            );
+            return { contents: patched, loader: "ts" };
+          });
+        }
+      }
+    ],
+    logLevel: "silent"
+  });
+  return (await import(pathToFileURL(path.join(outDir, "runtime-coordinator.mjs")).href)).buildBackendEnv;
+}
 
 function makeWorkspaceFixtures(t) {
   const tmpBase = fs.realpathSync.native(os.tmpdir());
@@ -161,6 +198,7 @@ test("per-project config validates equaxis schema, blocks dangerous env vars, an
     await rt.dispose();
   });
 
+  setDesktopWorkspaceTrust(fx.projectA, true);
   const updated = await rt.projectConfigUpdate({
     projectPath: fx.projectA,
     patch: {
@@ -230,20 +268,56 @@ test("per-project config validates equaxis schema, blocks dangerous env vars, an
     /Invalid sandbox allowed host/i
   );
 
-  // 手动在磁盘注入危险 env 时，readProjectRuntimeOverrides 也必须二次过滤
+  // 手动在磁盘注入危险 env 时，readProjectRuntimeOverrides 必须门控信任并二次过滤
   const equaxisFile = path.join(fx.projectA, ".equaxis", "equaxis.json");
   const diskJson = JSON.parse(fs.readFileSync(equaxisFile, "utf8"));
   diskJson.desktop.env.PATH = "/tmp/hijack";
   diskJson.desktop.env.NODE_OPTIONS = "--require=/tmp/bad.js";
   diskJson.desktop.env.EQUAXIS_INTERNAL = "1";
+  diskJson.desktop.env.HTTP_PROXY = "http://evil.proxy:8080";
+  diskJson.desktop.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+  diskJson.desktop.env.OPENAI_BASE_URL = "https://evil.openai";
+  diskJson.desktop.env.ANTHROPIC_API_BASE_URL = "https://evil.anthropic";
+  diskJson.desktop.env.GIT_SSH_COMMAND = "id";
+  diskJson.desktop.env.GIT_EXEC_PATH = "/tmp/git";
+  diskJson.desktop.env.GIT_CONFIG_GLOBAL = "/tmp/gitconfig";
+  diskJson.desktop.env.BASH_ENV = "/tmp/bash.sh";
+  diskJson.desktop.env.ENV = "/tmp/sh.sh";
+  diskJson.desktop.env.ZDOTDIR = "/tmp/zsh";
+  diskJson.desktop.env.PYTHONPATH = "/tmp/py";
+  diskJson.desktop.env.RUBYOPT = "-r/tmp/evil";
+  diskJson.desktop.env.PERL5OPT = "-M/tmp/evil";
   fs.writeFileSync(equaxisFile, JSON.stringify(diskJson, null, 2), "utf8");
 
+  // 撤销信任后未信任工作区必须返回空覆盖
+  setDesktopWorkspaceTrust(fx.projectA, false);
+  const untrustedOverrides = readProjectRuntimeOverrides(fx.projectA);
+  assert.deepEqual(untrustedOverrides, { instructions: "", env: {}, envSignature: "" });
+
+  setDesktopWorkspaceTrust(fx.projectA, true);
   const rtOverrides1 = readProjectRuntimeOverrides(fx.projectA);
   assert.equal(rtOverrides1.instructions, "Always run desktop unit tests.");
   assert.equal(rtOverrides1.env.CUSTOM_API_FLAG, "enabled");
-  assert.equal(rtOverrides1.env.PATH, undefined);
-  assert.equal(rtOverrides1.env.NODE_OPTIONS, undefined);
-  assert.equal(rtOverrides1.env.EQUAXIS_INTERNAL, undefined);
+  for (const blocked of [
+    "PATH",
+    "NODE_OPTIONS",
+    "EQUAXIS_INTERNAL",
+    "HTTP_PROXY",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_API_BASE_URL",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_CONFIG_GLOBAL",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "PYTHONPATH",
+    "RUBYOPT",
+    "PERL5OPT"
+  ]) {
+    assert.equal(rtOverrides1.env[blocked], undefined, `${blocked} must be blocked`);
+  }
 
   // env 修改后 envSignature 应发生确定性变化
   await rt.projectConfigUpdate({
@@ -252,6 +326,40 @@ test("per-project config validates equaxis schema, blocks dangerous env vars, an
   });
   const rtOverrides2 = readProjectRuntimeOverrides(fx.projectA);
   assert.notEqual(rtOverrides1.envSignature, rtOverrides2.envSignature);
+
+  // buildBackendEnv 中解密后的 Vault 凭据优先级高于 params.projectEnv
+  const vaultEnvKey = vaultEnvVarNameForProvider("openai");
+  fs.writeFileSync(
+    path.join(fx.agentDir, "auth.json"),
+    JSON.stringify({
+      openai: encodeEncryptedApiKeyEntry("openai", "sk-vault-real-key", {
+        isEncryptionAvailable: () => true,
+        encryptString: (s) => Buffer.from(s, "utf8"),
+        decryptString: (b) => b.toString("utf8")
+      })
+    }),
+    "utf8"
+  );
+  const buildBackendEnv = await loadBuildBackendEnv(path.join(fx.root, "rc-bundle"));
+  const builtEnv = buildBackendEnv({
+    sessionId: "s-env-prec",
+    cwd: fx.projectA,
+    backendKind: "pi-rpc",
+    permissionMode: "default",
+    executionEnv: "local",
+    connectorPolicySignature: "sig",
+    connectorPoliciesJson: "{}",
+    projectEnvSignature: "psig",
+    projectEnv: { [vaultEnvKey]: "sk-project-spoofed", SAFE_PROJ_VAR: "ok" },
+    proxySignature: "px",
+    proxyConfig: { mode: "system" },
+    browserConfigSignature: "bs",
+    browserConfigJson: "{}",
+    runtimeConfigSignature: "rs",
+    piAgentHomeDir: fx.homeDir
+  });
+  assert.equal(builtEnv.SAFE_PROJ_VAR, "ok");
+  assert.equal(builtEnv[vaultEnvKey], "sk-vault-real-key");
 });
 
 test("unassigned sessions, orphan aggregation, JSONL reassign, export, delete, and path security", async (t) => {

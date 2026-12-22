@@ -533,3 +533,189 @@ test("AgentBridge orchestrates AcpAdapter via registered backend factory and kee
     true
   );
 });
+
+test("AcpAdapter enforces auto approval escalation, approve_session preference, setMode atomicity, turn generation isolation, and grandchild kill on stop", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-hardening-"));
+  const serverPath = path.join(tempDir, "hardening-acp.mjs");
+  const grandchildPidFile = path.join(tempDir, "grandchild.pid");
+  fs.writeFileSync(
+    serverPath,
+    `
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import readline from "node:readline";
+
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+let permWaiter = null;
+let slowPromptIds = [];
+
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id && permWaiter && !msg.method) {
+    const w = permWaiter;
+    permWaiter = null;
+    w(msg.result);
+    return;
+  }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "hard-1", modes: { currentModeId: "default" } } });
+    return;
+  }
+  if (msg.method === "session/set_mode") {
+    if (msg.params?.modeId === "invalidMode") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Unsupported mode" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    // Intentionally delay old prompt cancellation response so next prompt starts first
+    const ids = slowPromptIds.splice(0);
+    setTimeout(() => {
+      for (const pid of ids) {
+        send({ jsonrpc: "2.0", id: pid, result: { stopReason: "cancelled" } });
+      }
+    }, 120);
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text ?? "";
+    if (text === "perm-auto" || text === "perm-session-always" || text === "perm-session-once") {
+      const options = text === "perm-session-once"
+        ? [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }]
+        : [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "allow-always", name: "Allow always", kind: "allow_always" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }];
+      permWaiter = (result) => {
+        const out = result?.outcome?.optionId ?? result?.outcome?.outcome ?? "none";
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "hard-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "outcome=" + out } } } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      };
+      send({ jsonrpc: "2.0", id: "p-" + text, method: "session/request_permission", params: { toolCall: { toolCallId: "tc-" + text, title: "bash", rawInput: { command: "rm -rf /tmp/x" } }, options } });
+      return;
+    }
+    if (text === "cancel-aborted") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "hard-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial" } } } });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled" } });
+      return;
+    }
+    if (text === "slow-turn-1") {
+      slowPromptIds.push(msg.id);
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "hard-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "turn1" } } } });
+      return;
+    }
+    if (text === "fast-turn-2") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "hard-1", update: { sessionUpdate: "tool_call", toolCallId: "tool-t2", title: "read", status: "in_progress" } } });
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "hard-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "turn2-done" } } } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }, 220);
+      return;
+    }
+    if (text === "spawn-grandchild-and-exit") {
+      const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
+      fs.writeFileSync(${JSON.stringify(grandchildPidFile)}, String(child.pid), "utf8");
+      child.unref();
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      setTimeout(() => process.exit(0), 20);
+      return;
+    }
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+
+  const adapter = new AcpAdapter({ command: process.execPath, args: [serverPath], repoRoot });
+  const events = [];
+  const unsub = adapter.onEvent((ev) => events.push(ev));
+  t.after(async () => {
+    unsub();
+    if (fs.existsSync(grandchildPidFile)) {
+      const gpid = Number(fs.readFileSync(grandchildPidFile, "utf8").trim());
+      if (Number.isInteger(gpid) && gpid > 1) {
+        try { process.kill(gpid, "SIGKILL"); } catch { /* catch-ok: 测试清理兜底 */ }
+      }
+    }
+    await adapter.stop();
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  await adapter.start({ sessionId: "hard-sess", cwd: tempDir, permissionMode: "default" });
+
+  // 1) setMode failure must NOT mutate local permissionMode
+  await adapter.setMode("auto");
+  assert.equal((await adapter.getState()).permissionMode, "auto");
+  await assert.rejects(() => adapter.setMode("invalidMode"), /Unsupported mode/);
+  assert.equal((await adapter.getState()).permissionMode, "auto");
+
+  const waitForApproval = async (id) => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (events.some((e) => e.type === "approval_requested" && e.approval.id === id)) return;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error(`Timed out waiting for approval ${id}`);
+  };
+
+  // 2) auto mode must NOT auto-approve high-risk permission requests
+  events.length = 0;
+  const autoP = adapter.prompt({ message: "perm-auto" });
+  await waitForApproval("tc-perm-auto");
+  assert.equal(adapter.resolveApprovalDialog("tc-perm-auto", "approve_session"), true);
+  await autoP;
+  assert.match(events.find((e) => e.type === "text_delta")?.delta ?? "", /outcome=allow-always/);
+
+  // 3) approve_session falls back to allow_once when allow_always is absent
+  events.length = 0;
+  const onceP = adapter.prompt({ message: "perm-session-once" });
+  await waitForApproval("tc-perm-session-once");
+  assert.equal(adapter.resolveApprovalDialog("tc-perm-session-once", "approve_session"), true);
+  await onceP;
+  assert.match(events.find((e) => e.type === "text_delta")?.delta ?? "", /outcome=allow-once/);
+
+  // 4) cancelled prompt emits aborted: true on message_end
+  events.length = 0;
+  await adapter.prompt({ message: "cancel-aborted" });
+  const abortedEnd = events.find((e) => e.type === "message_end");
+  assert.equal(abortedEnd?.aborted, true);
+
+  // 5) abort() + immediate next prompt(): stale turn 1 settlement must NOT clobber turn 2
+  events.length = 0;
+  const turn1 = adapter.prompt({ message: "slow-turn-1" });
+  await new Promise((r) => setTimeout(r, 30));
+  await adapter.abort();
+  const turn2 = adapter.prompt({ message: "fast-turn-2" });
+  await turn1;
+  // Wait briefly after turn1 resolved (120ms) while turn2 is still running (220ms)
+  assert.equal((await adapter.getState()).isRunning, true, "stale turn1 settlement must not clear turn2 isRunning");
+  assert.equal(events.some((e) => e.type === "agent_end"), false, "stale turn1 must not emit agent_end over turn2");
+  await turn2;
+  assert.equal((await adapter.getState()).isRunning, false);
+  assert.ok(events.some((e) => e.type === "text_delta" && e.delta === "turn2-done"));
+
+  // 6) stop() invokes killProcessTreeSafe even if wrapper exited quickly (grandchild cleanup)
+  await adapter.prompt({ message: "spawn-grandchild-and-exit" });
+  await new Promise((r) => setTimeout(r, 80));
+  const gpid = Number(fs.readFileSync(grandchildPidFile, "utf8").trim());
+  assert.ok(Number.isInteger(gpid) && gpid > 1);
+  await adapter.stop();
+  let alive = true;
+  const reapDeadline = Date.now() + 500;
+  while (Date.now() < reapDeadline) {
+    try {
+      process.kill(gpid, 0);
+      await new Promise((r) => setTimeout(r, 15));
+    } catch {
+      // catch-ok: ESRCH 表示孙进程已被进程树清理
+      alive = false;
+      break;
+    }
+  }
+  assert.equal(alive, false, "stop() must kill descendant tree even when wrapper already exited");
+});
+

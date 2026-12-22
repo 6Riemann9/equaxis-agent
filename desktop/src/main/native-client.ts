@@ -270,7 +270,8 @@ export class NativeClient {
   private startPromise: Promise<void> | null = null;
   private disposed = false;
   private nextRequestId = 0;
-  private stdoutBuffer = "";
+  private stdoutChunks: string[] = [];
+  private stdoutBufferedLength = 0;
   private stderrBuffer = "";
   private lastMalformedStdoutWarnAt = 0;
   private suppressedMalformedStdoutCount = 0;
@@ -312,21 +313,48 @@ export class NativeClient {
 
   private handleStdoutChunk(chunk: string): void {
     const maxStdoutBytes = 16 * 1024 * 1024;
-    if (this.stdoutBuffer.length + chunk.length > maxStdoutBytes) {
+    if (this.stdoutBufferedLength + chunk.length > maxStdoutBytes) {
       this.warnMalformedStdoutLine(
         chunk.slice(0, 200),
         `stdout frame exceeded ${maxStdoutBytes} bytes limit`
       );
-      this.stdoutBuffer = "";
+      this.stdoutChunks = [];
+      this.stdoutBufferedLength = 0;
       this.rejectAllPending(new Error("Native stdout buffer limit exceeded"));
       return;
     }
-    this.stdoutBuffer += chunk;
-    while (true) {
-      const newlineIndex = this.stdoutBuffer.indexOf("\n");
-      if (newlineIndex === -1) break;
-      const rawLine = this.stdoutBuffer.slice(0, newlineIndex).replace(/\r$/, "").trim();
-      this.stdoutBuffer = this.stdoutBuffer.slice(newlineIndex + 1);
+    let searchFrom = 0;
+    let newlineIndex = chunk.indexOf("\n", searchFrom);
+    if (newlineIndex === -1) {
+      if (chunk.length > 0) {
+        this.stdoutChunks.push(chunk);
+        this.stdoutBufferedLength += chunk.length;
+      }
+      return;
+    }
+
+    const firstRaw =
+      this.stdoutChunks.length > 0
+        ? [...this.stdoutChunks, chunk.slice(0, newlineIndex)].join("")
+        : chunk.slice(0, newlineIndex);
+    this.stdoutChunks = [];
+    this.stdoutBufferedLength = 0;
+    const firstLine = firstRaw.replace(/\r$/, "").trim();
+    if (firstLine) {
+      this.handleLine(firstLine);
+    }
+    searchFrom = newlineIndex + 1;
+
+    while (searchFrom < chunk.length) {
+      newlineIndex = chunk.indexOf("\n", searchFrom);
+      if (newlineIndex === -1) {
+        const tail = chunk.slice(searchFrom);
+        this.stdoutChunks.push(tail);
+        this.stdoutBufferedLength = tail.length;
+        return;
+      }
+      const rawLine = chunk.slice(searchFrom, newlineIndex).replace(/\r$/, "").trim();
+      searchFrom = newlineIndex + 1;
       if (!rawLine) continue;
       this.handleLine(rawLine);
     }
@@ -440,7 +468,8 @@ export class NativeClient {
       }
 
       const binaryPath = resolution.path;
-      this.stdoutBuffer = "";
+      this.stdoutChunks = [];
+      this.stdoutBufferedLength = 0;
       this.stderrBuffer = "";
       this.lastMalformedStdoutWarnAt = 0;
       this.suppressedMalformedStdoutCount = 0;
@@ -473,9 +502,14 @@ export class NativeClient {
 
       const startupResult = await new Promise<Error | null>((resolve) => {
         let settled = false;
+        let spawnTimer: ReturnType<typeof setTimeout> | null = null;
         const done = (err: Error | null) => {
           if (settled) return;
           settled = true;
+          if (spawnTimer !== null) {
+            clearTimeout(spawnTimer);
+            spawnTimer = null;
+          }
           resolve(err);
         };
 
@@ -504,7 +538,7 @@ export class NativeClient {
 
         // spawn 事件（Node 15+）或微延时确认未立即失败退出
         child.once("spawn", () => {
-          setTimeout(() => done(null), 15).unref?.();
+          spawnTimer = setTimeout(() => done(null), 15);
         });
       });
 
@@ -639,20 +673,11 @@ export class NativeClient {
     return Array.isArray(result?.worktrees) ? result.worktrees : [];
   }
 
-  async gitWorktreeCreate(params: {
-    cwd: string;
-    branch: string;
-    dirName?: string;
-    includeSync?: boolean;
-  }): Promise<GitWorktreeCreateResult> {
+  async gitWorktreeCreate(params: { cwd: string; branch: string; dirName?: string; includeSync?: boolean }): Promise<GitWorktreeCreateResult> {
     return await this.request<GitWorktreeCreateResult>("git.worktree.create", params);
   }
 
-  async gitWorktreeRemove(params: {
-    cwd: string;
-    worktreePath: string;
-    force?: boolean;
-  }): Promise<{ ok: boolean }> {
+  async gitWorktreeRemove(params: { cwd: string; worktreePath: string; force?: boolean }): Promise<{ ok: boolean }> {
     return await this.request<{ ok: boolean }>("git.worktree.remove", params);
   }
 
@@ -669,55 +694,27 @@ export class NativeClient {
   }
 
   /** 创建整仓影子快照（含 untracked 与 Bash 命令副作用） */
-  async checkpointSnapshot(params: {
-    cwd: string;
-    shadowDir?: string;
-    label?: string;
-    maxFileBytes?: number;
-  }): Promise<ShadowCheckpointSnapshotResult> {
+  async checkpointSnapshot(params: { cwd: string; shadowDir?: string; label?: string; maxFileBytes?: number }): Promise<ShadowCheckpointSnapshotResult> {
     return await this.request<ShadowCheckpointSnapshotResult>("checkpoint.snapshot", params);
   }
 
   /** 按时间倒序列出工作区影子快照元数据 */
-  async checkpointList(params: {
-    cwd: string;
-    shadowDir?: string;
-    limit?: number;
-  }): Promise<ShadowCheckpointListResult> {
+  async checkpointList(params: { cwd: string; shadowDir?: string; limit?: number }): Promise<ShadowCheckpointListResult> {
     return await this.request<ShadowCheckpointListResult>("checkpoint.list", params);
   }
 
   /** 对比快照与当前工作区或另一快照之间的 Diff */
-  async checkpointDiff(params: {
-    cwd: string;
-    from: string;
-    to?: string;
-    shadowDir?: string;
-    maxDiffBytes?: number;
-    maxFileBytes?: number;
-  }): Promise<ShadowCheckpointDiffResult> {
+  async checkpointDiff(params: { cwd: string; from: string; to?: string; shadowDir?: string; maxDiffBytes?: number; maxFileBytes?: number }): Promise<ShadowCheckpointDiffResult> {
     return await this.request<ShadowCheckpointDiffResult>("checkpoint.diff", params);
   }
 
   /** 原子恢复工作区至目标影子快照（支持 dryRun） */
-  async checkpointRestore(params: {
-    cwd: string;
-    id: string;
-    dryRun?: boolean;
-    previewHash?: string;
-    shadowDir?: string;
-    maxFileBytes?: number;
-  }): Promise<ShadowCheckpointRestoreResult> {
+  async checkpointRestore(params: { cwd: string; id: string; dryRun?: boolean; previewHash?: string; shadowDir?: string; maxFileBytes?: number }): Promise<ShadowCheckpointRestoreResult> {
     const method = params.dryRun ? "checkpoint.restore" : "checkpoint.restoreVerified";
     return await this.request<ShadowCheckpointRestoreResult>(method, params);
   }
 
-  async ptySpawn(params: {
-    cwd: string;
-    cols: number;
-    rows: number;
-    shell?: string;
-  }): Promise<PtySpawnResult> {
+  async ptySpawn(params: { cwd: string; cols: number; rows: number; shell?: string }): Promise<PtySpawnResult> {
     const res = await this.request<PtySpawnResult>("pty.spawn", params);
     this.activePtyIds.add(res.id);
     return res;
@@ -741,9 +738,7 @@ export class NativeClient {
 
   onPtyData(listener: (event: PtyDataEvent) => void): () => void {
     this.ptyDataListeners.add(listener);
-    return () => {
-      this.ptyDataListeners.delete(listener);
-    };
+    return () => { this.ptyDataListeners.delete(listener); };
   }
 
   onPtyExit(listener: (event: PtyExitEvent) => void): () => void {
@@ -755,6 +750,8 @@ export class NativeClient {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.stdoutChunks = [];
+    this.stdoutBufferedLength = 0;
     this.activePtyIds.clear();
     this.rejectAllPending(new Error("NativeClient disposed"));
 
@@ -777,7 +774,6 @@ export class NativeClient {
         const timer = setTimeout(() => {
           resolve();
         }, 300);
-        timer.unref?.();
         child.once("exit", () => {
           clearTimeout(timer);
           resolve();

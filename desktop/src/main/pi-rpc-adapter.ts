@@ -79,12 +79,16 @@ export async function stopRpcClientSafe(rpc: PiRpcClientInstance, repoRoot: stri
   const closePromise =
     proc && typeof proc.once === "function" && proc.exitCode === null && proc.signalCode === null
       ? new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 600);
-          timer.unref?.();
-          proc.once!("close", () => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
             clearTimeout(timer);
             resolve();
-          });
+          };
+          const timer = setTimeout(done, 600);
+          proc.once!("close", done);
+          proc.once!("exit", done);
         })
       : Promise.resolve();
 

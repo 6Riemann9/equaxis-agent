@@ -284,6 +284,10 @@ export function buildUserPreferencesBlock(params: {
   projectOverrides: ProjectRuntimeOverrides;
 }): string {
   const prefParts: string[] = [];
+  const workRole = params.desktopSettings.profile.workRole?.trim();
+  if (workRole) {
+    prefParts.push(`User role: ${workRole}`);
+  }
   if (params.desktopSettings.profile.globalInstructions.trim()) {
     prefParts.push(`User instructions:\n${params.desktopSettings.profile.globalInstructions.trim()}`);
   }

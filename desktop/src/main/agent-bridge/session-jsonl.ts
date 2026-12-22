@@ -69,6 +69,12 @@ export interface SessionRewindForkContext {
     cwd?: string,
     cache?: Map<string, PermissionMode>
   ) => PermissionMode;
+  repoRoot?: string;
+  settingsFile?: string;
+  services?: {
+    isSandboxed: () => boolean;
+    loadConfigSafe: (cwd: string) => Promise<{ reliability?: Record<string, unknown> } | null | undefined>;
+  };
   stopSessionRuntime: (sessionId: string) => Promise<void>;
   sessionsRead: (params: {
     sessionPath: string;

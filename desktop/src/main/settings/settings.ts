@@ -315,7 +315,7 @@ function sanitizeCodeSection(rawCode: unknown, out: DesktopSettings["code"]): bo
   }
   if (typeof c.recoverTextQueueOnReload === "boolean") out.recoverTextQueueOnReload = c.recoverTextQueueOnReload;
   if (isEnumValue(VALID_PERMISSION_MODES, c.defaultPermissionMode)) {
-    out.defaultPermissionMode = c.defaultPermissionMode;
+    out.defaultPermissionMode = c.defaultPermissionMode === "zen" ? "default" : c.defaultPermissionMode;
   }
   if (typeof c.allowBypassInSandbox === "boolean") out.allowBypassInSandbox = c.allowBypassInSandbox;
   if (typeof c.parallelWorkflows === "boolean") out.parallelWorkflows = c.parallelWorkflows;

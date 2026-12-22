@@ -560,6 +560,9 @@ export class AgentBridge {
 
   private getSessionRewindForkContext(): SessionRewindForkContext {
     return {
+      repoRoot: this.repoRoot,
+      settingsFile: this.settingsFile,
+      services: this.services,
       loadPiModule: () => this.loadPiModule(),
       piAgentHomeDir: this.piAgentHomeDir,
       inMemorySessions: this.inMemorySessions,

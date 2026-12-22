@@ -88,9 +88,10 @@ test("readDesktopSettings and updateDesktopSettings validate fields and persist 
   assert.equal(afterBad.code.midTurnSendMode, "steer");
   assert.equal(afterBad.code.defaultPermissionMode, "auto");
 
-  // zen 模式合法持久化和回读
+  // zen 模式需单会话显式确认，禁止作为全局默认模式持久化（收敛为 default）
   const withZen = updateDesktopSettings({ code: { defaultPermissionMode: "zen" } }, settingsFile);
-  assert.equal(withZen.code.defaultPermissionMode, "zen");
+  assert.equal(withZen.code.defaultPermissionMode, "default");
+  assert.equal(readDesktopSettings(settingsFile).code.defaultPermissionMode, "default");
 });
 
 test("Appearance persists local font families independently and rejects malformed CSS names", (t) => {

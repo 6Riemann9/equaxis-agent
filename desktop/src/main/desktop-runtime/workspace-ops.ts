@@ -21,6 +21,7 @@ import type { WorkspaceAuthManager } from "./workspace-auth.js";
 
 export interface WorkspaceOpsContext {
   repoRoot: string;
+  settingsFile: string;
   uiStateFile: string;
   sshConfigFile: string;
   schedulesFile: string;
@@ -158,6 +159,7 @@ export async function sideChatAskOperation(
     { ...params, cwd },
     {
       repoRoot: ctx.repoRoot,
+      settingsFile: ctx.settingsFile,
       piAgentHomeDir: ctx.piAgentHomeDir,
       nativeClient: ctx.nativeClient,
       services: ctx.services,

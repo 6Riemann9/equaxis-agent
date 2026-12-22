@@ -13,6 +13,7 @@ import type {
   SessionSearchParams,
   SessionSearchResult
 } from "../../shared/protocol.js";
+import { isSameFsPath } from "../../shared/path-utils.js";
 import type { AgentBridge } from "../agent-bridge.js";
 import { listSessionMeta, removeSessionMetaEntries } from "../desktop-extras.js";
 import {
@@ -332,7 +333,9 @@ export async function canRebindQueue(ctx: ProjectSessionHandlerContext, owner: Q
   }
   if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return false;
   const sessions = await ctx.agentBridge.sessionsList({ cwd, includeBranch: false });
-  return sessions.some(s => s.id === owner.id && s.path === owner.path && s.cwd === owner.cwd);
+  return sessions.some(
+    (s) => s.id === owner.id && isSameFsPath(s.path, owner.path) && isSameFsPath(s.cwd, owner.cwd)
+  );
 }
 
 export async function sessionsDeleteOperation(
