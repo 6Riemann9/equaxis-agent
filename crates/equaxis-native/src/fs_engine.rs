@@ -700,10 +700,7 @@ fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
                 }
             }
         }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "rename retry exhausted",
-        ))
+        Err(std::io::Error::other("rename retry exhausted"))
     }
     #[cfg(not(windows))]
     {
