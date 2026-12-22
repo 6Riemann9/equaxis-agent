@@ -1727,9 +1727,17 @@ mod tests {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        let gpid = grandchild_pid
-            .unwrap_or_else(|| panic!("must capture grandchild pid from PTY output: {:?}", collected));
-        assert!(is_pid_running(gpid), "grandchild pid {} should be alive before kill", gpid);
+        let gpid = grandchild_pid.unwrap_or_else(|| {
+            panic!(
+                "must capture grandchild pid from PTY output: {:?}",
+                collected
+            )
+        });
+        assert!(
+            is_pid_running(gpid),
+            "grandchild pid {} should be alive before kill",
+            gpid
+        );
 
         let kill_start = Instant::now();
         manager

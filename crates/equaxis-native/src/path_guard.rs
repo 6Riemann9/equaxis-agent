@@ -1099,17 +1099,19 @@ mod tests {
         assert_eq!(missing, canon_root.join("a").join("b").join("c.txt"));
 
         fs::create_dir_all(root.join("existing")).unwrap();
-        let partial = resolve_sandboxed_leaf_no_follow(root, "existing/missing_sub/leaf.txt")
-            .unwrap();
+        let partial =
+            resolve_sandboxed_leaf_no_follow(root, "existing/missing_sub/leaf.txt").unwrap();
         assert_eq!(
             partial,
-            canon_root.join("existing").join("missing_sub").join("leaf.txt")
+            canon_root
+                .join("existing")
+                .join("missing_sub")
+                .join("leaf.txt")
         );
 
         // Regular file in an intermediate segment must trigger break and preserve the full relative path.
         fs::write(root.join("as_file"), "content").unwrap();
-        let under_file =
-            resolve_sandboxed_leaf_no_follow(root, "as_file/sub/leaf.txt").unwrap();
+        let under_file = resolve_sandboxed_leaf_no_follow(root, "as_file/sub/leaf.txt").unwrap();
         assert_eq!(
             under_file,
             canon_root.join("as_file").join("sub").join("leaf.txt")
@@ -1120,8 +1122,8 @@ mod tests {
             let outside = TempDirGuard::new("equaxis-leaf-outside");
             let sym = root.join("sym_parent");
             std::os::unix::fs::symlink(&outside.path, &sym).unwrap();
-            let err = resolve_sandboxed_leaf_no_follow(root, "sym_parent/sub/leaf.txt")
-                .unwrap_err();
+            let err =
+                resolve_sandboxed_leaf_no_follow(root, "sym_parent/sub/leaf.txt").unwrap_err();
             assert!(err.contains("symlink"), "unexpected error: {}", err);
         }
     }

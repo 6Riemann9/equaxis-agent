@@ -1249,7 +1249,8 @@ mod tests {
             }
         }
 
-        let tmp = std::env::temp_dir().join(format!("equaxis-oneshot-cxl-{}", uuid::Uuid::new_v4()));
+        let tmp =
+            std::env::temp_dir().join(format!("equaxis-oneshot-cxl-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("a.txt"), "needle\n").unwrap();
         let cwd = tmp.to_string_lossy().into_owned();
@@ -1304,7 +1305,9 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert!(
-            responses.iter().any(|v| v["id"] == 11 && v["ok"] == Value::Bool(true)),
+            responses
+                .iter()
+                .any(|v| v["id"] == 11 && v["ok"] == Value::Bool(true)),
             "fast-path rpc.cancel must respond on stdin immediately, got: {:?}",
             responses
         );

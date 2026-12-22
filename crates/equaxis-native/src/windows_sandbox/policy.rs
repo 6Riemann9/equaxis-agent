@@ -118,11 +118,7 @@ fn find_env_case_insensitive(env: &[(String, String)], target: &str) -> Option<S
         .map(|(_, v)| v.clone())
 }
 
-fn resolve_executable_path(
-    command: &str,
-    env: &[(String, String)],
-    cwd: &Path,
-) -> Option<PathBuf> {
+fn resolve_executable_path(command: &str, env: &[(String, String)], cwd: &Path) -> Option<PathBuf> {
     let trimmed = command.trim().trim_matches('"');
     if trimmed.is_empty() {
         return None;

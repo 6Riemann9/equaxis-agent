@@ -185,14 +185,21 @@ pub(super) fn merge_env_entries_ordered(
     }
     if !sorted.contains_key("SYSTEMROOT") {
         if let Some(sr) = fallback_system_root {
-            sorted.insert("SYSTEMROOT".to_string(), ("SystemRoot".to_string(), sr.to_string()));
+            sorted.insert(
+                "SYSTEMROOT".to_string(),
+                ("SystemRoot".to_string(), sr.to_string()),
+            );
         }
     }
     sorted
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub(super) fn normalize_sandbox_exit_code(timed_out: bool, aborted: bool, exit_code_u32: u32) -> i32 {
+pub(super) fn normalize_sandbox_exit_code(
+    timed_out: bool,
+    aborted: bool,
+    exit_code_u32: u32,
+) -> i32 {
     if aborted && exit_code_u32 == 259 {
         137
     } else if timed_out {

@@ -2907,10 +2907,9 @@ index 1111111..2222222
             err
         );
         assert_eq!(fs::read_to_string(repo.join("mix.txt")).unwrap(), wt_text);
-        let staged_blob = String::from_utf8(
-            run_git_checked(repo, &["show", ":mix.txt"]).unwrap().stdout,
-        )
-        .unwrap();
+        let staged_blob =
+            String::from_utf8(run_git_checked(repo, &["show", ":mix.txt"]).unwrap().stdout)
+                .unwrap();
         assert!(staged_blob.contains("line 2 staged"));
 
         // Unstaged-only hunk 1 MUST succeed while keeping staged hunk 0 intact.
@@ -2927,10 +2926,9 @@ index 1111111..2222222
         let after_wt = fs::read_to_string(repo.join("mix.txt")).unwrap();
         assert!(after_wt.contains("line 2 both"));
         assert!(!after_wt.contains("line 28 unstaged"));
-        let after_idx = String::from_utf8(
-            run_git_checked(repo, &["show", ":mix.txt"]).unwrap().stdout,
-        )
-        .unwrap();
+        let after_idx =
+            String::from_utf8(run_git_checked(repo, &["show", ":mix.txt"]).unwrap().stdout)
+                .unwrap();
         assert!(after_idx.contains("line 2 staged"));
 
         // Case 2: pure insertion overlap (staged +b, unstaged +c at same position) MUST error.

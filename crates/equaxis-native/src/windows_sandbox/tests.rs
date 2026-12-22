@@ -163,9 +163,21 @@ mod suite {
         );
         let mut paths = Vec::<PathBuf>::new();
         let mut keys = HashSet::<String>::new();
-        assert!(insert_unique_path(&mut paths, &mut keys, Path::new(r"C:\Work\Sub")));
-        assert!(!insert_unique_path(&mut paths, &mut keys, Path::new(r"c:/work/sub/")));
-        assert!(!insert_unique_path(&mut paths, &mut keys, Path::new(r"\\?\C:\WORK\SUB\")));
+        assert!(insert_unique_path(
+            &mut paths,
+            &mut keys,
+            Path::new(r"C:\Work\Sub")
+        ));
+        assert!(!insert_unique_path(
+            &mut paths,
+            &mut keys,
+            Path::new(r"c:/work/sub/")
+        ));
+        assert!(!insert_unique_path(
+            &mut paths,
+            &mut keys,
+            Path::new(r"\\?\C:\WORK\SUB\")
+        ));
         assert_eq!(paths.len(), 1);
         assert_eq!(keys.len(), 1);
         for i in 0..2_000 {

@@ -722,7 +722,9 @@ fn write_file_atomic_sibling(write_dest: &Path, content_bytes: &[u8]) -> std::io
     #[cfg(unix)]
     let existing_mode = {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(write_dest).ok().map(|m| m.permissions().mode())
+        fs::metadata(write_dest)
+            .ok()
+            .map(|m| m.permissions().mode())
     };
 
     let mut created: Option<(PathBuf, File)> = None;
