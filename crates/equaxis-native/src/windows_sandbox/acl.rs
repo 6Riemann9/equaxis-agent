@@ -1,19 +1,23 @@
 use super::ffi::{
     AceHeader, AclSizeInformation, ByHandleFileInformation,
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, CreateFileW, DeleteAce, EqualSid,
-    ExplicitAccessW, GetAce, GetAclInformation, GetFileInformationByHandle, GetLastError,
-    GetNamedSecurityInfoW, GetSecurityDescriptorSacl, GetSecurityInfo,
-    InitializeSecurityDescriptor, IsValidSid, LocalFree, SetEntriesInAclW, SetKernelObjectSecurity,
-    SetSecurityDescriptorDacl, SetSecurityDescriptorSacl, SetSecurityInfo, TrusteeW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, CreateFileW, CreateMutexW, DeleteAce,
+    EqualSid, ExplicitAccessW, GetAce, GetAclInformation, GetCurrentProcessId,
+    GetFileInformationByHandle, GetLastError, GetNamedSecurityInfoW, GetSecurityDescriptorSacl,
+    GetSecurityInfo, InitializeSecurityDescriptor, IsValidSid, LocalFree, OpenProcess,
+    ReleaseMutex, SetEntriesInAclW, SetKernelObjectSecurity, SetSecurityDescriptorDacl,
+    SetSecurityDescriptorSacl, SetSecurityInfo, TrusteeW, WaitForSingleObject,
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACL_SIZE_INFORMATION_CLASS,
-    DACL_SECURITY_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    INHERITED_ACE, LABEL_SECURITY_INFORMATION, NO_MULTIPLE_TRUSTEE, OPEN_EXISTING, READ_CONTROL,
-    SDDL_REVISION_1, SECURITY_DESCRIPTOR_REVISION, SE_FILE_OBJECT, TRUSTEE_IS_SID,
-    TRUSTEE_IS_UNKNOWN, WRITE_DAC, WRITE_OWNER,
+    DACL_SECURITY_INFORMATION, ERROR_ACCESS_DENIED, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, INHERITED_ACE, LABEL_SECURITY_INFORMATION, NO_MULTIPLE_TRUSTEE,
+    OPEN_EXISTING, PROCESS_QUERY_LIMITED_INFORMATION, READ_CONTROL, SDDL_REVISION_1,
+    SECURITY_DESCRIPTOR_REVISION, SE_FILE_OBJECT, STILL_ACTIVE, SYNCHRONIZE, TRUSTEE_IS_SID,
+    TRUSTEE_IS_UNKNOWN, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT, WRITE_DAC, WRITE_OWNER,
 };
 use super::handles::{to_wide_z, AlignedSid, OwnedHandle};
-use std::collections::HashMap;
+use super::types::insert_unique_path;
+pub(super) use super::types::normalize_win_path_key;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
@@ -22,6 +26,7 @@ use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 const DACL_LOCK_STRIPES: usize = 64;
+const ACL_NAMED_MUTEX_TIMEOUT_MS: u32 = 30_000;
 static DACL_STRIPES: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
 static LOW_IL_REFCOUNTS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 
@@ -35,6 +40,157 @@ fn dacl_stripe_lock(path: &Path) -> &'static Mutex<()> {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     &stripes[(hash as usize) % DACL_LOCK_STRIPES]
+}
+
+fn path_hash_hex(key: &str) -> String {
+    let digest = crate::checkpoint_engine::sha256_hex(key.as_bytes());
+    digest[..32].to_string()
+}
+
+struct NamedMutexGuard {
+    handle: OwnedHandle,
+    acquired: bool,
+}
+
+impl NamedMutexGuard {
+    fn lock(path_hash: &str) -> Result<Self, String> {
+        let name = format!(r"Local\EquaxisSandboxAcl-{}", path_hash);
+        let wide = to_wide_z(&name);
+        let raw = unsafe { CreateMutexW(ptr::null(), 0, wide.as_ptr()) };
+        let handle = OwnedHandle(raw);
+        if !handle.is_valid() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("CreateMutexW({}) failed (win32={})", name, err));
+        }
+        let wait_res = unsafe { WaitForSingleObject(handle.raw(), ACL_NAMED_MUTEX_TIMEOUT_MS) };
+        match wait_res {
+            // Both WAIT_OBJECT_0 and WAIT_ABANDONED grant ownership of the mutex to this thread.
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self {
+                handle,
+                acquired: true,
+            }),
+            WAIT_TIMEOUT => Err(format!("Timed out waiting for ACL mutex {}", name)),
+            other => Err(format!(
+                "WaitForSingleObject({}) failed (status={}, win32={})",
+                name,
+                other,
+                unsafe { GetLastError() }
+            )),
+        }
+    }
+}
+
+impl Drop for NamedMutexGuard {
+    fn drop(&mut self) {
+        if self.acquired && self.handle.is_valid() {
+            unsafe {
+                ReleaseMutex(self.handle.raw());
+            }
+            self.acquired = false;
+        }
+    }
+}
+
+fn low_il_lease_dir(path_hash: &str) -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("equaxis")
+        .join("sandbox-il-leases")
+        .join(path_hash)
+}
+
+fn write_pid_lease(path_hash: &str) {
+    let dir = low_il_lease_dir(path_hash);
+    if let Err(err) = fs::create_dir_all(&dir) {
+        eprintln!(
+            "[windows_sandbox] warning: failed to create Low IL lease dir {}: {}",
+            dir.display(),
+            err
+        );
+        return;
+    }
+    let pid = unsafe { GetCurrentProcessId() };
+    let lease_path = dir.join(format!("{}.lease", pid));
+    if let Err(err) = fs::write(&lease_path, pid.to_string()) {
+        eprintln!(
+            "[windows_sandbox] warning: failed to write Low IL lease {}: {}",
+            lease_path.display(),
+            err
+        );
+    }
+}
+
+fn remove_pid_lease(path_hash: &str) {
+    let dir = low_il_lease_dir(path_hash);
+    let pid = unsafe { GetCurrentProcessId() };
+    let lease_path = dir.join(format!("{}.lease", pid));
+    match fs::remove_file(&lease_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            eprintln!(
+                "[windows_sandbox] warning: failed to remove Low IL lease {}: {}",
+                lease_path.display(),
+                err
+            );
+        }
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == unsafe { GetCurrentProcessId() } {
+        return true;
+    }
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+    if raw.is_null() {
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    let proc_handle = OwnedHandle(raw);
+    let wait_res = unsafe { WaitForSingleObject(proc_handle.raw(), 0) };
+    if wait_res != WAIT_TIMEOUT {
+        return false;
+    }
+    let mut exit_code: u32 = 0;
+    if unsafe { GetExitCodeProcess(proc_handle.raw(), &mut exit_code) } == 0 {
+        return true;
+    }
+    exit_code == STILL_ACTIVE
+}
+
+fn count_live_leases_and_prune(path_hash: &str) -> usize {
+    let dir = low_il_lease_dir(path_hash);
+    let entries = match fs::read_dir(&dir) {
+        Ok(it) => it,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(_) => return 1,
+    };
+    let mut live_count = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let pid_opt = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.strip_suffix(".lease"))
+            .and_then(|s| s.parse::<u32>().ok());
+        match pid_opt {
+            Some(pid) if is_pid_alive(pid) => {
+                live_count += 1;
+            }
+            Some(_) => {
+                let _ = fs::remove_file(&path);
+            }
+            None => {}
+        }
+    }
+    if live_count == 0 {
+        let _ = fs::remove_dir(&dir);
+    }
+    live_count
 }
 
 fn low_il_refcounts() -> &'static Mutex<HashMap<String, usize>> {
@@ -53,17 +209,6 @@ fn is_executable_path(path: &Path) -> bool {
                 .any(|candidate| *candidate == lower)
         })
         .unwrap_or(false)
-}
-
-pub(super) fn normalize_win_path_key(path: &Path) -> String {
-    let mut text = path.to_string_lossy().replace('/', "\\");
-    if let Some(stripped) = text.strip_prefix(r"\\?\") {
-        text = stripped.to_string();
-    }
-    while text.len() > 3 && text.ends_with('\\') {
-        text.pop();
-    }
-    text.to_ascii_lowercase()
 }
 
 pub(super) fn open_non_reparse_security_handle(
@@ -217,11 +362,18 @@ pub(super) fn apply_low_mandatory_label(path: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let key = normalize_win_path_key(path);
-    let mut map = low_il_refcounts().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(count) = map.get_mut(&key) {
-        if *count > 0 {
-            *count += 1;
-            return Ok(true);
+    let path_hash = path_hash_hex(&key);
+    let _dacl_guard = dacl_stripe_lock(path)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _named_guard = NamedMutexGuard::lock(&path_hash)?;
+    {
+        let mut map = low_il_refcounts().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&key) {
+            if *count > 0 {
+                *count += 1;
+                return Ok(true);
+            }
         }
     }
     let Some(handle) = open_non_reparse_security_handle(path, READ_CONTROL | WRITE_OWNER)? else {
@@ -239,29 +391,48 @@ pub(super) fn apply_low_mandatory_label(path: &Path) -> Result<bool, String> {
         sddl,
         LABEL_SECURITY_INFORMATION,
     )?;
-    map.insert(key, 1);
+    {
+        let mut map = low_il_refcounts().lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(key, 1);
+    }
+    write_pid_lease(&path_hash);
     Ok(true)
 }
 
 pub(super) fn release_low_mandatory_label(path: &Path, clear_on_zero: bool) -> bool {
     let key = normalize_win_path_key(path);
-    let mut map = low_il_refcounts().lock().unwrap_or_else(|e| e.into_inner());
-    let should_clear = match map.get_mut(&key) {
-        Some(count) if *count > 1 => {
-            *count -= 1;
-            false
-        }
-        Some(_) => {
-            map.remove(&key);
-            true
-        }
-        None => false,
+    let path_hash = path_hash_hex(&key);
+    let _dacl_guard = dacl_stripe_lock(path)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(_named_guard) = NamedMutexGuard::lock(&path_hash) else {
+        return false;
     };
-    if should_clear && clear_on_zero {
-        clear_mandatory_label(path)
-    } else {
-        true
+    let should_release = {
+        let mut map = low_il_refcounts().lock().unwrap_or_else(|e| e.into_inner());
+        match map.get_mut(&key) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                return true;
+            }
+            Some(_) => {
+                map.remove(&key);
+                true
+            }
+            None => false,
+        }
+    };
+    if !should_release {
+        return true;
     }
+    remove_pid_lease(&path_hash);
+    if !clear_on_zero {
+        return true;
+    }
+    if count_live_leases_and_prune(&path_hash) > 0 {
+        return true;
+    }
+    clear_mandatory_label(path)
 }
 
 pub(super) fn clear_mandatory_label(path: &Path) -> bool {
@@ -303,9 +474,12 @@ pub(super) fn apply_ace_for_cap_sid(
 ) -> Result<(), String> {
     use super::ffi::SUB_CONTAINERS_AND_OBJECTS_INHERIT;
 
+    let key = normalize_win_path_key(path);
+    let path_hash = path_hash_hex(&key);
     let _dacl_guard = dacl_stripe_lock(path)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let _named_guard = NamedMutexGuard::lock(&path_hash)?;
     let is_dir = fs::symlink_metadata(path)
         .map(|m| m.is_dir())
         .unwrap_or(false);
@@ -471,9 +645,14 @@ pub(super) fn dacl_contains_sid(path: &Path, target_sid: *mut c_void) -> bool {
 }
 
 fn revoke_cap_sid_from_path(path: &Path, cap_sid: *mut c_void) -> bool {
+    let key = normalize_win_path_key(path);
+    let path_hash = path_hash_hex(&key);
     let _dacl_guard = dacl_stripe_lock(path)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let Ok(_named_guard) = NamedMutexGuard::lock(&path_hash) else {
+        return false;
+    };
     let Ok(Some(handle)) = open_non_reparse_security_handle(path, READ_CONTROL | WRITE_DAC) else {
         return fs::symlink_metadata(path).is_err();
     };
@@ -563,7 +742,9 @@ fn revoke_cap_sid_from_path(path: &Path, cap_sid: *mut c_void) -> bool {
 pub(super) struct AclCleanupGuard {
     cap_sid: AlignedSid,
     touched_paths: Vec<PathBuf>,
+    touched_keys: HashSet<String>,
     labeled_paths: Vec<PathBuf>,
+    labeled_keys: HashSet<String>,
     pub(super) write_root_warning: Option<String>,
     cleanup_enabled: bool,
     cleaned: bool,
@@ -574,7 +755,9 @@ impl AclCleanupGuard {
         Self {
             cap_sid,
             touched_paths: Vec::new(),
+            touched_keys: HashSet::new(),
             labeled_paths: Vec::new(),
+            labeled_keys: HashSet::new(),
             write_root_warning: None,
             cleanup_enabled,
             cleaned: false,
@@ -586,15 +769,11 @@ impl AclCleanupGuard {
     }
 
     pub(super) fn track(&mut self, path: &Path) {
-        if !self.touched_paths.iter().any(|p| p == path) {
-            self.touched_paths.push(path.to_path_buf());
-        }
+        let _ = insert_unique_path(&mut self.touched_paths, &mut self.touched_keys, path);
     }
 
     pub(super) fn track_label(&mut self, path: &Path) {
-        if !self.labeled_paths.iter().any(|p| p == path) {
-            self.labeled_paths.push(path.to_path_buf());
-        }
+        let _ = insert_unique_path(&mut self.labeled_paths, &mut self.labeled_keys, path);
     }
 
     pub(super) fn cleanup_now(&mut self) -> bool {
@@ -603,12 +782,14 @@ impl AclCleanupGuard {
         }
         let mut all_ok = true;
         let touched = std::mem::take(&mut self.touched_paths);
+        self.touched_keys.clear();
         for path in touched.into_iter().rev() {
             if !revoke_cap_sid_from_path(&path, self.cap_sid.as_ptr()) {
                 all_ok = false;
             }
         }
         let labeled = std::mem::take(&mut self.labeled_paths);
+        self.labeled_keys.clear();
         for path in labeled.into_iter().rev() {
             if !release_low_mandatory_label(&path, true) {
                 all_ok = false;
@@ -625,6 +806,7 @@ impl Drop for AclCleanupGuard {
             let _ = self.cleanup_now();
         } else {
             let labeled = std::mem::take(&mut self.labeled_paths);
+            self.labeled_keys.clear();
             for path in labeled.into_iter().rev() {
                 let _ = release_low_mandatory_label(&path, false);
             }

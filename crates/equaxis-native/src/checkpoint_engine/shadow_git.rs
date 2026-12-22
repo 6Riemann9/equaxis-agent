@@ -554,6 +554,9 @@ pub(super) fn prepare_shadow_git_command(
 
     cmd.arg("-c").arg("core.quotepath=false");
     cmd.arg("-c").arg("core.autocrlf=false");
+    cmd.arg("-c").arg("diff.noprefix=false");
+    cmd.arg("-c").arg("diff.mnemonicPrefix=false");
+    cmd.arg("-c").arg("diff.relative=false");
     cmd.args(args);
 
     #[cfg(windows)]

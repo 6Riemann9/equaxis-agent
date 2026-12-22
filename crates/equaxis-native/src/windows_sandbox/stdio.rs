@@ -7,9 +7,11 @@ use super::ffi::{
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
 };
 use super::handles::{to_wide_z, OwnedHandle};
-use super::types::{truncate_utf8_boundary, SandboxDataPayload, SandboxEvent, SandboxEventSink};
+use super::types::{
+    merge_env_entries_ordered, truncate_utf8_boundary, SandboxDataPayload, SandboxEvent,
+    SandboxEventSink,
+};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
@@ -51,19 +53,12 @@ pub(super) fn build_command_line(command: &str, args: &[String]) -> Vec<u16> {
     to_wide_z(&parts.join(" "))
 }
 
-pub(super) fn build_env_block(env_map: &HashMap<String, String>) -> Vec<u16> {
-    let mut sorted: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for (k, v) in env_map {
-        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
-            continue;
-        }
-        sorted.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
-    }
-    if !sorted.contains_key("SYSTEMROOT") {
-        if let Ok(sr) = std::env::var("SystemRoot") {
-            sorted.insert("SYSTEMROOT".to_string(), ("SystemRoot".to_string(), sr));
-        }
-    }
+pub(super) fn build_env_block(
+    env_entries: &[(String, String)],
+    isolated_temp_dir: Option<&str>,
+) -> Vec<u16> {
+    let fallback_sr = std::env::var("SystemRoot").ok();
+    let sorted = merge_env_entries_ordered(env_entries, isolated_temp_dir, fallback_sr.as_deref());
     let mut block: Vec<u16> = Vec::new();
     for (_, (k, v)) in sorted {
         block.extend(OsStr::new(&k).encode_wide());

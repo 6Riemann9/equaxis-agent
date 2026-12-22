@@ -47,7 +47,6 @@ mod suite {
             evaluate_wfp_app_container_support, SandboxExecParams, SandboxKillParams,
             SandboxManager, SandboxProbeParams,
         };
-        use std::collections::HashMap;
         use std::sync::Arc;
 
         let eval = evaluate_wfp_app_container_support();
@@ -69,7 +68,7 @@ mod suite {
                 read_only_paths: vec![],
                 protected_paths: vec![],
                 isolated_temp_dir: None,
-                env: HashMap::new(),
+                env: Vec::new(),
                 network_mode: None,
                 windows_mode: None,
                 timeout_ms: None,
@@ -89,6 +88,99 @@ mod suite {
         mgr.kill_all();
     }
 
+    #[test]
+    fn ordered_env_deserialization_isolated_temp_exit_code_and_path_dedup() {
+        use super::super::{
+            insert_unique_path, merge_env_entries_ordered, normalize_sandbox_exit_code,
+            normalize_win_path_key, SandboxExecParams,
+        };
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+
+        let raw_json = r#"{
+            "command": "cmd.exe",
+            "cwd": "C:\\ws",
+            "isolatedTempDir": "C:\\iso-tmp",
+            "env": {
+                "PATH": "first",
+                "path": "second",
+                "Temp": "user-temp",
+                "tmp": "user-tmp",
+                "TMPDIR": "user-tmpdir",
+                "CUSTOM": "ok"
+            }
+        }"#;
+        let params: SandboxExecParams = serde_json::from_str(raw_json).expect("deserialize params");
+        assert_eq!(
+            params.env,
+            vec![
+                ("PATH".to_string(), "first".to_string()),
+                ("path".to_string(), "second".to_string()),
+                ("Temp".to_string(), "user-temp".to_string()),
+                ("tmp".to_string(), "user-tmp".to_string()),
+                ("TMPDIR".to_string(), "user-tmpdir".to_string()),
+                ("CUSTOM".to_string(), "ok".to_string()),
+            ]
+        );
+
+        let merged = merge_env_entries_ordered(
+            &params.env,
+            params.isolated_temp_dir.as_deref(),
+            Some(r"C:\Windows"),
+        );
+        assert_eq!(
+            merged.get("PATH").map(|(k, v)| (k.as_str(), v.as_str())),
+            Some(("path", "second"))
+        );
+        assert_eq!(
+            merged.get("TEMP").map(|(k, v)| (k.as_str(), v.as_str())),
+            Some(("TEMP", r"C:\iso-tmp"))
+        );
+        assert_eq!(
+            merged.get("TMP").map(|(k, v)| (k.as_str(), v.as_str())),
+            Some(("TMP", r"C:\iso-tmp"))
+        );
+        assert_eq!(
+            merged.get("TMPDIR").map(|(k, v)| (k.as_str(), v.as_str())),
+            Some(("TMPDIR", r"C:\iso-tmp"))
+        );
+        assert_eq!(
+            merged.get("SYSTEMROOT").map(|(_, v)| v.as_str()),
+            Some(r"C:\Windows")
+        );
+
+        assert_eq!(normalize_sandbox_exit_code(false, true, 259), 137);
+        assert_eq!(normalize_sandbox_exit_code(true, true, 259), 137);
+        assert_eq!(normalize_sandbox_exit_code(true, false, 259), 124);
+        assert_eq!(normalize_sandbox_exit_code(false, true, 137), 137);
+        assert_eq!(normalize_sandbox_exit_code(false, false, 0), 0);
+        assert_eq!(normalize_sandbox_exit_code(false, false, 7), 7);
+
+        // O(1) path dedup matching Windows normalization semantics (case-insensitive, slashes, \\?\ prefix, trailing \)
+        assert_eq!(
+            normalize_win_path_key(Path::new(r"\\?\C:/Work/Sub\")),
+            r"c:\work\sub"
+        );
+        let mut paths = Vec::<PathBuf>::new();
+        let mut keys = HashSet::<String>::new();
+        assert!(insert_unique_path(&mut paths, &mut keys, Path::new(r"C:\Work\Sub")));
+        assert!(!insert_unique_path(&mut paths, &mut keys, Path::new(r"c:/work/sub/")));
+        assert!(!insert_unique_path(&mut paths, &mut keys, Path::new(r"\\?\C:\WORK\SUB\")));
+        assert_eq!(paths.len(), 1);
+        assert_eq!(keys.len(), 1);
+        for i in 0..2_000 {
+            let p = PathBuf::from(format!(r"C:\Work\item_{}", i));
+            assert!(insert_unique_path(&mut paths, &mut keys, &p));
+            assert!(!insert_unique_path(
+                &mut paths,
+                &mut keys,
+                Path::new(&format!(r"c:/work/ITEM_{}\", i))
+            ));
+        }
+        assert_eq!(paths.len(), 2_001);
+        assert_eq!(keys.len(), 2_001);
+    }
+
     #[cfg(windows)]
     mod win_tests {
         use super::super::super::acl::{apply_ace_for_cap_sid, dacl_contains_sid};
@@ -102,15 +194,14 @@ mod suite {
             SandboxManager, SandboxProbeParams,
         };
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-        use std::collections::HashMap;
         use std::fs;
         use std::path::Path;
         use std::sync::{Arc, Mutex};
         use std::time::Instant;
         use uuid::Uuid;
 
-        fn base_env() -> HashMap<String, String> {
-            let mut env = HashMap::new();
+        fn base_env() -> Vec<(String, String)> {
+            let mut env = Vec::new();
             for key in [
                 "PATH",
                 "Path",
@@ -123,15 +214,15 @@ mod suite {
                 "WINDIR",
             ] {
                 if let Ok(v) = std::env::var(key) {
-                    env.insert(key.to_string(), v);
+                    env.push((key.to_string(), v));
                 }
             }
             let system_root =
                 std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-            env.insert(
+            env.push((
                 "PSModulePath".to_string(),
                 format!(r"{}\System32\WindowsPowerShell\v1.0\Modules", system_root),
-            );
+            ));
             env
         }
 
@@ -141,7 +232,7 @@ mod suite {
             args: Vec<String>,
             cwd: &Path,
             writable_paths: Vec<String>,
-            env: HashMap<String, String>,
+            env: Vec<(String, String)>,
         ) -> SandboxExecParams {
             SandboxExecParams {
                 run_id: Some(run_id.to_string()),
@@ -196,11 +287,11 @@ mod suite {
             fs::create_dir_all(&base).unwrap();
             let mgr = SandboxManager::new(Arc::new(|_| {}));
             let mut env = base_env();
-            env.insert(
+            env.push((
                 "HTTP_PROXY".to_string(),
                 "http://127.0.0.1:45123".to_string(),
-            );
-            env.insert("EQUAXIS_SANDBOX_PROXY".to_string(), "1".to_string());
+            ));
+            env.push(("EQUAXIS_SANDBOX_PROXY".to_string(), "1".to_string()));
             let mut allow_params = base_exec_params(
                 "test-allowlist-honest",
                 "cmd.exe",
@@ -246,8 +337,8 @@ mod suite {
             // 1. 允许写入 workspace
             let ok_file = ws.join("allowed.txt");
             let mut env = base_env();
-            env.insert("TEMP".to_string(), tmp_dir.to_string_lossy().to_string());
-            env.insert("TMP".to_string(), tmp_dir.to_string_lossy().to_string());
+            env.push(("TEMP".to_string(), tmp_dir.to_string_lossy().to_string()));
+            env.push(("TMP".to_string(), tmp_dir.to_string_lossy().to_string()));
 
             let mut ok_params = base_exec_params(
                 "test-ok",
@@ -637,8 +728,8 @@ mod suite {
             fs::write(&env_file, "SECRET=keep\n").unwrap();
 
             let mut env = base_env();
-            env.insert("TEMP".to_string(), tmp_dir.to_string_lossy().to_string());
-            env.insert("TMP".to_string(), tmp_dir.to_string_lossy().to_string());
+            env.push(("TEMP".to_string(), tmp_dir.to_string_lossy().to_string()));
+            env.push(("TMP".to_string(), tmp_dir.to_string_lossy().to_string()));
 
             // 启动本机回环临时 TCP 监听端口，用于验证零网络能力 AppContainer 被 Windows 内核直接拦截（不依赖外部网络可达性）
             let listener =

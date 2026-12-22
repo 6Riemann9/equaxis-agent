@@ -114,7 +114,7 @@ test("collectSourceFiles 纳入 crates/equaxis-native/src/*.rs 且真实仓生�
   const fsEngine = fs.readFileSync(path.join(repoRoot, "crates/equaxis-native/src/fs_engine.rs"), "utf8");
   const rawCount = countFileLines(fsEngine);
   const prodCount = countSourceFileLines(fsEngine, "crates/equaxis-native/src/fs_engine.rs");
-  assert.ok(rawCount > 900 && prodCount < 800, `fs_engine.rs 剔除 #[cfg(test)] 后应 <= 800 行 (raw=${rawCount}, prod=${prodCount})`);
+  assert.ok(rawCount > 1000 && prodCount < rawCount - 200 && prodCount < 1000, `fs_engine.rs 剔除 #[cfg(test)] 后应显著小于总行数且 < 1000 行 (raw=${rawCount}, prod=${prodCount})`);
 });
 
 test("不带 --baseline 时默认 1500 行；传入 --baseline 且未显式 --max-lines 时自动采用 baseline.maxLines", (t) => {

@@ -70,6 +70,14 @@ impl CancelRegistry {
                 true
             })
     }
+
+    pub fn cancel_all(&self) {
+        if let Ok(map) = self.active.lock() {
+            for flag in map.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

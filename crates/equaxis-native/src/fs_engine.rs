@@ -4,11 +4,11 @@ use crate::path_guard;
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const DEFAULT_TREE_DEPTH: usize = 2;
@@ -641,6 +641,133 @@ pub fn fs_read(params: FsReadParams) -> Result<FileReadResult, String> {
     })
 }
 
+const FS_WRITE_LOCK_STRIPES: usize = 64;
+static FS_WRITE_STRIPES: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
+
+fn fs_write_stripe_lock(path: &Path) -> &'static Mutex<()> {
+    let stripes = FS_WRITE_STRIPES
+        .get_or_init(|| (0..FS_WRITE_LOCK_STRIPES).map(|_| Mutex::new(())).collect());
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    let key = raw.replace('/', "\\").to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let key = raw.into_owned();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    &stripes[(hash as usize) % FS_WRITE_LOCK_STRIPES]
+}
+
+struct TempWriteGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempWriteGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempWriteGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const MAX_ATTEMPTS: usize = 6;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let retryable = err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 16 | 32 | 33));
+                    if !retryable || attempt + 1 >= MAX_ATTEMPTS {
+                        return Err(err);
+                    }
+                    std::thread::sleep(Duration::from_millis(15 * (attempt as u64 + 1)));
+                }
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "rename retry exhausted",
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
+}
+
+fn write_file_atomic_sibling(write_dest: &Path, content_bytes: &[u8]) -> std::io::Result<()> {
+    let parent = write_dest.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Target file has no parent directory",
+        )
+    })?;
+
+    #[cfg(unix)]
+    let existing_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(write_dest).ok().map(|m| m.permissions().mode())
+    };
+
+    let mut created: Option<(PathBuf, File)> = None;
+    for attempt in 0..8 {
+        let tmp_name = format!(".equaxis-write-{}.tmp", uuid::Uuid::new_v4());
+        let candidate = parent.join(tmp_name);
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 7 => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Failed to allocate unique sibling temp file",
+        )
+    })?;
+    let mut guard = TempWriteGuard::new(tmp_path.clone());
+
+    file.write_all(content_bytes)?;
+    file.flush()?;
+
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+
+    // Close temp file handle before rename (required on Windows).
+    drop(file);
+
+    rename_with_retry(&tmp_path, write_dest)?;
+    guard.disarm();
+    Ok(())
+}
+
 /// Safely write UTF-8 text to a file inside the workspace, creating missing parent directories
 /// while verifying every directory level and the final canonical path remain inside `root`.
 pub fn fs_write(params: FsWriteParams) -> Result<FileWriteResult, String> {
@@ -726,6 +853,15 @@ pub fn fs_write(params: FsWriteParams) -> Result<FileWriteResult, String> {
     }
 
     let target_path = current_dir.join(file_name);
+    let initial_lock_key = if fs::symlink_metadata(&target_path).is_ok() {
+        path_guard::canonical_path(&target_path).unwrap_or_else(|_| target_path.clone())
+    } else {
+        target_path.clone()
+    };
+    let _write_guard = fs_write_stripe_lock(&initial_lock_key)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     let (write_dest, existed) = if fs::symlink_metadata(&target_path).is_ok() {
         let canon_target = path_guard::canonical_path(&target_path).map_err(|_| {
             format!(
@@ -758,7 +894,7 @@ pub fn fs_write(params: FsWriteParams) -> Result<FileWriteResult, String> {
     )?;
 
     let content_bytes = params.content.as_bytes();
-    fs::write(&write_dest, content_bytes)
+    write_file_atomic_sibling(&write_dest, content_bytes)
         .map_err(|e| format!("Failed to write file '{}': {}", params.rel_path, e))?;
 
     let canon_final = path_guard::canonical_path(&write_dest)?;
@@ -1121,5 +1257,77 @@ mod tests {
         .expect_err("missing file with expectedHash must fail with FS_CONFLICT");
         assert!(missing_err.contains("FS_CONFLICT"), "got: {}", missing_err);
         assert!(!root.join("ghost_dir").exists());
+    }
+
+    #[test]
+    fn fs_write_concurrent_cas_allows_single_winner_and_preserves_mode() {
+        let guard = TempDirGuard::new("equaxis-fs-cas-race");
+        let root = &guard.path;
+        let root_str = root.to_string_lossy().into_owned();
+        let target = root.join("shared.sh");
+        let seed = b"#!/bin/sh\necho seed\n";
+        fs::write(&target, seed).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let initial_hash = sha256_hex(seed);
+        let workers = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+        let mut handles = Vec::new();
+        for idx in 0..workers {
+            let b = Arc::clone(&barrier);
+            let r = root_str.clone();
+            let h = initial_hash.clone();
+            handles.push(std::thread::spawn(move || {
+                let content = format!("#!/bin/sh\necho winner-{}\n", idx);
+                b.wait();
+                (
+                    content.clone(),
+                    fs_write(FsWriteParams {
+                        root: r,
+                        rel_path: "shared.sh".to_string(),
+                        content,
+                        expected_hash: Some(h),
+                    }),
+                )
+            }));
+        }
+
+        let mut winners = Vec::new();
+        let mut conflicts = 0usize;
+        for handle in handles {
+            let (content, res) = handle.join().unwrap();
+            match res {
+                Ok(ok) => {
+                    assert!(ok.ok);
+                    winners.push(content);
+                }
+                Err(err) => {
+                    assert!(err.contains("FS_CONFLICT"), "unexpected error: {}", err);
+                    conflicts += 1;
+                }
+            }
+        }
+        assert_eq!(winners.len(), 1, "expected exactly 1 CAS winner");
+        assert_eq!(conflicts, workers - 1);
+        assert_eq!(fs::read_to_string(&target).unwrap(), winners[0]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "atomic rename must preserve Unix file mode");
+        }
+
+        let leftovers: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".equaxis-write-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files leaked: {:?}", leftovers);
     }
 }

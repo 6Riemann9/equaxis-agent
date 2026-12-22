@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize)]
@@ -60,6 +61,34 @@ pub struct SandboxProbeResult {
     pub detail: String,
 }
 
+fn deserialize_ordered_env<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OrderedEnvVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OrderedEnvVisitor {
+        type Value = Vec<(String, String)>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of environment variable names to string values")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                entries.push((key, value));
+            }
+            Ok(entries)
+        }
+    }
+
+    deserializer.deserialize_map(OrderedEnvVisitor)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -78,8 +107,8 @@ pub struct SandboxExecParams {
     pub protected_paths: Vec<String>,
     #[serde(default)]
     pub isolated_temp_dir: Option<String>,
-    #[serde(default)]
-    pub env: HashMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_ordered_env")]
+    pub env: Vec<(String, String)>,
     #[serde(default)]
     pub network_mode: Option<String>,
     #[serde(default)]
@@ -92,6 +121,85 @@ pub struct SandboxExecParams {
     pub max_processes: Option<u32>,
     #[serde(default)]
     pub max_memory_mb: Option<u64>,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(super) fn normalize_win_path_key(path: &Path) -> String {
+    let mut text = path.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        text = stripped.to_string();
+    }
+    while text.len() > 3 && text.ends_with('\\') {
+        text.pop();
+    }
+    text.to_ascii_lowercase()
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(super) fn insert_unique_path(
+    paths: &mut Vec<PathBuf>,
+    keys: &mut HashSet<String>,
+    path: &Path,
+) -> bool {
+    let key = normalize_win_path_key(path);
+    if keys.insert(key) {
+        paths.push(path.to_path_buf());
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(super) fn apply_isolated_temp_env(
+    env: &mut Vec<(String, String)>,
+    isolated_temp_dir: Option<&str>,
+) {
+    let Some(tmp_dir) = isolated_temp_dir else {
+        return;
+    };
+    env.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case("TEMP")
+            && !k.eq_ignore_ascii_case("TMP")
+            && !k.eq_ignore_ascii_case("TMPDIR")
+    });
+    for tmp_key in ["TEMP", "TMP", "TMPDIR"] {
+        env.push((tmp_key.to_string(), tmp_dir.to_string()));
+    }
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(super) fn merge_env_entries_ordered(
+    env_entries: &[(String, String)],
+    isolated_temp_dir: Option<&str>,
+    fallback_system_root: Option<&str>,
+) -> BTreeMap<String, (String, String)> {
+    let mut effective: Vec<(String, String)> = env_entries.to_vec();
+    apply_isolated_temp_env(&mut effective, isolated_temp_dir);
+    let mut sorted: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (k, v) in effective {
+        if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+            continue;
+        }
+        sorted.insert(k.to_ascii_uppercase(), (k, v));
+    }
+    if !sorted.contains_key("SYSTEMROOT") {
+        if let Some(sr) = fallback_system_root {
+            sorted.insert("SYSTEMROOT".to_string(), ("SystemRoot".to_string(), sr.to_string()));
+        }
+    }
+    sorted
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(super) fn normalize_sandbox_exit_code(timed_out: bool, aborted: bool, exit_code_u32: u32) -> i32 {
+    if aborted && exit_code_u32 == 259 {
+        137
+    } else if timed_out {
+        124
+    } else {
+        exit_code_u32 as i32
+    }
 }
 
 #[derive(Debug, Serialize)]
