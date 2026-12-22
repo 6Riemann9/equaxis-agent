@@ -513,7 +513,8 @@ export function createNodeUplink({
     if (!matchesDefault && !matchesProject) {
       throw new Error(`Refusing cwd outside authorized projects: ${rawTarget}`);
     }
-    return realCandidate;
+    // 已按 realCandidate 完成根路径与软链越界校验；返回 candidate 以保留 Windows 8.3 短路径与 warm-pool / session-store 键一致
+    return candidate;
   };
 
   const sendFrame = (obj) => {
