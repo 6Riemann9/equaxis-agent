@@ -175,21 +175,19 @@ export function useFilesEditorController() {
     const reqSeq = ++treeOpSeqRef.current;
     const expandSeqMap = expandSeqByPathRef.current;
     expandSeqMap.clear();
+    const cleanup = () => {
+      treeOpSeqRef.current += 1;
+      expandSeqMap.clear();
+    };
     if (!usingCustomTree || !activeTreeRoot) {
       setCustomTreeState(null);
       setCustomTreeLoading(false);
-      return () => {
-        treeOpSeqRef.current += 1;
-        expandSeqMap.clear();
-      };
+      return cleanup;
     }
     const api = getDesktopClient();
     if (typeof api.fsTree !== "function") {
       setCustomTreeLoading(false);
-      return () => {
-        treeOpSeqRef.current += 1;
-        expandSeqMap.clear();
-      };
+      return cleanup;
     }
     const reqCwd = cwd;
     const reqRoot = activeTreeRoot;
@@ -323,24 +321,42 @@ export function useFilesEditorController() {
     };
   }, [menuOpen]);
 
+  const flashJustSaved = (durationMs: number) => {
+    setJustSaved(true);
+    if (justSavedTimerRef.current !== null) window.clearTimeout(justSavedTimerRef.current);
+    justSavedTimerRef.current = window.setTimeout(() => setJustSaved(false), durationMs);
+  };
+
+  const runEditorSave = async (targetPath: string, opts?: { force?: boolean; flashMs?: number }) => {
+    cmEditorRef.current?.flushDraft();
+    const ok = await saveFileEditor(targetPath, opts?.force ? { force: true } : undefined);
+    if (ok) {
+      setLocalDirtyPath((cur) => (cur === targetPath ? null : cur));
+      if (opts?.flashMs) flashJustSaved(opts.flashMs);
+    }
+    return ok;
+  };
+
   // 自动保存防抖（开启 Auto save 且未发生磁盘冲突时生效，避免冲突后每 800ms 死循环重试）
   useEffect(() => {
-    if (!autoSave || !currentRelPath || !isDirty || isReadOnlyFile || editorSaving || hasConflict) {
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      void saveFileEditor(currentRelPath).then((ok) => {
-        if (ok) {
-          setJustSaved(true);
-          if (justSavedTimerRef.current !== null) {
-            window.clearTimeout(justSavedTimerRef.current);
-          }
-          justSavedTimerRef.current = window.setTimeout(() => setJustSaved(false), 1200);
-        }
-      });
-    }, 800);
+    if (!autoSave || !currentRelPath || !isDirty || isReadOnlyFile || editorSaving || hasConflict) return;
+    const targetPath = currentRelPath;
+    const timer = window.setTimeout(() => void runEditorSave(targetPath, { flashMs: 1200 }), 800);
     return () => window.clearTimeout(timer);
   }, [autoSave, currentDraft, currentRelPath, editorSaving, hasConflict, isDirty, isReadOnlyFile, saveFileEditor]);
+
+  const storeDirtyForCurrent = Boolean(currentRelPath && editorDirty[currentRelPath]);
+  const prevStoreDirtyRef = useRef<{ path: string | null; dirty: boolean }>({
+    path: currentRelPath,
+    dirty: storeDirtyForCurrent
+  });
+  useEffect(() => {
+    const prev = prevStoreDirtyRef.current;
+    prevStoreDirtyRef.current = { path: currentRelPath, dirty: storeDirtyForCurrent };
+    if (currentRelPath && prev.path === currentRelPath && prev.dirty && !storeDirtyForCurrent) {
+      setLocalDirtyPath((cur) => (cur === currentRelPath ? null : cur));
+    }
+  }, [currentRelPath, storeDirtyForCurrent]);
 
   useEffect(() => {
     setEditorSelection(null);
@@ -352,25 +368,33 @@ export function useFilesEditorController() {
 
   const handleSave = async () => {
     if (!currentRelPath || isReadOnlyFile || editorSaving) return;
-    cmEditorRef.current?.flushDraft();
-    const ok = await saveFileEditor(currentRelPath);
-    if (ok) {
-      setLocalDirtyPath(null);
-      setJustSaved(true);
-      if (justSavedTimerRef.current !== null) {
-        window.clearTimeout(justSavedTimerRef.current);
-      }
-      justSavedTimerRef.current = window.setTimeout(() => setJustSaved(false), 1400);
-    }
+    await runEditorSave(currentRelPath, { flashMs: 1400 });
+  };
+
+  const handleReloadFromDisk = async () => {
+    if (!currentRelPath) return;
+    const targetPath = currentRelPath;
+    setLocalDirtyPath((cur) => (cur === targetPath ? null : cur));
+    await openFileEditor(targetPath, {
+      ...(activeEditorAbsPath ? { absPath: activeEditorAbsPath } : {}),
+      discardDirty: true
+    });
+  };
+
+  const handleForceOverwrite = async () => {
+    if (!currentRelPath || isReadOnlyFile || editorSaving) return;
+    await runEditorSave(currentRelPath, { force: true, flashMs: 1400 });
   };
 
   const handlePreviewHtml = async () => {
     if (!currentRelPath || !canPreviewHtml) return;
-    cmEditorRef.current?.flushDraft();
+    const targetPath = currentRelPath;
     if (isDirty && !isReadOnlyFile && !editorSaving) {
-      await saveFileEditor(currentRelPath);
+      await runEditorSave(targetPath);
+    } else {
+      cmEditorRef.current?.flushDraft();
     }
-    await openPreviewTarget(currentRelPath).catch(() => undefined);
+    await openPreviewTarget(targetPath).catch(() => undefined);
   };
 
   const handleRevealInFolder = () => {
@@ -621,109 +645,24 @@ export function useFilesEditorController() {
   };
 
   return {
-    locale,
-    brandTheme,
-    shortcuts,
-    t,
-    headerSlot,
-    externalIdeSupported,
-    activeIde,
-    filesRoot,
-    narrow,
-    treeFilter,
-    setTreeFilter,
-    fileTreePos,
-    wordWrap,
-    setWordWrap,
-    autoSave,
-    setAutoSave,
-    tabSize,
-    setTabSize,
-    collapseEpoch,
-    setCollapseEpoch,
-    menuOpen,
-    setMenuOpen,
-    menuPos,
-    justSaved,
-    setLocalDirtyPath,
-    setLiveDocMetrics,
-    setViewModeByPath,
-    browseRoot,
-    setBrowseRoot,
-    setShowAllOverride,
-    editorSelection,
-    setEditorSelection,
-    selectionPopoverPos,
-    setSelectionPopoverPos,
-    editorCtxMenu,
-    setEditorCtxMenu,
-    menuRef,
-    menuPopoverRef,
-    moreBtnRef,
-    cmEditorRef,
-    previewRef,
-    isZenMode,
-    effectiveShowAll,
-    activeTreeRoot,
-    displayedTreeNodes,
-    parentTreeDir,
-    treeLoading,
-    customTreeLoading,
-    editorDirty,
-    editorSaving,
-    editorLoadError,
-    editorLoadErrorKind,
-    activeEditorAbsPath,
-    activeEditorTargetLine,
-    activeEditorJumpEpoch,
-    previewFile,
-    previewFileLoading,
-    currentRelPath,
-    treeVisible,
-    toggleTree,
-    hasLoadFailure,
-    currentDraft,
-    isDirty,
-    hasConflict,
-    isBinary,
-    isTruncated,
-    isReadOnlyExternal,
-    hasRichMedia,
-    dualModeKind,
-    viewMode,
-    isReadOnlyFile,
-    currentAbsPath,
-    mentionTarget,
-    lineCount,
-    draftSizeKb,
-    currentLang,
-    canPreviewHtml,
-    editorDocKey,
-    treeRootBaseName,
-    externalTreeTargetRoot,
-    externalTreeBaseName,
-    openFileEditor,
-    setEditorDraft,
-    saveFileEditor,
-    setCommandPaletteOpen,
-    openSettingsAt,
-    mentionFileInChatAndFocusComposer,
-    handleSave,
-    handlePreviewHtml,
-    handleRevealInFolder,
-    handleOpenSystemDefault,
-    handleOpenInExternalIde,
-    handleOneClickAuthorizeAndOpen,
-    handlePickFolderAndOpen,
-    copyToClipboard,
-    quoteSelectionToChat,
-    handleQuoteCurrentLine,
-    sideAskSelection,
-    syncDomPreviewSelection,
-    handleExpandTreeDir,
-    handleSelectTreeFile,
-    handleRefreshTree,
-    cycleTreePos,
-    toggleMoreMenu
+    locale, brandTheme, shortcuts, t, headerSlot, externalIdeSupported, activeIde,
+    filesRoot, narrow, treeFilter, setTreeFilter, fileTreePos,
+    wordWrap, setWordWrap, autoSave, setAutoSave, tabSize, setTabSize,
+    collapseEpoch, setCollapseEpoch, menuOpen, setMenuOpen, menuPos, justSaved,
+    setLocalDirtyPath, setLiveDocMetrics, setViewModeByPath, browseRoot, setBrowseRoot, setShowAllOverride,
+    editorSelection, setEditorSelection, selectionPopoverPos, setSelectionPopoverPos, editorCtxMenu, setEditorCtxMenu,
+    menuRef, menuPopoverRef, moreBtnRef, cmEditorRef, previewRef,
+    isZenMode, effectiveShowAll, activeTreeRoot, displayedTreeNodes, parentTreeDir,
+    treeLoading, customTreeLoading, editorDirty, editorSaving, editorLoadError, editorLoadErrorKind,
+    activeEditorAbsPath, activeEditorTargetLine, activeEditorJumpEpoch, previewFile, previewFileLoading,
+    currentRelPath, treeVisible, toggleTree, hasLoadFailure, currentDraft, isDirty, hasConflict,
+    isBinary, isTruncated, isReadOnlyExternal, hasRichMedia, dualModeKind, viewMode, isReadOnlyFile,
+    currentAbsPath, mentionTarget, lineCount, draftSizeKb, currentLang, canPreviewHtml, editorDocKey,
+    treeRootBaseName, externalTreeTargetRoot, externalTreeBaseName,
+    openFileEditor, setEditorDraft, saveFileEditor, setCommandPaletteOpen, openSettingsAt,
+    mentionFileInChatAndFocusComposer, handleSave, handleReloadFromDisk, handleForceOverwrite, handlePreviewHtml,
+    handleRevealInFolder, handleOpenSystemDefault, handleOpenInExternalIde, handleOneClickAuthorizeAndOpen,
+    handlePickFolderAndOpen, copyToClipboard, quoteSelectionToChat, handleQuoteCurrentLine, sideAskSelection,
+    syncDomPreviewSelection, handleExpandTreeDir, handleSelectTreeFile, handleRefreshTree, cycleTreePos, toggleMoreMenu
   };
 }

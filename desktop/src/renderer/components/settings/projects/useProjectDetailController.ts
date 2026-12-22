@@ -148,6 +148,7 @@ export function useProjectDetailController() {
 
   const handleSaveConfig = async () => {
     if (!selectedProject || !draft) return;
+    const seq = loadConfigSeqRef.current;
     setSaving(true);
     setError(null);
     setSaveNotice(null);
@@ -172,11 +173,14 @@ export function useProjectDetailController() {
           env: draft.env
         }
       });
+      if (loadConfigSeqRef.current !== seq) return;
       setConfig(updated);
       setDraft(configToDraft(updated));
       await refreshProjects();
+      if (loadConfigSeqRef.current !== seq) return;
       if (isSameWorkspacePath(selectedProject.path, activeCwd)) {
         await refreshModels();
+        if (loadConfigSeqRef.current !== seq) return;
         const nextEffectiveDefault =
           updated.defaultProvider && updated.defaultModel
             ? { provider: updated.defaultProvider, id: updated.defaultModel }
@@ -191,13 +195,20 @@ export function useProjectDetailController() {
         } else {
           await syncProjectDefaultModel(null, { applyToActive: false });
         }
+        if (loadConfigSeqRef.current !== seq) return;
         await syncProjectDefaultPermissionMode(updated.defaultPermissionMode || null, { applyToActive: true });
       }
-      setSaveNotice(t("projects.configSaved"));
+      if (loadConfigSeqRef.current === seq) {
+        setSaveNotice(t("projects.configSaved"));
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (loadConfigSeqRef.current === seq) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setSaving(false);
+      if (loadConfigSeqRef.current === seq) {
+        setSaving(false);
+      }
     }
   };
 

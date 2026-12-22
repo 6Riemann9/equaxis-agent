@@ -394,6 +394,8 @@ export interface SessionSlice {
 
   activeModel: { provider: string; id: string } | null;
   thinkingLevel: string;
+  modelBySession?: Record<string, { provider: string; id: string }>;
+  thinkingLevelBySession?: Record<string, string>;
   slashCommands: SlashCommandItem[];
   permissionMode: PermissionMode;
   permissionNotice: string | null;
@@ -457,7 +459,10 @@ export interface SessionSlice {
     branchName?: string;
     mode?: TopNavMode;
   }) => Promise<DesktopSessionInfo | null>;
-  setPermissionMode: (mode: PermissionMode, opts?: { markExplicit?: boolean }) => Promise<void>;
+  setPermissionMode: (
+    mode: PermissionMode,
+    opts?: { markExplicit?: boolean; sessionId?: string }
+  ) => Promise<void>;
   cyclePermissionMode: () => Promise<void>;
   clearPermissionNotice: () => void;
 
@@ -496,8 +501,8 @@ export interface SessionSlice {
   flushNextQueuedPrompt: (sessionId: string) => Promise<boolean>;
   abortAgent: (targetSessionId?: string, expectedRunStartedAtMs?: number) => Promise<void>;
   compactSession: (targetSessionId?: string) => Promise<boolean | void>;
-  setModel: (provider: string, modelId: string) => Promise<void>;
-  setThinkingLevel: (level: string) => Promise<void>;
+  setModel: (provider: string, modelId: string, opts?: { sessionId?: string }) => Promise<void>;
+  setThinkingLevel: (level: string, opts?: { sessionId?: string }) => Promise<void>;
   handleAgentEvent: (event: AgentStreamEvent) => void;
   refreshBackgroundTasks: (targetCwd?: string) => Promise<BackgroundTasksSnapshot | null>;
   resolveBackgroundApproval: (params: {
@@ -625,7 +630,11 @@ export interface SwarmSlice {
   clearSelectedWorkerDiff: () => void;
   clearSwarmError: () => void;
   applySwarmUpdate: (overview: SwarmOverviewSnapshot, opts?: { autoSelect?: boolean }) => void;
-  appendSwarmBoardMessage: (swarmId: string, message: SwarmBoardMessage) => void;
+  appendSwarmBoardMessage: (
+    swarmId: string,
+    message: SwarmBoardMessage,
+    opts?: { autoSelect?: boolean }
+  ) => void;
   loadSwarmsList: (cwdOverride?: string) => Promise<SwarmOverviewSnapshot[]>;
   loadSwarmOverview: (swarmId: string, cwdOverride?: string) => Promise<SwarmOverviewSnapshot | null>;
   postSwarmMessage: (input: {

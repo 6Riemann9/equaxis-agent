@@ -42,7 +42,13 @@ export function emptyWorkspaceScopedCaches(): Partial<DesktopStoreState> {
     swarmsById: {},
     activeSwarmId: null,
     selectedWorkerDiff: null,
-    swarmError: null
+    swarmError: null,
+    harnessSnapshot: null,
+    memoryStats: null,
+    memoryResults: [],
+    memoryGraph: null,
+    companionOverview: null,
+    scheduledTasks: []
   };
 }
 

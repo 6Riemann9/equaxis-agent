@@ -7,6 +7,7 @@ import type { EvalBenchSnapshotResult, ModelDescriptor, MultiModelCompareResult,
 import { stripAnsiEscapes } from "@shared/session-naming";
 import { getDesktopClient } from "../../lib/client";
 import { useT, type Locale } from "../../lib/i18n";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { EvalBenchSuitesSection } from "./EvalBenchSuitesSection";
 import { buildCompareMarkdown, COMPARE_PRESETS, computeCompareWinners, dedupeTargets, toTargetKey } from "./model-compare-utils";
@@ -245,7 +246,12 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
             value={customInput}
             data-testid="compare-custom-model-input"
             onChange={(e) => setCustomInput(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); handleAddCustomModel(); } }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !isImeComposingKeyEvent(e)) {
+                e.preventDefault();
+                handleAddCustomModel();
+              }
+            }}
             placeholder={t("evalBench.customModelPlaceholder")}
             className="h-8 min-w-[200px] flex-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
           />
@@ -293,7 +299,7 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
             data-testid="compare-prompt-input"
             onChange={(e) => setPrompt(e.target.value)}
             onKeyDown={(e) => {
-              if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.nativeEvent.isComposing && !comparing) {
+              if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !isImeComposingKeyEvent(e) && !comparing) {
                 e.preventDefault();
                 void handleRunCompare();
               }

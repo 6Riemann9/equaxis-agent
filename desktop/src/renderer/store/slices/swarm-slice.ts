@@ -30,16 +30,34 @@ function extractMentions(text: string): string[] {
 
 /** 创建 Equaxis Swarm 多智能体协同状态切片 */
 export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
-  const safeExec = async <T>(action: string, fn: () => Promise<T>, fallback: T, trackLoading = false): Promise<T> => {
+  const opSeqByKey = new Map<string, number>();
+  const nextOpSeq = (key: string): number => {
+    const seq = (opSeqByKey.get(key) ?? 0) + 1;
+    opSeqByKey.set(key, seq);
+    return seq;
+  };
+  const isCurrentOp = (key: string, seq: number, wsEpoch: number): boolean =>
+    storeEpochs.workspace === wsEpoch && opSeqByKey.get(key) === seq;
+
+  const runTracked = async <T>(
+    action: string,
+    opKey: string,
+    fn: (isCurrent: () => boolean) => Promise<T>,
+    fallback: T,
+    trackLoading = false
+  ): Promise<T> => {
+    const wsEpoch = storeEpochs.workspace;
+    const seq = nextOpSeq(opKey);
+    const isCurrent = () => isCurrentOp(opKey, seq, wsEpoch);
     set(trackLoading ? { swarmLoading: true, swarmError: null } : { swarmError: null });
     try {
-      return await fn();
+      return await fn(isCurrent);
     } catch (err) {
-      set({ swarmError: err instanceof Error ? err.message : String(err) });
-      console.warn(`[swarm-slice] ${action} failed:`, err);
+      if (isCurrent()) set({ swarmError: err instanceof Error ? err.message : String(err) });
+      console.warn("[swarm-slice] action failed:", action, err);
       return fallback;
     } finally {
-      if (trackLoading) set({ swarmLoading: false });
+      if (trackLoading && isCurrent()) set({ swarmLoading: false });
     }
   };
 
@@ -81,12 +99,13 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
       });
     },
 
-    appendSwarmBoardMessage: (swarmIdRaw, message) => {
+    appendSwarmBoardMessage: (swarmIdRaw, message, opts) => {
       const swarmId = (typeof swarmIdRaw === "string" ? swarmIdRaw.trim() : "") || message.swarmId?.trim();
       if (!swarmId || !message) return;
       set((state) => {
         const nowIso = new Date().toISOString();
         const prev = state.swarmsById[swarmId] ?? { swarmId, workers: [], board: [], headSeq: 0, updatedAt: nowIso };
+        const shouldAutoSelect = opts?.autoSelect ?? true;
         return {
           swarmsById: {
             ...state.swarmsById,
@@ -97,7 +116,7 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
               updatedAt: message.createdAt || nowIso
             }
           },
-          activeSwarmId: state.activeSwarmId ?? swarmId
+          activeSwarmId: state.activeSwarmId ?? (shouldAutoSelect ? swarmId : null)
         };
       });
     },
@@ -105,10 +124,9 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
     loadSwarmsList: async (cwdOverride) => {
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmList !== "function") return Object.values(get().swarmsById);
-      const wsEpoch = storeEpochs.workspace;
-      return await safeExec("loadSwarmsList", async () => {
+      return await runTracked("loadSwarmsList", "list", async (isCurrent) => {
         const res = await api.swarmList!({ cwd: cwdOverride ?? resolveSwarmCwd(get()) });
-        if (storeEpochs.workspace !== wsEpoch) return Object.values(get().swarmsById);
+        if (!isCurrent()) return Object.values(get().swarmsById);
         if (res?.ok && Array.isArray(res.swarms)) {
           for (const item of res.swarms) get().applySwarmUpdate(item, { autoSelect: false });
           return res.swarms;
@@ -123,10 +141,9 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
       if (!cleanId) return null;
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmOverview !== "function") return get().swarmsById[cleanId] ?? null;
-      const wsEpoch = storeEpochs.workspace;
-      return await safeExec("loadSwarmOverview", async () => {
+      return await runTracked("loadSwarmOverview", `overview:${cleanId}`, async (isCurrent) => {
         const res = await api.swarmOverview!({ swarmId: cleanId, cwd: cwdOverride ?? resolveSwarmCwd(get(), cleanId) });
-        if (storeEpochs.workspace !== wsEpoch) return get().swarmsById[cleanId] ?? null;
+        if (!isCurrent()) return get().swarmsById[cleanId] ?? null;
         if (res?.ok && res.overview) {
           get().applySwarmUpdate(res.overview, { autoSelect: true });
           return get().swarmsById[cleanId] ?? res.overview;
@@ -142,22 +159,16 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
       if (!cleanId || !cleanText) return null;
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmPost === "function") {
-        return await safeExec("postSwarmMessage", async () => {
+        return await runTracked("postSwarmMessage", `post:${cleanId}`, async (isCurrent) => {
           const res = await api.swarmPost!({ swarmId: cleanId, cwd: cwd ?? resolveSwarmCwd(get(), cleanId), text: cleanText, agent, msgKind: "human" });
-          if (res?.ok && res.message) {
-            get().appendSwarmBoardMessage(cleanId, res.message);
-            return res.message;
-          }
+          if (!isCurrent()) return null;
+          if (res?.ok && res.message) { get().appendSwarmBoardMessage(cleanId, res.message); return res.message; }
           if (res?.error) set({ swarmError: res.error });
           return null;
         }, null);
       }
       const nowIso = new Date().toISOString();
-      const localMsg: SwarmBoardMessage = {
-        seq: (get().swarmsById[cleanId]?.headSeq ?? 0) + 1,
-        swarmId: cleanId, agent, text: cleanText, time: nowIso, createdAt: nowIso,
-        mentions: extractMentions(cleanText), msgKind: "human"
-      };
+      const localMsg: SwarmBoardMessage = { seq: (get().swarmsById[cleanId]?.headSeq ?? 0) + 1, swarmId: cleanId, agent, text: cleanText, time: nowIso, createdAt: nowIso, mentions: extractMentions(cleanText), msgKind: "human" };
       get().appendSwarmBoardMessage(cleanId, localMsg);
       return localMsg;
     },
@@ -165,23 +176,17 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
     switchSwarmWorkerModel: async ({ swarmId, workerName, model, cwd }) => {
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmSwitchModel === "function") {
-        return await safeExec("switchSwarmWorkerModel", async () => {
+        return await runTracked("switchSwarmWorkerModel", `switchModel:${swarmId}:${workerName}`, async (isCurrent) => {
           const res = await api.swarmSwitchModel!({ swarmId, cwd: cwd ?? resolveSwarmCwd(get(), swarmId), name: workerName, workerName, model });
-          if (res?.ok && res.overview) {
-            get().applySwarmUpdate(res.overview);
-            return get().swarmsById[swarmId] ?? res.overview;
-          }
+          if (!isCurrent()) return null;
+          if (res?.ok && res.overview) { get().applySwarmUpdate(res.overview); return get().swarmsById[swarmId] ?? res.overview; }
           if (res?.error) set({ swarmError: res.error });
           return null;
         }, null);
       }
       const prev = get().swarmsById[swarmId];
       if (!prev) return null;
-      const updated: SwarmOverviewSnapshot = {
-        ...prev,
-        workers: prev.workers.map((w) => (w.name === workerName ? { ...w, model } : w)),
-        updatedAt: new Date().toISOString()
-      };
+      const updated: SwarmOverviewSnapshot = { ...prev, workers: prev.workers.map((w) => (w.name === workerName ? { ...w, model } : w)), updatedAt: new Date().toISOString() };
       get().applySwarmUpdate(updated);
       return updated;
     },
@@ -191,15 +196,12 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
       if (typeof api.swarmKillWorker !== "function") {
         const prev = get().swarmsById[swarmId];
         if (!prev) return { ok: false, error: "Swarm not found" };
-        get().applySwarmUpdate({
-          ...prev,
-          workers: prev.workers.map((w) => (w.name === workerName ? { ...w, state: "killed" } : w)),
-          updatedAt: new Date().toISOString()
-        });
+        get().applySwarmUpdate({ ...prev, workers: prev.workers.map((w) => (w.name === workerName ? { ...w, state: "killed" } : w)), updatedAt: new Date().toISOString() });
         return { ok: true };
       }
-      return await safeExec<{ ok: boolean; error?: string; blockedByDirty?: boolean }>("killSwarmWorker", async () => {
+      return await runTracked<{ ok: boolean; error?: string; blockedByDirty?: boolean }>("killSwarmWorker", `kill:${swarmId}:${workerName}`, async (isCurrent) => {
         const res = await api.swarmKillWorker!({ swarmId, cwd: cwd ?? resolveSwarmCwd(get(), swarmId), name: workerName, workerName, force });
+        if (!isCurrent()) return { ok: false, error: "Stale swarm operation" };
         if (res?.overview) get().applySwarmUpdate(res.overview);
         if (!res?.ok && res?.error) set({ swarmError: res.error });
         return { ok: Boolean(res?.ok), blockedByDirty: res?.blockedByDirty, error: res?.error };
@@ -209,8 +211,9 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
     loadSwarmWorktreeDiff: async ({ swarmId, workerName, cwd }) => {
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmWorktreeDiff !== "function") return null;
-      return await safeExec("loadSwarmWorktreeDiff", async () => {
+      return await runTracked("loadSwarmWorktreeDiff", "diff", async (isCurrent) => {
         const diff = await api.swarmWorktreeDiff!({ swarmId, cwd: cwd ?? resolveSwarmCwd(get(), swarmId), name: workerName, workerName });
+        if (!isCurrent()) return null;
         set({ selectedWorkerDiff: diff });
         if (!diff.ok && diff.error) set({ swarmError: diff.error });
         return diff;
@@ -220,13 +223,11 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
     mergeSwarmWorktree: async ({ swarmId, workerName, targetBranch, dryRun, cwd }) => {
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmWorktreeMerge !== "function") return null;
-      return await safeExec("mergeSwarmWorktree", async () => {
+      return await runTracked("mergeSwarmWorktree", `merge:${swarmId}:${workerName}`, async (isCurrent) => {
         const res = await api.swarmWorktreeMerge!({ swarmId, cwd: cwd ?? resolveSwarmCwd(get(), swarmId), name: workerName, workerName, targetBranch, dryRun });
-        if (res?.ok && res.merged) {
-          await get().loadSwarmOverview(swarmId, cwd);
-        } else if (res?.error) {
-          set({ swarmError: res.error });
-        }
+        if (!isCurrent()) return null;
+        if (res?.ok && res.merged) await get().loadSwarmOverview(swarmId, cwd);
+        else if (res?.error) set({ swarmError: res.error });
         return res;
       }, null);
     }

@@ -17,7 +17,7 @@ import {
   Trash2,
   X
 } from "lucide-react";
-import type { ReliabilityMode, RuntimeProfileId, WorktreeLocationMode } from "@shared/protocol";
+import type { ReliabilityMode, RuntimeProfileId } from "@shared/protocol";
 import { redactSessionPreview, resolveSessionDisplayTitle } from "@shared/session-naming";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import {
@@ -243,15 +243,15 @@ export const ProjectDetailTab: React.FC = () => {
               description={t("projects.worktreeLocationDesc")}
               indented
               control={
-                <SegmentedControl<WorktreeLocationMode>
-                  value={draft.worktreeLocation}
-                  disabled={!draft.worktreeEnabled}
-                  options={[
-                    { value: "project-local", label: t("projects.worktreeLocal") },
-                    { value: "global-root", label: t("projects.worktreeGlobalRoot") }
-                  ]}
-                  onChange={(worktreeLocation) => setDraft({ ...draft, worktreeLocation })}
-                />
+                <span
+                  data-testid="project-worktree-location-readonly"
+                  className="inline-flex flex-wrap items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)]"
+                >
+                  <span>{t("projects.worktreeGlobalRoot")}</span>
+                  <code className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                    ~/.equaxis/projects/&lt;slug&gt;/runtime/worktrees
+                  </code>
+                </span>
               }
             />
           </SettingSection>

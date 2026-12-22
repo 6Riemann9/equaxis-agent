@@ -496,3 +496,43 @@ test("拆分后的 ComposerBox、MessageAttachmentsList 与子组件辅助函数
   assert.equal(ringWarn.ringColor, "var(--status-warn)");
   assert.equal(ringWarn.visibleArcPercent, 80);
 });
+
+test("Bug 9: ComposerBox 次级分屏窗格透传 sessionId 与 permissionMode，commandsList 回调校验 cwd", async () => {
+  const mockedPermMod = await loadPermissionMenuWithMockStore();
+  globalThis.__EQUAXIS_PERM_TEST_STATE__ = {
+    locale: "zh",
+    bootstrap: { sandboxed: false },
+    permissionMode: "default",
+    settings: { shortcuts: { cyclePermissionMode: "Shift+Tab" } },
+    setPermissionMode: async () => {}
+  };
+  try {
+    const btnHtml = renderToStaticMarkup(
+      React.createElement(mockedPermMod.ComposerPermissionButton, {
+        permissionMode: "plan",
+        onToggle: () => {}
+      })
+    );
+    assert.match(btnHtml, /Plan mode/, "次级窗格权限按钮必须显示传入的 permissionMode 而非主会话 default");
+
+    const menuHtml = renderToStaticMarkup(
+      React.createElement(mockedPermMod.ComposerPermissionMenu, {
+        open: true,
+        sessionId: "split-sess-2",
+        permissionMode: "auto",
+        onClose: () => {}
+      })
+    );
+    assert.match(menuHtml, /Auto/);
+    assert.match(menuHtml, /border-\[var\(--accent-primary\)\]\/45 bg-\[var\(--bg-active\)\]/);
+  } finally {
+    delete globalThis.__EQUAXIS_PERM_TEST_STATE__;
+  }
+
+  const composerSrc = fs.readFileSync(composerBoxPath, "utf8");
+  assert.match(composerSrc, /useDesktopStore\.getState\(\)\.cwd === effectiveCwd/);
+  assert.match(composerSrc, /<ComposerModelMenu open=\{openMenu === "model"\} sessionId=\{targetDraftSessionArg\}/);
+  assert.match(composerSrc, /<ComposerPermissionMenu open=\{openMenu === "perm"\} sessionId=\{targetDraftSessionArg\} permissionMode=\{activePermissionMode\}/);
+  assert.match(composerSrc, /<ComposerModelButton sessionId=\{targetDraftSessionArg\}/);
+  assert.match(composerSrc, /<ComposerPermissionButton permissionMode=\{activePermissionMode\}/);
+});

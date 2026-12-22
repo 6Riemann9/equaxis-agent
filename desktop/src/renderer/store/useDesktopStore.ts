@@ -167,6 +167,7 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
           });
 
           api.onPreviewEvent((state) => {
+            if (normalizeClientPath(state.cwd) !== normalizeClientPath(get().cwd)) return;
             set({ previewState: state });
           });
 

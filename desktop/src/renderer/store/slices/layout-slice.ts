@@ -346,7 +346,9 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
         activeSessionPath: target ? target.path : null,
         activeSessionCwd: target ? target.cwd || state.cwd : state.cwd,
         // Session drafts stay in their own caches when the other mode has no open chat.
-        ...(!target && state.activeSessionId ? { composerDraft: "", composerAttachments: [] } : {}),
+        ...(!target && state.activeSessionId
+          ? { composerDraft: "", composerAttachments: [], reviewComments: [] }
+          : {}),
         splitSessionId: null,
         splitCompareSide: "right",
         maximizedPane: null,

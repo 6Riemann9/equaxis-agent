@@ -1208,6 +1208,22 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
         .catch(() => undefined);
       return;
     }
+    if (activeTab?.status === "exited") {
+      const readyTab = latest.terminalTabs.find((t) => t.ptyId && t.status === "ready");
+      if (readyTab?.ptyId) {
+        set({ activeTerminalTabId: readyTab.id, pendingTerminalCommand: null });
+        void getDesktopClient()
+          .ptyWrite({
+            id: readyTab.ptyId,
+            dataBase64: encodeUtf8ToBase64(`${cmd}\r`)
+          })
+          .catch(() => undefined);
+        return;
+      }
+      set({ pendingTerminalCommand: cmd });
+      void latest.restartTerminalTab?.(activeTab.id);
+      return;
+    }
     set({ pendingTerminalCommand: cmd });
     if (latest.terminalTabs.length === 0) {
       latest.addTerminalTab();

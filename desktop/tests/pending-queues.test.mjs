@@ -472,3 +472,39 @@ test("M20: unavailable workspace rejects dispatch with workspace_unavailable, ho
     /workspace_unavailable/
   );
 });
+
+test("canRebindQueue matches equivalent separator/trailing-slash cwd and path via isSameFsPath", async (t) => {
+  const { root } = fixture(t);
+  const realWs = path.join(root, "real-rebind-ws");
+  const runtimeDir = path.join(root, "runtime-rebind");
+  fs.mkdirSync(realWs, { recursive: true });
+  fs.mkdirSync(runtimeDir, { recursive: true });
+
+  const rt = new DesktopRuntime({
+    repoRoot,
+    defaultCwd: realWs,
+    piAgentHomeDir: runtimeDir,
+    settingsFile: path.join(runtimeDir, "desktop-settings.json"),
+    uiStateFile: path.join(runtimeDir, "ui.json"),
+    projectsFile: path.join(runtimeDir, "projects.json"),
+    scratchSessionsDir: path.join(runtimeDir, "scratch"),
+    autoStartCompanionWorker: false,
+    autoStartScheduleRunner: false
+  });
+  t.after(() => rt.dispose());
+
+  rt.switchWorkspace({ cwd: realWs });
+  const { session } = await rt.sessionsCreate({ cwd: realWs, permissionMode: "default" });
+  const variantCwd = `${realWs}${path.sep}`;
+  const variantSessionPath =
+    process.platform === "win32"
+      ? session.path.replace(/\//g, "\\").toUpperCase()
+      : `${session.path.replace(/\//g, "\\")}`;
+  const ok = await rt.invokeRpc("sessionPendingQueueCanRebind", {
+    id: session.id,
+    cwd: variantCwd,
+    path: variantSessionPath
+  });
+  assert.equal(ok, true);
+});
+

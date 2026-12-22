@@ -315,7 +315,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     void api
       .commandsList({ cwd: effectiveCwd })
       .then((cmds) => {
-        if (!cancelled && Array.isArray(cmds) && cmds.length > 0) {
+        if (!cancelled && Array.isArray(cmds) && cmds.length > 0 && useDesktopStore.getState().cwd === effectiveCwd) {
           useDesktopStore.setState({ slashCommands: cmds });
         }
       })
@@ -767,8 +767,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
         <ComposerPlusMenu isOpen={openMenu === "plus"} sessionId={effectiveSessionId} onClose={() => setOpenMenu(null)} onPickFiles={() => { pendingFilePickSessionIdRef.current = effectiveSessionId; fileInputRef.current?.click(); }} onAddFolderPath={addFolderByPath} onTriggerSlash={triggerInsertSlash} />
         <ComposerEnvPopovers showEnvBar={showEnvBar} activeMenu={activeEnvMenu} onClose={() => setOpenMenu(null)} />
-        <ComposerModelMenu open={openMenu === "model"} onClose={() => setOpenMenu(null)} />
-        <ComposerPermissionMenu open={openMenu === "perm"} onClose={() => setOpenMenu(null)} />
+        <ComposerModelMenu open={openMenu === "model"} sessionId={targetDraftSessionArg} onClose={() => setOpenMenu(null)} />
+        <ComposerPermissionMenu open={openMenu === "perm"} sessionId={targetDraftSessionArg} permissionMode={activePermissionMode} onClose={() => setOpenMenu(null)} />
         <ComposerContextPopover open={openMenu === "context"} sessionId={targetDraftSessionArg} mode={mode} contextUsage={contextUsage} hasMessages={hasMessages} isRunning={isRunning} onClose={() => setOpenMenu(null)} />
       </div>
 
@@ -779,8 +779,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-1 text-[12px]">
         <ComposerEnvBar showEnvBar={showEnvBar} onToggleMenu={(menu) => setOpenMenu(openMenu === menu ? null : menu)} />
         <div className="ml-auto flex shrink-0 items-center gap-2.5">
-          <ComposerModelButton onToggle={() => setOpenMenu(openMenu === "model" ? null : "model")} />
-          <ComposerPermissionButton onToggle={() => setOpenMenu(openMenu === "perm" ? null : "perm")} />
+          <ComposerModelButton sessionId={targetDraftSessionArg} onToggle={() => setOpenMenu(openMenu === "model" ? null : "model")} />
+          <ComposerPermissionButton permissionMode={activePermissionMode} onToggle={() => setOpenMenu(openMenu === "perm" ? null : "perm")} />
           <ComposerContextRingButton contextUsage={contextUsage} locale={locale} onToggle={() => setOpenMenu(openMenu === "context" ? null : "context")} />
         </div>
       </div>

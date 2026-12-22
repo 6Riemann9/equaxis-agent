@@ -199,6 +199,7 @@ export interface DiffHunkHeaderBarProps {
   staged: boolean;
   canStageHunk: boolean;
   isStaging: boolean;
+  stageDisabled?: boolean;
   isConfirmingDiscard: boolean;
   isDiscarding: boolean;
   onStageHunk: () => void;
@@ -218,6 +219,7 @@ export const DiffHunkHeaderBar: React.FC<DiffHunkHeaderBarProps> = ({
   staged,
   canStageHunk,
   isStaging,
+  stageDisabled = false,
   isConfirmingDiscard,
   isDiscarding,
   onStageHunk,
@@ -260,7 +262,7 @@ export const DiffHunkHeaderBar: React.FC<DiffHunkHeaderBarProps> = ({
             data-testid="diff-hunk-stage-btn"
             data-hunk-index={hunk.rawHunkIndex}
             data-stage-mode={staged ? "unstage" : "stage"}
-            disabled={busy}
+            disabled={busy || stageDisabled}
             aria-busy={isStaging || undefined}
             aria-label={stageAriaLabel}
             title={stageAriaLabel}

@@ -70,10 +70,13 @@ export const ComposerPermissionMenu: React.FC<{
   open: boolean;
   onClose: () => void;
   onRequestZen?: () => void;
-}> = ({ open, onClose, onRequestZen }) => {
+  sessionId?: string;
+  permissionMode?: PermissionMode;
+}> = ({ open, onClose, onRequestZen, sessionId, permissionMode: permissionModeProp }) => {
   const locale = useDesktopStore((s) => s.locale);
   const bootstrap = useDesktopStore((s) => s.bootstrap);
-  const permissionMode = useDesktopStore((s) => s.permissionMode);
+  const storePermissionMode = useDesktopStore((s) => s.permissionMode);
+  const permissionMode = permissionModeProp ?? storePermissionMode;
   const settings = useDesktopStore((s) => s.settings);
   const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
   const t = useT(locale);
@@ -152,7 +155,7 @@ export const ComposerPermissionMenu: React.FC<{
             }
             return;
           }
-          await setPermissionMode(meta.id);
+          await setPermissionMode(meta.id, sessionId ? { sessionId } : undefined);
           closeMenu();
         }}
         className={`flex w-full items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors ${
@@ -278,7 +281,7 @@ export const ComposerPermissionMenu: React.FC<{
         onCancel={() => setZenConfirmOpen(false)}
         onConfirm={() => {
           setZenConfirmOpen(false);
-          void setPermissionMode("zen");
+          void setPermissionMode("zen", sessionId ? { sessionId } : undefined);
         }}
       />
     </>
@@ -288,9 +291,11 @@ export const ComposerPermissionMenu: React.FC<{
 /** 底部栏权限模式触发按钮 */
 export const ComposerPermissionButton: React.FC<{
   onToggle: () => void;
-}> = ({ onToggle }) => {
+  permissionMode?: PermissionMode;
+}> = ({ onToggle, permissionMode: permissionModeProp }) => {
   const locale = useDesktopStore((s) => s.locale);
-  const permissionMode = useDesktopStore((s) => s.permissionMode);
+  const storePermissionMode = useDesktopStore((s) => s.permissionMode);
+  const permissionMode = permissionModeProp ?? storePermissionMode;
   const settings = useDesktopStore((s) => s.settings);
   const t = useT(locale);
   const shortcutHint =

@@ -465,6 +465,7 @@ test("useDesktopStore 的 todos-slice 实时消费 todo_updated 事件并支持�
   try {
     useDesktopStore.setState({
       activeSessionId: "sess-live-1",
+      sessions: [{ id: "sess-live-1", path: "/tmp/s1.jsonl", cwd: repoRoot, name: "Live 1", createdAt: "2026-12-05T15:00:00.000Z", updatedAt: "2026-12-05T15:30:00.000Z", messageCount: 1, firstMessage: "hi", isRunning: false, permissionMode: "default" }],
       cwd: repoRoot,
       locale: "zh",
       taskGraphsBySession: {}
@@ -501,7 +502,14 @@ test("useDesktopStore 的 todos-slice 实时消费 todo_updated 事件并支持�
 
     const loaded = await useDesktopStore.getState().loadSessionTasks("sess-live-1");
     assert.equal(loaded?.revision, 3);
-    assert.equal(rpcCalls.map((c) => c[0]).join(","), "tasksUpdate,tasksClear,tasksGet");
+
+    // 3. 会话已删除时，迟到的 loadSessionTasks 响应不得写回 taskGraphsBySession
+    useDesktopStore.setState({ sessions: [], taskGraphsBySession: {} });
+    const orphanLoaded = await useDesktopStore.getState().loadSessionTasks("sess-live-1");
+    assert.equal(orphanLoaded, null);
+    assert.equal(useDesktopStore.getState().taskGraphsBySession["sess-live-1"], undefined);
+
+    assert.equal(rpcCalls.map((c) => c[0]).join(","), "tasksUpdate,tasksClear,tasksGet,tasksGet");
   } finally {
     if (prevWindow === undefined) {
       delete globalThis.window;

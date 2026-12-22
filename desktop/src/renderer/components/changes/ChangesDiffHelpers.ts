@@ -283,8 +283,8 @@ export function resolveActiveScopedDiff(params: {
       pending: Boolean(scopeLoading)
     };
   }
+  const hasStagedFiles = (gitStatus?.files ?? []).some((f) => f.staged);
   if (diffScope === "staged") {
-    const hasStagedFiles = (gitStatus?.files ?? []).some((f) => f.staged);
     const pending = scopeLoading !== undefined ? Boolean(scopeLoading) : hasStagedFiles;
     return {
       hasMatchingScopedDiff: false,
@@ -297,7 +297,19 @@ export function resolveActiveScopedDiff(params: {
       }
     };
   }
-  return { activeDiff: gitDiff, hasMatchingScopedDiff: false, pending: false };
+  const pending = Boolean(scopeLoading || hasStagedFiles);
+  return {
+    activeDiff: pending
+      ? {
+          ...gitDiff,
+          files: [],
+          added: 0,
+          removed: 0
+        }
+      : gitDiff,
+    hasMatchingScopedDiff: false,
+    pending
+  };
 }
 
 export interface SplitRow {

@@ -134,17 +134,20 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     approvalSessionById
   );
   const sessionWindowActions = createSessionWindowActions(set, get);
+  let cleanupAgentSessionFn: ((sessionId: string) => void) | null = null;
   const sessionCrudActions = createSessionCrudActions({
     set,
     get,
     streamBuffer,
     watchdog,
     lastEventAtBySession,
+    approvalSessionById,
     explicitSessionPermissionModes,
     manuallyAbortedSessions,
-    flushingQueueSessions
+    flushingQueueSessions,
+    cleanupAgentSession: (sid) => cleanupAgentSessionFn?.(sid)
   });
-  const sessionAgentActions = createSessionAgentActions({
+  const { cleanupDeletedSession, ...sessionAgentActions } = createSessionAgentActions({
     set: autoNamedSet,
     get,
     streamBuffer,
@@ -156,6 +159,7 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     manuallyAbortedSessions,
     abortingSessions
   });
+  cleanupAgentSessionFn = cleanupDeletedSession;
   const sideChatActions = createSideChatActions(set, get);
   const reviewCommentsActions = createReviewCommentsActions(set);
 
@@ -263,6 +267,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
 
     activeModel: null,
     thinkingLevel: "medium",
+    modelBySession: {},
+    thinkingLevelBySession: {},
     slashCommands: [],
     permissionMode: "default",
     permissionNotice: null,

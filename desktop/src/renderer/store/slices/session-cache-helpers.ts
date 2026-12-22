@@ -112,6 +112,17 @@ export function removeStreamingId(list: readonly string[], sessionId: string): s
   return list.filter((id) => id !== sessionId);
 }
 
+function collectQueueExemptSessionIds(state: DesktopStoreState): string[] {
+  const ids: string[] = [];
+  for (const [sid, list] of Object.entries(state.queuedPromptsBySession ?? {})) {
+    if (Array.isArray(list) && list.length > 0) ids.push(sid);
+  }
+  for (const [sid, hold] of Object.entries(state.queueHolds ?? {})) {
+    if (hold) ids.push(sid);
+  }
+  return ids;
+}
+
 /** 批量冲刷节流后的流式增量更新并同步推进窗口元数据与 LRU 缓存淘汰 */
 export function commitBufferedDeltaBatch(
   state: DesktopStoreState,
@@ -161,7 +172,8 @@ export function commitBufferedDeltaBatch(
   }
   const openExemptIds = [
     ...collectOpenSessionIds(state.paneLayout),
-    ...collectOpenSessionIds(state.chatPaneLayout)
+    ...collectOpenSessionIds(state.chatPaneLayout),
+    ...collectQueueExemptSessionIds(state)
   ];
   const pruned = pruneSessionCaches({
     messagesBySession: nextMessagesBySession,
@@ -408,7 +420,8 @@ export function commitSessionCacheUpdate(params: {
   }
   const openExemptIds = [
     ...collectOpenSessionIds(params.state.paneLayout),
-    ...collectOpenSessionIds(params.state.chatPaneLayout)
+    ...collectOpenSessionIds(params.state.chatPaneLayout),
+    ...collectQueueExemptSessionIds(params.state)
   ];
   const pruned = pruneSessionCaches({
     messagesBySession: nextMessagesBySession,

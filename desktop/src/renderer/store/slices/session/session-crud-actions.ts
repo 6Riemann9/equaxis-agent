@@ -54,6 +54,7 @@ import {
   type DesktopStoreState,
   type SessionSlice
 } from "../types";
+import { clearSessionTaskLoadEpochForStore } from "../todos-slice";
 import { mergeDiskHistoryWithStreamingTail, resolveSplitCompareTarget } from "./session-event-reducer";
 import { createSessionHistoryActions, warnSessionFallback } from "./session-history-actions";
 import type { SessionStreamBuffer } from "./session-stream-buffer";
@@ -131,9 +132,11 @@ export function createSessionCrudActions(deps: {
   streamBuffer: SessionStreamBuffer;
   watchdog: SessionWatchdog;
   lastEventAtBySession: Map<string, number>;
+  approvalSessionById: Map<string, string>;
   explicitSessionPermissionModes: Map<string, PermissionMode>;
   manuallyAbortedSessions: Set<string>;
   flushingQueueSessions: Set<string>;
+  cleanupAgentSession?: (sessionId: string) => void;
 }): SessionCrudActions {
   const {
     set,
@@ -141,9 +144,11 @@ export function createSessionCrudActions(deps: {
     streamBuffer,
     watchdog,
     lastEventAtBySession,
+    approvalSessionById,
     explicitSessionPermissionModes,
     manuallyAbortedSessions,
-    flushingQueueSessions
+    flushingQueueSessions,
+    cleanupAgentSession
   } = deps;
 
   const metaMutationSeqBySession = new Map<string, number>();
@@ -240,6 +245,17 @@ export function createSessionCrudActions(deps: {
         messagesBySession: cache.messagesBySession,
         sessionAccessOrder: cache.sessionAccessOrder,
         messageWindowBySession: cache.messageWindowBySession,
+        ...(detail.model
+          ? { modelBySession: { ...(s.modelBySession ?? {}), [detail.session.id]: detail.model } }
+          : {}),
+        ...(detail.thinkingLevel
+          ? {
+              thinkingLevelBySession: {
+                ...(s.thinkingLevelBySession ?? {}),
+                [detail.session.id]: detail.thinkingLevel
+              }
+            }
+          : {}),
         ...pickPrunedExtraCaches(cache)
       };
     });
@@ -266,6 +282,8 @@ export function createSessionCrudActions(deps: {
         windowMode: "replace",
         sessions: nextSessions
       });
+      const resolvedModel = detail.model ?? state.projectDefaultModel ?? state.activeModel;
+      const resolvedThinking = detail.thinkingLevel ?? state.thinkingLevel;
       return {
         sessions: nextSessions,
         activeSessionId: detail.session.id,
@@ -288,8 +306,15 @@ export function createSessionCrudActions(deps: {
             mode: resolvedMode
           }
         },
-        activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
-        thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
+        activeModel: resolvedModel,
+        thinkingLevel: resolvedThinking,
+        ...(resolvedModel
+          ? { modelBySession: { ...(state.modelBySession ?? {}), [detail.session.id]: resolvedModel } }
+          : {}),
+        thinkingLevelBySession: {
+          ...(state.thinkingLevelBySession ?? {}),
+          [detail.session.id]: resolvedThinking
+        },
         permissionMode: detail.session.permissionMode ?? state.permissionMode,
         ...(extra ? extra(state) : {})
       };
@@ -748,14 +773,23 @@ export function createSessionCrudActions(deps: {
           const nextSessions = detail.session.permissionMode
             ? state.sessions.map((s) => (s.id === detail.session.id ? { ...s, permissionMode: resolvedDetailPermMode } : s))
             : state.sessions;
+          const resolvedModel = detail.model ?? state.projectDefaultModel ?? state.activeModel;
+          const resolvedThinking = detail.thinkingLevel ?? state.thinkingLevel;
           return {
             ...(nextSessions !== state.sessions ? { sessions: nextSessions } : {}),
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
             messageWindowBySession: cache.messageWindowBySession,
             ...pickPrunedExtraCaches(cache),
-            activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
-            thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
+            activeModel: resolvedModel,
+            thinkingLevel: resolvedThinking,
+            ...(resolvedModel
+              ? { modelBySession: { ...(state.modelBySession ?? {}), [detail.session.id]: resolvedModel } }
+              : {}),
+            thinkingLevelBySession: {
+              ...(state.thinkingLevelBySession ?? {}),
+              [detail.session.id]: resolvedThinking
+            },
             permissionMode: resolvedDetailPermMode
           };
         });
@@ -1151,6 +1185,17 @@ export function createSessionCrudActions(deps: {
       explicitSessionPermissionModes.delete(sessionId);
       manuallyAbortedSessions.delete(sessionId);
       flushingQueueSessions.delete(sessionId);
+      metaMutationSeqBySession.delete(sessionId);
+      inFlightMetaSessions.delete(sessionId);
+      const removedApprovalIds = new Set<string>();
+      for (const [appId, sid] of approvalSessionById.entries()) {
+        if (sid === sessionId) {
+          removedApprovalIds.add(appId);
+          approvalSessionById.delete(appId);
+        }
+      }
+      cleanupAgentSession?.(sessionId);
+      clearSessionTaskLoadEpochForStore(get().applyTodoGraph, sessionId);
       removeLocalSessionMode(sessionId);
       const wasActiveBeforeDelete = get().activeSessionId === sessionId;
       set((state) => {
@@ -1172,6 +1217,9 @@ export function createSessionCrudActions(deps: {
         }
         return {
           sessions: state.sessions.filter((s) => s.id !== sessionId),
+          approvals: state.approvals.filter(
+            (a) => a.sessionId !== sessionId && !removedApprovalIds.has(a.id)
+          ),
           sessionMeta: omit(state.sessionMeta),
           messagesBySession: omit(state.messagesBySession),
           messageWindowBySession: omit(state.messageWindowBySession),
@@ -1179,7 +1227,10 @@ export function createSessionCrudActions(deps: {
           composerAttachmentsBySession: omit(state.composerAttachmentsBySession),
           reviewCommentsBySession: omit(state.reviewCommentsBySession),
           queueEditDraftsBySession: omit(state.queueEditDraftsBySession),
+          queueRecoveryStatus: omit(state.queueRecoveryStatus),
           taskGraphsBySession: omit(state.taskGraphsBySession),
+          modelBySession: omit(state.modelBySession),
+          thinkingLevelBySession: omit(state.thinkingLevelBySession),
           queuedPromptsBySession: clearSessionQueueFromMap(state.queuedPromptsBySession, sessionId),
           queueHolds: clearQueueHold(state.queueHolds, sessionId),
           sessionAccessOrder: removeSessionAccess(state.sessionAccessOrder, sessionId),
@@ -1192,6 +1243,7 @@ export function createSessionCrudActions(deps: {
                 composerDraft: "",
                 composerAttachments: [],
                 reviewComments: [],
+                sessionApprovalRules: [],
                 activeSwarmId: null,
                 selectedWorkerDiff: null
               }

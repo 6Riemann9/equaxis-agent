@@ -14,6 +14,7 @@ export interface PaFilesRuntimeContext {
 }
 
 const filesEpochByKey = new WeakMap<() => DesktopStoreState, Map<string, number>>();
+const dirExpandEpochByKey = new WeakMap<() => DesktopStoreState, Map<string, number>>();
 const fileOpenEpochByKey = new WeakMap<() => DesktopStoreState, Map<string, number>>();
 
 function getEpochMap(
@@ -111,6 +112,15 @@ export async function paLoadRemoteFilesOp(
     return;
   }
 
+  const rootEpoch = getEpochMap(filesEpochByKey, get).get(key) ?? 0;
+  const expandKey = `${key}::${cleanDir}`;
+  const expandEpochs = getEpochMap(dirExpandEpochByKey, get);
+  const expandEpoch = (expandEpochs.get(expandKey) ?? 0) + 1;
+  expandEpochs.set(expandKey, expandEpoch);
+  const isStale = () =>
+    (getEpochMap(filesEpochByKey, get).get(key) ?? 0) !== rootEpoch ||
+    getEpochMap(dirExpandEpochByKey, get).get(expandKey) !== expandEpoch;
+
   try {
     const res = await api.paRemoteListFiles({
       nodeId,
@@ -118,7 +128,7 @@ export async function paLoadRemoteFilesOp(
       dirPath: cleanDir,
       maxDepth: 2
     });
-    if (!res.ok) return;
+    if (isStale() || !res.ok) return;
     set((state) => {
       const prev: PaRemoteFilesState = state.paFilesByKey[key] ?? emptyFilesState();
       return {
@@ -132,6 +142,7 @@ export async function paLoadRemoteFilesOp(
       };
     });
   } catch (err) {
+    if (isStale()) return;
     const msg = sanitizeUserFacingError(err);
     set((state) => {
       const prev = state.paFilesByKey[key] ?? emptyFilesState();

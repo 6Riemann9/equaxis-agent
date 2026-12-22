@@ -28,12 +28,17 @@ export const THINKING_LABELS: Record<string, { en: string; zh: string }> = Objec
 export const ComposerModelMenu: React.FC<{
   open: boolean;
   onClose: () => void;
-}> = ({ open, onClose }) => {
+  sessionId?: string;
+}> = ({ open, onClose, sessionId }) => {
   const locale = useDesktopStore((s) => s.locale);
   const models = useDesktopStore((s) => s.models);
-  const activeModel = useDesktopStore((s) => s.activeModel);
+  const activeModel = useDesktopStore((s) =>
+    sessionId ? (s.modelBySession?.[sessionId] ?? s.activeModel) : s.activeModel
+  );
   const projectDefaultModel = useDesktopStore((s) => s.projectDefaultModel);
-  const thinkingLevel = useDesktopStore((s) => s.thinkingLevel);
+  const thinkingLevel = useDesktopStore((s) =>
+    sessionId ? (s.thinkingLevelBySession?.[sessionId] ?? s.thinkingLevel) : s.thinkingLevel
+  );
   const networkProfile = useDesktopStore((s) =>
     normalizeNetworkProfile(s.settings?.system?.networkProfile)
   );
@@ -162,15 +167,17 @@ export const ComposerModelMenu: React.FC<{
     if (switching) return;
     setSwitching(true);
     try {
-      const session = useDesktopStore.getState().activeSessionId;
-      await setModel(m.provider, m.id);
+      const targetOpts = sessionId ? { sessionId } : undefined;
+      const targetSid = sessionId ?? useDesktopStore.getState().activeSessionId;
+      await setModel(m.provider, m.id, targetOpts);
       const current = useDesktopStore.getState();
-      if (session !== current.activeSessionId || current.activeModel?.provider !== m.provider ||
-          current.activeModel.id !== m.id) return;
+      const liveSid = sessionId ?? current.activeSessionId;
+      const liveModel = sessionId ? (current.modelBySession?.[sessionId] ?? current.activeModel) : current.activeModel;
+      if (targetSid !== liveSid || liveModel?.provider !== m.provider || liveModel.id !== m.id) return;
       const nextLevels = resolveSupportedThinkingLevels(m);
       const clamped = clampThinkingLevelForModel(m, thinkingLevel);
       if (clamped !== thinkingLevel && (nextLevels.length > 1 || clamped === "off")) {
-        await setThinkingLevel(clamped);
+        await setThinkingLevel(clamped, targetOpts);
       }
       onClose();
     } finally {
@@ -253,7 +260,7 @@ export const ComposerModelMenu: React.FC<{
                 value={activeIndex}
                 onChange={(e) => {
                   const next = supportedLevels[Number(e.target.value)];
-                  if (next) void setThinkingLevel(next);
+                  if (next) void setThinkingLevel(next, sessionId ? { sessionId } : undefined);
                 }}
                 className="eq-thinking-slider relative z-10 w-full"
               />
@@ -275,7 +282,7 @@ export const ComposerModelMenu: React.FC<{
                     key={lv}
                     type="button"
                     data-testid={`thinking-level-tick-${lv}`}
-                    onClick={() => void setThinkingLevel(lv)}
+                    onClick={() => void setThinkingLevel(lv, sessionId ? { sessionId } : undefined)}
                     style={posStyle}
                     className={`absolute top-0 cursor-pointer whitespace-nowrap text-[10.5px] leading-4 transition-colors ${
                       !isFirst && !isLast ? "-translate-x-1/2" : ""
@@ -479,11 +486,16 @@ export const ComposerModelMenu: React.FC<{
 /** 底部栏模型与思考强度切换按钮 */
 export const ComposerModelButton: React.FC<{
   onToggle: () => void;
-}> = ({ onToggle }) => {
+  sessionId?: string;
+}> = ({ onToggle, sessionId }) => {
   const locale = useDesktopStore((s) => s.locale);
   const models = useDesktopStore((s) => s.models);
-  const activeModel = useDesktopStore((s) => s.activeModel);
-  const thinkingLevel = useDesktopStore((s) => s.thinkingLevel);
+  const activeModel = useDesktopStore((s) =>
+    sessionId ? (s.modelBySession?.[sessionId] ?? s.activeModel) : s.activeModel
+  );
+  const thinkingLevel = useDesktopStore((s) =>
+    sessionId ? (s.thinkingLevelBySession?.[sessionId] ?? s.thinkingLevel) : s.thinkingLevel
+  );
   const isOffline = useDesktopStore(
     (s) => normalizeNetworkProfile(s.settings?.system?.networkProfile) === "offline"
   );

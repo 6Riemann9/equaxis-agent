@@ -16,6 +16,7 @@ import type {
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import { useT } from "../../lib/i18n";
+import { storeEpochs } from "../../store/slices/types";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { useObsT } from "./obs-copy";
 
@@ -84,15 +85,20 @@ export const MemoryAtlasPanel: React.FC<MemoryAtlasPanelProps> = ({
   const [entityDetail, setEntityDetail] = useState<MemoryEntityDetail | null>(null);
   const [loadingEntity, setLoadingEntity] = useState(false);
   const entityReqSeqRef = useRef(0);
+  const searchReqSeqRef = useRef(0);
+  const activeCwdRef = useRef(cwd);
+  activeCwdRef.current = cwd;
 
   useEffect(() => {
     setMemoryResults([]);
     setMemError(null);
+    setSearchingMem(false);
     setSelectedEntity(null);
     setEntityTrail([]);
     setEntityDetail(null);
     return () => {
       entityReqSeqRef.current += 1;
+      searchReqSeqRef.current += 1;
     };
   }, [cwd]);
 
@@ -165,16 +171,39 @@ export const MemoryAtlasPanel: React.FC<MemoryAtlasPanelProps> = ({
   const handleSearchMemory = async (e: React.FormEvent) => {
     e.preventDefault();
     const q = memQuery.trim();
-    if (!q || !cwd || searchingMem) return;
+    if (!q || !cwd) return;
+    const targetCwd = cwd;
+    const wEpoch = storeEpochs.workspace;
+    const seq = ++searchReqSeqRef.current;
     setSearchingMem(true);
     setMemError(null);
     try {
-      const results = await getDesktopClient().memorySearch({ cwd, query: q, limit: 20 });
+      const results = await getDesktopClient().memorySearch({ cwd: targetCwd, query: q, limit: 20 });
+      if (
+        searchReqSeqRef.current !== seq ||
+        storeEpochs.workspace !== wEpoch ||
+        activeCwdRef.current !== targetCwd
+      ) {
+        return;
+      }
       setMemoryResults(Array.isArray(results) ? results : []);
     } catch (err) {
+      if (
+        searchReqSeqRef.current !== seq ||
+        storeEpochs.workspace !== wEpoch ||
+        activeCwdRef.current !== targetCwd
+      ) {
+        return;
+      }
       setMemError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSearchingMem(false);
+      if (
+        searchReqSeqRef.current === seq &&
+        storeEpochs.workspace === wEpoch &&
+        activeCwdRef.current === targetCwd
+      ) {
+        setSearchingMem(false);
+      }
     }
   };
 
