@@ -52,9 +52,12 @@ async function loadBuildBackendEnv(outDir) {
           build.onLoad({ filter: /credential-vault\.ts$/ }, (args) => {
             const src = fs.readFileSync(args.path, "utf8");
             const patched = src.replace(
-              "if (!process.versions?.electron) {\n    return null;\n  }",
+              /if \(!process\.versions\?\.electron\) \{\r?\n\s*return null;\r?\n\s*\}/,
               `return { isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from(s, "utf8"), decryptString: (b) => b.toString("utf8") };`
             );
+            if (patched === src) {
+              throw new Error("Failed to patch resolveSafeStorage in credential-vault.ts");
+            }
             return { contents: patched, loader: "ts" };
           });
         }
