@@ -91,6 +91,8 @@ export function applyEquaxisStatusEvent({
     emit({ sessionId, type: "swarm_updated", overview: parsed.overview });
   } else if (parsed.kind === "swarm_board_message") {
     emit({ sessionId, type: "swarm_board_message", swarmId: parsed.swarmId, message: parsed.message });
+  } else if (parsed.kind === "notification_dispatch") {
+    emit({ sessionId, type: "notification_dispatch", title: parsed.title, body: parsed.body });
   }
 }
 

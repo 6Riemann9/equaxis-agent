@@ -373,6 +373,21 @@
 4. **PA Relay 云端与本地双边安全契约对称**：云端 `relay/src/{index,pairing}.ts` 与本地 `src/pa-relay/{local-relay,pairing-store,ws-server}.mjs` 必须同步保持四条不变量：`/ws/node` 强校验 `nodeId === auth.deviceId`、管理端接口与控制帧拒绝 `role === "node"`、`claim` 签发一次性高熵 `claimSecret` 供 `/api/pair/status` 鉴权且按 `deviceId` 限流防连坐、以及本地 `ws-server` 强制 RFC 6455 客户端掩码校验（`1002`）与分片累计字节上限（`1009`）。注：当前验证覆盖本地自动化测试与类型检查，公网 Cloudflare Worker 真实部署与 Android 真机弱网切换仍待实机签收。
 5. **桌面连接器单一事实源与目录型一等扩展加载**：`CustomizeView` 与设置页 `ConnectorsTab` 统一消费 `connector-policy-helpers.ts` 的 `buildCoreConnectorCatalog` 与 `defaultDecisionForConnector`，严禁再次各自复制连接器清单或默认策略表；此外目录型一等扩展（如 `.pi/extensions/ask-user/index.ts`）由 Pi 加载器解析至 `index.ts`，集成测试核对 `contracts.json` 清单时须按相对扩展目录归一化匹配而非仅取 `path.basename`。
 
+### 阶段性闭环与防回归红线（2026-12-21 全仓 Swarm 缺陷排查与双波收口）
+
+1. **符号链接与路径牢笼禁止在 `readlink`/`..` 之前做词法折叠**：`#protocol/path-safety` 必须在展开符号链接目标时逐段校验 `..` 并共享深度预算，且 `memory/store.mjs` 与 `worktree.mjs` 删除/修改前须同步校验 `realRelPath` 与叶节点 `lstatSync`（`delete` 对叶链接只调 `unlinkSync`，禁调 `rmSync(realPath)`）；`#protocol/equaxis-paths` 严禁在校验 MSYS 或 macOS 别名根前用 `path.resolve` 破坏路径语义。
+2. **Shell AST 与 `git` 策略必须封堵嵌套替换、包装器穿透与可选参数吞 flag**：Bash `$((cmd); cmd2)`（`parenDepth` 中途跌回 `1`）与花括号 `{$(cmd),x}`/`a=($(cmd))` 均须按真实命令替换解析（且不得被 `isWordBoundaryTerminator("{")` 屏蔽）；`env`/包装器递归语义与 `find -exec` 写入目标须完整展开；`git grep --open-files-in-pager`/`-O` 与 `git branch`/`tag` 的 `=only` 可选参数（`--color`/`--column`/`--abbrev`）严禁吞掉后续写操作 flag。
+3. **未受信任项目层与运行时组织策略强闭环**：`sanitizeUntrustedProjectLayer`、`resolveDefaultPermissionModeOperation`、`readProjectRuntimeOverrides` 与 `readSideChatProjectEnv` 必须拦截未信任仓库注入 `desktop.*`、`observability.{otlp,redactionMode,captureLocalLlmIo}`、代理/TLS/`*_BASE_URL` 环境变量及降低沙箱等级；`zen` 禁止作为全局或项目默认持久化（仅限单会话显式确认，Fork 不得隐式继承），且 `.pi/extensions/{reliability-harness,sandbox,tool-catalog}.ts` 必须消费 `permissionModeConstraints`；`BUILTIN_EXTENSION_NAMES` 仅在 Equaxis 自身包根 `.pi/` 内豁免。
+4. **原生底座 `--oneshot` 可取消派发与 Windows 跨进程 ACL 互斥**：`equaxis-native --oneshot` 对 `sandbox.exec`/`fs.grep`/`fs.grepBatch` 不得在 stdin 主线程同步阻塞，否则死锁 `sandbox.kill` 泄漏 ACL/Low IL；Windows NTFS DACL 改写与 Low IL 引用计数须采用跨进程具名互斥锁与 PID 租约文件；`git_engine`/`shadow_git` 强制 `-c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.relative=false`；Unix `pty_engine` 退出须强杀 `-pgid` 与同 session 残留子进程防止 `pty-read` 永久阻塞。
+5. **PA Relay 双向信令角色隔离与全端 `willRetry`/`streamId` 契约对称**：`local-relay` 与云端 `relay/src/index.ts` 均须限制 `/ws/node` 不得发 `offer` 或连向另一 `/ws/node`（封堵经 WebRTC DataChannel 绕过 `/ws/client` 角色隔离）、管理接口与 `pair_pending` 广播排除 `role === "node"`、`settleOfflineByAck` 按 `(nodeId, cmdId)` 作用域结算；`uplink` 的 `assertAuthorizedCwd` 须以 canonical 包含为准；PA Web/PWA/Mobile 统一遵守 `agent_end.willRetry`、`streamId` 轮换重置 `lastSeq` 及 `resolve_approval` 严禁走 WebRTC；桌面端超过 200 KiB 的 `rtc_outbound_frame` 自动回退 WSS。
+6. **编辑器外部同步、Scoped Diff 与 `deleteSession`/工作区切换竞态防护**：`EquaxisCodeEditor` 外部 `value` 同步须打注解跳过 `onDirtyTransition`，`useFilesEditorController` 自动保存与重载/覆盖前均须 `flushDraft()` 并清理 `localDirtyPath`；`ChangesPane` 在 `unstaged` 分区缺失匹配缓存时禁止回退混合 `HEAD..worktree`；`pendingPtySpawns` 按 `${tabId}:${restartEpoch}` 建键；`deleteSession` 与 `emptyWorkspaceScopedCaches` 须完整回收审批、规则、通知定时器与工作区缓存，所有跨 `await` 回调必须核验 `storeEpochs.workspace` 或请求序号。
+7. **Wave 3 收口四项隐藏运行时坑**：
+   - **`NativeClient` O(N²) `stdoutBuffer` 拼接 DoS**：用单字符串重复 `+=` 与 `.slice()` 在 16 MiB 无换行脏帧下触发 `O(N²)` 扫描/复制，远超 RPC 超时；已改为分块数组 `stdoutChunks` + `stdoutBufferedLength` 且仅在当前 `chunk` 内查找 `\n`。
+   - **被 `await` 的有限时长收尾/启动定时器严禁 `.unref()`**：`NativeClient.ensureStarted/dispose`、`AcpAdapter.stop`、`forceCleanupRpcClient`、`CompanionWorkerManager` 曾对已 `clearTimeout` 的有限等待定时器调 `.unref?.()`，导致 Node 事件循环提前排空并报 `Promise resolution is still pending` 跳过 `killProcessTreeSafe`；同时 `forceCleanupRpcClient` 须同时监听 `close` 与 `exit`。
+   - **`ResidentNativeSearchClient.stopChild()` 僵尸进程竞态**：仅 `await killProcessTree(proc.pid)` 未等子进程 `exit`/`close` 回收，立即探活会在 Linux 上命中 Zombie；须同时关闭 stdio 并 `await` 带超时上限的 `exit`/`close`。
+   - **`npm 12+` `npm pack --json` 格式变化**：`npm 12` 输出对象 `{ "<pkg>": { filename, files } }` 而非数组 `[{ ... }]`，`src/productization.mjs#packFilePaths` 与打包测试须兼容数组、直出对象与包名映射对象三种形态。
+   - **LRU 排队豁免与孤立编辑草稿对齐**：`collectQueueExemptSessionIds` 按 `queuedPromptsBySession` 与活跃 `queueHolds` 豁免，避免无队列无 Hold 的孤立 `queueEditDraftsBySession` 永远逃避 LRU 淘汰。
+
 ---
 
 ### 待拍板产品边界（Observations）

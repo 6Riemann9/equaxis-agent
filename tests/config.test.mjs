@@ -360,7 +360,11 @@ test("merges and validates observability and otlp configuration", (t) => {
       }
     }
   }));
-  const config = loadEquaxisConfig(root);
+  const untrustedConfig = loadEquaxisConfig(root);
+  assert.equal(untrustedConfig.observability.redactionMode, "full");
+  assert.equal(untrustedConfig.observability.otlp.enabled, false);
+
+  const config = loadEquaxisConfig(root, { trustProjectConfig: true });
   assert.equal(config.observability.enabled, true);
   assert.equal(config.observability.persist, true);
   assert.equal(config.observability.storage, "workspace");
@@ -448,3 +452,71 @@ test("supports custom absolute memory.rootDir, desktop config, and repo equaxis.
   }));
   assert.throws(() => loadEquaxisConfig(customRoot), /unknown key/);
 });
+
+test("Wave1 regression: validates compaction numeric/boolean fields, intentGate.patterns[], and syncs schema with DEFAULT_EQUAXIS_CONFIG", (t) => {
+  assert.equal(DEFAULT_EQUAXIS_CONFIG.subagents.isolation.tier, undefined);
+  const root = workspace(t);
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    subagents: { isolation: { tier: "os-sandbox" } }
+  }));
+  assert.equal(loadEquaxisConfig(root, { trustProjectConfig: true }).subagents.isolation.tier, "os-sandbox");
+
+  // Invalid compaction fields
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    compaction: { enabled: true, strategy: "snapcompact", thresholdPercent: 150 }
+  }));
+  assert.throws(() => loadEquaxisConfig(root, { trustProjectConfig: true }), /compaction\.thresholdPercent/);
+
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    compaction: { enabled: true, strategy: "snapcompact", midTurnEnabled: "yes" }
+  }));
+  assert.throws(() => loadEquaxisConfig(root, { trustProjectConfig: true }), /compaction\.midTurnEnabled/);
+
+  // Invalid intentGate.patterns entries
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    intentGate: { enabled: true, patterns: [{ regex: "[unclosed", inject: "hi" }] }
+  }));
+  assert.throws(() => loadEquaxisConfig(root, { trustProjectConfig: true }), /intentGate\.patterns\[0\]\.regex/);
+
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    intentGate: { enabled: true, patterns: [{ regex: "ok", inject: "hi", extra: true }] }
+  }));
+  assert.throws(() => loadEquaxisConfig(root, { trustProjectConfig: true }), /intentGate\.patterns\[0\]\.extra/);
+
+  // Valid intentGate pattern passes for trusted project
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    intentGate: { enabled: true, patterns: [{ regex: "\\bship\\b", inject: "ship carefully", description: "release" }] }
+  }));
+  const loaded = loadEquaxisConfig(root, { trustProjectConfig: true });
+  assert.equal(loaded.intentGate.patterns.length, 1);
+
+  // .pi/equaxis.schema.json removes deprecated "standard" profile and accepts DEFAULT_EQUAXIS_CONFIG keys
+  const schemaPath = path.resolve(process.cwd(), ".pi", "equaxis.schema.json");
+  const schema = JSON.parse(fs.readFileSync(schemaPath, "utf8"));
+  assert.deepEqual(schema.properties.runtime.properties.profile.enum, ["raw", "minimal", "full"]);
+  const validateNode = (val, sch, loc = "$") => {
+    if (sch.const !== undefined) assert.equal(val, sch.const, loc);
+    if (sch.oneOf) {
+      assert.ok(sch.oneOf.some((sub) => {
+        try { validateNode(val, sub, loc); return true; } catch { return false; }
+      }), `${loc} failed oneOf`);
+      return;
+    }
+    if (sch.enum) assert.ok(sch.enum.includes(val), `${loc}: ${val} not in ${sch.enum}`);
+    if (val && typeof val === "object" && !Array.isArray(val) && sch.properties) {
+      for (const req of sch.required ?? []) assert.ok(req in val, `${loc} missing required ${req}`);
+      for (const [k, v] of Object.entries(val)) {
+        assert.ok(k in sch.properties || sch.additionalProperties !== false, `${loc} unexpected key ${k}`);
+        if (k in sch.properties) validateNode(v, sch.properties[k], `${loc}.${k}`);
+      }
+    }
+  };
+  validateNode(DEFAULT_EQUAXIS_CONFIG, schema);
+});
+

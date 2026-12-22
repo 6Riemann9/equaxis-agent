@@ -261,25 +261,30 @@ function stripSourceRecursive(value, depth, seen, state, inSourceKey = false) {
   if (depth >= 8) return "[MAX_DEPTH]";
   if (seen.has(value)) return "[CIRCULAR]";
   seen.add(value);
-  if (Array.isArray(value)) return value.map((item) => stripSourceRecursive(item, depth + 1, seen, state, inSourceKey));
-  const out = {};
-  for (const [key, item] of Object.entries(value)) {
-    const isBody = SOURCE_BODY_KEY_RE.test(key) || (/^body$/i.test(key) && (typeof item === "string" || Array.isArray(item)));
-    if (isBody && item !== null && item !== undefined && item !== "") {
-      if (typeof item === "string" || (typeof item === "object" && COLLAPSE_BODY_KEY_RE.test(key))) {
+  try {
+    if (Array.isArray(value)) return value.map((item) => stripSourceRecursive(item, depth + 1, seen, state, inSourceKey));
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      const isBody = SOURCE_BODY_KEY_RE.test(key) || (/^body$/i.test(key) && (typeof item === "string" || Array.isArray(item)));
+      if (isBody && item !== null && item !== undefined && item !== "") {
+        if (typeof item === "string" || (typeof item === "object" && COLLAPSE_BODY_KEY_RE.test(key))) {
+          state.stripped += 1;
+          out[key] = "[STRIPPED_SOURCE_BODY]";
+        } else {
+          out[key] = stripSourceRecursive(item, depth + 1, seen, state, true);
+        }
+      } else if (typeof item === "string" && isSourceCodeBlock(item, key)) {
         state.stripped += 1;
         out[key] = "[STRIPPED_SOURCE_BODY]";
       } else {
-        out[key] = stripSourceRecursive(item, depth + 1, seen, state, true);
+        out[key] = stripSourceRecursive(item, depth + 1, seen, state, false);
       }
-    } else if (typeof item === "string" && isSourceCodeBlock(item, key)) {
-      state.stripped += 1;
-      out[key] = "[STRIPPED_SOURCE_BODY]";
-    } else {
-      out[key] = stripSourceRecursive(item, depth + 1, seen, state, false);
     }
+    return out;
+  } finally {
+    // 离开当前路径节点时从祖先集合退栈，避免无环共享引用（DAG）误报 "[CIRCULAR]"
+    seen.delete(value);
   }
-  return out;
 }
 
 /** 递归剥离源码正文/命令输入输出/Diff 等敏感负载并执行密钥脱敏（强制升格 disabled → full）。 */
@@ -686,8 +691,8 @@ export function createOtlpHttpExporter(options = {}) {
   }
 
   async function flush() {
-    if (queue.length === 0) return { ok: true, active: true, exported: 0 };
     if (flushing) return flushing;
+    if (queue.length === 0) return { ok: true, active: true, exported: 0 };
     flushing = drainOnce().finally(() => {
       flushing = null;
     });

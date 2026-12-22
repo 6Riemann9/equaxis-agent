@@ -230,3 +230,22 @@ test("isIsolatedCheckpoint 允许 base 祖先目录含符号链接/别名，但�
     assert.equal(fs.existsSync(path.join(cwd, "sym-chk-target.txt")), true);
   }
 });
+
+test("Wave1 regression: diffFallbackCheckpoint includes files added between fromSnap and toSnap", async (t) => {
+  const cwd = workspace(t);
+  const existing = path.join(cwd, "existing.txt");
+  fs.writeFileSync(existing, "v1\n", "utf8");
+  const snapA = createCheckpoint({ projectRoot: cwd, id: "snap-a", files: [existing] });
+  const newlyAdded = path.join(cwd, "added-later.txt");
+  fs.writeFileSync(newlyAdded, "line1\nline2\n", "utf8");
+  const snapB = createCheckpoint({ projectRoot: cwd, id: "snap-b", files: [existing, newlyAdded] });
+  assert.ok(snapA && snapB);
+
+  const diff = await diffTurnCheckpoint({ cwd, from: "snap-a", to: "snap-b" }, runtime);
+  assert.equal(diff.backend, "workspace-guard");
+  assert.deepEqual(diff.files.map((f) => [f.path, f.status, f.added]), [["added-later.txt", "added", 2]]);
+  assert.equal(diff.added, 2);
+  assert.match(diff.unifiedDiff, /\+\+\+ b\/added-later\.txt/);
+  assert.match(diff.unifiedDiff, /\+line1/);
+});
+

@@ -574,3 +574,25 @@ test("B-P2-3: networkById 有界 FIFO 上限与 stop() 清理，且 waitForDevTo
   await assert.rejects(() => errPromise, /spawn EACCES/);
   assert.equal(countAll(errChild), 0, "error 失败退出后必须立即清理全部监听器");
 });
+
+test("policy rejects unspecified and IPv4-mapped IPv6 loopback/unspecified addresses when allowLocalhost is false", () => {
+  const blockedWhenNoLocalhost = [
+    "http://0.0.0.0:8080/",
+    "http://[::]:8080/",
+    "http://[0:0:0:0:0:0:0:0]:8080/",
+    "http://[::ffff:7f00:1]:8080/",
+    "http://[::ffff:127.0.0.1]:8080/",
+    "http://[::ffff:0:0]:8080/",
+    "http://[::ffff:0.0.0.0]:8080/"
+  ];
+  for (const url of blockedWhenNoLocalhost) {
+    assert.throws(
+      () => validateBrowserUrl(url, { allowLocalhost: false }),
+      /loopback|localhost/i,
+      `expected blocked when allowLocalhost=false: ${url}`
+    );
+  }
+  assert.equal(validateBrowserUrl("http://[::ffff:7f00:1]:8080/", { allowLocalhost: true }).startsWith("http://"), true);
+  assert.throws(() => validateCdpEndpoint("http://0.0.0.0:9222"), /loopback/i);
+  assert.throws(() => validateCdpEndpoint("http://[::]:9222"), /loopback/i);
+});

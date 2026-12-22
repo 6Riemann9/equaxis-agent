@@ -565,3 +565,97 @@ test("forgetSession and forgetEntity perform 100% cascading deletion across grap
     index.close();
   }
 });
+
+test("cross-project regression: exact active match precedes stale supersession and computeDecayedConfidence honors entry.halfLifeDays", (t) => {
+  const root = makeTempDir(t, "equaxis-m19-reg-");
+  const storeDir = path.join(root, "store");
+  const repoA = path.join(root, "repo-a");
+  fs.mkdirSync(storeDir, { recursive: true });
+  fs.mkdirSync(repoA, { recursive: true });
+
+  const nowMs = Date.UTC(2026, 11, 21, 12, 0, 0);
+  // 1) entry.halfLifeDays is honored when caller omits halfLifeDays option
+  const shortHalfLife = computeDecayedConfidence(
+    { confidence: 1, halfLifeDays: 5, observedAt: new Date(nowMs - 5 * DAY_MS).toISOString(), evidence: [] },
+    nowMs
+  );
+  const longHalfLife = computeDecayedConfidence(
+    { confidence: 1, halfLifeDays: 50, observedAt: new Date(nowMs - 5 * DAY_MS).toISOString(), evidence: [] },
+    nowMs
+  );
+  assert.ok(Math.abs(shortHalfLife - 0.5) < 0.001, `expected ~0.5, got ${shortHalfLife}`);
+  assert.ok(longHalfLife > 0.9, `expected >0.9, got ${longHalfLife}`);
+
+  // 2) graph has [staleNode, activeExactMatch]; upserting content matching activeExactMatch must NOT supersede staleNode onto discarded candidate ID
+  const graphPath = path.join(storeDir, CROSS_PROJECT_GRAPH_FILE);
+  fs.writeFileSync(
+    graphPath,
+    JSON.stringify({
+      version: 1,
+      updatedAt: new Date(nowMs - DAY_MS).toISOString(),
+      nodes: [
+        {
+          id: "stale-old",
+          category: "architecture_constraint",
+          topicKey: "cache-layer",
+          title: "Cache Layer",
+          content: "Use memcached everywhere.",
+          projectRoot: repoA,
+          tags: [],
+          confidence: 0.5,
+          decayedConfidence: 0.4,
+          observedAt: new Date(nowMs - 20 * DAY_MS).toISOString(),
+          updatedAt: new Date(nowMs - 20 * DAY_MS).toISOString(),
+          status: "stale",
+          supersededBy: null,
+          supersededAt: null,
+          evidence: [{ sessionId: "s1", projectRoot: repoA, excerptHash: "h1", observedAt: new Date(nowMs - 20 * DAY_MS).toISOString() }]
+        },
+        {
+          id: "active-exact",
+          category: "architecture_constraint",
+          topicKey: "cache-layer",
+          title: "Cache Layer",
+          content: "Use Redis with prefix TTL.",
+          projectRoot: repoA,
+          tags: [],
+          confidence: 0.85,
+          decayedConfidence: 0.85,
+          observedAt: new Date(nowMs - DAY_MS).toISOString(),
+          updatedAt: new Date(nowMs - DAY_MS).toISOString(),
+          status: "active",
+          supersededBy: null,
+          supersededAt: null,
+          evidence: [{ sessionId: "s2", projectRoot: repoA, excerptHash: "h2", observedAt: new Date(nowMs - DAY_MS).toISOString() }]
+        }
+      ],
+      edges: []
+    }),
+    "utf8"
+  );
+
+  const res = upsertCrossProjectNode(
+    storeDir,
+    {
+      id: "discarded-candidate-id",
+      category: "architecture_constraint",
+      topicKey: "cache-layer",
+      title: "Cache Layer",
+      content: "Use Redis with prefix TTL.",
+      projectRoot: repoA,
+      evidence: [{ sessionId: "s3", projectRoot: repoA, excerptHash: "h3", observedAt: new Date(nowMs).toISOString() }]
+    },
+    { authorizedProjects: [repoA], now: nowMs }
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.node.id, "active-exact");
+  assert.equal(res.supersededCount, 0);
+
+  const disk = JSON.parse(fs.readFileSync(graphPath, "utf8"));
+  const staleAfter = disk.nodes.find((n) => n.id === "stale-old");
+  assert.equal(staleAfter.status, "stale");
+  assert.equal(staleAfter.supersededBy, null);
+  assert.equal(disk.edges.length, 0);
+  assert.equal(disk.nodes.some((n) => n.id === "discarded-candidate-id"), false);
+});
+

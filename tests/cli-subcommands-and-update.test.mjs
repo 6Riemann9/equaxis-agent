@@ -799,3 +799,24 @@ test("safeStorage 锁定条目防误报：checkProviderCredentials / detectCliPr
   assert.match(modelListText, /locked \(Desktop safeStorage/);
   assert.doesNotMatch(modelListText, /ready \(/);
 });
+
+test("Wave2 CLI regressions: equaxis.mjs stays executable, versions list ignores flag payload, and -p is boolean", (t) => {
+  const equaxisScript = path.join(repoRoot, "scripts", "equaxis.mjs");
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(equaxisScript).mode & 0o777, 0o755);
+  }
+  const source = fs.readFileSync(equaxisScript, "utf8");
+  assert.equal(/FLAGS_WITH_VALUE\s*=\s*new Set\([^)]*"-p"/.test(source), false, "-p must not be in FLAGS_WITH_VALUE");
+
+  const ws = makeTempDir(t, "equaxis-cli-versions-");
+  const env = { ...process.env, EQUAXIS_HOME: path.join(ws, "home") };
+  const res = spawnSync(process.execPath, [equaxisScript, "versions", "list", "--json"], {
+    cwd: ws,
+    env,
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  const parsed = JSON.parse(res.stdout);
+  assert.ok(Array.isArray(parsed), `expected array from versions list --json, got: ${res.stdout}`);
+});

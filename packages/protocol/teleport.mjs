@@ -129,13 +129,17 @@ function withInProcessMutex(key, fn) {
   return next;
 }
 
-function runWithFsRetry(fn, { maxAttempts = 5, delayMs = 8 } = {}) {
+function runWithFsRetry(fn, { maxAttempts = 5, delayMs = 8, ignoreEnoent = false } = {}) {
   let lastError = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       return fn();
     } catch (error) {
-      if (error?.code === "ENOENT") return null;
+      if (error?.code === "ENOENT") {
+        if (ignoreEnoent) return null;
+        lastError = error;
+        break;
+      }
       if (!WINDOWS_RETRY_CODES.has(error?.code) || attempt === maxAttempts) {
         lastError = error;
         break;
@@ -480,13 +484,15 @@ function writeExclusiveLockFile(lockFile, lockPayload) {
 
 function removeFileIfExists(filePath) {
   assertNotSymlink(filePath);
-  try {
-    runWithFsRetry(() => fs.unlinkSync(filePath));
-    return true;
-  } catch (error) {
-    if (error?.code === "ENOENT") return false;
-    throw error;
-  }
+  return (
+    runWithFsRetry(
+      () => {
+        fs.unlinkSync(filePath);
+        return true;
+      },
+      { ignoreEnoent: true }
+    ) === true
+  );
 }
 
 async function acquireTxLock(txLockFile, { nowImpl, isPidAliveImpl }) {

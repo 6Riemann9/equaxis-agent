@@ -30,6 +30,10 @@ const BM25_K1 = 1.2;
 const BM25_B = 0.75;
 const DEFAULT_SIDE_QUERY_CANDIDATE_CAP = 30;
 
+const MULTI_CHAR_CJK_STOPWORDS = [...CHINESE_STOPWORDS]
+  .filter((word) => word.length >= 2 && CJK_CHAR_RE.test(word))
+  .sort((a, b) => b.length - a.length);
+
 function isStopword(token) {
   return ENGLISH_STOPWORDS.has(token) || CHINESE_STOPWORDS.has(token);
 }
@@ -37,35 +41,55 @@ function isStopword(token) {
 /**
  * 零外部依赖的中英双语分词器：提取英文/数字词元，并对中文提取单字与相邻二元组，过滤常见停用词。
  */
-export function tokenizeText(text, { filterStopwords = true } = {}) {
+export function tokenizeText(text, { filterStopwords = true, isQuery = false } = {}) {
   const normalized = String(text ?? "").toLowerCase();
   if (!normalized.trim()) return [];
 
   const rawTokens = [];
+  const filteredTokens = [];
+  const pushToken = (token, covered = false) => {
+    rawTokens.push(token);
+    if (!filterStopwords || (!covered && !isStopword(token))) {
+      filteredTokens.push(token);
+    }
+  };
+
   for (const match of normalized.matchAll(/[a-z0-9][a-z0-9_-]*/g)) {
     const word = match[0];
-    if (word.length >= 2 || /^\d+$/.test(word)) rawTokens.push(word);
+    if (word.length >= 2 || /^\d+$/.test(word)) pushToken(word);
     if (word.includes("-") || word.includes("_")) {
       for (const part of word.split(/[-_]+/)) {
-        if (part.length >= 2 || /^\d+$/.test(part)) rawTokens.push(part);
+        if (part.length >= 2 || /^\d+$/.test(part)) pushToken(part);
       }
     }
   }
 
   for (const match of normalized.matchAll(/[\u4e00-\u9fff]+/g)) {
     const run = match[0];
+    const coveredByStopword = new Uint8Array(run.length);
+    if (filterStopwords) {
+      for (let i = 0; i < run.length; i += 1) {
+        for (const sw of MULTI_CHAR_CJK_STOPWORDS) {
+          if (run.startsWith(sw, i)) {
+            for (let k = i; k < i + sw.length; k += 1) {
+              coveredByStopword[k] = 1;
+            }
+          }
+        }
+      }
+    }
     for (let i = 0; i < run.length; i += 1) {
-      rawTokens.push(run[i]);
+      pushToken(run[i], Boolean(coveredByStopword[i]));
       if (i + 1 < run.length) {
-        rawTokens.push(run.slice(i, i + 2));
+        pushToken(run.slice(i, i + 2), Boolean(coveredByStopword[i] && coveredByStopword[i + 1]));
       }
     }
   }
 
   if (!filterStopwords) return rawTokens;
-  const filtered = rawTokens.filter((token) => !isStopword(token));
-  // 若整句均为停用词，保留原始词元避免极短查询退化为空
-  return filtered.length > 0 ? filtered : rawTokens;
+  if (filteredTokens.length > 0) return filteredTokens;
+  // 查询场景下若整句均为停用词，返回空数组避免误召回；索引侧仍保留原始词元以维持文档非空
+  return isQuery ? [] : rawTokens;
 }
 
 function buildTermFreqMap(tokens) {
@@ -212,7 +236,7 @@ function searchMemoriesScored(
     };
   }
 
-  const queryTokens = tokenizeText(trimmedQuery);
+  const queryTokens = tokenizeText(trimmedQuery, { isQuery: true });
   if (!queryTokens.length) return emptyResult;
   const uniqueQueryTokens = [...new Set(queryTokens)];
   // 若查询存在强词元（英文/数字词元或中文>=2字二元组），仅使用强词元打分，杜绝中文单字泛匹配（如 "好" 误命中 "偏好"）

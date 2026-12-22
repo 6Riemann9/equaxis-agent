@@ -36,13 +36,32 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
     load: options.loadCrawler ?? (() => import("../../src/web-crawler.mjs"))
   });
 
+  async function resolveAllowTunFakeIp(ctx?: { cwd?: string }): Promise<"dns" | "off" | "all" | boolean | undefined> {
+    const rawEnv = process.env.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP;
+    if (typeof rawEnv === "string" && rawEnv.trim() !== "") {
+      const normalized = rawEnv.trim().toLowerCase();
+      if (normalized === "true" || normalized === "1" || normalized === "all") return "all";
+      if (normalized === "false" || normalized === "0" || normalized === "off") return "off";
+      if (normalized === "dns") return "dns";
+    }
+    const targetCwd = ctx?.cwd ?? process.cwd();
+    try {
+      const { loadEquaxisConfig } = await import("../../src/equaxis-config.mjs");
+      const cfg = loadEquaxisConfig(targetCwd);
+      return cfg?.sandbox?.network?.allowTunFakeIp;
+    } catch {
+      // catch-ok: 读取工作区配置失败时回退默认 SSRF 策略（不放行 Fake-IP）
+      return undefined;
+    }
+  }
+
   pi.registerTool({
     name: "web_search",
     label: "Web Search",
     defaultActive: true,
     description: "Search public web content via zero-config multi-engine cascade (DuckDuckGo/Bing/Wikipedia + configured APIs). Use fetchTop=1..3 or web_crawl for page bodies.",
     parameters: WEB_SEARCH_PARAMS,
-    async execute(_toolCallId, params, signal, onUpdate) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       onUpdate?.({ content: [{ type: "text", text: `Searching web: ${params.query}` }], details: undefined });
       const init = await crawlerService.tryEnsure();
       if (!init.ok) {
@@ -52,7 +71,8 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
         };
       }
       const { searchWeb, formatSearchResult } = init.value;
-      const result = await searchWeb(params, { signal });
+      const allowTunFakeIp = await resolveAllowTunFakeIp(ctx as { cwd?: string } | undefined);
+      const result = await searchWeb(params, { signal, ...(allowTunFakeIp !== undefined ? { allowTunFakeIp } : {}) });
       return {
         content: [{ type: "text", text: formatSearchResult(result) }],
         details: result
@@ -66,7 +86,7 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
     defaultActive: true,
     description: "Fetch 1..5 public HTTP(S) pages as clean Markdown/text with SSRF checks (use browser_action for localhost/JS-rendered pages).",
     parameters: WEB_CRAWL_PARAMS,
-    async execute(_toolCallId, params, signal, onUpdate) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const targetLabel = params.url ?? params.urls?.join(", ") ?? "";
       onUpdate?.({ content: [{ type: "text", text: `Fetching ${targetLabel}` }], details: undefined });
       const init = await crawlerService.tryEnsure();
@@ -77,7 +97,8 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
         };
       }
       const { crawlWeb, formatCrawlResult } = init.value;
-      const result = await crawlWeb(params, { signal });
+      const allowTunFakeIp = await resolveAllowTunFakeIp(ctx as { cwd?: string } | undefined);
+      const result = await crawlWeb(params, { signal, ...(allowTunFakeIp !== undefined ? { allowTunFakeIp } : {}) });
       return {
         content: [{ type: "text", text: formatCrawlResult(result, { includeLinks: params.includeLinks, format: params.format }) }],
         details: result
@@ -100,7 +121,8 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
       }
       try {
         const { searchWeb, formatSearchResult } = init.value;
-        const result = await searchWeb({ query, maxResults: 5 });
+        const allowTunFakeIp = await resolveAllowTunFakeIp(ctx);
+        const result = await searchWeb({ query, maxResults: 5 }, allowTunFakeIp !== undefined ? { allowTunFakeIp } : {});
         ctx.ui.notify(formatSearchResult(result).slice(0, 12000), "info");
       } catch (error) {
         ctx.ui.notify(`Web search failed: ${String(error)}`, "error");
@@ -123,14 +145,18 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
       }
       try {
         const { crawlWeb, formatCrawlResult } = init.value;
-        const result = await crawlWeb({
-          url,
-          maxPages: 1,
-          maxDepth: 0,
-          includeLinks: true,
-          maxCharsPerPage: 5000,
-          timeoutMs: 12000
-        });
+        const allowTunFakeIp = await resolveAllowTunFakeIp(ctx);
+        const result = await crawlWeb(
+          {
+            url,
+            maxPages: 1,
+            maxDepth: 0,
+            includeLinks: true,
+            maxCharsPerPage: 5000,
+            timeoutMs: 12000
+          },
+          allowTunFakeIp !== undefined ? { allowTunFakeIp } : {}
+        );
         ctx.ui.notify(formatCrawlResult(result, { includeLinks: true }).slice(0, 12000), "info");
       } catch (error) {
         ctx.ui.notify(`Web fetch failed: ${String(error)}`, "error");

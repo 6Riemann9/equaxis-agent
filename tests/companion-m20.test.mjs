@@ -565,6 +565,72 @@ test("m20 notify: cross-platform desktop commands with injection protection and 
   assert.equal(failReport.feed, true);
 });
 
+test("m20 notify: blocks SSRF targets by default, allows loopback only with allowLoopback opt-in, and blocks 3xx redirects", async (t) => {
+  const http = await import("node:http");
+  const store = CompanionStore.open(tmpRoot());
+  const event = { kind: "task_completed", teammate: { name: "scout" }, task: { id: "t-ssrf", status: "done", result: "ok" } };
+
+  const blockedUrls = [
+    "http://127.0.0.1:9999/hook",
+    "http://localhost:9999/hook",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://10.0.0.1/hook",
+    "http://192.168.1.1/hook",
+    "http://0.0.0.0/hook",
+    "http://[::1]:9999/hook",
+    "http://[::ffff:7f00:1]:9999/hook",
+    "http://[::ffff:169.254.169.254]/hook",
+    "http://metadata.google.internal/computeMetadata/v1/"
+  ];
+  let fetchCalled = 0;
+  for (const url of blockedUrls) {
+    const r = await createNotifier({
+      store,
+      env: { COMPANION_WEBHOOK_URL: url, COMPANION_NTFY_URL: url },
+      fetchImpl: async () => { fetchCalled += 1; return { ok: true, status: 200 }; }
+    })(event);
+    assert.equal(r.webhook, false, `webhook must block ${url}`);
+    assert.equal(r.ntfy, false, `ntfy must block ${url}`);
+  }
+  assert.equal(fetchCalled, 0, "blocked SSRF URLs must never invoke fetchImpl");
+
+  // Real local HTTP server: succeeds only with allowLoopback: true and blocks 302 redirects
+  let hitCount = 0;
+  const server = http.createServer((req, res) => {
+    hitCount += 1;
+    if (req.url === "/redir") {
+      res.writeHead(302, { location: "http://169.254.169.254/latest/meta-data/" });
+      res.end();
+      return;
+    }
+    res.writeHead(200);
+    res.end("ok");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+
+  const okLocal = await createNotifier({
+    store,
+    allowLoopback: true,
+    env: { COMPANION_WEBHOOK_URL: `http://127.0.0.1:${port}/ok`, COMPANION_NTFY_URL: `http://127.0.0.1:${port}/ntfy` },
+    fetchImpl: globalThis.fetch
+  })(event);
+  assert.equal(okLocal.webhook, true);
+  assert.equal(okLocal.ntfy, true);
+
+  const redirRes = await createNotifier({
+    store,
+    allowLoopback: true,
+    maxRetries: 0,
+    env: { COMPANION_WEBHOOK_URL: `http://127.0.0.1:${port}/redir`, COMPANION_NTFY_URL: `http://127.0.0.1:${port}/redir` },
+    fetchImpl: globalThis.fetch
+  })(event);
+  assert.equal(redirRes.webhook, false);
+  assert.equal(redirRes.ntfy, false);
+  assert.equal(hitCount, 4);
+});
+
 // ---- 6. PWA 模块拆分、CSS var(--x)、大括号配平与 WCAG AA 对比度 ----
 
 function parseCssVars(block) {

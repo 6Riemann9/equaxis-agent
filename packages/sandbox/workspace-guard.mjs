@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { assertPathInsideBase, assertSafePathSegments } from "#protocol/path-safety";
+import { assertPathInsideBase, assertSafePathSegments, normalizeMsysDrivePath } from "#protocol/path-safety";
 import {
   assertPathInsideProjectOrRuntime,
   listProjectRuntimeCandidateDirs,
@@ -93,16 +93,22 @@ export function assertPathInside(targetPath, rootDir) {
 function resolveAcrossAllowedRoots(targetPath, cwd, allowedRoots = []) {
   // 先强制语法段安全校验，避免外部授权根放过 ADS / NUL / 保留设备名
   assertSafePathSegments(targetPath, { allowEmpty: false, allowAbsolute: true });
+  const normalizedTarget = normalizeMsysDrivePath(targetPath);
   try {
-    return assertPathInside(targetPath, cwd);
+    return assertPathInside(normalizedTarget, cwd);
   } catch (primaryErr) {
     const roots = Array.isArray(allowedRoots) ? allowedRoots : [];
-    const candidateAbs = path.resolve(cwd, targetPath);
+    const isAbs =
+      path.isAbsolute(normalizedTarget) ||
+      /^[A-Za-z]:[\\/]/.test(normalizedTarget) ||
+      /^(?:\\\\|\/\/)/.test(normalizedTarget);
+    const sepPrefix = cwd.endsWith("/") || cwd.endsWith("\\") ? cwd : `${cwd}${path.sep}`;
+    const candidate = isAbs ? normalizedTarget : `${sepPrefix}${normalizedTarget}`;
     for (const rawRoot of roots) {
       if (typeof rawRoot !== "string" || !rawRoot.trim()) continue;
       const effectiveRoot = rawRoot.trim() === "<workspace>" ? cwd : rawRoot.trim();
       try {
-        return assertPathInside(candidateAbs, effectiveRoot);
+        return assertPathInside(candidate, effectiveRoot);
       } catch {
         // catch-ok: 当前根目录未命中时继续探测其余授权根目录
       }
@@ -625,26 +631,76 @@ function snapshotPathKey(absPath) {
 function extractPatchTextTargets(patchText) {
   if (typeof patchText !== "string" || !patchText.trim()) return [];
   const targets = [];
+  let inUnifiedHunk = false;
+  let hunkCountsKnown = false;
+  let hunkOldRemaining = 0;
+  let hunkNewRemaining = 0;
   for (const rawLine of patchText.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     const blockMatch = /^\*\*\*\s+(?:Update|Delete|Add)\s+File:\s*(.+)$/i.exec(trimmed);
     if (blockMatch?.[1]) {
+      inUnifiedHunk = false;
+      hunkCountsKnown = false;
       targets.push(blockMatch[1].trim());
       continue;
     }
     const moveMatch = /^\*\*\*\s+Move\s+to:\s*(.+)$/i.exec(trimmed);
     if (moveMatch?.[1]) {
+      inUnifiedHunk = false;
+      hunkCountsKnown = false;
       targets.push(moveMatch[1].trim());
-      continue;
-    }
-    const unifiedMatch = /^(?:\+\+\+|---)\s+(?:[ab]\/)?(.+)$/.exec(trimmed);
-    if (unifiedMatch?.[1] && unifiedMatch[1] !== "/dev/null") {
-      targets.push(unifiedMatch[1].trim());
       continue;
     }
     const gitMatch = /^diff --git\s+a\/(.+?)\s+b\/(.+)$/.exec(trimmed);
     if (gitMatch?.[1] && gitMatch?.[2]) {
+      inUnifiedHunk = false;
+      hunkCountsKnown = false;
       targets.push(gitMatch[1].trim(), gitMatch[2].trim());
+      continue;
+    }
+    const hunkHeader = /^@@\s+-\d+(?:,(\d+))?\s+\+\d+(?:,(\d+))?\s+@@/.exec(rawLine);
+    if (hunkHeader) {
+      inUnifiedHunk = true;
+      hunkCountsKnown = true;
+      hunkOldRemaining = hunkHeader[1] !== undefined ? Number.parseInt(hunkHeader[1], 10) : 1;
+      hunkNewRemaining = hunkHeader[2] !== undefined ? Number.parseInt(hunkHeader[2], 10) : 1;
+      if (hunkOldRemaining <= 0 && hunkNewRemaining <= 0) {
+        inUnifiedHunk = false;
+        hunkCountsKnown = false;
+      }
+      continue;
+    }
+    if (/^@@(?:\s|$)/.test(trimmed)) {
+      inUnifiedHunk = true;
+      hunkCountsKnown = false;
+      continue;
+    }
+    if (inUnifiedHunk) {
+      if (hunkCountsKnown) {
+        if (rawLine.startsWith(" ")) {
+          hunkOldRemaining -= 1;
+          hunkNewRemaining -= 1;
+        } else if (rawLine.startsWith("-")) {
+          hunkOldRemaining -= 1;
+        } else if (rawLine.startsWith("+")) {
+          hunkNewRemaining -= 1;
+        } else if (rawLine.startsWith("\\")) {
+          continue;
+        }
+        if (hunkOldRemaining <= 0 && hunkNewRemaining <= 0) {
+          inUnifiedHunk = false;
+          hunkCountsKnown = false;
+        }
+      }
+      continue;
+    }
+    const headerLine = trimmed.replace(/\t.*$/, "");
+    const unifiedMatch = /^(?:\+\+\+|---)\s+(?:[ab]\/)?(.+)$/.exec(headerLine);
+    if (unifiedMatch?.[1]) {
+      const candidate = unifiedMatch[1].trim();
+      if (candidate && candidate !== "/dev/null") {
+        targets.push(candidate);
+      }
     }
   }
   return targets;
@@ -705,8 +761,8 @@ export class StaleEditGuard {
   }
 
   recordRead(absOrRelPath, cwd, { allowedRoots = [] } = {}) {
-    const { absPath } = resolveAcrossAllowedRoots(absOrRelPath, cwd, allowedRoots);
-    const key = snapshotPathKey(absPath);
+    const { absPath, realPath } = resolveAcrossAllowedRoots(absOrRelPath, cwd, allowedRoots);
+    const key = snapshotPathKey(realPath);
     if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
       this.snapshots.delete(key);
       return null;
@@ -727,8 +783,8 @@ export class StaleEditGuard {
     if (targets.length === 0) return null;
 
     for (const target of targets) {
-      const { absPath, relPath } = resolveAcrossAllowedRoots(target.path, cwd, allowedRoots);
-      const prev = this.snapshots.get(snapshotPathKey(absPath));
+      const { absPath, relPath, realPath } = resolveAcrossAllowedRoots(target.path, cwd, allowedRoots);
+      const prev = this.snapshots.get(snapshotPathKey(realPath));
       if (!prev) continue;
 
       if (!fs.existsSync(absPath)) {

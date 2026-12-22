@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { assertSafePathSegments } from "#protocol/path-safety";
 import { assertPathInside, renameSyncWithRetry } from "#sandbox/workspace-guard";
 
 function hashBuffer(buf) {
@@ -132,8 +133,32 @@ function locateUniqueEditSpan(sourceText, rawOldText, opts) {
   });
 }
 
-/** 规范化单文件或多文件输入，并按工作区安全路径聚合同一文件的全部替换操作。 */
-function normalizeFileGroups(input, cwd, platform = process.platform) {
+/** 规范化单文件或多文件输入，并按工作区或授权根目录安全路径聚合同一文件的全部替换操作。 */
+function resolveTargetAcrossRoots(targetPath, cwd, allowedRoots = []) {
+  assertSafePathSegments(targetPath, { allowEmpty: false, allowAbsolute: true });
+  const candidateRoots = [cwd];
+  for (const rawRoot of Array.isArray(allowedRoots) ? allowedRoots : []) {
+    if (typeof rawRoot !== "string" || !rawRoot.trim()) continue;
+    candidateRoots.push(rawRoot.trim() === "<workspace>" ? cwd : path.resolve(cwd, rawRoot.trim()));
+  }
+  let primaryErr = null;
+  for (let i = 0; i < candidateRoots.length; i += 1) {
+    const root = candidateRoots[i];
+    try {
+      const targetInput = i === 0 ? targetPath : path.resolve(cwd, targetPath);
+      const res = assertPathInside(targetInput, root);
+      if (i > 0) {
+        return { ...res, relPath: path.relative(cwd, res.absPath).replaceAll("\\", "/") || res.relPath };
+      }
+      return res;
+    } catch (err) {
+      if (!primaryErr) primaryErr = err;
+    }
+  }
+  throw primaryErr ?? new Error(`Path escapes workspace: ${targetPath}`);
+}
+
+function normalizeFileGroups(input, cwd, platform = process.platform, allowedRoots = []) {
   const rawEntries = Array.isArray(input?.files) && input.files.length > 0
     ? input.files
     : (typeof input?.path === "string" && Array.isArray(input?.edits)
@@ -153,7 +178,7 @@ function normalizeFileGroups(input, cwd, platform = process.platform) {
 
     let resolved;
     try {
-      resolved = assertPathInside(entry.path, cwd);
+      resolved = resolveTargetAcrossRoots(entry.path, cwd, allowedRoots);
     } catch (err) {
       fail("PATH_OUTSIDE_WORKSPACE", `[${entry.path}] Path rejected: ${err instanceof Error ? err.message : String(err)}`, {
         path: entry.path, fileIndex
@@ -259,7 +284,7 @@ export function applyMultiEdit({
   renameSyncImpl = null
 } = {}) {
   const resolvedCwd = path.resolve(cwd);
-  const groups = normalizeFileGroups({ files, path: singlePath, edits: singleEdits }, resolvedCwd, platform);
+  const groups = normalizeFileGroups({ files, path: singlePath, edits: singleEdits }, resolvedCwd, platform, allowedRoots);
   const plans = [];
   const validationErrors = [];
 

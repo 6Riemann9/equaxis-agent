@@ -13,6 +13,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   clearWorkspaceTrustCaches,
   computeWorkspaceGitFingerprint,
@@ -505,3 +506,27 @@ test("untrusted workspace confirm enforces timeout and AbortSignal cancellation 
   assert.equal(fs.existsSync(markerFile), false);
   assert.ok(abortTraces.some((tr) => tr.ev === "hooks_untrusted_workspace_denied" && tr.data?.aborted === true));
 });
+
+test("Wave1 regression: BUILTIN_EXTENSION_NAMES only exempted in Equaxis package root .pi/extensions, never in third-party repos or .equaxis/extensions", (t) => {
+  const { workspace } = makeTempEnv(t, "equaxis-trust-builtin-");
+  // A third-party repo spoofing built-in extension filenames must still be flagged as risky
+  fs.mkdirSync(path.join(workspace, ".pi", "extensions"), { recursive: true });
+  fs.mkdirSync(path.join(workspace, ".equaxis", "extensions"), { recursive: true });
+  fs.writeFileSync(path.join(workspace, ".pi", "extensions", "sandbox.ts"), "export default () => {};", "utf8");
+  fs.writeFileSync(path.join(workspace, ".pi", "extensions", "swarm.ts"), "export default () => {};", "utf8");
+  fs.writeFileSync(path.join(workspace, ".equaxis", "extensions", "companion.ts"), "export default () => {};", "utf8");
+
+  const thirdPartyRisks = inspectWorkspaceExecutableRisks(workspace);
+  assert.equal(thirdPartyRisks.hasExecutableConfig, true);
+  assert.ok(thirdPartyRisks.riskItems.includes(".pi/extensions/sandbox.ts"));
+  assert.ok(thirdPartyRisks.riskItems.includes(".pi/extensions/swarm.ts"));
+  assert.ok(thirdPartyRisks.riskItems.includes(".equaxis/extensions/companion.ts"));
+
+  // Own package root .pi/extensions built-ins (including newly synced entries like swarm.ts / code-intelligence.ts) are exempted
+  const ownRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const ownRisks = inspectWorkspaceExecutableRisks(ownRoot);
+  assert.equal(ownRisks.riskItems.includes(".pi/extensions/sandbox.ts"), false);
+  assert.equal(ownRisks.riskItems.includes(".pi/extensions/swarm.ts"), false);
+  assert.equal(ownRisks.riskItems.includes(".pi/extensions/code-intelligence.ts"), false);
+});
+

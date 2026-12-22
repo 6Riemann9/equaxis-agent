@@ -154,3 +154,35 @@ test("EQUAXIS_SLIM_EXTENSIONS 在保留三档契约前提下按需关闭低频�
     assert.equal(slimPaths.includes(expectedPath), false, `slim preset must exclude ${entry.entry}`);
   }
 });
+
+test("startup-preflight respects EQUAXIS_PROFILE and adaptive-router honors explicit success:false", async () => {
+  const { runStartupPreflight } = await import("../src/startup-preflight.mjs");
+  const { compareBenchmarkDistributions } = await import("../src/adaptive-router.mjs");
+
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const preflightMin = runStartupPreflight({
+    projectRoot: repoRoot,
+    env: { ...process.env, EQUAXIS_PROFILE: "minimal" }
+  });
+  const profileCheck = preflightMin.checks.find((c) => c.id === "runtime-profile");
+  assert.equal(profileCheck?.ok, true);
+  assert.match(profileCheck?.detail ?? "", /^minimal\b/);
+
+  const preflightBad = runStartupPreflight({
+    projectRoot: repoRoot,
+    env: { ...process.env, EQUAXIS_PROFILE: "bogus" }
+  });
+  const badCheck = preflightBad.checks.find((c) => c.id === "runtime-profile");
+  assert.equal(badCheck?.ok, false);
+  assert.match(badCheck?.detail ?? "", /unknown profile: bogus/);
+
+  const report = compareBenchmarkDistributions({
+    baselineRuns: [
+      { success: false, status: "ok", tokens: 100, latencyMs: 10 },
+      { status: "ok", tokens: 100, latencyMs: 10 }
+    ],
+    adaptiveRuns: [{ success: true, status: "error", tokens: 80, latencyMs: 8 }]
+  });
+  assert.equal(report.baseline.successCount, 1);
+  assert.equal(report.adaptive.successCount, 1);
+});

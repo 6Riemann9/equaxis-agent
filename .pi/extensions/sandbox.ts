@@ -7,7 +7,7 @@ import {
   createSandboxEscalationEvent,
   encodeStructuredApprovalStatus
 } from "#protocol/approval-events";
-import { isUnrestrictedPermissionMode } from "#protocol/permission";
+import { isPermissionModeAllowed, isUnrestrictedPermissionMode } from "#protocol/permission";
 import { createSandboxSpec, summarizeShellExecution } from "#protocol/sandbox-spec";
 import {
   buildWindowsSandboxBashToolMetadata,
@@ -144,7 +144,9 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       : [".env", ".git/", "*.pem", "*.key"];
 
     const rawExecEnv = !tierOverride ? process.env.EQUAXIS_DESKTOP_EXECUTION_ENV?.trim().toLowerCase() : "";
-    const isZenMode = isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE);
+    const isZenMode =
+      isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE) &&
+      isPermissionModeAllowed("zen", services.config?.reliability?.permissionModeConstraints).allowed;
     const externalPaths = resolveExternalApprovalPaths(services.config, services.cwd);
     const swarmProjectRootRaw = process.env.EQUAXIS_SWARM_PROJECT_ROOT?.trim();
     const swarmReadOnlyExtras: string[] = [];
@@ -591,7 +593,9 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
   function computeEffectiveSandboxRuntimeMeta() {
     const cfg = sandboxCfg();
     const rawExecEnv = !tierOverride ? process.env.EQUAXIS_DESKTOP_EXECUTION_ENV?.trim().toLowerCase() : "";
-    const isZenMode = isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE);
+    const isZenMode =
+      isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE) &&
+      isPermissionModeAllowed("zen", services.config?.reliability?.permissionModeConstraints).allowed;
     const enabled = cfg.enabled !== false;
     let effectiveTier: string;
     if ((!enabled || (isZenMode && !tierOverride)) && rawExecEnv !== "ssh" && rawExecEnv !== "cloud") {
@@ -681,6 +685,12 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (_event, ctx) => {
     latestCtx = ctx;
+    executions.clear();
+    if (session) {
+      const prev = session;
+      session = null;
+      await prev.dispose();
+    }
     services.configure(ctx?.cwd);
     tierOverride = null;
     networkOverride = null;

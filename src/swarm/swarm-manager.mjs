@@ -231,7 +231,9 @@ export function createSwarmManager({
   function syncMemberMetadata(ctx, member) {
     const live = ctx.store.getMember(member.name);
     if (!live) return null;
-    const managed = sessions.listManagedSessions({ sessionId: live.sessionId })[0];
+    const managed = live.sessionId
+      ? sessions.listManagedSessions({ sessionId: live.sessionId })[0] ?? null
+      : null;
     if (managed?.sessionFile && managed.sessionFile !== live.sessionFile) {
       live.sessionFile = managed.sessionFile;
       ctx.store.saveRoster();
@@ -1018,6 +1020,14 @@ export function createSwarmManager({
       throw new Error(`Worker "${targetName}" is currently working; wait until it enters waiting state before switching model`);
     }
 
+    if (member.pendingStart || !member.sessionId) {
+      const nextModel = { provider: modelSpec.provider, modelId: modelSpec.modelId };
+      member.model = nextModel;
+      member.modelLabel = modelSpec.modelLabel;
+      ctx.store.saveRoster();
+      return { ok: true, swarmId: ctx.swarmId, name: targetName, model: modelSpec, overview: compactOverviewForTool(emitUpdate(ctx)) };
+    }
+
     const managed = syncMemberMetadata(ctx, member);
     const nextModel = { provider: modelSpec.provider, modelId: modelSpec.modelId };
     if (!managed || member.state === "stopped") await ensureWorkerSession(ctx, member, nextModel);
@@ -1058,7 +1068,37 @@ export function createSwarmManager({
     if (member.workspaceMode === "worktree" && member.worktreeId) {
       await cleanupSwarmWorktree({ projectRoot: resolvedRoot, worktreeId: member.worktreeId, branch: member.worktreeBranch, deleteBranch: Boolean(force || member.worktreeMerged), execImpl: gitImpl });
     }
-    ctx.store.setMemberState(targetName, "killed", { killedAt: new Date().toISOString(), pendingStart: false, waitSince: null, pendingMentions: [], completed: false });
+    const preserveCompleted = member.completed === true || member.worktreeMerged === true;
+    ctx.store.setMemberState(targetName, "killed", {
+      killedAt: new Date().toISOString(),
+      pendingStart: false,
+      waitSince: null,
+      pendingMentions: [],
+      completed: preserveCompleted
+    });
+    if (!preserveCompleted) {
+      const blockedQueue = [targetName];
+      const visited = new Set(blockedQueue);
+      while (blockedQueue.length > 0) {
+        const failedDep = blockedQueue.shift();
+        for (const w of ctx.store.listWorkers({ includeKilled: false })) {
+          if (!w.pendingStart || visited.has(w.name)) continue;
+          if (!Array.isArray(w.dependsOn) || !w.dependsOn.includes(failedDep)) continue;
+          visited.add(w.name);
+          ctx.store.setMemberState(w.name, "stopped", {
+            pendingStart: false,
+            stoppedReason: "dependency_killed",
+            waitSince: null
+          });
+          postSystemParentNotice(
+            ctx,
+            w,
+            `@${w.parent || "coordinator"} [worker-interrupted] Dependent worker @${w.name} stopped because dependency @${failedDep} was killed before completing.`
+          );
+          blockedQueue.push(w.name);
+        }
+      }
+    }
     await triggerReadyDependentWorkers(ctx);
     notifyAllIdleWaiters(ctx);
     return { ok: true, killed: true, name: targetName, swarmId: ctx.swarmId, overview: compactOverviewForTool(emitUpdate(ctx)) };

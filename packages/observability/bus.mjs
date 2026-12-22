@@ -106,14 +106,14 @@ export function createTelemetryHub({
 
   function emit(rawEnvelope) {
     const normalized = createEventEnvelope({
+      ...rawEnvelope,
       traceId: rawEnvelope?.traceId ?? spanTracker.defaultTraceId,
-      ...(rawEnvelope?.parentSpanId === undefined && spanTracker.defaultParentSpanId
-        ? { parentSpanId: spanTracker.defaultParentSpanId }
+      ...(spanTracker.defaultParentSpanId
+        ? { parentSpanId: rawEnvelope?.parentSpanId ?? spanTracker.defaultParentSpanId }
         : {}),
-      ...(rawEnvelope?.sessionId === undefined && spanTracker.defaultSessionId
-        ? { sessionId: spanTracker.defaultSessionId }
-        : {}),
-      ...rawEnvelope
+      ...(spanTracker.defaultSessionId
+        ? { sessionId: rawEnvelope?.sessionId ?? spanTracker.defaultSessionId }
+        : {})
     });
     const { value: safeData, stats: dataStats } = redactWithStats(normalized.data, { mode: redactionMode });
     mergeRedactionStats(redactionStats, dataStats);

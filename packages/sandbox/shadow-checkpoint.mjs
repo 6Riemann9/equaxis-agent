@@ -106,7 +106,7 @@ function validateAndNormalizeCwd(rawCwd) {
   return path.resolve(cwdStr);
 }
 
-function validateShadowDir(shadowDir, resolvedCwd) {
+function validateShadowDir(shadowDir, resolvedCwd, runtime = {}) {
   if (shadowDir === undefined || shadowDir === null) return undefined;
   const raw = assertRequiredNonEmptyString(shadowDir, "shadowDir");
 
@@ -138,7 +138,10 @@ function validateShadowDir(shadowDir, resolvedCwd) {
     }
   } else {
     const resolvedTarget = path.resolve(raw);
-    const projectDataDir = resolveEquaxisProjectDataDir(resolvedCwd);
+    const projectDataDir = resolveEquaxisProjectDataDir(resolvedCwd, {
+      env: runtime.env,
+      platform: runtime.platform
+    });
     const matchedRoot = isSameOrInside(resolvedCwd, resolvedTarget)
       ? resolvedCwd
       : isSameOrInside(projectDataDir, resolvedTarget)
@@ -150,7 +153,15 @@ function validateShadowDir(shadowDir, resolvedCwd) {
         `Invalid "shadowDir": path escapes workspace root (${raw})`
       );
     }
-    relPath = path.relative(matchedRoot, resolvedTarget).replaceAll("\\", "/");
+    try {
+      const checked = assertPathInsideBase(raw, matchedRoot);
+      relPath = checked.relPath;
+    } catch (err) {
+      throw new ShadowCheckpointError(
+        "INVALID_PARAMS",
+        `Invalid "shadowDir": ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
   }
 
   if (!relPath || relPath === ".") {
@@ -224,32 +235,37 @@ function invokeShadowRpcOnce(binaryPath, method, params, runtime = {}) {
     }, timeoutMs);
     timer.unref?.();
 
+    const handleStdoutLine = (line) => {
+      if (!line.trim()) return false;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        return false;
+      }
+      if (msg && msg.id === reqId) {
+        if (msg.ok) {
+          finish(null, msg.result);
+        } else {
+          finish(
+            new ShadowCheckpointError(
+              "RPC_ERROR",
+              String(msg.error || `Native shadow checkpoint RPC "${method}" failed`)
+            )
+          );
+        }
+        return true;
+      }
+      return false;
+    };
+
     child.stdout?.setEncoding?.("utf8");
     child.stdout?.on?.("data", (chunk) => {
       stdout += String(chunk);
       const lines = stdout.split(/\r?\n/);
       stdout = lines.pop() ?? "";
       for (const line of lines) {
-        if (!line.trim()) continue;
-        let msg;
-        try {
-          msg = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        if (msg && msg.id === reqId) {
-          if (msg.ok) {
-            finish(null, msg.result);
-          } else {
-            finish(
-              new ShadowCheckpointError(
-                "RPC_ERROR",
-                String(msg.error || `Native shadow checkpoint RPC "${method}" failed`)
-              )
-            );
-          }
-          return;
-        }
+        if (handleStdoutLine(line)) return;
       }
     });
 
@@ -269,7 +285,11 @@ function invokeShadowRpcOnce(binaryPath, method, params, runtime = {}) {
       );
     });
 
-    child.once?.("exit", (code) => {
+    child.once?.("close", (code) => {
+      if (!settled && stdout.trim()) {
+        handleStdoutLine(stdout);
+        stdout = "";
+      }
       if (!settled) {
         const detail = stderr.trim();
         finish(
@@ -324,7 +344,7 @@ export function isShadowCheckpointAvailable(options = {}) {
 export async function createShadowCheckpoint(params = {}, runtimeOpts = {}) {
   const { rpcInput, runtime } = splitInputAndRuntime(params, runtimeOpts);
   const cwd = validateAndNormalizeCwd(rpcInput.cwd);
-  const shadowDir = validateShadowDir(rpcInput.shadowDir, cwd);
+  const shadowDir = validateShadowDir(rpcInput.shadowDir, cwd, runtime);
   const label = assertOptionalLabel(rpcInput.label);
   const maxFileBytes = assertOptionalPositiveInt(rpcInput.maxFileBytes, "maxFileBytes");
 
@@ -342,7 +362,7 @@ export async function createShadowCheckpoint(params = {}, runtimeOpts = {}) {
 export async function listShadowCheckpoints(params = {}, runtimeOpts = {}) {
   const { rpcInput, runtime } = splitInputAndRuntime(params, runtimeOpts);
   const cwd = validateAndNormalizeCwd(rpcInput.cwd);
-  const shadowDir = validateShadowDir(rpcInput.shadowDir, cwd);
+  const shadowDir = validateShadowDir(rpcInput.shadowDir, cwd, runtime);
   const limit = assertOptionalPositiveInt(rpcInput.limit, "limit");
 
   const payload = { cwd };
@@ -366,7 +386,7 @@ export async function listShadowCheckpoints(params = {}, runtimeOpts = {}) {
 export async function diffShadowCheckpoint(params = {}, runtimeOpts = {}) {
   const { rpcInput, runtime } = splitInputAndRuntime(params, runtimeOpts);
   const cwd = validateAndNormalizeCwd(rpcInput.cwd);
-  const shadowDir = validateShadowDir(rpcInput.shadowDir, cwd);
+  const shadowDir = validateShadowDir(rpcInput.shadowDir, cwd, runtime);
   const rawFrom = rpcInput.from ?? rpcInput.base ?? rpcInput.baseId ?? rpcInput.id ?? rpcInput.checkpointId;
   const from = assertRequiredNonEmptyString(rawFrom, "from");
   const rawTo = rpcInput.to ?? rpcInput.target ?? rpcInput.targetId;
@@ -391,7 +411,7 @@ export function isShadowPreviewHash(value) {
 export async function restoreShadowCheckpoint(params = {}, runtimeOpts = {}) {
   const { rpcInput, runtime } = splitInputAndRuntime(params, runtimeOpts);
   const cwd = validateAndNormalizeCwd(rpcInput.cwd);
-  const shadowDir = validateShadowDir(rpcInput.shadowDir, cwd);
+  const shadowDir = validateShadowDir(rpcInput.shadowDir, cwd, runtime);
   const rawId = rpcInput.id ?? rpcInput.checkpointId ?? rpcInput.commit;
   const id = assertRequiredNonEmptyString(rawId, "id");
   const dryRun = assertOptionalBoolean(rpcInput.dryRun, "dryRun");

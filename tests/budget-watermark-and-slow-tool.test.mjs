@@ -1,11 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyCostBrakeAtTurnEnd,
   evaluateBudgetWatermark,
   annotateToolTiming,
   mergeBudgetMessage,
   checkCostBrakeBeforeCall,
-  isBlockedByCostBrake
+  isBlockedByCostBrake,
+  handleBudgetCommand
 } from "../src/harness/budget-guard.mjs";
 import { loadEquaxisConfig } from "../src/equaxis-config.mjs";
 import { withIsolatedHome } from "./helpers/isolated-home.mjs";
@@ -125,4 +127,62 @@ test("P1-5: costBrakeTriggered 激活后阻断全部带副作用写/变更与非
     }).blocked,
     false
   );
+});
+
+test("mid-turn cost brake trip still emits cost_brake_triggered once at turn_end; zen skips and audit avoids enforce latch/wording", () => {
+  const notices = [];
+  const traces = [];
+  const ctx = {
+    hasUI: true,
+    ui: { notify: (msg, level) => notices.push({ msg, level }) },
+    sessionManager: {
+      getBranch: () => [{ type: "message", message: { role: "assistant", usage: { cost: { total: 1.25 } } } }]
+    }
+  };
+  const cfg = { costBrake: { enabled: true, maxSessionCostUsd: 1, warnAtFraction: 0.8, warnThresholds: [0.8] } };
+  const state = { mode: "enforce", costBrakeTriggered: false, costBrakeEventEmitted: false, costBaselineUsd: 0 };
+
+  // mid-turn 触发阻断
+  const blocked = checkCostBrakeBeforeCall({ state, config: cfg, ctx, classification: { risk: "medium" }, effectiveMode: "enforce" });
+  assert.equal(blocked.blocked, true);
+  assert.equal(state.costBrakeTriggered, true);
+  assert.equal(state.costBrakeEventEmitted, false);
+
+  // turn_end 必须仍补发一次 telemetry 与 UI error
+  applyCostBrakeAtTurnEnd({ state, config: cfg, ctx, trace: (_c, ev, data) => traces.push({ ev, data }), effectiveMode: "enforce" });
+  applyCostBrakeAtTurnEnd({ state, config: cfg, ctx, trace: (_c, ev, data) => traces.push({ ev, data }), effectiveMode: "enforce" });
+  assert.equal(traces.filter((t) => t.ev === "cost_brake_triggered").length, 1);
+  assert.equal(notices.filter((n) => n.level === "error").length, 1);
+  assert.match(notices.find((n) => n.level === "error").msg, /now blocked/);
+
+  // reset 与 set 提高限额后均复位 costBrakeEventEmitted
+  handleBudgetCommand({ args: "reset", ctx, state, config: cfg, saveState: () => {}, trace: () => {} });
+  assert.equal(state.costBrakeTriggered, false);
+  assert.equal(state.costBrakeEventEmitted, false);
+
+  state.costBaselineUsd = 0;
+  state.costBrakeTriggered = true;
+  state.costBrakeEventEmitted = true;
+  handleBudgetCommand({ args: "set 5", ctx, state, config: cfg, saveState: () => {}, trace: () => {} });
+  assert.equal(state.costBrakeTriggered, false);
+  assert.equal(state.costBrakeEventEmitted, false);
+
+  // zen 模式不产生水位提示也不触发 turn_end 熔断
+  const zenState = { mode: "audit", costBrakeTriggered: false, costBrakeEventEmitted: false, costBaselineUsd: 0 };
+  assert.equal(evaluateBudgetWatermark({ state: zenState, config: cfg, ctx, effectiveMode: "audit", isZen: true }), null);
+  assert.equal(applyCostBrakeAtTurnEnd({ state: zenState, config: cfg, ctx, trace: () => {}, effectiveMode: "audit", isZen: true }).triggered, false);
+  assert.equal(zenState.costBrakeTriggered, false);
+
+  // audit 模式不锁存 costBrakeTriggered，且文案明确为 monitoring/warning only
+  const auditNotices = [];
+  const auditTraces = [];
+  const auditState = { mode: "audit", costBrakeTriggered: false, costBrakeEventEmitted: false, costBaselineUsd: 0 };
+  const auditCtx = { ...ctx, ui: { notify: (msg, level) => auditNotices.push({ msg, level }) } };
+  const wm = evaluateBudgetWatermark({ state: auditState, config: cfg, ctx: auditCtx, effectiveMode: "audit" });
+  assert.match(wm, /audit mode: warning only/);
+  assert.equal(auditState.costBrakeTriggered, false);
+  applyCostBrakeAtTurnEnd({ state: auditState, config: cfg, ctx: auditCtx, trace: (_c, ev, data) => auditTraces.push({ ev, data }), effectiveMode: "audit" });
+  assert.equal(auditState.costBrakeTriggered, false);
+  assert.equal(auditTraces.filter((t) => t.ev === "cost_brake_triggered").length, 1);
+  assert.match(auditNotices.find((n) => n.level === "error").msg, /audit mode: monitoring only/);
 });

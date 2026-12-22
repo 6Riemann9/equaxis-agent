@@ -166,78 +166,83 @@ export function createWarmStandbyPool({
     warmingPermissionMode = permissionMode;
     warmingExtFingerprint = extFingerprint;
     const startedAt = Date.now();
-    const task = (async () => {
-      let capturedPid = null;
-      const warmSessionId = `warm-${Date.now().toString(36)}`;
-      let backend;
+    let task;
+    let taskSettled = false;
+    task = (async () => {
       try {
-        backend = await createBackend({
-          sessionId: warmSessionId,
-          cwd: resolvedCwd,
-          permissionMode,
-          executionEnv,
-          extensionFingerprint: extFingerprint,
-          model,
-          thinkingLevel,
-          onChildPid: (childPid) => {
-            capturedPid = childPid;
-          }
-        });
-      } catch (err) {
-        onLog("warn", "warm_pool_create_failed", {
-          cwd: resolvedCwd,
-          error: err instanceof Error ? err.message : String(err)
-        });
-        return false;
-      }
-
-      try {
-        await backend.start?.({
-          sessionId: warmSessionId,
-          cwd: resolvedCwd,
-          permissionMode,
-          executionEnv,
-          extensionFingerprint: extFingerprint,
-          model,
-          thinkingLevel
-        });
-        if (disposed) {
-          await stopBackendQuietly(backend);
+        let capturedPid = null;
+        const warmSessionId = `warm-${Date.now().toString(36)}`;
+        let backend;
+        try {
+          backend = await createBackend({
+            sessionId: warmSessionId,
+            cwd: resolvedCwd,
+            permissionMode,
+            executionEnv,
+            extensionFingerprint: extFingerprint,
+            model,
+            thinkingLevel,
+            onChildPid: (childPid) => {
+              capturedPid = childPid;
+            }
+          });
+        } catch (err) {
+          onLog("warn", "warm_pool_create_failed", {
+            cwd: resolvedCwd,
+            error: err instanceof Error ? err.message : String(err)
+          });
           return false;
         }
-        if (slot && slot.backend !== backend) {
-          const prev = slot;
-          slot = null;
-          await stopBackendQuietly(prev.backend);
+
+        try {
+          await backend.start?.({
+            sessionId: warmSessionId,
+            cwd: resolvedCwd,
+            permissionMode,
+            executionEnv,
+            extensionFingerprint: extFingerprint,
+            model,
+            thinkingLevel
+          });
+          if (disposed) {
+            await stopBackendQuietly(backend);
+            return false;
+          }
+          if (slot && slot.backend !== backend) {
+            const prev = slot;
+            slot = null;
+            await stopBackendQuietly(prev.backend);
+          }
+          const warmDurationMs = Math.max(1, Date.now() - startedAt);
+          slot = {
+            sessionId: warmSessionId,
+            backend,
+            cwd: resolvedCwd,
+            permissionMode,
+            executionEnv,
+            extensionFingerprint: extFingerprint,
+            model,
+            thinkingLevel,
+            pid: capturedPid ?? extractBackendPid(backend),
+            warmedAt: nowIso(),
+            warmedAtMs: Date.now(),
+            warmDurationMs
+          };
+          backend.onExit?.(() => {
+            if (slot?.backend === backend) slot = null;
+          });
+          onLog("info", "warm_pool_ready", { cwd: resolvedCwd, warmDurationMs });
+          return true;
+        } catch (err) {
+          await stopBackendQuietly(backend);
+          onLog("warn", "warm_pool_prewarm_failed", {
+            cwd: resolvedCwd,
+            error: err instanceof Error ? err.message : String(err)
+          });
+          return false;
         }
-        const warmDurationMs = Math.max(1, Date.now() - startedAt);
-        slot = {
-          sessionId: warmSessionId,
-          backend,
-          cwd: resolvedCwd,
-          permissionMode,
-          executionEnv,
-          extensionFingerprint: extFingerprint,
-          model,
-          thinkingLevel,
-          pid: capturedPid ?? extractBackendPid(backend),
-          warmedAt: nowIso(),
-          warmedAtMs: Date.now(),
-          warmDurationMs
-        };
-        backend.onExit?.(() => {
-          if (slot?.backend === backend) slot = null;
-        });
-        onLog("info", "warm_pool_ready", { cwd: resolvedCwd, warmDurationMs });
-        return true;
-      } catch (err) {
-        await stopBackendQuietly(backend);
-        onLog("warn", "warm_pool_prewarm_failed", {
-          cwd: resolvedCwd,
-          error: err instanceof Error ? err.message : String(err)
-        });
-        return false;
       } finally {
+        taskSettled = true;
         if (warmingPromise === task) {
           warmingPromise = null;
           warmingCwd = null;
@@ -248,7 +253,15 @@ export function createWarmStandbyPool({
       }
     })();
 
-    warmingPromise = task;
+    if (!taskSettled) {
+      warmingPromise = task;
+    } else {
+      warmingPromise = null;
+      warmingCwd = null;
+      warmingExecutionEnv = null;
+      warmingPermissionMode = null;
+      warmingExtFingerprint = null;
+    }
     return task;
   };
 

@@ -43,17 +43,23 @@ export const POWERSHELL_WRITE_CMDLETS = new Set([
 ]);
 
 export const WRAPPER_COMMANDS = new Set([
-  "sudo", "doas", "pkexec", "runas", "nohup", "time", "nice", "command", "builtin", "exec"
+  "sudo", "doas", "pkexec", "runas", "nohup", "time", "nice", "command", "builtin", "exec", "env"
 ]);
 
 export const BASH_CONTROL_PREFIXES = new Set(["then", "else", "do"]);
 
-/** 提取路径末段并转为小写，用于统一命令名匹配。 */
+/** 提取路径末段并转为小写，用于统一命令名匹配（避免切分 `::` 静态方法括号参数内的路径分隔符）。 */
 export function normalizeCommandBasename(rawToken) {
   const token = String(rawToken ?? "").trim();
   if (!token) return "";
-  if (token.includes("/") || token.includes("\\")) {
-    return (token.split(/[\\/]/).pop() ?? token).toLowerCase();
+  const parenIdx = token.indexOf("(");
+  const head = parenIdx > 0 ? token.slice(0, parenIdx) : token;
+  if (head.includes("::")) {
+    return token.toLowerCase();
+  }
+  if (head.includes("/") || head.includes("\\")) {
+    const base = head.split(/[\\/]/).pop() ?? head;
+    return (parenIdx > 0 ? `${base}${token.slice(parenIdx)}` : base).toLowerCase();
   }
   return token.toLowerCase();
 }

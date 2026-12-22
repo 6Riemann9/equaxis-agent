@@ -378,7 +378,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
 
   pi.on("agent_before_settle", async (event, ctx) => {
     if (event.outcome === "aborted") pendingRecitation = true;
-    if (event.outcome !== "completed" || remindedThisRun) return;
+    if (event.outcome !== "completed" || event.continue || ctx.hasPendingMessages?.() || remindedThisRun) return;
     refreshChecks(ctx);
     const graph = ensureStore(ctx).getGraph();
     const inProgress = graph.items.filter((item) => item.status === "in_progress");

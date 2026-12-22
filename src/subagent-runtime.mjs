@@ -268,7 +268,9 @@ export class SubagentRuntime {
     }
     if ("defaultTimeoutMs" in options) {
       this.defaultTimeoutMs = options.defaultTimeoutMs === undefined ? DEFAULT_SUBAGENT_TIMEOUT_MS : options.defaultTimeoutMs;
-    this.defaultReviewTimeoutMs = options.defaultReviewTimeoutMs ?? null;
+    }
+    if ("defaultReviewTimeoutMs" in options) {
+      this.defaultReviewTimeoutMs = options.defaultReviewTimeoutMs ?? null;
     }
     if (options.defaultMaxRetries !== undefined) {
       this.defaultMaxRetries = options.defaultMaxRetries;
@@ -396,9 +398,9 @@ export class SubagentRuntime {
       }
     }
     const controller = new AbortController();
-    const timeoutMs = request.timeoutMs === null || this.defaultTimeoutMs === null
+    const timeoutMs = request.timeoutMs === null || (request.timeoutMs === undefined && this.defaultTimeoutMs === null)
       ? null // explicit "no default timeout" (config allows budgets.timeoutMs: null)
-      : boundedInteger(request.timeoutMs, this.defaultTimeoutMs, { min: 100, max: 600_000, field: "subagent timeoutMs" });
+      : boundedInteger(request.timeoutMs, this.defaultTimeoutMs ?? DEFAULT_SUBAGENT_TIMEOUT_MS, { min: 100, max: 600_000, field: "subagent timeoutMs" });
     const maxRetries = boundedInteger(request.maxRetries, this.defaultMaxRetries, { min: 0, max: 5, field: "subagent maxRetries" });
     const traceId = request.traceId ?? createId("trace");
     const task = {

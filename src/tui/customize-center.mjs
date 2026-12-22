@@ -83,8 +83,11 @@ function isInsideRoot(candidatePath, rootPath) {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-function writeValidatedEquaxisScope(filePath, mutator) {
-  const next = structuredClone(readJsonSafe(filePath) ?? {});
+function writeValidatedEquaxisScope(filePath, mutator, seedPath = null) {
+  const sourcePath = fs.existsSync(filePath)
+    ? filePath
+    : (seedPath && fs.existsSync(seedPath) ? seedPath : filePath);
+  const next = structuredClone(readJsonSafe(sourcePath) ?? {});
   mutator(next);
   validateEquaxisConfig(mergeConfig(DEFAULT_EQUAXIS_CONFIG, migrateEquaxisConfig(next, filePath)));
   atomicWriteJson(filePath, next);
@@ -168,11 +171,12 @@ export function toggleSlimPresetState(options = {}) {
         ? (snapshot.projectTrusted ? "project" : "global")
         : "project";
   const targetFile = resolvedScope === "global" ? snapshot.paths.globalConfigPath : snapshot.paths.projectConfigPath;
+  const seedFile = resolvedScope === "project" ? path.join(snapshot.paths.cwd, ".pi", "equaxis.json") : null;
   writeValidatedEquaxisScope(targetFile, (doc) => {
     const ext = (doc.extensions && typeof doc.extensions === "object" && !Array.isArray(doc.extensions)) ? doc.extensions : {};
     ext.slim = nextSlim;
     doc.extensions = ext;
-  });
+  }, seedFile);
   return { ok: true, slim: nextSlim, scope: resolvedScope, file: targetFile, state: loadPluginsState(options) };
 }
 
@@ -184,6 +188,7 @@ export function togglePluginState(options = {}) {
   const nextEnabled = options.enabled !== undefined ? Boolean(options.enabled) : !item.enabled;
   if (item.fatal && !nextEnabled) throw new Error(`核心扩展 "${pluginId}" 为 fatal 级别（[核心锁定]），禁止关闭`);
   const targetFile = scope === "global" ? snapshot.paths.globalConfigPath : snapshot.paths.projectConfigPath;
+  const seedFile = scope === "project" ? path.join(snapshot.paths.cwd, ".pi", "equaxis.json") : null;
   const isSlimManaged = SLIM_ENGINEERING_DISABLED_EXTENSIONS.includes(pluginId);
   writeValidatedEquaxisScope(targetFile, (doc) => {
     const ext = (doc.extensions && typeof doc.extensions === "object" && !Array.isArray(doc.extensions)) ? doc.extensions : {};
@@ -197,7 +202,7 @@ export function togglePluginState(options = {}) {
       if (!(snapshot.slim && isSlimManaged && wasExplicitEnabled)) dis.add(pluginId);
     }
     ext.enabled = [...en]; ext.disabled = [...dis]; doc.extensions = ext;
-  });
+  }, seedFile);
   return { ok: true, id: pluginId, enabled: nextEnabled, file: targetFile, state: loadPluginsState(options) };
 }
 
@@ -261,12 +266,13 @@ export function scanSkillsWorkspace(options = {}) {
 export function updateSkillsSettings(options = {}) {
   const paths = resolveCustomizePaths(options);
   const targetFile = options.scope === "global" ? paths.globalConfigPath : paths.projectConfigPath;
+  const seedFile = options.scope === "global" ? null : path.join(paths.cwd, ".pi", "equaxis.json");
   writeValidatedEquaxisScope(targetFile, (doc) => {
     const s = (doc.skills && typeof doc.skills === "object" && !Array.isArray(doc.skills)) ? doc.skills : {};
     if (options.enabled !== undefined) s.enabled = Boolean(options.enabled);
     if (options.autoInject !== undefined) s.autoInject = Boolean(options.autoInject);
     doc.skills = s;
-  });
+  }, seedFile);
   return { ok: true, file: targetFile, state: scanSkillsWorkspace(options) };
 }
 
@@ -358,7 +364,7 @@ export function toggleHookRuleState(options = {}) {
   const nextDoc = { ...doc, version: doc.version ?? HOOKS_CONFIG_SCHEMA_VERSION, hooks: Array.isArray(doc.hooks) ? doc.hooks.map((h, i) => (i === target.ruleIndex ? { ...h, enabled: !target.enabled } : h)) : [] };
   const check = validateHooksConfig(nextDoc);
   if (!check.ok) throw new Error(`Hooks 配置校验失败: ${check.errors.join("; ")}`);
-  const writeTarget = scope === "project" ? state.paths.projectHooksWriteFile : target.filePath;
+  const writeTarget = target.scope === "project" ? state.paths.projectHooksWriteFile : target.filePath;
   atomicWriteJson(writeTarget, nextDoc);
   return { ok: true, id: target.id, enabled: !target.enabled, file: writeTarget, state: loadHooksState(options) };
 }

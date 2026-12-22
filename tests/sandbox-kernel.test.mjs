@@ -22,6 +22,7 @@ import { ISOLATED_SANDBOX_BACKENDS } from "#protocol/permission";
 import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { createSandboxSpec, validateSandboxSpec } from "#protocol/sandbox-spec";
 import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
+import { trustWorkspace } from "../src/workspace-trust.mjs";
 import { canonicalIpv6Key, isTunFakeIp } from "#sandbox/ip-policy";
 import {
   assertSafeCheckpointId,
@@ -45,6 +46,7 @@ import {
   createSandboxSession,
   createWorktree,
   detectCurrentSandbox,
+  diffWorktree,
   execInWindowsNativeSandbox,
   executeInSandbox,
   inspectWorktreeDirty,
@@ -53,6 +55,7 @@ import {
   isPrivateOrReservedIp,
   listCheckpoints,
   matchAllowedHost,
+  normalizeWfpAppContainerEval,
   prepareWorktreeSandbox,
   probeSandboxEnvironments,
   probeSshBackend,
@@ -62,6 +65,7 @@ import {
   resolveNativeAccelerator,
   resolveNetworkIsolationMetadata,
   syncWorktreeIncludes,
+  worktreePath,
   wrapCommandForWindowsSandboxPowerShell
 } from "#sandbox";
 
@@ -999,6 +1003,7 @@ test("sandbox extension consumes EQUAXIS_DESKTOP_EXECUTION_ENV=ssh/cloud and fai
   );
   process.env.EQUAXIS_HOME = path.join(ws, ".equaxis-home");
   process.chdir(ws);
+  trustWorkspace(ws, { homeDir: process.env.EQUAXIS_HOME });
 
   let sbxExt;
   let activeCtx = { cwd: ws, hasUI: false };
@@ -1827,3 +1832,132 @@ test("workspace-guard checkpoints block ID/backupRel traversal, preserve unverif
   assert.equal(isLoopbackIp("::1%a%b"), false);
   assert.equal(isPrivateOrReservedIp("2606:4700:4700::1111%eth0"), true);
 });
+
+test("sandbox regression: worktree path guards/-z diff/maxBuffer, StaleEditGuard realPath & patch hunks, and Windows WFP mode/--oneshot", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sbx-reg-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // 1) worktreePath rejects empty, ., .., leading ., and .. sequences
+  for (const badId of ["", "   ", ".", "..", ".hidden", "a..b", "../escape"]) {
+    assert.throws(() => worktreePath(root, badId), /Invalid or unsafe worktree id/);
+  }
+  await assert.rejects(() => removeWorktree(root, "../escape"), /Invalid or unsafe worktree id/);
+
+  // 2) execGit always passes maxBuffer: 16 * 1024 * 1024 and diffWorktree parses -z status with UTF-8/spaces/rename
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync("git", ["init"], { cwd: repo });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "orig.txt"), "hello\n", "utf8");
+  execFileSync("git", ["add", "orig.txt"], { cwd: repo });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const wt = await createWorktree(repo, "reg-diff-z");
+  t.after(() => removeWorktree(repo, "reg-diff-z"));
+  execFileSync("git", ["mv", "orig.txt", "renamed 中文 file.txt"], { cwd: wt });
+  fs.writeFileSync(path.join(wt, "untracked 中文.txt"), "new\n", "utf8");
+
+  const { execFile } = await import("node:child_process");
+  const seenOpts = [];
+  const diff = await diffWorktree(repo, wt, {
+    execImpl: (cmd, args, opts, cb) => {
+      seenOpts.push({ args, maxBuffer: opts?.maxBuffer });
+      return execFile(cmd, args, opts, cb);
+    }
+  });
+  assert.equal(diff.ok, true);
+  assert.equal(diff.dirty, true);
+  assert.equal(diff.modified, 1, "staged rename with -z two paths must count as 1 modified entry");
+  assert.equal(diff.untracked, 1);
+  assert.ok(seenOpts.every((item) => item.maxBuffer === 16 * 1024 * 1024));
+  assert.ok(seenOpts.some((item) => item.args.includes("-z") && item.args.includes("core.quotepath=false")));
+  assert.ok(diff.files.some((f) => f.path === "untracked 中文.txt"));
+
+  // 3) StaleEditGuard keys snapshots by realPath, strips \t timestamp from patch headers, ignores ---/+++ inside hunks, and doesn't fold .. before assertPathInside
+  const realDir = path.join(root, "ws-real");
+  const allowedDir = path.join(root, "allowed-ext");
+  fs.mkdirSync(realDir, { recursive: true });
+  fs.mkdirSync(allowedDir, { recursive: true });
+  const realFile = path.join(realDir, "note.txt");
+  const fakeHunkFile = path.join(realDir, "hunk-fake.txt");
+  fs.writeFileSync(realFile, "v1\n", "utf8");
+  fs.writeFileSync(fakeHunkFile, "keep\n", "utf8");
+  const fileLink = path.join(realDir, "note-link.txt");
+  fs.symlinkSync(realFile, fileLink);
+
+  const guard = new StaleEditGuard();
+  guard.recordRead("note-link.txt", realDir);
+  guard.recordRead("hunk-fake.txt", realDir);
+  fs.writeFileSync(realFile, "v2\n", "utf8");
+  fs.writeFileSync(fakeHunkFile, "changed\n", "utf8");
+  assert.equal(guard.validateBeforeEdit("edit", { path: "note.txt" }, { cwd: realDir })?.code, "STALE_EDIT");
+
+  const patchWithTabAndFakeHunkLines = [
+    "--- a/clean.txt\t2026-12-21 10:00:00 +0000",
+    "+++ b/clean.txt\t2026-12-21 10:00:00 +0000",
+    "@@ -1,1 +1,1 @@",
+    "--- hunk-fake.txt",
+    "+++ hunk-fake.txt"
+  ].join("\n");
+  assert.equal(
+    guard.validateBeforeEdit("apply_patch", { patch: patchWithTabAndFakeHunkLines }, { cwd: realDir }),
+    null
+  );
+  const patchTargetingReal = [
+    "--- a/note.txt\t2026-12-21 10:00:00 +0000",
+    "+++ b/note.txt\t2026-12-21 10:00:00 +0000",
+    "@@ -1,1 +1,1 @@",
+    "-v1",
+    "+v3"
+  ].join("\n");
+  assert.equal(
+    guard.validateBeforeEdit("apply_patch", { patch: patchTargetingReal }, { cwd: realDir })?.code,
+    "STALE_EDIT"
+  );
+
+  // Symlink pointing outside ws-real followed by .. must be rejected instead of pre-folded by path.resolve
+  const escapeLink = path.join(realDir, "out-link");
+  fs.symlinkSync(allowedDir, escapeLink);
+  assert.throws(
+    () => guard.recordRead("out-link/../ws-real/note.txt", realDir, { allowedRoots: [allowedDir] }),
+    /escapes sandbox root/i
+  );
+
+  // 4) normalizeWfpAppContainerEval ignores spoofed raw.mode when inactive
+  const spoofedWfp = normalizeWfpAppContainerEval({
+    mode: "kernel-wfp",
+    wfpRulesActive: false,
+    tokenElevated: false
+  });
+  assert.equal(spoofedWfp.supported, false);
+  assert.equal(spoofedWfp.mode, "proxy-env");
+
+  // 5) windows-sandbox omits --oneshot for sandbox.exec so stdin stays open for sandbox.kill
+  const rpcCalls = [];
+  const winExecRes = await execInWindowsNativeSandbox(
+    createSandboxSpec({ cwd: realDir, projectRoot: realDir, tier: "os-sandbox", network: "none" }),
+    "echo",
+    ["hi"],
+    {
+      binaryPath: "C:\\mock\\equaxis-native.exe",
+      spawnImpl: (bin, args) => {
+        rpcCalls.push({ bin, args });
+        const child = new EventEmitter();
+        child.pid = 7001;
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.stdin.on("data", (chunk) => {
+          const req = JSON.parse(chunk.toString("utf8").trim());
+          child.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { exitCode: 0, stdout: "hi", stderr: "" } }) + "\n");
+          child.emit("close", 0, null);
+        });
+        return child;
+      }
+    }
+  );
+  assert.equal(winExecRes.exitCode, 0);
+  assert.deepEqual(rpcCalls[0].args, ["--stdio"]);
+});
+

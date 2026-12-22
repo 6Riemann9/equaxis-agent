@@ -19,6 +19,7 @@ import {
   spendGoalTokens
 } from "../src/goal-state.mjs";
 import { initialHarnessState, registerHarnessCommands } from "../src/harness/session-state.mjs";
+import { buildHandoffPacket, formatHandoffContext } from "../src/handoff-packet.mjs";
 
 let suiteHome;
 test.before(() => {
@@ -320,4 +321,75 @@ test("registerHarnessCommands /goal syncs /goal <text>, /goal status, /goal clea
   await goalCmd.handler("status", mockCtx);
   assert.match(notifications.at(-1).message, /Memory fallback goal/);
   assert.equal(traces.some((entry) => entry.ev === "goal_set" && entry.data.persisted === false), true);
+});
+
+test("blocked gates block completion/eligibility, reopen clears resolution, handoff keeps closing tag, and /goal falls back to disk defaultQuota", async (t) => {
+  const root = workspace(t);
+  const c = clock();
+  const store = createGoalStore({ projectRoot: root, now: c.now });
+  store.activateGoal({ id: "g-block", objective: "Release v2" });
+  store.setGate("g-block", "sec", { kind: "quality_gate", status: "blocked", question: "CVE?", resolution: "waiting" });
+
+  // 1) blocked 门禁计入 openGates、阻止 completeGoal，shouldRun 返回 gate_blocked
+  const g = store.load().goals["g-block"];
+  assert.deepEqual(openGates(g).map((x) => x.name), ["sec"]);
+  assert.equal(canComplete(g), false);
+  assert.equal(store.completeGoal("g-block", { summary: "ship" }).ok, false);
+  const runBlocked = store.shouldRun("g-block");
+  assert.equal(runBlocked.eligible, false);
+  assert.equal(runBlocked.reason, "gate_blocked");
+
+  // 2) handoff-packet 使用 openGates(g)，故包含 blocked 门禁；且超长内容仍保留闭合 XML 标签
+  const pkt = buildHandoffPacket({
+    projectRoot: root,
+    goalId: "g-block",
+    summary: "s".repeat(2000),
+    nextAction: "n".repeat(400),
+    changedFiles: Array.from({ length: 20 }, (_, i) => `very/long/path/module-file-${i}.mjs`),
+    now: c.now
+  });
+  assert.deepEqual(pkt.goal.openGates, ["sec"]);
+  const formatted = formatHandoffContext({ ...pkt, activeTasks: Array.from({ length: 10 }, (_, i) => ({ id: `t${i}`, status: "in_progress", title: "x".repeat(160) })) });
+  assert.ok(formatted.length <= 3200);
+  assert.ok(formatted.startsWith("<equaxis_handoff_packet>\n"));
+  assert.ok(formatted.endsWith("\n</equaxis_handoff_packet>"));
+
+  // 3) satisfy 后再 reopen：清空 resolution/resolvedAt 并更新 question，shouldRun 回到 gate_open
+  store.setGate("g-block", "sec", { status: "satisfied", resolution: "patched" });
+  assert.equal(store.shouldRun("g-block").eligible, true);
+  const reopened = store.setGate("g-block", "sec", { status: "open", question: "Recheck CVE?" });
+  assert.equal(reopened.status, "open");
+  assert.equal(reopened.resolution, "");
+  assert.equal(reopened.resolvedAt, null);
+  assert.equal(reopened.question, "Recheck CVE?");
+  assert.equal(store.shouldRun("g-block").reason, "gate_open");
+
+  // 4) cfg 缺失 goalState 时（如 reliability-harness 传入 config.reliability），/goal 从磁盘读取 defaultQuota
+  const diskRoot = workspace(t);
+  fs.mkdirSync(path.join(diskRoot, ".equaxis"), { recursive: true });
+  fs.writeFileSync(
+    path.join(diskRoot, ".equaxis", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      goalState: { rootDir: ".equaxis/runtime/goals", defaultQuota: { tokenBudget: 12345, windowHours: 6 } }
+    })
+  );
+  const cmds = new Map();
+  registerHarnessCommands(
+    { registerCommand: (name, def) => cmds.set(name, def) },
+    {
+      getState: () => initialHarnessState("enforce"),
+      getConfig: () => ({ mode: "enforce", traceDir: ".equaxis/runtime" }),
+      getTraceFile: () => "",
+      getTelemetry: () => null,
+      getWorkspace: () => diskRoot,
+      saveState: () => {},
+      trace: () => {},
+      updateStatus: () => {}
+    }
+  );
+  await cmds.get("goal").handler("Disk quota goal", { cwd: diskRoot, ui: { notify: () => {} } });
+  const diskState = loadGoalState(goalStatePath(diskRoot, ".equaxis/runtime/goals"));
+  assert.equal(diskState.goals[diskState.activeGoalId].quota.tokenBudget, 12345);
+  assert.equal(diskState.goals[diskState.activeGoalId].quota.windowHours, 6);
 });

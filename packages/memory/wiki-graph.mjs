@@ -202,7 +202,7 @@ export function queryWikiEntity(memoryRoot, entityName, { now = Date.now() } = {
   const query = String(entityName ?? "").trim();
   if (!query) return null;
 
-  const graph = buildWikiGraph(memoryRoot, { limit: 1000, now });
+  const graph = buildWikiGraph(memoryRoot, { limit: 1000, maxFiles: Infinity, now });
   if (!graph.nodes.length) return null;
 
   const lower = query.toLowerCase();

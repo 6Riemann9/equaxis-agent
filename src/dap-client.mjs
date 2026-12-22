@@ -113,7 +113,16 @@ export class DapClient {
       }, this.requestTimeoutMs);
       this.pending.set(seq, { resolve, reject, command, args, timer });
     });
-    this.send(payload);
+    try {
+      this.send(payload);
+    } catch (err) {
+      const entry = this.pending.get(seq);
+      if (entry) {
+        clearTimeout(entry.timer);
+        this.pending.delete(seq);
+        entry.reject(err);
+      }
+    }
     return promise;
   }
 

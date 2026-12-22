@@ -18,6 +18,7 @@ import {
   buildLinuxBwrapInvocation,
   buildProxyEnv,
   buildWindowsRestrictedInvocation,
+  classifySandboxDenial,
   createNetworkFilterProxy,
   createSandboxSession,
   execInWindowsNativeSandbox,
@@ -25,6 +26,7 @@ import {
   probeKernelNetworkAllowlist,
   probeSandboxEnvironments,
   probeWindowsNativeSandbox,
+  resolveAndValidateTarget,
   resolveNativeAccelerator,
   resolveNetworkIsolationMetadata,
   startUnixSocketProxyBridge
@@ -942,3 +944,146 @@ test("B-P1-3 & B-P1-8: 容器 isolatedProxyPort 独立透传隔离且 CONNECT �
   assert.equal(resolvedCount, 1);
   assert.equal(proxy.running, true);
 });
+
+test("sandbox allowlist regression: loopback non-loopback IP block, HTTP proxy teardown/errors, denial-classifier non-escalatables, bwrap bridge ELECTRON_RUN_AS_NODE, and session idle timeout", async (t) => {
+  // 1) loopback policy rejects *.localhost resolving to non-loopback IP unless explicitly allowlisted
+  const blockedLoop = await resolveAndValidateTarget("evil.localhost", 8080, {
+    policy: "loopback",
+    lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }]
+  });
+  assert.equal(blockedLoop.allowed, false);
+  assert.equal(blockedLoop.code, "HOST_NOT_ALLOWED");
+  assert.equal(blockedLoop.resolvedIp, "93.184.216.34");
+
+  const okLoop = await resolveAndValidateTarget("app.localhost", 8080, {
+    policy: "loopback",
+    lookupImpl: async () => [{ address: "127.0.0.1", family: 4 }]
+  });
+  assert.equal(okLoop.allowed, true);
+
+  const allowlistedLoop = await resolveAndValidateTarget("api.example.com", 443, {
+    policy: "loopback",
+    allowedHosts: ["api.example.com"],
+    lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }]
+  });
+  assert.equal(allowlistedLoop.allowed, true);
+
+  // 2) HTTP proxy tracks sockets, handles client abort during async DNS, and handles abrupt upstream response drop
+  let releaseDns;
+  let dnsStarted;
+  const dnsStartedPromise = new Promise((r) => { dnsStarted = r; });
+  const badUpstream = net.createServer((sock) => {
+    sock.write("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial");
+    setTimeout(() => sock.resetAndDestroy(), 15);
+  });
+  await new Promise((r) => badUpstream.listen(0, "127.0.0.1", r));
+  const badPort = badUpstream.address().port;
+  t.after(() => new Promise((r) => badUpstream.close(r)));
+
+  const httpProxy = createNetworkFilterProxy({
+    policy: "allowlist",
+    allowedHosts: ["slow-http.test", "drop-http.test"],
+    allowLoopback: true,
+    lookupImpl: async (host) => {
+      if (host === "slow-http.test") {
+        dnsStarted();
+        return await new Promise((r) => { releaseDns = () => r([{ address: "93.184.216.34", family: 4 }]); });
+      }
+      return [{ address: "127.0.0.1", family: 4 }];
+    }
+  });
+  await httpProxy.start();
+  t.after(() => httpProxy.close());
+
+  const reqAbort = http.request({ host: "127.0.0.1", port: httpProxy.port, path: "http://slow-http.test/x" });
+  reqAbort.on("error", () => {
+    // catch-ok: 客户端主动中断等待中的 HTTP 请求
+  });
+  reqAbort.end();
+  await dnsStartedPromise;
+  reqAbort.destroy();
+  releaseDns();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(httpProxy.running, true);
+
+  await new Promise((resolve) => {
+    const req = http.request({ host: "127.0.0.1", port: httpProxy.port, path: `http://drop-http.test:${badPort}/` }, (res) => {
+      res.resume();
+      res.on("end", resolve);
+      res.on("error", resolve);
+      res.on("close", resolve);
+    });
+    req.on("error", resolve);
+    req.end();
+  });
+  assert.equal(httpProxy.running, true);
+
+  // 3) classifySandboxDenial marks Fake-IP, private/loopback, resolvedIp, and DNS_FAILED as non-escalatable
+  const baseSpec = createSandboxSpec({ cwd: repoRoot, projectRoot: repoRoot, tier: "host", network: "allowlist", allowedHosts: [] });
+  for (const denial of [
+    { code: "HOST_NOT_ALLOWED", host: "198.18.0.5", target: "198.18.0.5:443", reason: "fake" },
+    { code: "HOST_NOT_ALLOWED", host: "127.0.0.1", target: "127.0.0.1:80", reason: "loop" },
+    { code: "HOST_NOT_ALLOWED", host: "169.254.169.254", target: "169.254.169.254:80", reason: "meta" },
+    { code: "HOST_NOT_ALLOWED", host: "evil.localhost", target: "evil.localhost:80", resolvedIp: "10.0.0.1", reason: "rebind" },
+    { code: "DNS_FAILED", host: "nxdomain.example", target: "nxdomain.example:443", reason: "dns failed" }
+  ]) {
+    const esc = classifySandboxDenial({ exitCode: 1, stderr: "", spec: baseSpec, command: "curl x", proxyDenials: [denial] });
+    assert.ok(esc, `expected escalation object for ${JSON.stringify(denial)}`);
+    assert.equal(esc.escalatable, false, `expected escalatable=false for ${JSON.stringify(denial)}`);
+    assert.equal(esc.suggestedSpec, null, `expected suggestedSpec=null for ${JSON.stringify(denial)}`);
+  }
+
+  // 4) bwrap UDS bridge injects ELECTRON_RUN_AS_NODE=1 for process.execPath and deletes it for non-execPath child cmd
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-bwrap-electron-"));
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  const bwrapInv = buildLinuxBwrapInvocation(
+    createSandboxSpec({ cwd: ws, projectRoot: ws, tier: "os-sandbox", network: "allowlist", allowedHosts: ["api.example.com"] }),
+    "echo",
+    ["ok"],
+    {
+      bwrapPath: "/usr/bin/bwrap",
+      nodePath: process.execPath,
+      kernelProxyBridge: { hostSocketPath: path.join(ws, "p.sock"), guestSocketPath: "/tmp/.eqx.sock" },
+      baseEnv: {}
+    }
+  );
+  assert.equal(bwrapInv.env.ELECTRON_RUN_AS_NODE, "1");
+  const scriptIdx = bwrapInv.args.indexOf("-e");
+  assert.ok(scriptIdx >= 0);
+  const bridgeScript = bwrapInv.args[scriptIdx + 1];
+  assert.match(bridgeScript, /if\(cmd!==process\.execPath\)delete env\.ELECTRON_RUN_AS_NODE/);
+
+  // 5) Real runtime check of SandboxSession.runSpawnInvocation enforcing outputIdleTimeoutMs
+  const { spawn } = await import("node:child_process");
+  const idleSession = createSandboxSession({
+    platform: process.platform,
+    enableNetworkProxy: false,
+    probeImpl: async () => ({
+      platform: process.platform,
+      currentlySandboxed: false,
+      tiers: [],
+      byTier: {
+        host: { tier: "host", engine: "host", available: true, kernelIsolated: false },
+        "os-sandbox": { tier: "os-sandbox", engine: "bwrap", binary: "/usr/bin/bwrap", available: true, kernelIsolated: true }
+      }
+    }),
+    spawnImpl: () =>
+      spawn(process.execPath, ["-e", "process.stdout.write('tick\\n'); setTimeout(() => {}, 5000);"], {
+        stdio: ["ignore", "pipe", "pipe"]
+      })
+  });
+  t.after(() => idleSession.dispose());
+  const idleSpec = createSandboxSpec({
+    cwd: ws,
+    projectRoot: ws,
+    tier: "os-sandbox",
+    network: "none",
+    timeoutMs: 4000,
+    outputIdleTimeoutMs: 150
+  });
+  const idleRes = await idleSession.exec(idleSpec, { command: "echo", args: ["silent"] });
+  assert.equal(idleRes.timedOut, true);
+  assert.equal(idleRes.idleTimedOut, true);
+  assert.ok(idleRes.durationMs < 2500, `idle watchdog should terminate promptly (got ${idleRes.durationMs}ms)`);
+});
+

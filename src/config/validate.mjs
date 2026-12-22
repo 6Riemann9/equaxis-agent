@@ -524,6 +524,21 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     if (!["snapcompact", "context-full", "handoff", "shake", "off"].includes(config.compaction.strategy)) {
       throw configError(configPath, "compaction.strategy", "must be snapcompact, context-full, handoff, shake, or off");
     }
+    if (config.compaction.thresholdPercent !== undefined) {
+      assertInteger(config.compaction.thresholdPercent, configPath, "compaction.thresholdPercent", 0, 100);
+    }
+    if (config.compaction.reserveTokens !== undefined) {
+      assertInteger(config.compaction.reserveTokens, configPath, "compaction.reserveTokens", 0, 10_000_000);
+    }
+    if (config.compaction.keepRecentTokens !== undefined) {
+      assertInteger(config.compaction.keepRecentTokens, configPath, "compaction.keepRecentTokens", 0, 10_000_000);
+    }
+    if (config.compaction.midTurnEnabled !== undefined) {
+      assertBoolean(config.compaction.midTurnEnabled, configPath, "compaction.midTurnEnabled");
+    }
+    if (config.compaction.autoContinue !== undefined) {
+      assertBoolean(config.compaction.autoContinue, configPath, "compaction.autoContinue");
+    }
     if (config.compaction.contextHygiene !== undefined) {
       const chCfg = config.compaction.contextHygiene;
       assertRecord(chCfg, configPath, "compaction.contextHygiene");
@@ -565,6 +580,34 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     assertBoolean(config.intentGate.enabled, configPath, "intentGate.enabled");
     if (!Array.isArray(config.intentGate.patterns)) {
       throw configError(configPath, "intentGate.patterns", "must be an array");
+    }
+    for (let i = 0; i < config.intentGate.patterns.length; i += 1) {
+      const entry = config.intentGate.patterns[i];
+      const itemPath = `intentGate.patterns[${i}]`;
+      assertRecord(entry, configPath, itemPath);
+      for (const key of Object.keys(entry)) {
+        if (!["regex", "inject", "description"].includes(key)) {
+          throw configError(configPath, `${itemPath}.${key}`, "unknown key (known: description, inject, regex)");
+        }
+      }
+      if (typeof entry.regex !== "string" || !entry.regex.trim() || entry.regex.length > 512 || entry.regex.includes("\0")) {
+        throw configError(configPath, `${itemPath}.regex`, "must be a non-empty string up to 512 characters");
+      }
+      try {
+        new RegExp(entry.regex, "i");
+      } catch (err) {
+        throw configError(
+          configPath,
+          `${itemPath}.regex`,
+          `must be a valid regular expression (${err instanceof Error ? err.message : String(err)})`
+        );
+      }
+      if (typeof entry.inject !== "string" || !entry.inject.trim() || entry.inject.length > 2000 || entry.inject.includes("\0")) {
+        throw configError(configPath, `${itemPath}.inject`, "must be a non-empty string up to 2000 characters");
+      }
+      if (entry.description !== undefined && (typeof entry.description !== "string" || entry.description.includes("\0"))) {
+        throw configError(configPath, `${itemPath}.description`, "must be a string");
+      }
     }
   }
 

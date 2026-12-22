@@ -8,6 +8,8 @@ import { build } from "esbuild";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
+import { trustWorkspace } from "../../src/workspace-trust.mjs";
 
 const { DesktopRuntime } = await loadMainModule("desktop-runtime");
 const {
@@ -1229,7 +1231,9 @@ test("Phase 1 树形分支投影排除 /tree 废弃分支与 context_edit 擦除
 });
 
 test("Phase 1/2/3 端到端：localContentLink 策略拦截、workspace memory/transcripts 归档回落、Copy-on-Save 脱敏快照与 OTLP 透明预览", async (t) => {
+  withIsolatedHome(t, "eq-obs-p123-home-");
   const cwd = makeTempDir(t, "eq-obs-p123-");
+  trustWorkspace(cwd);
   const stateDir = path.join(cwd, ".equaxis-state");
   fs.mkdirSync(stateDir, { recursive: true });
   fs.writeFileSync(path.join(stateDir, "config.json"), JSON.stringify({ memory: { recallLimit: 6 } }), "utf8");
@@ -2164,7 +2168,9 @@ test("aggregateTracesFromEvents 提取 llmPayloadRecordId 与 computeNewMessageS
 });
 
 test("observabilityTracePayloads 读取去重、多轮时间窗切片、策略拦截、captureLocalLlmIo 三档读写与无会话回落", async (t) => {
+  withIsolatedHome(t, "eq-obs-payload-home-");
   const cwd = makeTempDir(t, "eq-obs-payload-");
+  trustWorkspace(cwd);
   const stateDir = path.join(cwd, ".equaxis-state");
   fs.mkdirSync(stateDir, { recursive: true });
   fs.writeFileSync(path.join(stateDir, "config.json"), JSON.stringify({ memory: { recallLimit: 5 } }), "utf8");
@@ -3390,6 +3396,7 @@ test("Wave 4 Observability: Rewind 累计成本基线重置、OTLP 区分 provid
   assert.equal(byObj.get("Run 3")?.usage.totalTokens, 150);
 
   // 2) OTLP buildSpansFromTraceRun 区分 provider_response 与 turn_end 各自独立序号，避免内容采集跨轮错位
+  withIsolatedHome(t, "eq-obs-w4-home-");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-obs-wave4-"));
   const cwd = path.join(tmpDir, "proj");
   const stateDir = path.join(tmpDir, "state");
@@ -3398,6 +3405,7 @@ test("Wave 4 Observability: Rewind 累计成本基线重置、OTLP 区分 provid
   fs.mkdirSync(payloadsDir, { recursive: true });
   fs.mkdirSync(stateDir, { recursive: true });
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  trustWorkspace(cwd);
 
   fs.writeFileSync(
     path.join(cwd, ".equaxis", "equaxis.json"),
@@ -4016,6 +4024,8 @@ test("R1+R2+R10: 共享遥测目录保留回归来源项目且读写脱敏历史
   execFileSync("git", ["config", "user.name", "Test"], { cwd: projA, stdio: "ignore" });
   execFileSync("git", ["commit", "--allow-empty", "-m", "init"], { cwd: projA, stdio: "ignore" });
   execFileSync("git", ["worktree", "add", projB, "-b", "wt-beta"], { cwd: projA, stdio: "ignore" });
+  trustWorkspace(projA);
+  trustWorkspace(projB);
   t.after(() => {
     try {
       execFileSync("git", ["worktree", "remove", "--force", projB], { cwd: projA, stdio: "ignore" });

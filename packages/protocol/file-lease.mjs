@@ -34,6 +34,12 @@ function tryUnlinkIfMatches(file, expectedContent) {
   }
 }
 
+const WINDOWS_TRANSIENT_LOCK_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
+function isTransientWinLockError(err) {
+  return process.platform === "win32" && WINDOWS_TRANSIENT_LOCK_CODES.has(err?.code);
+}
+
 // Publish a fully written owner record atomically. Recovers cleanly from
 // corrupt/empty lock files and optional stale TTL expiration (guards PID reuse).
 export function acquireFileLease(file, options = {}) {
@@ -54,12 +60,14 @@ export function acquireFileLease(file, options = {}) {
           tryUnlinkIfMatches(file, data);
         };
       } catch (e) {
+        if (isTransientWinLockError(e)) return null;
         if (e?.code !== "EEXIST") throw e;
         let old;
         try {
           old = fs.readFileSync(file, "utf8");
         } catch (readErr) {
           if (readErr?.code === "ENOENT") continue;
+          if (isTransientWinLockError(readErr)) return null;
           throw readErr;
         }
         let parsed = null;
@@ -83,7 +91,11 @@ export function acquireFileLease(file, options = {}) {
     }
     return null;
   } finally {
-    fs.rmSync(tmp, { force: true });
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // catch-ok: transient Windows lock on temp file
+    }
   }
 }
 

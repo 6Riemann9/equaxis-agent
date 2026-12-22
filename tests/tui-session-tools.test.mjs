@@ -500,3 +500,26 @@ test("扩展接线：settings-panel 懒加载保持 idle、equaxis-tui 拦截 /e
   assert.equal(fs.readFileSync(exportTarget, "utf8").includes("sk-editor-secret-998877"), false);
   assert.match(tuiNotes[0], /已脱敏导出/);
 });
+
+test("syncJsonlSessionsToSqlite respects options.env.EQUAXIS_HOME for default session-index DB path", async (t) => {
+  const { syncJsonlSessionsToSqlite } = await import("../src/tui/session-search-store.mjs");
+  const { cwd } = makeSandbox(t);
+  const customHome = path.join(cwd, "custom-home");
+  const sessionsDir = path.join(customHome, ".equaxis", "agent", "sessions");
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(sessionsDir, "demo.jsonl"),
+    [
+      JSON.stringify({ type: "session", id: "env-s1", timestamp: "2026-12-01T00:00:00.000Z", cwd }),
+      JSON.stringify({ type: "message", message: { role: "user", content: "needle-env-home-test" } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const env = { EQUAXIS_HOME: customHome };
+  const synced = syncJsonlSessionsToSqlite({ env });
+  const expectedDb = path.join(customHome, ".equaxis", "session-index.sqlite");
+  assert.equal(synced.ok, true);
+  assert.equal(synced.dbPath, expectedDb);
+  assert.equal(fs.existsSync(expectedDb), true);
+  assert.equal(synced.synced, 1);
+});

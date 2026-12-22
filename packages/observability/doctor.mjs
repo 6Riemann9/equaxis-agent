@@ -53,6 +53,11 @@ export function createDoctorRegistry() {
       try {
         const result = probe.checkFn(ctx);
         if (result && typeof result.then === "function") {
+          if (typeof result.catch === "function") {
+            result.catch(() => {
+              // catch-ok: 同步 runAll 不消费异步探针结果，挂载兜底 catch 防止 unhandledRejection
+            });
+          }
           checks.push(
             createHealthCheckResult({
               id: probe.id,

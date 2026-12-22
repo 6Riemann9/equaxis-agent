@@ -549,3 +549,52 @@ test("check-spawn-hygiene 扫描真实仓库通过，并精确拦截裸 node/npx
   ].join("\n");
   assert.deepEqual(scanFileForSpawnHygiene(exemptCall, "src/exempt.mjs"), []);
 });
+
+test("escapeWindowsCmdArg 与 resolveWindowsCmdInvocation 阻断 CR/LF、% 环境变量展开及引号逃逸", () => {
+  // 合法安全参数继续通过
+  assert.equal(escapeWindowsCmdArg('say "hi"'), '"say \\"hi\\""');
+  assert.equal(escapeWindowsCmdArg("a&b|c"), '"a&b|c"');
+
+  // 换行与 NUL 拒绝
+  assert.throws(() => escapeWindowsCmdArg("x\0y"), /NUL byte/i);
+  assert.throws(() => escapeWindowsCmdArg("a\rb"), /CR\/LF/i);
+  assert.throws(() => escapeWindowsCmdArg("a\nb"), /CR\/LF/i);
+
+  // % 环境变量展开拒绝（含单个 % 以防跨参数拼接）
+  assert.throws(() => escapeWindowsCmdArg("%COMSPEC%"), /%/);
+  assert.throws(() => escapeWindowsCmdArg("prefix%"), /%/);
+
+  // 引号逃逸与奇偶引号失衡拒绝（cmd.exe 不把 \\" 当转义）
+  assert.throws(() => escapeWindowsCmdArg('a\\"&calc'), /metacharacter/i);
+  assert.throws(() => escapeWindowsCmdArg('a"&calc'), /metacharacter/i);
+  assert.throws(() => escapeWindowsCmdArg('say "a&b"'), /metacharacter/i);
+  assert.throws(() => escapeWindowsCmdArg('a"b'), /unbalanced double quote/i);
+  assert.throws(() => escapeWindowsCmdArg('a"!DELAYED!'), /metacharacter/i);
+
+  // resolveWindowsCmdInvocation 在 cmd 包装分支同样 fail-closed
+  assert.throws(
+    () =>
+      resolveWindowsCmdInvocation("C:\\tools\\run.cmd", ['a\\"&calc'], {
+        platform: "win32",
+        env: { COMSPEC: "cmd.exe" }
+      }),
+    /metacharacter/i
+  );
+  assert.throws(
+    () =>
+      resolveWindowsCmdInvocation("C:\\tools\\run.cmd", ["%COMSPEC%"], {
+        platform: "win32",
+        env: { COMSPEC: "cmd.exe" }
+      }),
+    /%/
+  );
+  assert.throws(
+    () =>
+      resolveWindowsCmdInvocation("C:\\tools\\run.cmd", ["line1\r\nline2"], {
+        platform: "win32",
+        env: { COMSPEC: "cmd.exe" }
+      }),
+    /CR\/LF/i
+  );
+});
+

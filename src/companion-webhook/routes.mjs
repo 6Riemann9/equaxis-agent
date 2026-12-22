@@ -31,6 +31,7 @@ function buildStatusPayload(store) {
       model: teammate.model,
       persona: teammate.persona,
       hiredBy: teammate.hiredBy ?? null,
+      context: Boolean(teammate.sessionId),
       budgetUsd: teammate.budgetUsd ?? null,
       stats: teammate.stats,
       spend: {

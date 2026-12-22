@@ -33,3 +33,13 @@ test("normalizes plain file paths when a workspace is supplied", () => {
   assert.equal(resource.scheme, "file");
   assert.match(resource.normalized, /\/repo\/app\/src\/index\.ts$/);
 });
+
+test("returns failure result on malformed percent-encoding in path or fragment", () => {
+  const badPath = parseResourceUri("memory://equaxis/%E0%A4%A/item");
+  assert.equal(badPath.ok, false);
+  assert.match(badPath.reason, /malformed percent-encoding/i);
+
+  const badFrag = parseResourceUri("memory://equaxis/item#%ZZ");
+  assert.equal(badFrag.ok, false);
+  assert.match(badFrag.reason, /malformed percent-encoding/i);
+});

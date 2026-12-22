@@ -5,7 +5,7 @@ import { classifyAllowlistCommand, isAllowlistedCommandLegacy } from "../shell-a
 const HIGH_RISK_BASH = [
   { pattern: /(?:^|[^\w])(?:rm|del)\b[^\r\n]*(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\b|--force\b|\/s\b|\/q\b)/i, reason: "recursive deletion" },
   { pattern: /\bRemove-Item\b[^\r\n]*-Recurse\b/i, reason: "recursive deletion" },
-  { pattern: /\b(git\s+reset\s+--hard|git\s+clean\s+(?:-[a-z]*f|--force)|git\s+(?:checkout\s+--\s+\S+|restore\s+\S+))/i, reason: "destructive git operation" },
+  { pattern: /\b(git\s+reset\s+--hard|git\s+clean\s+(?:-[a-z]*f|--force)|git\s+(?:checkout\s+(?:--\s+\S+|(?:-[a-z]*f\b|--force\b))|switch\s+(?:-[a-z]*f\b|--force\b|--discard-changes\b)|restore\s+\S+))/i, reason: "destructive git operation" },
   { pattern: /\b(format|mkfs|diskpart)\b/i, reason: "disk modification" },
   { pattern: /\b(shutdown|reboot|Stop-Computer|Restart-Computer)\b/i, reason: "system shutdown" },
   { pattern: /\b(sudo|runas)\b|\bStart-Process\b[\s\S]*-Verb\s+["']?RunAs\b/i, reason: "privilege escalation" },
@@ -188,7 +188,22 @@ function isHighRiskCommandAst(cmd, dialect = "auto") {
     }
     if (sub === "checkout") {
       const sepIdx = rest.indexOf("--");
-      if (sepIdx !== -1 && sepIdx + 1 < rest.length) {
+      const preDash = sepIdx === -1 ? rest : rest.slice(0, sepIdx);
+      if (
+        (sepIdx !== -1 && sepIdx + 1 < rest.length) ||
+        preDash.some((arg) => arg === "--force" || (!arg.startsWith("--") && /^-[a-z]*f/i.test(arg)))
+      ) {
+        return { risk: RISK.HIGH, reason: "destructive git operation", ruleId: "shell.destructive_git" };
+      }
+    }
+    if (sub === "switch") {
+      const sepIdx = rest.indexOf("--");
+      const preDash = sepIdx === -1 ? rest : rest.slice(0, sepIdx);
+      if (
+        preDash.some(
+          (arg) => arg === "--force" || arg === "--discard-changes" || (!arg.startsWith("--") && /^-[a-z]*f/i.test(arg))
+        )
+      ) {
         return { risk: RISK.HIGH, reason: "destructive git operation", ruleId: "shell.destructive_git" };
       }
     }

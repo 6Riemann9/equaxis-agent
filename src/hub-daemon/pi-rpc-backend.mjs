@@ -1351,6 +1351,11 @@ export function createDefaultPiRpcSessionBackend({
         syncHold: syncWatchdogHold
       });
     },
+    setSessionId(nextId) {
+      if (typeof nextId === "string" && nextId.trim()) {
+        sessionId = nextId.trim();
+      }
+    },
     getPendingApprovals() {
       return listPendingApprovalsSnapshot(pendingApprovalDialogs);
     },

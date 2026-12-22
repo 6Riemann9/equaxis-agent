@@ -168,7 +168,7 @@ export default function codeIntelligenceExtension(
     extensionId: "code-intelligence",
     pi
   });
-  const staleGuard = overrides.staleGuard ?? getSharedStaleEditGuard(services.cwd);
+  const resolveStaleGuard = (cwd: string) => overrides.staleGuard ?? getSharedStaleEditGuard(cwd);
   const preEditErrorSnapshots = new Map<string, Map<string, Set<string>>>();
   const waitMs = Math.min(
     Math.max(50, Number(overrides.diagnosticWaitMs ?? DEFAULT_DIAGNOSTIC_WAIT_MS)),
@@ -212,6 +212,21 @@ export default function codeIntelligenceExtension(
     return next ?? services.cwd;
   }
 
+  function resolveAllowedEditRoots(cwd: string): string[] {
+    const approval = services.config?.reliability?.approval;
+    const externalPolicy = String(approval?.externalEditPolicy ?? "prompt").trim().toLowerCase();
+    if (externalPolicy === "deny") return [];
+    const rawRoots = Array.isArray(approval?.externalEditRoots) ? approval.externalEditRoots : [];
+    const resolved: string[] = [];
+    for (const raw of rawRoots) {
+      const trimmed = typeof raw === "string" ? raw.trim() : "";
+      if (!trimmed) continue;
+      const abs = trimmed === "<workspace>" ? path.resolve(cwd) : path.resolve(cwd, trimmed);
+      if (!resolved.includes(abs)) resolved.push(abs);
+    }
+    return resolved;
+  }
+
   pi.registerTool({
     name: "multi_edit",
     label: "Multi Edit",
@@ -247,7 +262,8 @@ export default function codeIntelligenceExtension(
           edits: params.edits,
           normalizeTrailingWhitespace: Boolean(params.normalizeTrailingWhitespace),
           dryRun: Boolean(params.dryRun),
-          staleGuard
+          staleGuard: resolveStaleGuard(cwd),
+          allowedRoots: resolveAllowedEditRoots(cwd)
         });
         if (context) {
           services.trace.record(context, "multi_edit", {
@@ -362,7 +378,8 @@ export default function codeIntelligenceExtension(
       const readPath = typeof (event.input as any)?.path === "string" ? (event.input as any).path.trim() : "";
       if (readPath) {
         try {
-          staleGuard.recordRead(readPath, cwd);
+          const allowedRoots = resolveAllowedEditRoots(cwd);
+          resolveStaleGuard(cwd).recordRead(readPath, cwd, allowedRoots.length ? { allowedRoots } : undefined);
         } catch {
           // catch-ok: 忽略非工作区路径或已失效路径的 read 快照记录
         }
@@ -439,7 +456,7 @@ export default function codeIntelligenceExtension(
 
   pi.on("session_shutdown", async () => {
     preEditErrorSnapshots.clear();
-    staleGuard.clear();
+    resolveStaleGuard(context?.cwd ?? services.cwd).clear();
     await lspService.dispose();
     await editService.dispose();
     context = undefined;

@@ -362,27 +362,48 @@ export function deriveSkillFromRun(run) {
 
 /** Serialize a skill back to SKILL.md so learn/manage can persist it. */
 export function serializeSkill(skill) {
-  // Sanitize frontmatter values: newlines would forge metadata lines and
-  // colons would truncate the key (parseSkillFile splits at the first ':').
-  const oneLine = (value) => String(value ?? "").replace(/[\r\n:]+/g, " ").trim();
+  // Sanitize frontmatter values: newlines/line-separators and `---` delimiters
+  // would forge top-level metadata lines (e.g. `mcp:`) or close frontmatter early.
+  const oneLine = (value) =>
+    String(value ?? "")
+      .replace(/[\r\n\0\u2028\u2029:]+/g, " ")
+      .replace(/---+/g, " ")
+      .trim();
+  const oneLinePreserveColon = (value) =>
+    String(value ?? "")
+      .replace(/[\r\n\0\u2028\u2029]+/g, " ")
+      .replace(/---+/g, " ")
+      .trim();
+  const sanitizeListItem = (value) =>
+    String(value ?? "")
+      .replace(/[\r\n\0\u2028\u2029]+/g, " ")
+      .replace(/[\[\],]+/g, " ")
+      .replace(/---+/g, " ")
+      .trim();
+  const sanitizeList = (list) => (Array.isArray(list) ? list.map(sanitizeListItem).filter(Boolean) : []);
   const frontmatter = ["---", `name: ${oneLine(skill.name)}`];
   if (skill.description) frontmatter.push(`description: ${oneLine(skill.description)}`);
-  if (skill.triggers?.length) frontmatter.push(`triggers: [${skill.triggers.join(", ")}]`);
+  const triggers = sanitizeList(skill.triggers);
+  if (triggers.length) frontmatter.push(`triggers: [${triggers.join(", ")}]`);
   if (skill.category) frontmatter.push(`category: ${oneLine(skill.category)}`);
   if (skill.dontUse) frontmatter.push(`dontUse: ${oneLine(skill.dontUse)}`);
-  if (skill.related?.length) frontmatter.push(`related: [${skill.related.join(", ")}]`);
-  if (skill.mcpServers?.length) frontmatter.push(`mcp: ${JSON.stringify(skill.mcpServers)}`);
+  const related = sanitizeList(skill.related);
+  if (related.length) frontmatter.push(`related: [${related.join(", ")}]`);
+  if (skill.mcpServers?.length) {
+    frontmatter.push(`mcp: ${JSON.stringify(skill.mcpServers).replace(/[\r\n\0\u2028\u2029]+/g, " ").replace(/---+/g, "\\u002d\\u002d\\u002d")}`);
+  }
   // Provenance (血缘): evidence-backed skills stay auditable after deploy.
   // PracticeUnsafe (2608.12851) shows unsafe successes harden into skills and
   // get reused across sessions; persisting source+evidence makes every skill
   // traceable to the run that produced it.
-  if (skill.evidence?.length) frontmatter.push(`evidence: [${skill.evidence.join(", ")}]`);
-  if (skill.source) frontmatter.push(`source: ${String(skill.source).replace(/\n/g, " ")}`);
-  if (!skill.created && (skill.evidence?.length || skill.source)) frontmatter.push(`created: ${new Date().toISOString()}`);
-  if (skill.created) frontmatter.push(`created: ${skill.created}`);
+  const evidence = sanitizeList(skill.evidence);
+  if (evidence.length) frontmatter.push(`evidence: [${evidence.join(", ")}]`);
+  if (skill.source) frontmatter.push(`source: ${oneLinePreserveColon(skill.source)}`);
+  if (!skill.created && (evidence.length || skill.source)) frontmatter.push(`created: ${new Date().toISOString()}`);
+  if (skill.created) frontmatter.push(`created: ${oneLinePreserveColon(skill.created)}`);
   if (skill.retired === true) {
     frontmatter.push("retired: true");
-    if (skill.retiredReason) frontmatter.push(`retiredReason: ${String(skill.retiredReason).replace(/\n/g, " ")}`);
+    if (skill.retiredReason) frontmatter.push(`retiredReason: ${oneLinePreserveColon(skill.retiredReason)}`);
   }
   frontmatter.push("---");
   return `${frontmatter.join("\n")}\n\n${String(skill.body ?? "").trim()}\n`;

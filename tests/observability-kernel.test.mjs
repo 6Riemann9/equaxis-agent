@@ -11,6 +11,7 @@ import {
   STRUCTURAL_METADATA_KEYS,
   computeMetricsSnapshot,
   createDiagnosticBundle,
+  createDoctorRegistry,
   createOtlpHttpExporter,
   createRotatingJsonlStore,
   createTelemetryHub,
@@ -19,7 +20,8 @@ import {
   redactWithStats,
   resolveGitCommonRoot,
   resolveOtlpConfig,
-  resolveTelemetryRoot
+  resolveTelemetryRoot,
+  stripSourceBodyAndRedact
 } from "#observability";
 import {
   createExtensionRuntimeServices,
@@ -1042,3 +1044,125 @@ test("OTLP real HTTP export redacts and strips equaxis.source and equaxis.sessio
   assert.match(sourceAttr, /\[REDACTED/);
   assert.equal(sessAttr, "[STRIPPED_SOURCE_BODY]");
 });
+
+test("observability regression: redact offset/fullText, otlp flush race & DAG preservation, doctor runAll async safety, bus emit defaults, and Windows extended prefix", async (t) => {
+  // 1) redactWithStats forwards offset/fullText so benign KV context matches protocol/secrets.mjs
+  const { redactSecretText } = await import("#protocol/secrets");
+  const sampleKv = 'const x = { token = "demo" }; // password = example_placeholder_val\nconst real = "api_key=sk_live_9876543210abcdef"';
+  const expectedText = redactSecretText(sampleKv, { mode: "full" });
+  const actualKv = redactWithStats(sampleKv, { mode: "full" });
+  assert.equal(actualKv.value, expectedText);
+
+  // Verify direct offset/fullText behavior with a KV match preceded by word/context checked by isBenignKvSecretMatch
+  const benignText = "password = process.env.MY_DB_PASSWORD";
+  assert.equal(redactWithStats(benignText, { mode: "full" }).value, redactSecretText(benignText, { mode: "full" }));
+  assert.equal(redactWithStats(benignText, { mode: "full" }).value, benignText);
+
+  // 2) stripSourceBodyAndRedact preserves DAG shared object references while breaking true cycles
+  const sharedLeaf = { role: "meta", label: "ok" };
+  const cyclic = { label: "cycle" };
+  cyclic.self = cyclic;
+  const dagResult = stripSourceBodyAndRedact({ first: sharedLeaf, second: sharedLeaf, cyclic }, { mode: "full" });
+  assert.deepEqual(dagResult.value.first, sharedLeaf);
+  assert.deepEqual(dagResult.value.second, sharedLeaf);
+  assert.equal(dagResult.value.cyclic.self, "[CIRCULAR]");
+
+  // 3) otlp flush() waits for in-flight HTTP export even after queue is drained
+  let releaseResponse;
+  let serverReceived = false;
+  let firstRequestFinished = false;
+  const slowServer = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      serverReceived = true;
+      releaseResponse = () => {
+        firstRequestFinished = true;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+      };
+    });
+  });
+  await new Promise((resolve) => slowServer.listen(0, "127.0.0.1", resolve));
+  const slowAddr = slowServer.address();
+  assert.ok(slowAddr && typeof slowAddr === "object");
+  t.after(() => new Promise((resolve) => slowServer.close(resolve)));
+
+  const exporter = createOtlpHttpExporter({
+    config: { enabled: true, tracesEndpoint: `http://127.0.0.1:${slowAddr.port}/v1/traces`, serviceName: "flush-race" },
+    env: {},
+    maxRetries: 0
+  });
+  exporter.enqueueSpan({
+    traceId: "1".repeat(32),
+    spanId: "2".repeat(16),
+    name: "inflight",
+    startedAtMs: Date.now() - 10,
+    endedAtMs: Date.now(),
+    status: "ok",
+    attributes: {}
+  });
+  const firstFlush = exporter.flush();
+  while (!serverReceived) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(exporter.stats().queued, 0);
+  let secondResolved = false;
+  const secondFlush = exporter.flush().then((r) => {
+    secondResolved = true;
+    return r;
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(secondResolved, false, "second flush() must await in-flight flush even when queue is empty");
+  releaseResponse();
+  const [f1, f2] = await Promise.all([firstFlush, secondFlush]);
+  assert.equal(firstRequestFinished, true);
+  assert.equal(f1.ok, true);
+  assert.equal(f2.ok, true);
+
+  // 4) doctor.runAll() attaches catch to rejecting async probe (zero unhandledRejection)
+  let unhandled = null;
+  const onUnhandled = (reason) => {
+    unhandled = reason;
+  };
+  process.once("unhandledRejection", onUnhandled);
+  try {
+    const doctor = createDoctorRegistry();
+    doctor.register("async-boom", "Async Boom", async () => {
+      throw new Error("boom");
+    });
+    const report = doctor.runAll({ projectRoot: repoRoot });
+    assert.equal(report.ok, false);
+    assert.match(report.checks[0].detail, /runAllAsync/);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(unhandled, null);
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled);
+  }
+
+  // 5) bus.emit spreads rawEnvelope before defaulting traceId / parentSpanId / sessionId
+  const hub = createTelemetryHub({
+    defaultTraceId: "a".repeat(32),
+    defaultParentSpanId: "b".repeat(16),
+    defaultSessionId: "sess-default"
+  });
+  const emitted = hub.emit({
+    event: "custom_default_check",
+    traceId: undefined,
+    parentSpanId: undefined,
+    sessionId: undefined
+  });
+  assert.equal(emitted.traceId, "a".repeat(32));
+  assert.equal(emitted.parentSpanId, "b".repeat(16));
+  assert.equal(emitted.sessionId, "sess-default");
+
+  // 6) observability resolveGitCommonRoot strips Windows \\?\ extended prefix
+  const tmpWs = makeTmpDir(t, "equaxis-obs-winprefix-");
+  const origRealpathNative = fs.realpathSync.native;
+  fs.realpathSync.native = () => `\\\\?\\${tmpWs}`;
+  try {
+    assert.equal(resolveGitCommonRoot(tmpWs, { execFileSyncImpl: () => { throw new Error("no git"); } }), tmpWs);
+  } finally {
+    fs.realpathSync.native = origRealpathNative;
+  }
+});
+

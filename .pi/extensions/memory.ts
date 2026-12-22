@@ -593,6 +593,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
 
   pi.on("agent_end", async (event, ctx) => {
     latestCtx = ctx;
+    if ((event as { willRetry?: boolean } | undefined)?.willRetry === true) return;
     const cfg = memoryConfig();
     if (cfg.enabled === false || cfg.backend === "unconfigured" || !lastRunWasUser) {
       activePrompt = "";

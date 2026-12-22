@@ -713,6 +713,11 @@ function applyDirectives(store, reply, fromTeammate, { log, summary, sourceTask 
     }
   }
   for (const delegation of delegations) {
+    if (depth >= MAX_DELEGATION_DEPTH) {
+      log(`companion: delegation skipped at depth ${depth} (cap ${MAX_DELEGATION_DEPTH})`);
+      summary.loopsStopped = (summary.loopsStopped ?? 0) + 1;
+      continue;
+    }
     // Auto-routing: the delegating teammate decided *what* needs doing, the
     // worker decides who is best matched. A refusal is explained in the feed
     // rather than silently dropped.
@@ -725,11 +730,6 @@ function applyDirectives(store, reply, fromTeammate, { log, summary, sourceTask 
         // decision stays with the model instead of a keyword table.
         log(`companion: no teammate matched "${delegation.instruction.slice(0, 60)}" — asking @${fromTeammate.name} to pick by name`);
         summary.routingMissed = (summary.routingMissed ?? 0) + 1;
-        if (depth >= MAX_DELEGATION_DEPTH) {
-          log(`companion: routing fallback skipped at depth ${depth} (cap ${MAX_DELEGATION_DEPTH})`);
-          summary.loopsStopped = (summary.loopsStopped ?? 0) + 1;
-          continue;
-        }
         try {
           store.enqueue(fromTeammate.name, [
             `You asked to delegate: "${delegation.instruction}"`,

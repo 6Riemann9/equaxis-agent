@@ -605,7 +605,8 @@ export default function equaxisTuiExtension(pi: ExtensionAPI) {
     if (typeof workingTimer.unref === "function") workingTimer.unref();
   });
 
-  pi.on("agent_end", (_event, ctx) => {
+  pi.on("agent_end", (event, ctx) => {
+    if ((event as { willRetry?: boolean } | undefined)?.willRetry === true) return;
     agentWorkingSince = 0;
     stopWorkingTimer();
     if (ctx.mode !== "tui" || !ctx.hasUI || yieldedState.yieldUi) return;

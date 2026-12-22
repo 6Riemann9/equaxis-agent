@@ -125,15 +125,41 @@ export function resolveNodeInvocation(scriptArgs = [], env = process.env, option
  *
  * @param {unknown} arg
  */
+const CMD_UNQUOTED_META_RE = /[&|<>()^%!]/;
+
+function assertSafeWindowsCmdToken(escaped) {
+  let inQuotes = false;
+  for (let i = 0; i < escaped.length; i += 1) {
+    const ch = escaped[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (!inQuotes && CMD_UNQUOTED_META_RE.test(ch)) {
+      throw new Error(`escapeWindowsCmdArg: unsafe unquoted cmd.exe metacharacter "${ch}"`);
+    }
+  }
+  if (inQuotes) {
+    throw new Error("escapeWindowsCmdArg: unbalanced double quote in cmd.exe argument");
+  }
+}
+
 export function escapeWindowsCmdArg(arg) {
   const s = String(arg ?? "");
   if (s.includes("\0")) {
     throw new Error("escapeWindowsCmdArg: argument contains NUL byte");
   }
+  if (s.includes("\r") || s.includes("\n")) {
+    throw new Error("escapeWindowsCmdArg: argument contains CR/LF control character");
+  }
+  if (s.includes("%")) {
+    throw new Error("escapeWindowsCmdArg: argument contains cmd.exe % expansion character");
+  }
   if (s.length === 0) return '""';
   if (/^[A-Za-z0-9_./:\\-]+$/.test(s)) return s;
-  const escaped = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1");
-  return `"${escaped}"`;
+  const escaped = `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1")}"`;
+  assertSafeWindowsCmdToken(escaped);
+  return escaped;
 }
 
 /**
@@ -203,6 +229,7 @@ export function resolveWindowsCmdInvocation(command, args = [], options = {}) {
     const effectiveCmd =
       baseName === "npm" || baseName === "npx" ? `${cmdStr}.cmd` : cmdStr;
     const cmdLine = [escapeWindowsCmdArg(effectiveCmd), ...normalizedArgs.map(escapeWindowsCmdArg)].join(" ");
+    assertSafeWindowsCmdToken(cmdLine);
     const comspec =
       (typeof env.COMSPEC === "string" && env.COMSPEC.trim()) ||
       (typeof env.ComSpec === "string" && env.ComSpec.trim()) ||

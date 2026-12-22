@@ -74,8 +74,14 @@ export function resolveProxyUrlForTarget(targetUrl, env = process.env, explicitP
 /**
  * 代理请求前置校验：在交由上游代理转发前，依然严格拦截 localhost、内网/保留段直连 IP 与内嵌凭据 URL。
  */
-export function assertSafeProxyTargetUrl(rawUrl) {
-  return assertSafeUrlSyntaxAndHost(rawUrl);
+export function assertSafeProxyTargetUrl(rawUrl, options = {}) {
+  return assertSafeUrlSyntaxAndHost(rawUrl, options);
+}
+
+function formatAuthorityHostPort(host, port) {
+  const bare = String(host ?? "").replace(/^\[(.*)\]$/, "$1");
+  const formattedHost = bare.includes(":") ? `[${bare}]` : bare;
+  return `${formattedHost}:${port}`;
 }
 
 function proxyAuthHeader(proxyUrl) {
@@ -89,8 +95,9 @@ function openConnectTunnel(targetHost, targetPort, proxyUrl, signal) {
   return new Promise((resolve, reject) => {
     const proxyPort = proxyUrl.port ? Number(proxyUrl.port) : proxyUrl.protocol === "https:" ? 443 : 80;
     const auth = proxyAuthHeader(proxyUrl);
+    const authority = formatAuthorityHostPort(targetHost, targetPort);
     const headers = {
-      host: `${targetHost}:${targetPort}`,
+      host: authority,
       ...(auth ? { "proxy-authorization": auth } : {})
     };
     const reqFn = proxyUrl.protocol === "https:" ? https.request : http.request;
@@ -100,7 +107,7 @@ function openConnectTunnel(targetHost, targetPort, proxyUrl, signal) {
       hostname: proxyUrl.hostname.replace(/^\[(.*)\]$/, "$1"),
       port: proxyPort,
       method: "CONNECT",
-      path: `${targetHost}:${targetPort}`,
+      path: authority,
       headers,
       agent: false
     });
@@ -168,11 +175,19 @@ function openTlsOverConnectTunnel(targetHost, targetPort, proxyUrl, signal) {
         const onAbort = () => {
           if (settled) return;
           settled = true;
+          cleanup();
           tlsSocket.destroy();
           reject(getAbortReason(signal));
         };
+        const onClose = () => {
+          cleanup();
+          if (settled) return;
+          settled = true;
+          reject(new Error("TLS tunnel closed before handshake completed"));
+        };
         const cleanup = () => {
           if (signal) signal.removeEventListener("abort", onAbort);
+          tlsSocket.removeListener("close", onClose);
         };
         if (signal) {
           if (signal.aborted) {
@@ -181,6 +196,7 @@ function openTlsOverConnectTunnel(targetHost, targetPort, proxyUrl, signal) {
           }
           signal.addEventListener("abort", onAbort, { once: true });
         }
+        tlsSocket.once("close", onClose);
         tlsSocket.once("secureConnect", () => {
           cleanup();
           if (settled) return;
@@ -224,6 +240,10 @@ export async function dispatchProxiedHop({
   let tunnelTlsSocket = null;
   if (isHttpsTarget) {
     tunnelTlsSocket = await openTlsOverConnectTunnel(targetHostname, targetPort, proxyUrl, signal);
+    if (signal?.aborted) {
+      tunnelTlsSocket.destroy();
+      throw getAbortReason(signal);
+    }
   }
 
   return await new Promise((resolve, reject) => {

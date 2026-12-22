@@ -163,6 +163,7 @@ export function initialHarnessState(mode) {
     failedCallsAtTurnStart: 0,
     batchApprovedTurn: false,
     costBrakeTriggered: false,
+    costBrakeEventEmitted: false,
     costBaselineUsd: 0,
     costLimitOverrideUsd: null,
     costWarnedThresholds: [], costBrakeNoticeSent: false,
@@ -182,6 +183,7 @@ export function persistedHarnessState(state) {
     lastRisk: state.lastRisk,
     mission: state.mission ? { ...state.mission } : { objective: "", startedAt: "", turns: 0, lastOutcome: "none", status: "idle" },
     costBrakeTriggered: state.costBrakeTriggered,
+    costBrakeEventEmitted: Boolean(state.costBrakeEventEmitted),
     costBaselineUsd: Number(state.costBaselineUsd ?? 0) || 0,
     ...(typeof state.costLimitOverrideUsd === "number" && state.costLimitOverrideUsd > 0
       ? { costLimitOverrideUsd: state.costLimitOverrideUsd }
@@ -213,6 +215,7 @@ export function restoreHarnessState(ctx, configuredMode) {
     failedCallsAtTurnStart: 0,
     batchApprovedTurn: false,
     costBrakeTriggered: latest.data.costBrakeTriggered ?? false,
+    costBrakeEventEmitted: latest.data.costBrakeEventEmitted ?? latest.data.costBrakeTriggered ?? false,
     costBaselineUsd: Number(latest.data.costBaselineUsd ?? 0) || 0,
     costLimitOverrideUsd:
       typeof latest.data.costLimitOverrideUsd === "number" && latest.data.costLimitOverrideUsd > 0
@@ -392,6 +395,7 @@ function keyStateFingerprint(snapshot) {
     failedCalls: snapshot.failedCalls,
     lastRisk: snapshot.lastRisk,
     costBrakeTriggered: snapshot.costBrakeTriggered,
+    costBrakeEventEmitted: Boolean(snapshot.costBrakeEventEmitted),
     costBaselineUsd: snapshot.costBaselineUsd,
     costLimitOverrideUsd: snapshot.costLimitOverrideUsd ?? null,
     costWarnedThresholds: snapshot.costWarnedThresholds,
@@ -551,16 +555,19 @@ function resolveGoalPacketFile(cwd, getConfig) {
   const workspace = path.resolve(cwd || process.cwd());
   const cfg = typeof getConfig === "function" ? getConfig() : null;
   let rootDir = typeof cfg?.goalState?.rootDir === "string" ? cfg.goalState.rootDir.trim() : "";
-  if (!rootDir) {
+  let quotaConfig = cfg?.goalState?.defaultQuota;
+  if (!rootDir || quotaConfig === undefined) {
     try {
-      rootDir = String(loadEquaxisConfig(workspace)?.goalState?.rootDir ?? "").trim();
+      const diskGoalState = loadEquaxisConfig(workspace)?.goalState;
+      if (!rootDir) rootDir = String(diskGoalState?.rootDir ?? "").trim();
+      if (quotaConfig === undefined) quotaConfig = diskGoalState?.defaultQuota;
     } catch {
-      rootDir = "";
+      // catch-ok: 磁盘配置缺失或解析失败时回退默认目录与默认配额
     }
   }
   rootDir = rootDir || ".equaxis/runtime/goals";
   const filePath = goalStatePath(workspace, rootDir);
-  return { filePath, quotaConfig: cfg?.goalState?.defaultQuota };
+  return { filePath, quotaConfig };
 }
 
 function readActiveGoalSummary(cwd, getConfig) {

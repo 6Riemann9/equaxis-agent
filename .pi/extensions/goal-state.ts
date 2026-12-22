@@ -332,7 +332,7 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
         return;
       }
       const current = ensureStore();
-      const [subcommand, ...rest] = args.trim().split(/\s+/);
+      const [subcommand, ...rest] = args.trim().split(/\s+/).filter(Boolean);
       const active = (): { id: string; objective: string } => activeOrThrow(current);
 
       try {

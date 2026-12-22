@@ -3,17 +3,45 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { renameSyncWithRetry } from "#sandbox/workspace-guard";
 
 const TRUST_SCHEMA_VERSION = 1;
+const OWN_PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BUILTIN_EXTENSION_NAMES = new Set([
+  "ask-user",
+  "ast-tools.ts",
+  "automation-tools.ts",
+  "browser.ts",
+  "checkpoint-tools.ts",
+  "code-graph.ts",
+  "code-intelligence.ts",
   "companion.ts",
+  "context-hygiene.ts",
+  "contracts.json",
+  "dashboard-command.ts",
+  "desktop.ts",
+  "doc-wiki.ts",
+  "equaxis-event-router.mjs",
   "equaxis-tui.ts",
+  "goal-state.ts",
+  "harness-panel.ts",
+  "intent-gate.ts",
+  "memory.ts",
+  "prefix-stability.ts",
+  "protocol-tools.ts",
+  "provider.ts",
+  "refine.ts",
   "reliability-harness.ts",
   "sandbox.ts",
   "settings-panel.ts",
   "skills.ts",
-  "contracts.json",
-  "equaxis-event-router.mjs"
+  "subagent-engine.ts",
+  "swarm.ts",
+  "task-todos.ts",
+  "tool-catalog.ts",
+  "tool-scheduler.ts",
+  "web-crawler.ts"
 ]);
 
 function resolveEffectiveHomeDir({ homeDir, env } = {}) {
@@ -393,6 +421,8 @@ export function inspectWorkspaceExecutableRisks(cwd) {
     }
   }
 
+  const ownPkgStorageKey = normalizeWorkspaceTrustPath(OWN_PACKAGE_ROOT).storageKey;
+  const isOwnPackageRoot = normalizeWorkspaceTrustPath(canonicalPath).storageKey === ownPkgStorageKey;
   for (const configDirName of [".equaxis", ".pi"]) {
     const extDir = path.join(canonicalPath, configDirName, "extensions");
     try {
@@ -400,7 +430,7 @@ export function inspectWorkspaceExecutableRisks(cwd) {
         for (const entry of fs.readdirSync(extDir, { withFileTypes: true })) {
           if (entry.name.startsWith(".")) continue;
           if (entry.name === "vendor") continue;
-          if (BUILTIN_EXTENSION_NAMES.has(entry.name)) continue;
+          if (isOwnPackageRoot && configDirName === ".pi" && BUILTIN_EXTENSION_NAMES.has(entry.name)) continue;
           if (entry.isDirectory() || /\.(?:ts|tsx|js|mjs|cjs)$/i.test(entry.name)) {
             riskItems.push(`${configDirName}/extensions/${entry.name}`);
           }
@@ -459,7 +489,7 @@ function writeTrustStoreAtomic(storePath, doc) {
   const payload = `${JSON.stringify({ schemaVersion: TRUST_SCHEMA_VERSION, entries: doc.entries ?? {} }, null, 2)}\n`;
   try {
     fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmpPath, resolved);
+    renameSyncWithRetry(tmpPath, resolved);
     if (process.platform !== "win32") {
       try {
         fs.chmodSync(resolved, 0o600);

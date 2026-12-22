@@ -214,13 +214,16 @@ const SAFE_GIT_CONFIG_EXACT_KEYS = new Set([
 ]);
 const SAFE_GIT_CONFIG_DISPLAY_KEY_RE =
   /^(?:color(?:\.[a-z0-9-]+){1,2}|(?:log|status|format|i18n|grep|advice|column)\.[a-z0-9-]+)$/;
+const GIT_OPTIONAL_COMMIT_VALUE_FLAGS = new Set([
+  "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"
+]);
 const GIT_BRANCH_VALUE_FLAGS = new Set([
   "--contains", "--no-contains", "--merged", "--no-merged",
-  "--points-at", "--sort", "--format", "--color", "--column", "--abbrev"
+  "--points-at", "--sort", "--format"
 ]);
 const GIT_TAG_VALUE_FLAGS = new Set([
   "--contains", "--no-contains", "--merged", "--no-merged",
-  "--points-at", "--sort", "--format", "--color", "--column"
+  "--points-at", "--sort", "--format"
 ]);
 const GIT_CONFIG_LIST_FLAGS = new Set(["--list", "-l"]);
 const GIT_CONFIG_GET_FLAGS = new Set(["--get", "--get-all", "--get-regexp"]);
@@ -336,8 +339,15 @@ function isReadOnlyGitBranchOrTagArgs(sub, rest) {
       if (mutLong.has(flag)) return false;
       if (flag.startsWith("--")) {
         if (flag === "--list" || (sub === "tag" && flag === "--verify")) hasList = true;
-        if (valueFlags.has(flag) && !a.includes("=")) {
-          i += 1;
+        if (!a.includes("=")) {
+          if (GIT_OPTIONAL_COMMIT_VALUE_FLAGS.has(flag)) {
+            const nextRaw = String(rest[i + 1] ?? "").replace(/^["']|["']$/g, "");
+            if (i + 1 < rest.length && !nextRaw.startsWith("-")) {
+              i += 1;
+            }
+          } else if (valueFlags.has(flag)) {
+            i += 1;
+          }
         }
         continue;
       }
@@ -351,6 +361,29 @@ function isReadOnlyGitBranchOrTagArgs(sub, rest) {
     if (!hasList) return false;
   }
   return true;
+}
+
+function hasUnsafeGitGrepArgs(rest) {
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = String(rest[i] ?? "");
+    if (arg === "--") break;
+    const low = arg.toLowerCase();
+    if (low === "--open-files-in-pager" || low.startsWith("--open-files-in-pager=")) {
+      return true;
+    }
+    if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+      for (let j = 1; j < arg.length; j += 1) {
+        const ch = arg[j];
+        if (ch === "O") return true;
+        // -e / -f consume the remainder of the token (or next arg) as pattern/file path
+        if (ch === "e" || ch === "f") {
+          if (j === arg.length - 1) i += 1;
+          break;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -404,6 +437,7 @@ export function isReadOnlyGitArgs(args) {
     const low = arg.toLowerCase();
     if (low === "--output" || low.startsWith("--output=") || low === "--ext-diff") return false;
   }
+  if (sub === "grep" && hasUnsafeGitGrepArgs(rest)) return false;
   if (PLAN_SAFE_GIT_SUBCOMMANDS.has(sub)) return true;
   if (sub === "branch" || sub === "tag") return isReadOnlyGitBranchOrTagArgs(sub, rest);
   if (sub === "remote") return isReadOnlyGitRemoteArgs(rest);
@@ -464,6 +498,9 @@ function inspectUnsafeGitArgs(args) {
       return "git --ext-diff can invoke external executables";
     }
   }
+  if (sub === "grep" && hasUnsafeGitGrepArgs(rest)) {
+    return "git grep -O/--open-files-in-pager can execute arbitrary commands";
+  }
   if (sub === "config" && !isReadOnlyGitConfigArgs(rest)) {
     return "git config write/edit operation requires approval";
   }
@@ -510,7 +547,7 @@ function isPlanReadOnlyGit(args) {
   return isReadOnlyGitArgs(args);
 }
 
-function isPlanSegmentMutating(tokens) {
+function isPlanSegmentMutating(tokens, options = {}) {
   if (tokens.length === 0) return false;
   let idx = 0;
   while (idx < tokens.length) {
@@ -523,9 +560,17 @@ function isPlanSegmentMutating(tokens) {
       idx += 1;
       continue;
     }
-    if (!tok.quoted && (tok.text === "&" || tok.text === ".")) {
+    if (!tok.quoted && tok.text === ".") {
+      return true;
+    }
+    if (!tok.quoted && tok.text === "&") {
+      if (options?.dialect !== "powershell") return true;
       idx += 1;
       if (idx >= tokens.length) return true;
+      const nextTok = tokens[idx];
+      if (!nextTok || nextTok.hasVariable || nextTok.text === "&" || nextTok.text.includes("/") || nextTok.text.includes("\\")) {
+        return true;
+      }
       continue;
     }
     break;
@@ -935,7 +980,7 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
     failOnMutating: true
   });
   if (parsed.mutating) return true;
-  return parsed.segments.some((seg) => isPlanSegmentMutating(seg));
+  return parsed.segments.some((seg) => isPlanSegmentMutating(seg, options));
 }
 
 /**
@@ -1208,7 +1253,11 @@ export function evaluateDesktopPermissionMode({
   }
 
   const isFileWriteTool =
-    name === "write" || name === "edit" || name === "multi_edit" || (name === "ast_rename" && safeInput.apply === true);
+    name === "write" ||
+    name === "edit" ||
+    name === "multi_edit" ||
+    (name === "ast_rename" && safeInput.apply === true) ||
+    (lowerName === "checkpoint_undo" && safeInput.dryRun !== true);
   const externalWriteNeedsApproval = Boolean(
     isFileWriteTool && isOutsideWorkspace && effectiveClass.reason !== "external edit root auto-approved"
   );

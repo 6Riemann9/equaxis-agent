@@ -30,7 +30,7 @@ const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 const { ensureGitInfoExcludeRules, findEquaxisProjectRoot, migrateLegacyPiAgentDirIfNeeded } = await import("#protocol/equaxis-paths");
 const { redactSecretText } = await import("#protocol/secrets");
 const KNOWN_SUBCOMMAND_SET = new Set(KNOWN_SUBCOMMANDS);
-const FLAGS_WITH_VALUE = new Set(["-p", "--prompt", "--mode", "--provider", "--model", "--thinking"]);
+const FLAGS_WITH_VALUE = new Set(["--prompt", "--mode", "--provider", "--model", "--thinking"]);
 
 function computeRuntimeRoot() {
   return resolveRuntimeRoot(findProjectRoot(process.cwd()), packageRoot);
@@ -554,7 +554,7 @@ async function handleLocalCommand(args) {
     const { VersionStore } = await import("../src/version-store.mjs");
     const store = new VersionStore({ projectRoot });
     if (command === "add" && payload) { await printJson(store.writeCandidate(parseJsonArg(payload))); return true; }
-    if (command === "list") { await printJson(store.list(payload)); return true; }
+    if (command === "list") { await printJson(store.list(payload && !payload.startsWith("-") ? payload : undefined)); return true; }
     return await failSubcommandUsage("versions", "Expected `equaxis versions list` or `versions add <json|@file>`.", wantsJson);
   }
   if (group === "ext") {

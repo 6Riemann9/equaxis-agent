@@ -852,3 +852,28 @@ test(
     assert.deepEqual(leftoverSearchChildren, []);
   }
 );
+
+test("Wave1 regression: validateBatchQueryGovernance blocks symlinks pointing to protected paths and fake .env.example aliases", (t) => {
+  const { ws } = createTempWorkspace(t);
+  writeFiles(ws, {
+    ".env": "TOKEN=1\n",
+    ".env.example": "TOKEN=\n",
+    "src/app.mjs": "export const ok = true;\n"
+  });
+  fs.mkdirSync(path.join(ws, ".git"), { recursive: true });
+  try {
+    fs.symlinkSync(path.join(ws, ".env"), path.join(ws, "alias.txt"));
+    fs.symlinkSync(path.join(ws, ".env"), path.join(ws, "alias.env.example"));
+    fs.symlinkSync(path.join(ws, ".git"), path.join(ws, "git-link"), "dir");
+  } catch {
+    t.skip("symlink creation unavailable in current environment");
+    return;
+  }
+  const protectPaths = [".env", ".git/"];
+  assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: ".env.example" }, { cwd: ws, protectPaths }).allowed, true);
+  assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: "alias.txt" }, { cwd: ws, protectPaths }).allowed, false);
+  assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: "alias.txt" }, { cwd: ws, protectPaths }).ruleId, "fs.protected_path");
+  assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: "alias.env.example" }, { cwd: ws, protectPaths }).allowed, false);
+  assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: "git-link/config" }, { cwd: ws, protectPaths }).allowed, false);
+});
+

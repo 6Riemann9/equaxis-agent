@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, ToolResultEvent, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import { generateSpanId, resolveGitCommonRoot } from "#observability";
-import { evaluateDesktopPermissionMode, projectReliabilityConfigForMode } from "#protocol/permission";
+import { evaluateDesktopPermissionMode, isPermissionModeAllowed, projectReliabilityConfigForMode } from "#protocol/permission";
 import { evaluateToolResultPromptInjection } from "#protocol/prompt-injection";
 import { sweepRegisteredChildren } from "#sandbox/process-tree";
 import { detectCurrentSandbox } from "#sandbox/probe";
@@ -99,9 +99,17 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   pi.on("input", async (event, ctx) => { attachSignalWatcher(ctx); if (event.streamingBehavior === "steer") { runCtl.setAbortReason("steer"); recordAbortOnce(ctx, "steer", { inputBehavior: "steer", inputSource: event.source }); } });
   pi.on("agent_start", async (_event, ctx) => { agentRunEnded = false; lastFailedTurnEntryId = undefined; compactionFailedSinceLastTurn = false; turnHasTodoPlan = false; resetRun(); resetLoopGuardRun(loopGuard); reactivateMissionForRun(state); attachSignalWatcher(ctx); });
 
+  const resolveGovernance = (perm = permMode.sync()) => {
+    const constraints = config?.permissionModeConstraints && typeof config.permissionModeConstraints === "object" && !Array.isArray(config.permissionModeConstraints) ? config.permissionModeConstraints : undefined;
+    const sandboxed = perm ? detectCurrentSandbox() : false;
+    const effectiveCfg = (perm ? projectReliabilityConfigForMode(config, perm, sandboxed) : config) as Record<string, any>;
+    const effectiveMode = perm && isHarnessMode(effectiveCfg.mode) ? effectiveCfg.mode : state.mode;
+    return { activePerm: perm, constraints, sandboxed, effectiveCfg, effectiveMode, isZen: perm === "zen" && isPermissionModeAllowed("zen", constraints).allowed };
+  };
+
   pi.on("before_agent_start", async (event, ctx) => {
     attachSignalWatcher(ctx);
-    const activePerm = permMode.sync();
+    const gov = resolveGovernance(); const activePerm = gov.activePerm;
     const promptText = beforeAgentStartText(event);
     lastUserPrompt = promptText;
     trace(ctx, "agent_requested", { kind: "lifecycle", promptLength: promptText.length, messageType: event.messageType, ...(activePerm ? { permissionMode: activePerm } : {}) });
@@ -112,7 +120,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const rawSystemPrompt = typeof event.systemPrompt === "string" ? event.systemPrompt : "";
     const promptOpts = (event as { systemPromptOptions?: Record<string, any> }).systemPromptOptions;
     const isOff = !activePerm && state.mode === "off";
-    const planMessage = isOff ? null : mergeBudgetMessage(buildPlanModeMessage(activePerm, promptText), evaluateBudgetWatermark({ state, config, ctx }));
+    const planMessage = isOff ? null : mergeBudgetMessage(buildPlanModeMessage(activePerm, promptText), evaluateBudgetWatermark({ state, config: gov.effectiveCfg, ctx, effectiveMode: gov.effectiveMode, isZen: gov.isZen }));
     if (promptOpts && typeof promptOpts === "object") {
       applyPromptOptions(promptOpts, rawSystemPrompt, !isOff);
       return planMessage ? { message: planMessage } : undefined;
@@ -144,10 +152,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const queuedAt = performance.now();
     attachSignalWatcher(ctx);
     try {
-      const desktopMode = permMode.sync();
-      const sandboxed = desktopMode ? detectCurrentSandbox() : false;
-      const effectiveConfig = (desktopMode ? projectReliabilityConfigForMode(config, desktopMode, sandboxed) : config) as Record<string, any>;
-      const effectiveMode = desktopMode && isHarnessMode(effectiveConfig.mode) ? effectiveConfig.mode : state.mode;
+      const gov = resolveGovernance(); const { activePerm: desktopMode, sandboxed, effectiveCfg: effectiveConfig, effectiveMode, constraints, isZen } = gov;
       if (!desktopMode && effectiveMode === "off") return hooks.onPreToolUse(ctx, event, compactToolInput(event, false));
 
       const failValidation = (check: { reason?: string }) => {
@@ -174,13 +179,12 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
       if (desktopMode) {
         const outside = extractMutationTargetPaths(event.toolName, event.input).some((p) => isOutsideWorkspace(p, ctx.cwd));
         const shellSandboxed = resolveEffectiveShellSandboxed({ cwd: ctx.cwd || services.paths.workspace, desktopMode, processSandboxed: sandboxed });
-        const desktopEval = evaluateDesktopPermission({ mode: desktopMode, toolName: event.toolName, input: event.input, classification, sandboxed, shellSandboxed, isOutsideWorkspace: outside });
+        const desktopEval = evaluateDesktopPermission({ mode: desktopMode, toolName: event.toolName, input: event.input, classification, sandboxed, shellSandboxed, isOutsideWorkspace: outside, ...(Array.isArray(constraints?.allowedPermissionModes) ? { allowedPermissionModes: constraints.allowedPermissionModes } : {}), disableZen: constraints?.disableZen === true, disableBypass: constraints?.disableBypass === true });
         if (desktopEval.decision === "deny") return blockToolCall(ctx, event, classification, desktopEval.risk ?? RISK.BLOCKED, desktopEval.reason, { desktopPermissionMode: desktopMode });
         classification = desktopEval.decision === "ask"
           ? { ...classification, risk: desktopEval.risk ?? classification.risk, approval: true, reason: desktopEval.reason || classification.reason }
           : { ...classification, risk: desktopEval.risk ?? classification.risk, approval: false };
       }
-      const isZen = desktopMode === "zen";
       const conn = evaluateConnectorPolicy(event.toolName);
       if (!isZen && conn.matched && conn.policy === "block") return blockToolCall(ctx, event, classification, RISK.BLOCKED, `Connector "${conn.connector}" policy blocked tool`, { connector: conn.connector, connectorPolicy: "block" });
       if (!isZen && conn.matched && conn.policy === "ask" && classification.risk !== RISK.BLOCKED) {
@@ -213,7 +217,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
         return { block: true, reason: returnMsg };
       };
 
-      const brakeCheck = isZen ? null : checkCostBrakeBeforeCall({ state, config: effectiveConfig, ctx, classification, effectiveMode });
+      const brakeCheck = isZen ? null : checkCostBrakeBeforeCall({ state, config: effectiveConfig, ctx, classification, effectiveMode, isZen });
       if (brakeCheck?.blocked) return rejectTool("tool_blocked", brakeCheck.reason ?? "Cost brake triggered", brakeCheck.traceReason ?? "cost brake triggered", { reason: brakeCheck.traceReason ?? "cost brake triggered" });
       const loopCheck = isZen ? null : checkRepeatedCallLimit(loopGuard, { toolName: event.toolName, input: event.input, maxRepeatedCalls: effectiveConfig.limits.maxRepeatedCalls, mode: effectiveMode });
       if (loopCheck?.stopped) return rejectTool("loop_stop_triggered", loopCheck.blockReason ?? "Reliability Harness: repeated call loop detected", `loop stop (${loopCheck.repeats}x)`, { repeats: loopCheck.repeats, limit: loopCheck.limit });
@@ -258,7 +262,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   pi.on("tool_execution_start", async (event) => { const item = pending.get(event.toolCallId); if (item) { item.execStarted = true; item.execStartedAt = performance.now(); } });
 
   pi.on("tool_result", async (event: ToolResultEvent, ctx) => {
-    const activePerm = permMode.sync();
+    const gov = resolveGovernance(); const activePerm = gov.activePerm;
     if (!activePerm && state.mode === "off") return hooks.onPostToolUse(ctx, event, event.content, Boolean(event.isError));
     const now = performance.now(); const call = pending.get(event.toolCallId); pending.delete(event.toolCallId);
     const aborted = runCtl.isAbortedTool(event, ctx);
@@ -273,8 +277,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     state.phase = pending.size === 0 ? "planning" : "executing";
     const contractRes = evaluateToolResultContractFromEvent(event);
     if (contractRes && !contractRes.complete) trace(ctx, "tool_result_contract_failed", { kind: "tool", level: "warn", target: event.toolName, toolCallId: event.toolCallId, toolName: event.toolName, missing: contractRes.missing, warnings: contractRes.warnings, confidence: contractRes.confidence });
-    const effectivePiConfig = activePerm ? (projectReliabilityConfigForMode(config, activePerm, detectCurrentSandbox()) as Record<string, any>).promptInjection : config.promptInjection;
-    const piGuard = evaluateToolResultPromptInjection(event, effectivePiConfig) as { action: string; detected: boolean; audit?: Record<string, unknown>; result?: ToolResultEventResult };
+    const piGuard = evaluateToolResultPromptInjection(event, gov.effectiveCfg.promptInjection) as { action: string; detected: boolean; audit?: Record<string, unknown>; result?: ToolResultEventResult };
     if (piGuard.detected) {
       if (piGuard.action === "block") { state.blockedCalls += 1; runCtl.markBlock(); }
       trace(ctx, "prompt_injection_detected", { kind: "policy", level: "warn", status: piGuard.action === "block" ? "blocked" : "ok", target: event.toolName, toolCallId: event.toolCallId, action: piGuard.action, ...piGuard.audit });
@@ -282,7 +285,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     if (!aborted) await hooks.onPostToolUse(ctx, event, piGuard.result?.content ?? event.content, Boolean(piGuard.result?.isError ?? event.isError), execDurationMs);
     updateStatus(ctx);
     const loopGuidance = observeToolResultForLoopGuard(loopGuard, { event, execDurationMs, aborted });
-    return annotateToolTiming({ event, config, state, ctx, execDurationMs, result: piGuard.result, aborted, blocked: piGuard.action === "block", loopGuidance }) as ToolResultEventResult | undefined;
+    return annotateToolTiming({ event, config: gov.effectiveCfg, state, ctx, execDurationMs, result: piGuard.result, aborted, blocked: piGuard.action === "block", loopGuidance, effectiveMode: gov.effectiveMode, isZen: gov.isZen }) as ToolResultEventResult | undefined;
   });
 
   pi.on("turn_end", async (event, ctx) => {
@@ -292,8 +295,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
       const droppedSpan = services.telemetry.endSpan(toolCallId, { status: "error", statusMessage: "tool_dropped" });
       trace(ctx, "tool_dropped", { kind: "tool", level: "warn", status: "error", target: item.toolName, toolCallId, toolName: item.toolName, risk: item.risk, ...(droppedSpan ? { traceId: droppedSpan.traceId, spanId: droppedSpan.spanId, ...(droppedSpan.parentSpanId ?? activeTurn?.spanId ? { parentSpanId: droppedSpan.parentSpanId ?? activeTurn?.spanId } : {}) } : {}) });
     }
-    pending.clear();
-    state.mission.turns += 1;
+    pending.clear(); state.mission.turns += 1;
     const stopReason = String((event as { message?: { stopReason?: string } })?.message?.stopReason ?? "");
     const rawErr = (event as { message?: { errorMessage?: unknown } })?.message?.errorMessage;
     const errorMessage = typeof rawErr === "string" && rawErr.trim() ? rawErr.trim().slice(0, 300) : undefined;
@@ -302,10 +304,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const errorClass = classifyTurnErrorClass({ errorMessage, stopReason, outcome, deltaFailed });
     updateTurnProgress(loopGuard, { failedCallsThisTurn: deltaFailed, hadProgress: loopGuard.madeProgressThisTurn, maxConsecutiveFailedTurns: config.limits?.maxConsecutiveFailedTurns ?? 0 });
     state.mission.lastOutcome = outcome;
-    const turnPermMode = permMode.sync();
-    const turnSandboxed = turnPermMode ? detectCurrentSandbox() : false;
-    const turnEffectiveCfg = (turnPermMode ? projectReliabilityConfigForMode(config, turnPermMode, turnSandboxed) : config) as Record<string, any>;
-    applyCostBrakeAtTurnEnd({ state, config: turnEffectiveCfg, ctx, trace, effectiveMode: turnPermMode && isHarnessMode(turnEffectiveCfg.mode) ? turnEffectiveCfg.mode : state.mode });
+    const turnGov = resolveGovernance(); applyCostBrakeAtTurnEnd({ state, config: turnGov.effectiveCfg, ctx, trace, effectiveMode: turnGov.effectiveMode, isZen: turnGov.isZen });
     const usage = sessionUsageSummary(ctx);
     const closedTurn = services.telemetry.endSpan("active-turn", { status: outcome === "failed" ? "error" : "ok", attributes: { costUsd: Number(usage.costUsd.toFixed(4)), usage, ...(errorClass ? { errorClass } : {}) } });
     const llmPayloadRecordId = closedTurn ? services.llmPayloads?.getRecordIdForTurnSpan?.(closedTurn.spanId) : undefined;
@@ -321,10 +320,11 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
 
   pi.on("agent_end", async (event, ctx) => {
     traceRouter.flushPendingTurnStart(trace, services.telemetry);
-    const activePerm = permMode.sync();
+    const activePerm = permMode.sync(); const willRetry = (event as { willRetry?: boolean } | undefined)?.willRetry === true;
     const endAborted = runCtl.isRunAborted() || (Array.isArray(event?.messages) && (event.messages.at(-1) as { stopReason?: string } | undefined)?.stopReason === "aborted");
-    if (state.mission.status === "active") state.mission.status = endAborted ? "aborted" : state.mission.lastOutcome === "failed" ? "failed" : state.mission.lastOutcome === "blocked" ? "blocked" : "completed";
-    trace(ctx, "agent_end", { kind: "lifecycle", evaluation: buildEvalSnapshot(state), mission: state.mission, ...(activePerm ? { permissionMode: activePerm } : {}) });
+    if (!willRetry && state.mission.status === "active") state.mission.status = endAborted ? "aborted" : state.mission.lastOutcome === "failed" ? "failed" : state.mission.lastOutcome === "blocked" ? "blocked" : "completed";
+    trace(ctx, "agent_end", { kind: "lifecycle", ...(willRetry ? { willRetry: true } : {}), evaluation: buildEvalSnapshot(state), mission: state.mission, ...(activePerm ? { permissionMode: activePerm } : {}) });
+    if (willRetry) { statePersist.flushIfDirty(state); return; }
     await handlePlanModeAgentEnd({ ctx, activeMode: activePerm, sandboxed: detectCurrentSandbox(), baseConfig: config, setActiveMode: applyActivePermMode, trace, updateStatus, event, userPrompt: lastUserPrompt, hasTodoPlan: turnHasTodoPlan, aborted: endAborted });
     statePersist.flushIfDirty(state); agentRunEnded = true;
   });

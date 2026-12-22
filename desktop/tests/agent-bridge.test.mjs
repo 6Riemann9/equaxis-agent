@@ -260,6 +260,7 @@ test("EquaxisServices.harnessSnapshot aggregates persisted telemetry without cre
     }),
     "utf8"
   );
+  trustWorkspace(obsDir);
 
   const services = new EquaxisServices({ repoRoot });
   const telemetryRoot = path.join(obsDir, ".pi", "runtime", "telemetry");

@@ -185,8 +185,11 @@ export function buildDocIndex(docs, { now = () => new Date().toISOString() } = {
   let danglingCount = 0;
   for (const doc of docs ?? []) {
     const ingested = ingestDoc(doc.text, { path: doc.path, source: doc.source });
+    const pageOffset = rawPages.length;
     rawPages.push(...ingested.pages);
-    rawLinks.push(...ingested.links);
+    ingested.links.forEach((link, idx) => {
+      rawLinks.push({ pageIndex: pageOffset + idx, targets: link.targets });
+    });
   }
   // global unique ids
   const seen = new Set();
@@ -205,10 +208,9 @@ export function buildDocIndex(docs, { now = () => new Date().toISOString() } = {
     const slug = slugify(page.title);
     if (!idByTitleSlug.has(slug)) idByTitleSlug.set(slug, page.id);
   }
-  const originalIdToFinal = new Map(rawPages.map((page, index) => [page.id, finalPages[index].id]));
   const linkEdges = [];
   for (const link of rawLinks) {
-    const from = originalIdToFinal.get(link.pageId);
+    const from = finalPages[link.pageIndex].id;
     for (const target of link.targets) {
       const resolved = idByTitleSlug.get(slugify(target));
       if (resolved) linkEdges.push({ from, to: resolved });

@@ -371,7 +371,7 @@ test("M19-7 Team Policy Pack Ed25519 sign/verify, fail-closed tamper rejection, 
   assert.equal(merged.effectiveConfig.reliability.mode, "enforce");
   assert.equal(merged.effectiveConfig.reliability.approval.highRiskBash, true);
   assert.equal(merged.effectiveConfig.reliability.approval.externalEditPolicy, "deny");
-  assert.equal(merged.effectiveConfig.reliability.approval.sessionFork, false);
+  assert.equal(merged.effectiveConfig.reliability.approval.sessionFork, true);
   assert.equal(merged.effectiveConfig.reliability.limits.maxToolCallsPerTurn, 20);
   assert.equal(merged.effectiveConfig.reliability.limits.maxHighRiskCallsPerTurn, 1);
   assert.deepEqual(merged.effectiveConfig.reliability.commandAllowlist.extraCommands, ["git status"]);
@@ -628,3 +628,55 @@ test("M19-6 Adaptive Router recommends by (modelSlot, language, taskKind), suppo
   assert.equal(issuesByRule.get("allow.mcp_all")?.issue, "overly_broad_allowlist");
   assert.equal(issuesByRule.get("allow.safe_git"), undefined);
 });
+
+test("Wave1 regression: team policy pack protects ssh tier, treats sessionFork as true-stricter, fails closed on non-numeric minRevision, and canonicalizes shared DAG objects", async () => {
+  const { canonicalizeJson } = await import("../src/team-policy-pack.mjs");
+  const shared = { nested: 1, a: 2 };
+  assert.equal(canonicalizeJson({ x: shared, y: shared }), '{"x":{"a":2,"nested":1},"y":{"a":2,"nested":1}}');
+  const cyclic = {};
+  cyclic.self = cyclic;
+  assert.throws(() => canonicalizeJson(cyclic), /circular/i);
+
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const trustedSigners = { "k1": publicKey };
+
+  // Non-numeric revision fails closed when minRevision is set
+  const strRevPack = signTeamPolicyPack({
+    packId: "p-str",
+    teamName: "sec",
+    revision: "v2-label",
+    issuedAt: "2026-12-06T12:00:00.000Z",
+    signerKeyId: "k1",
+    policyBaseline: {},
+    hooksAllowlist: [],
+    trustedWorkspaceKeyFingerprints: []
+  }, { privateKey });
+  assert.equal(verifyTeamPolicyPack(strRevPack, { trustedSigners, minRevision: 1 }).ok, false);
+  assert.equal(verifyTeamPolicyPack(strRevPack, { trustedSigners, minRevision: 1 }).reason, "revision_rollback");
+
+  // Team sessionFork:true tightens local false->true, and host/worktree never downgrades local ssh
+  const tightenPack = signTeamPolicyPack({
+    packId: "p-ssh",
+    teamName: "sec",
+    revision: 2,
+    issuedAt: "2026-12-06T12:00:00.000Z",
+    signerKeyId: "k1",
+    policyBaseline: {
+      reliability: { approval: { sessionFork: true } },
+      sandbox: { defaultTier: "worktree" }
+    },
+    hooksAllowlist: [],
+    trustedWorkspaceKeyFingerprints: []
+  }, { privateKey });
+  const merged = loadAndMergeTeamPolicyPack({
+    pack: tightenPack,
+    trustedSigners,
+    localConfig: {
+      reliability: { approval: { sessionFork: false } },
+      sandbox: { defaultTier: "ssh" }
+    }
+  });
+  assert.equal(merged.effectiveConfig.reliability.approval.sessionFork, true);
+  assert.equal(merged.effectiveConfig.sandbox.defaultTier, "ssh");
+});
+

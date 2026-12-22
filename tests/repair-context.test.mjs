@@ -187,3 +187,50 @@ test("P1-14: strips <equaxis_memory> before regex checks and excludes Windows os
   assert.equal(collected.records.find((r) => r.id === "tw3").changed, false);
   assert.equal(reviewAtSettle(boundary(afterPass)), undefined);
 });
+
+test("collect prefers structurally valid details.equaxisTestVerdict over spilled preview text", () => {
+  const messages = [
+    { role: "user", content: "修复 calc.mjs 的边界条件 bug" },
+    { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "calc.mjs", oldText: "a", newText: "b" } }] },
+    { role: "toolResult", toolCallId: "e1", toolName: "edit", content: "ok", isError: false },
+    { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "node --test calc.test.mjs" } }] },
+    {
+      role: "toolResult",
+      toolCallId: "t1",
+      toolName: "bash",
+      content: "[context-hygiene] 工具输出超限已溢写，预览省略了汇总行",
+      isError: false,
+      details: {
+        contextHygieneSpilled: true,
+        equaxisTestVerdict: {
+          keys: ["node --test calc.test.mjs"],
+          failed: false,
+          incomplete: false,
+          names: [],
+          summary: true
+        }
+      }
+    },
+    { role: "assistant", content: [{ type: "toolCall", id: "t2", name: "bash", arguments: { command: "node --test bad.test.mjs" } }] },
+    {
+      role: "toolResult",
+      toolCallId: "t2",
+      toolName: "bash",
+      content: "ℹ pass 1\nℹ fail 0",
+      isError: false,
+      details: { equaxisTestVerdict: { keys: "not-an-array", failed: true } }
+    }
+  ];
+  const collected = collect(messages);
+  const spilledRec = collected.records.find((r) => r.id === "t1");
+  assert.deepEqual(spilledRec.test, {
+    keys: ["node --test calc.test.mjs"],
+    failed: false,
+    incomplete: false,
+    names: [],
+    summary: true
+  });
+  const fallbackRec = collected.records.find((r) => r.id === "t2");
+  assert.equal(fallbackRec.test.failed, false);
+  assert.equal(fallbackRec.test.summary, true);
+});

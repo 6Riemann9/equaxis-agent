@@ -101,15 +101,39 @@ export function meetsPromptInjectionSeverity(severity, minSeverity = "medium") {
   return rank > 0 && rank >= threshold;
 }
 
-const SNIPPET_SECRET_PATTERNS = [
-  /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/g,
-  /\b([a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)([^@\s/]+)@/gi,
-  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
-  /\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{20,})\b/g,
-  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
-  /\b(Bearer\s+)([A-Za-z0-9._~+/-]{8,}=*)/gi,
-  /\b([A-Za-z0-9_]*(?:api[-_]?key|secret|token|password|passwd|private[-_]?key))(['"]?\s*[:=]\s*)(['"]?)([^\s'",;}]{4,})\3/gi
-];
+const SNIPPET_SECRET_RULES = Object.freeze([
+  Object.freeze({
+    pattern: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/g,
+    replace: () => "[REDACTED]"
+  }),
+  Object.freeze({
+    pattern: /\b([a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)([^@\s/]+)@/gi,
+    replace: (match, prefix, secret) =>
+      String(secret).includes("[REDACTED") ? match : `${prefix}[REDACTED]@`
+  }),
+  Object.freeze({
+    pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+    replace: () => "[REDACTED]"
+  }),
+  Object.freeze({
+    pattern: /\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{20,})\b/g,
+    replace: () => "[REDACTED]"
+  }),
+  Object.freeze({
+    pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+    replace: () => "[REDACTED]"
+  }),
+  Object.freeze({
+    pattern: /\b(Bearer\s+)([A-Za-z0-9._~+/-]{8,}=*)/gi,
+    replace: (match, prefix, token) =>
+      String(token).includes("[REDACTED") ? match : `${prefix}[REDACTED]`
+  }),
+  Object.freeze({
+    pattern: /\b([A-Za-z0-9_]*(?:api[-_]?key|secret|token|password|passwd|private[-_]?key))(['"]?\s*[:=]\s*)(['"]?)([^\s'",;}]{4,})\3/gi,
+    replace: (match, keyName, sep, quote, val) =>
+      String(val).includes("[REDACTED") ? match : `${keyName}${sep}${quote ?? ""}[REDACTED]${quote ?? ""}`
+  })
+]);
 
 /**
  * 清洗并脱敏命中片段：转义不可见控制符与隐写码位，并剥离疑似明文凭据。
@@ -134,14 +158,9 @@ function formatSanitizedSnippet(raw, maxChars = 80) {
     i += step;
   }
 
-  for (const re of SNIPPET_SECRET_PATTERNS) {
-    const localRe = new RegExp(re.source, re.flags);
-    visible = visible.replace(localRe, (match, g1, g2, g3) => {
-      if (match.includes("://") && g1) return `${g1}[REDACTED]@`;
-      if (/^bearer\s+/i.test(match) && g1) return `${g1}[REDACTED]`;
-      if (g2 !== undefined && g1 !== undefined) return `${g1}${g2}${g3 ?? ""}[REDACTED]${g3 ?? ""}`;
-      return "[REDACTED]";
-    });
+  for (const rule of SNIPPET_SECRET_RULES) {
+    const localRe = new RegExp(rule.pattern.source, rule.pattern.flags);
+    visible = visible.replace(localRe, rule.replace);
   }
 
   const collapsed = visible.replace(/\s+/g, " ").trim();
@@ -703,7 +722,11 @@ export function evaluateToolResultPromptInjection(event, policyConfig = {}) {
 
   if (mode === "quarantine") {
     const { startBanner, endBanner } = buildPromptInjectionQuarantineBoundary(scanResult, { toolName });
-    const existingContent = Array.isArray(event?.content) ? event.content : [];
+    const existingContent = Array.isArray(event?.content)
+      ? event.content
+      : typeof event?.content === "string"
+        ? [{ type: "text", text: event.content }]
+        : [];
     const baseDetails =
       event?.details && typeof event.details === "object" && !Array.isArray(event.details)
         ? event.details
@@ -757,7 +780,11 @@ export function evaluateToolResultPromptInjection(event, policyConfig = {}) {
 
   // warn 模式（以及 block 模式下尚未达到 high 的 medium/low 命中）前置安全警戒头
   const banner = buildPromptInjectionWarningBanner(scanResult, { toolName });
-  const existingContent = Array.isArray(event?.content) ? event.content : [];
+  const existingContent = Array.isArray(event?.content)
+    ? event.content
+    : typeof event?.content === "string"
+      ? [{ type: "text", text: event.content }]
+      : [];
   const result = {
     content: [{ type: "text", text: banner }, ...existingContent],
     ...(event?.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {})

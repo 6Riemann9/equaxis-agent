@@ -279,7 +279,10 @@ test("P1-28: isDependencySatisfied 不把 waiting/崩溃/被杀误判为完成�
   await mgr.add({ swarmId: "dag3", name: "down-kill", brief: "after kill", dependsOn: ["up-kill"] });
   await mgr.killWorker({ swarmId: "dag3", name: "up-kill", force: true });
   await new Promise((r) => setTimeout(r, 40));
-  assert.equal(mgr.getOverview("dag3").workers.find((w) => w.name === "down-kill").pendingStart, true);
+  const downKill = mgr.getOverview("dag3").workers.find((w) => w.name === "down-kill");
+  assert.equal(downKill.pendingStart, undefined);
+  assert.equal(downKill.state, "stopped");
+  assert.equal(downKill.stoppedReason, "dependency_killed");
 
   // 4) 仅当上游明确发 [done] 并完成回合才放行下游
   await mgr.postMessage({ swarmId: "dag1", agent: "up-wait", text: "@coordinator [done] finalized spec" });

@@ -673,8 +673,18 @@ export function assertPathInsideProjectOrRuntime(
   const rawTarget = String(targetPath ?? "");
   if (isPortableAbsolutePath(rawTarget)) {
     for (const root of roots) {
-      if (isSameOrInside(root, path.resolve(rawTarget))) {
+      try {
         return assertPathInsideBase(rawTarget, root);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (
+          msg.includes("Symlink escapes sandbox root") ||
+          msg.includes("Symlink resolution exceeded maximum depth") ||
+          msg.includes("Path validation failed:") ||
+          msg.includes("Path traversal is forbidden:")
+        ) {
+          throw err;
+        }
       }
     }
     throw new Error(`Path escapes project and runtime roots: ${targetPath}`);
@@ -683,7 +693,11 @@ export function assertPathInsideProjectOrRuntime(
   const relBase = baseDirForRelative ? path.resolve(baseDirForRelative) : projectDataDir;
   for (const root of roots) {
     if (isSameOrInside(root, relBase)) {
-      return assertPathInsideBase(path.resolve(relBase, rawTarget), root);
+      if (!rawTarget.trim()) {
+        return assertPathInsideBase(rawTarget, root);
+      }
+      const sep = relBase.endsWith("/") || relBase.endsWith("\\") ? "" : path.sep;
+      return assertPathInsideBase(`${relBase}${sep}${rawTarget}`, root);
     }
   }
   return assertPathInsideBase(rawTarget, resolvedProjectRoot);

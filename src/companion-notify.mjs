@@ -15,6 +15,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import net from "node:net";
 import { createHmac } from "node:crypto";
 import {
   EVENT_SEVERITIES,
@@ -52,6 +53,94 @@ const TELEGRAM_MAX = 4000; // hard Bot API limit 4096; keep headroom
 const NTFY_MAX = 3800; // server default limit ~4096 total
 const DESKTOP_MAX = 500;
 const MAX_IN_MEMORY_AUDIT = 1000;
+const BLOCKED_METADATA_HOSTS = new Set(["metadata", "metadata.google.internal", "metadata.goog"]);
+
+function parseIpv4Octets(ip) {
+  if (!net.isIPv4(ip)) return null;
+  return ip.split(".").map(Number);
+}
+
+function extractMappedIpv4Octets(ipv6) {
+  if (!ipv6.startsWith("::ffff:")) return null;
+  const tail = ipv6.slice("::ffff:".length);
+  if (net.isIPv4(tail)) return parseIpv4Octets(tail);
+  const match = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+  if (!match) return null;
+  const hi = Number.parseInt(match[1], 16);
+  const lo = Number.parseInt(match[2], 16);
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
+
+function isBlockedIpv4Octets(octets, { allowLoopback = false } = {}) {
+  const [a, b] = octets;
+  if (a === 127) return !allowLoopback;
+  if (a === 0) return true; // unspecified / "this host"
+  if (a === 10) return true; // RFC1918
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+  if (a === 192 && b === 168) return true; // RFC1918
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a >= 224) return true; // multicast / reserved
+  return false;
+}
+
+export function validateOutboundNotifyUrl(rawUrl, { allowLoopback = false } = {}) {
+  const value = String(rawUrl ?? "").trim();
+  if (!value || value.includes("\0") || /[\r\n]/.test(value)) {
+    return { ok: false, error: "notification URL must start with http:// or https://" };
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return { ok: false, error: "invalid notification URL" };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: "notification URL must start with http:// or https://" };
+  }
+  const rawHost = parsed.hostname.trim().toLowerCase().replace(/\.$/, "");
+  const host = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+  if (!host) {
+    return { ok: false, error: "notification URL hostname is empty" };
+  }
+  if (BLOCKED_METADATA_HOSTS.has(host)) {
+    return { ok: false, error: `notification URL blocked (metadata host: ${host})` };
+  }
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return allowLoopback
+      ? { ok: true, url: parsed.toString() }
+      : { ok: false, error: `notification URL blocked (loopback host: ${host})` };
+  }
+  const v4 = parseIpv4Octets(host);
+  if (v4) {
+    if (isBlockedIpv4Octets(v4, { allowLoopback })) {
+      return { ok: false, error: `notification URL blocked (restricted IPv4 address: ${host})` };
+    }
+    return { ok: true, url: parsed.toString() };
+  }
+  if (net.isIPv6(host)) {
+    if (host === "::1") {
+      return allowLoopback
+        ? { ok: true, url: parsed.toString() }
+        : { ok: false, error: "notification URL blocked (IPv6 loopback)" };
+    }
+    if (host === "::" || /^(?:0+:){7}0+$/.test(host)) {
+      return { ok: false, error: "notification URL blocked (unspecified IPv6 address)" };
+    }
+    const mapped = extractMappedIpv4Octets(host);
+    if (mapped) {
+      if (isBlockedIpv4Octets(mapped, { allowLoopback })) {
+        return { ok: false, error: `notification URL blocked (restricted IPv4-mapped IPv6 address: ${host})` };
+      }
+      return { ok: true, url: parsed.toString() };
+    }
+    // fc00::/7 (ULA) and fe80::/10 (link-local) and ff00::/8 (multicast)
+    if (/^(?:fc|fd|fe[89ab]|ff)/i.test(host)) {
+      return { ok: false, error: `notification URL blocked (restricted IPv6 address: ${host})` };
+    }
+  }
+  return { ok: true, url: parsed.toString() };
+}
 
 function truncate(text, max = TELEGRAM_MAX) {
   const value = String(text ?? "");
@@ -151,7 +240,8 @@ export function createNotifier({
   routing = null,
   auditFile = null,
   maxRetries = null,
-  retryBaseMs = null
+  retryBaseMs = null,
+  allowLoopback = false
 } = {}) {
   const log = (...args) => logger?.(...args);
   const resolvedAuditFile = auditFile ?? resolveAuditFilePath(store);
@@ -226,10 +316,37 @@ export function createNotifier({
       });
       return false;
     }
+    const urlCheck = validateOutboundNotifyUrl(url, { allowLoopback });
+    if (!urlCheck.ok) {
+      log(`companion: ntfy notification skipped: ${urlCheck.error}`);
+      recordAudit({
+        channel: "ntfy",
+        targetUrl: url,
+        eventKind: meta.event.kind,
+        severity: meta.severity,
+        httpStatus: null,
+        retries: 0,
+        attempts: 0,
+        outcome: "failed",
+        bypassed: route.bypassed,
+        digest: meta.digest,
+        teammate: meta.teammate,
+        taskId: meta.taskId,
+        error: urlCheck.error
+      });
+      return false;
+    }
     let httpStatus = null;
     try {
-      const res = await fetchImpl(url, { method: "POST", body: truncate(text, NTFY_MAX) });
+      const res = await fetchImpl(urlCheck.url, {
+        method: "POST",
+        redirect: "manual",
+        body: truncate(text, NTFY_MAX)
+      });
       httpStatus = typeof res?.status === "number" ? res.status : null;
+      if (httpStatus !== null && httpStatus >= 300 && httpStatus < 400) {
+        throw new Error(`ntfy redirect blocked (${httpStatus})`);
+      }
       if (!res?.ok) throw new Error(`ntfy responded ${res?.status}`);
       recordAudit({
         channel: "ntfy",
@@ -353,8 +470,9 @@ export function createNotifier({
       });
       return false;
     }
-    if (!/^https?:\/\//i.test(String(url))) {
-      const msg = "COMPANION_WEBHOOK_URL must start with http:// or https://";
+    const urlCheck = validateOutboundNotifyUrl(url, { allowLoopback });
+    if (!urlCheck.ok) {
+      const msg = urlCheck.error;
       log(`companion: webhook notification skipped: ${msg}`);
       recordAudit({
         channel: "webhook",
@@ -404,8 +522,17 @@ export function createNotifier({
         await delayMs(defaultRetryBaseMs * Math.pow(2, attempt - 1));
       }
       try {
-        const res = await fetchImpl(url, { method: "POST", headers, body: payload });
+        const res = await fetchImpl(urlCheck.url, {
+          method: "POST",
+          redirect: "manual",
+          headers,
+          body: payload
+        });
         lastStatus = typeof res?.status === "number" ? res.status : null;
+        if (lastStatus !== null && lastStatus >= 300 && lastStatus < 400) {
+          lastErr = `webhook redirect blocked (${lastStatus})`;
+          break;
+        }
         if (res?.ok) {
           recordAudit({
             channel: "webhook",

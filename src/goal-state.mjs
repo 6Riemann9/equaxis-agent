@@ -131,7 +131,7 @@ export function createGoal(input = {}, { now = () => new Date().toISOString() } 
 }
 
 export function openGates(goal) {
-  return goal.gates.filter((gate) => gate.status === "open");
+  return (Array.isArray(goal?.gates) ? goal.gates : []).filter((gate) => gate.status !== "satisfied");
 }
 
 export function canComplete(goal) {
@@ -151,7 +151,7 @@ export function shouldRunGoal(goal, { now = () => new Date().toISOString() } = {
     const gate = open[0];
     return {
       eligible: false,
-      reason: "gate_open",
+      reason: gate.status === "blocked" ? "gate_blocked" : "gate_open",
       gate: gate.name,
       gateKind: gate.kind,
       fallbackAllowed: true
@@ -358,11 +358,16 @@ export function createGoalStore({ projectRoot, rootDir = ".equaxis/runtime/goals
           if (!GATE_KINDS.includes(gateKind)) throw new Error(`invalid gate kind: ${gateKind}`);
           gate = { name, kind: gateKind, question: String(question ?? ""), status: "open", resolution: "", resolvedAt: null };
           goal.gates.push(gate);
+        } else if (question !== undefined && String(question).trim()) {
+          gate.question = String(question);
         }
         gate.status = status;
         if (status !== "open") {
           gate.resolution = String(resolution ?? "");
           gate.resolvedAt = at;
+        } else {
+          gate.resolution = "";
+          gate.resolvedAt = null;
         }
         touch(goal);
         goal.history.push({ at, kind: "gate", detail: `${name}: ${status}`, meta: { resolution: gate.resolution } });

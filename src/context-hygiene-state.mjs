@@ -320,7 +320,26 @@ export function buildWorkingStateCapsule({
   if (sections.length === 0) return null;
   let body = sections.join("\n");
   if (size(body) > maxBytes) {
-    body = body.slice(0, Math.max(256, maxBytes - 48)) + "\n...[capsule truncated to budget]";
+    const suffix = "\n...[capsule truncated to budget]";
+    const suffixBytes = size(suffix);
+    const truncateUtf8 = (text, budget) => {
+      if (budget <= 0) return "";
+      if (size(text) <= budget) return text;
+      let lo = 0;
+      let hi = Math.min(text.length, budget);
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (size(text.slice(0, mid)) <= budget) lo = mid;
+        else hi = mid - 1;
+      }
+      if (lo > 0 && lo < text.length && text.charCodeAt(lo - 1) >= 0xd800 && text.charCodeAt(lo - 1) <= 0xdbff) {
+        lo -= 1;
+      }
+      return text.slice(0, lo);
+    };
+    body = maxBytes <= suffixBytes
+      ? truncateUtf8(body, maxBytes)
+      : truncateUtf8(body, maxBytes - suffixBytes) + suffix;
   }
   return {
     role: "custom",

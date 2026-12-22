@@ -445,7 +445,9 @@ test("config defaults, merge, and validation cover persistMinLevel, localContent
     }),
     "utf8"
   );
-  const loaded = loadEquaxisConfig(root);
+  const untrustedLoaded = loadEquaxisConfig(root, { trustProjectConfig: false });
+  assert.equal(untrustedLoaded.observability.otlp.capturePrompts, false);
+  const loaded = loadEquaxisConfig(root, { trustProjectConfig: true });
   assert.equal(loaded.observability.persistMinLevel, "debug");
   assert.equal(loaded.observability.localContentLink, false);
   assert.equal(loaded.observability.otlp.capturePrompts, true);
@@ -468,7 +470,7 @@ test("config defaults, merge, and validation cover persistMinLevel, localContent
 
   for (const [obsOverride, pattern] of invalidCases) {
     fs.writeFileSync(cfgPath, JSON.stringify({ schemaVersion: 1, observability: obsOverride }), "utf8");
-    assert.throws(() => loadEquaxisConfig(root), pattern, JSON.stringify(obsOverride));
+    assert.throws(() => loadEquaxisConfig(root, { trustProjectConfig: true }), pattern, JSON.stringify(obsOverride));
   }
 });
 

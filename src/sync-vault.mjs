@@ -13,6 +13,7 @@ import {
 } from "#protocol/secrets";
 import { requestJson } from "./hub-daemon/http-utils.mjs";
 import { atomicWriteText } from "./hub-daemon/security-utils.mjs";
+import { createPinnedFetch, readResponseText } from "./web-crawler/pinned-fetch.mjs";
 import { isBlockedIpAddress, resolveAndPinUrl } from "./web-crawler/ssrf.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -58,16 +59,20 @@ export function sanitizeSyncValue(value, depth = 0, structuralKey = false, seen 
   if (typeof value !== "object") return scrubSyncString(String(value), false);
   if (seen.has(value)) return undefined;
   seen.add(value);
-  if (Array.isArray(value)) {
-    return value.slice(0, 500).map((item) => sanitizeSyncValue(item, depth + 1, false, seen)).filter((x) => x !== undefined);
+  try {
+    if (Array.isArray(value)) {
+      return value.slice(0, 500).map((item) => sanitizeSyncValue(item, depth + 1, false, seen)).filter((x) => x !== undefined);
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (isSensitiveSyncKey(k) || v === undefined) continue;
+      const cleaned = sanitizeSyncValue(v, depth + 1, STRUCTURAL_METADATA_KEYS.has(k), seen);
+      if (cleaned !== undefined) out[k] = cleaned;
+    }
+    return out;
+  } finally {
+    seen.delete(value);
   }
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (isSensitiveSyncKey(k) || v === undefined) continue;
-    const cleaned = sanitizeSyncValue(v, depth + 1, STRUCTURAL_METADATA_KEYS.has(k), seen);
-    if (cleaned !== undefined) out[k] = cleaned;
-  }
-  return out;
 }
 
 function sanitizeSyncBundlePayload(rawPayload) {
@@ -417,7 +422,15 @@ function validateS3UrlStatic(rawUrl) {
  */
 export function createS3CompatibleSyncTarget(options = {}) {
   const customFetch = options.fetch ?? options.fetchImpl;
-  const fetchFn = customFetch ?? globalThis.fetch;
+  const maxBytes = Number.isInteger(options.maxBytes) && options.maxBytes > 0 ? options.maxBytes : DEFAULT_MAX_SYNC_BUNDLE_BYTES;
+  const fetchFn = customFetch ?? createPinnedFetch({
+    resolveHost: options.resolveHost,
+    httpRequest: options.httpRequest,
+    httpsRequest: options.httpsRequest,
+    allowTunFakeIp: options.allowTunFakeIp,
+    maxResponseBytes: maxBytes + 1,
+    maxRedirects: 0
+  });
   if (typeof fetchFn !== "function") throw new Error("fetch implementation is required for S3 sync target");
   const baseRaw = String(options.url ?? options.endpoint ?? "").trim();
   if (!baseRaw) throw new Error("S3 sync target requires url or endpoint");
@@ -430,11 +443,19 @@ export function createS3CompatibleSyncTarget(options = {}) {
   }
   validateS3UrlStatic(objectUrl.href);
 
-  const maxBytes = Number.isInteger(options.maxBytes) && options.maxBytes > 0 ? options.maxBytes : DEFAULT_MAX_SYNC_BUNDLE_BYTES;
   const baseHeaders = isPlainObject(options.headers) ? { ...options.headers } : {};
   const resolveAndCheckSsrf = async () => {
     validateS3UrlStatic(objectUrl.href);
-    if (!customFetch || typeof options.resolveHost === "function") await resolveAndPinUrl(objectUrl, { resolveHost: options.resolveHost });
+    if (!customFetch || typeof options.resolveHost === "function") await resolveAndPinUrl(objectUrl, { resolveHost: options.resolveHost, allowTunFakeIp: options.allowTunFakeIp });
+  };
+  const assertNoRedirectResponse = async (res) => {
+    if (res.redirected || (res.status >= 300 && res.status < 400)) {
+      await res.body?.cancel?.();
+      throw new Error(`SSRF blocked: redirect status ${res.status}`);
+    }
+    if (res.url && res.url !== objectUrl.href) {
+      validateS3UrlStatic(res.url);
+    }
   };
 
   return {
@@ -443,21 +464,30 @@ export function createS3CompatibleSyncTarget(options = {}) {
     async push(bundleOrPayload, pushOpts = {}) {
       await resolveAndCheckSsrf();
       const body = JSON.stringify(resolvePushEnvelope(bundleOrPayload, pushOpts));
+      const bodyBytes = Buffer.byteLength(body, "utf8");
+      if (bodyBytes > maxBytes) throw new Error(`S3 sync bundle exceeds maxBytes (${maxBytes})`);
       const res = await fetchFn(objectUrl.href, {
         method: "PUT", redirect: "error", headers: { ...baseHeaders, "Content-Type": "application/json" }, body
       });
-      if (res.status >= 300 && res.status < 400) throw new Error(`SSRF blocked: redirect status ${res.status}`);
+      await assertNoRedirectResponse(res);
       if (!res.ok) throw new Error(`S3 PUT failed with HTTP ${res.status}`);
-      return { ok: true, kind: "s3", status: res.status, url: objectUrl.href, bytes: Buffer.byteLength(body, "utf8") };
+      return { ok: true, kind: "s3", status: res.status, url: objectUrl.href, bytes: bodyBytes };
     },
     async pull() {
       await resolveAndCheckSsrf();
       const res = await fetchFn(objectUrl.href, { method: "GET", redirect: "error", headers: { ...baseHeaders, Accept: "application/json" } });
-      if (res.status >= 300 && res.status < 400) throw new Error(`SSRF blocked: redirect status ${res.status}`);
+      await assertNoRedirectResponse(res);
       if (res.status === 404) return null;
       if (!res.ok) throw new Error(`S3 GET failed with HTTP ${res.status}`);
-      const text = await res.text();
-      if (Buffer.byteLength(text, "utf8") > maxBytes) throw new Error(`S3 sync bundle exceeds maxBytes (${maxBytes})`);
+      const declared = Number(res.headers?.get?.("content-length") ?? 0);
+      if (declared > maxBytes) {
+        await res.body?.cancel?.();
+        throw new Error(`S3 sync bundle exceeds maxBytes (${maxBytes})`);
+      }
+      const { text, truncated } = await readResponseText(res, maxBytes);
+      if (truncated || Buffer.byteLength(text, "utf8") > maxBytes) {
+        throw new Error(`S3 sync bundle exceeds maxBytes (${maxBytes})`);
+      }
       return validateEncryptedSyncEnvelope(text).env;
     }
   };

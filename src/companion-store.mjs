@@ -65,7 +65,7 @@ export class CompanionStore {
     this.teammates = (teammatesState.teammates ?? []).map((t) => sanitizeTeammate(t));
     this.queue = (queueState.tasks ?? []).map((t) => sanitizeTask(t));
     this.messages = (messagesState.messages ?? []).map((m) => sanitizeMessage(m));
-    this.routines = (routinesState.routines ?? []).map((r) => sanitizeRoutine(r, this.teammates));
+    this.routines = (routinesState.routines ?? []).map((r) => sanitizeRoutine(r, null));
     this.budget = sanitizeBudget(budgetState);
 
     this.recoveredOnOpen = [];
@@ -125,7 +125,7 @@ export class CompanionStore {
       }],
       ["routines", this.routinesFile, () => {
         const state = readJson(this.routinesFile, { routines: [] });
-        this.routines = (state.routines ?? []).map((entry) => sanitizeRoutine(entry, this.teammates));
+        this.routines = (state.routines ?? []).map((entry) => sanitizeRoutine(entry, null));
       }],
       ["budget", this.budgetFile, () => {
         const state = readJson(this.budgetFile, { teamBudgetUsd: null, updatedAt: null });
@@ -203,6 +203,11 @@ export class CompanionStore {
     if (idx === -1) throw new Error(`teammate "${name}" not found`);
     const [removed] = this.teammates.splice(idx, 1);
     this.queue = this.queue.filter((t) => t.teammateId !== removed.id || t.status === "running");
+    const prevRoutinesCount = this.routines.length;
+    this.routines = this.routines.filter((r) => r.teammate !== removed.name);
+    if (this.routines.length !== prevRoutinesCount) {
+      this.flushRoutines();
+    }
     this.flush();
     return removed;
   }
@@ -402,7 +407,7 @@ export class CompanionStore {
     task.status = "done";
     task.finishedAt = nowIso();
     task.result = typeof result === "string" ? result : JSON.stringify(result ?? null);
-    this.bumpTeammateStats(task.teammateId, "completed");
+    this.bumpTeammateStats(task.teammateId, "completed", { skipSync: true });
     this.flush();
     return task;
   }
@@ -413,7 +418,7 @@ export class CompanionStore {
     task.status = "failed";
     task.finishedAt = nowIso();
     task.error = String(error?.message ?? error ?? "unknown error").slice(0, 2000);
-    this.bumpTeammateStats(task.teammateId, "failed");
+    this.bumpTeammateStats(task.teammateId, "failed", { skipSync: true });
     this.flush();
     return task;
   }
@@ -466,8 +471,8 @@ export class CompanionStore {
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
-  bumpTeammateStats(teammateId, kind) {
-    this.sync();
+  bumpTeammateStats(teammateId, kind, { skipSync = false } = {}) {
+    if (!skipSync) this.sync();
     const teammate = this.teammates.find((t) => t.id === teammateId);
     if (!teammate) return;
     if (kind === "completed") teammate.stats.completed += 1;

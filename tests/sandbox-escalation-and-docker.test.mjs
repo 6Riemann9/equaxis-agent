@@ -499,3 +499,130 @@ test("P1-15: Windows Docker buildContainerInvocation 与 createContainerSession 
   assert.equal(execArgsList[0][execArgsList[0].indexOf("-w") + 1], "/workspace/packages/sub");
   assert.equal(execArgsList[1][execArgsList[1].indexOf("-w") + 1], "/mnt/d/shared-cache/npm");
 });
+
+test("container-session regression: omits host PATH/COMSPEC/SYSTEMROOT from docker exec and cleans up on dispose-during-startup race", async (t) => {
+  const ws = makeTempDir(t, "equaxis-ctr-reg-");
+  const { executeInSandbox } = await import("#sandbox");
+  const execArgsSeen = [];
+  const baseEnv = {
+    PATH: "C:\\Windows\\System32;/host/bin",
+    Path: "C:\\Windows\\System32",
+    COMSPEC: "C:\\Windows\\System32\\cmd.exe",
+    ComSpec: "C:\\Windows\\System32\\cmd.exe",
+    SYSTEMROOT: "C:\\Windows",
+    SystemRoot: "C:\\Windows",
+    CUSTOM_KEEP: "yes"
+  };
+
+  const spec = createSandboxSpec({
+    cwd: ws,
+    projectRoot: ws,
+    tier: "container",
+    network: "none",
+    envPolicy: { scrub: false, allowlist: [], extra: { EXTRA_ONLY: "1" } }
+  });
+  const session = createContainerSession({
+    spec,
+    engine: "docker",
+    execFileImpl: (_bin, args, _opts, cb) => {
+      if (args[0] === "run") return cb(null, "cid-env-check-01\n", "");
+      return cb(null, "", "");
+    },
+    spawnImpl: (_cmd, args) => {
+      execArgsSeen.push(args);
+      const child = new EventEmitter();
+      child.pid = 83001;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        child.stdout.end("ok\n");
+        child.stderr.end("");
+        child.emit("close", 0, null);
+      });
+      return child;
+    }
+  });
+  t.after(() => session.dispose());
+
+  const res = await executeInSandbox(spec, {
+    command: "env",
+    args: [],
+    containerSession: session,
+    baseEnv,
+    probe: {
+      platform: "linux",
+      currentlySandboxed: false,
+      tiers: [],
+      byTier: { container: { tier: "container", engine: "docker", available: true, kernelIsolated: true } }
+    }
+  });
+  assert.equal(res.ok, true);
+  assert.equal(execArgsSeen.length, 1);
+  const forwardedKeys = [];
+  for (let i = 0; i < execArgsSeen[0].length; i += 1) {
+    if (execArgsSeen[0][i] === "-e") forwardedKeys.push(execArgsSeen[0][i + 1]);
+  }
+  for (const hostKey of ["PATH", "Path", "COMSPEC", "ComSpec", "SYSTEMROOT", "SystemRoot"]) {
+    assert.equal(forwardedKeys.includes(hostKey), false, `host key ${hostKey} must not be forwarded to docker exec`);
+  }
+  assert.equal(forwardedKeys.includes("EXTRA_ONLY"), true);
+
+  // Explicit envPolicy.extra PATH should be allowed
+  const explicitSpec = createSandboxSpec({
+    cwd: ws,
+    projectRoot: ws,
+    tier: "container",
+    network: "none",
+    envPolicy: { extra: { PATH: "/custom/container/bin" } }
+  });
+  const explicitExecArgs = [];
+  const explicitSession = createContainerSession({
+    spec: explicitSpec,
+    engine: "docker",
+    execFileImpl: (_bin, args, _opts, cb) => cb(null, args[0] === "run" ? "cid-env-explicit\n" : "", ""),
+    spawnImpl: (_cmd, args) => {
+      explicitExecArgs.push(args);
+      const child = new EventEmitter();
+      child.pid = 83002;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => { child.stdout.end(); child.stderr.end(); child.emit("close", 0, null); });
+      return child;
+    }
+  });
+  t.after(() => explicitSession.dispose());
+  await executeInSandbox(explicitSpec, {
+    command: "env",
+    containerSession: explicitSession,
+    baseEnv,
+    probe: { platform: "linux", currentlySandboxed: false, tiers: [], byTier: { container: { tier: "container", engine: "docker", available: true, kernelIsolated: true } } }
+  });
+  assert.ok(explicitExecArgs[0].includes("PATH"));
+
+  // dispose() during pending run -d awaits startup and removes the leaked container
+  const cliCalls = [];
+  let finishRun;
+  const racingSession = createContainerSession({
+    spec,
+    engine: "docker",
+    execFileImpl: (_bin, args, _opts, cb) => {
+      cliCalls.push(args);
+      if (args[0] === "run") {
+        finishRun = () => cb(null, "cid-race-leaked-99\n", "");
+        return;
+      }
+      cb(null, "", "");
+    }
+  });
+  const startPromise = racingSession.ensureStarted();
+  const disposePromise = racingSession.dispose();
+  finishRun();
+  await assert.rejects(() => startPromise, /disposed/i);
+  await disposePromise;
+  assert.equal(racingSession.containerId, null);
+  assert.ok(
+    cliCalls.some((args) => args[0] === "rm" && args[1] === "-f" && args[2] === "cid-race-leaked-99"),
+    `expected docker rm -f cid-race-leaked-99 in ${JSON.stringify(cliCalls)}`
+  );
+});
+

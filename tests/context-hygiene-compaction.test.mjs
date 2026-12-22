@@ -664,3 +664,21 @@ test("All four modified extensions load cleanly via real Pi discoverAndLoadExten
   assert.deepEqual(loaded.errors, []);
   assert.equal(loaded.extensions.length, 4);
 });
+
+test("buildWorkingStateCapsule truncates multibyte CJK and emoji text strictly by UTF-8 byte budget", (t) => {
+  const cwd = mkTempDir(t, "eq-capsule-utf8-");
+  const store = createGoalStore({ projectRoot: cwd });
+  store.activateGoal({ id: "g-utf8", objective: "中文目标🚀".repeat(200) });
+  const capsule = buildWorkingStateCapsule({
+    cwd,
+    maxBytes: 256
+  });
+  assert.ok(capsule);
+  const inner = capsule.content
+    .replace(/^<equaxis_working_state_capsule>\n/, "")
+    .replace(/\n<\/equaxis_working_state_capsule>$/, "");
+  assert.ok(Buffer.byteLength(inner, "utf8") <= 256, `expected <= 256 UTF-8 bytes, got ${Buffer.byteLength(inner, "utf8")}`);
+  assert.match(inner, /\[capsule truncated to budget\]$/);
+  // 确保不含孤立 UTF-16 高/低代理项
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(inner), false);
+});

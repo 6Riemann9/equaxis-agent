@@ -71,7 +71,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
-| `runtime.profile` | enum: `"raw"` \| `"minimal"` \| `"standard"` \| `"full"` | `"full"` | Required · Restart/reload required · 选择启动时激活的扩展组合档位；默认 full（全量扩展配合按需懒加载），变更后重启或按 R 生效。 |
+| `runtime.profile` | enum: `"raw"` \| `"minimal"` \| `"full"` | `"full"` | Required · Restart/reload required · 选择启动时激活的扩展组合档位；默认 full（全量扩展配合按需懒加载），变更后重启或按 R 生效。 |
 | `runtime.services.config` | boolean | `true` | Required · Restart/reload required · 向扩展暴露统一配置读写运行服务。 |
 | `runtime.services.diagnostics` | boolean | `true` | Required |
 | `runtime.services.trace` | boolean | `true` | Required · Restart/reload required · 启用扩展级 trace.record 事件写入。 |
@@ -110,7 +110,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `reliability.approval.webQueue.timeoutMs` | integer (min 1000, max 600000) | `60000` | — |
 | `reliability.approval.denyRephrase` | boolean | `true` | 防止模型在审批被拒后立即换种命令或参数试图绕过人工否决。 |
 | `reliability.approval.batchPerTurn` | boolean | `true` | 减少连续多工具调用时频繁打断的弹窗次数。 |
-| `reliability.approval.timeoutMs` | integer | `120000` | 审批对话框等待响应的超时时间（0 至 86,400,000 ms），0 表示不限时。 |
+| `reliability.approval.timeoutMs` | integer (min 0, max 86400000) | `120000` | 审批对话框等待响应的超时时间（0 至 86,400,000 ms），0 表示不限时。 |
 | `reliability.limits.maxToolCallsPerTurn` | integer (min 1, max 1000) | `30` | Required · 限制单轮对话最多执行的工具次数 (1..1000)，防止死循环。 |
 | `reliability.limits.maxHighRiskCallsPerTurn` | integer (min 0, max 100) | `3` | Required · 单轮高危工具次数超过阈值后将强制转为审批或拦截 (0..100)。 |
 | `reliability.limits.maxRepairAttemptsPerError` | integer (min 0, max 10) | `2` | Required · 连续遇到同一错误签名时的最多修复尝试次数 (0..10)，超限触发保护中断。 |
@@ -314,7 +314,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `sandbox.fallbackAllowed` | boolean | `false` | 开启时若容器或内核沙箱不可用则回退可用层级；关闭则严格 Fail-Closed 拒绝执行。 |
 | `sandbox.network.policy` | enum: `"none"` \| `"loopback"` \| `"allowlist"` \| `"full"` | `"allowlist"` | 通过内置 HTTP/CONNECT 代理控制沙箱内进程可访问的外网范围；任何模式下均强制拦截私网/元数据 SSRF。 |
 | `sandbox.network.allowedHosts` | array<string> | `["registry.npmjs.org","registry.yarnpkg.com","pypi.org","file...` | 配置沙箱网络代理放行的包源与代码托管域名。 |
-| `sandbox.network.allowTunFakeIp` | string | `"dns"` | 控制在本地代理开启 TUN Fake-IP (198.18.0.0/15) 时的沙箱网络代理放行策略。 |
+| `sandbox.network.allowTunFakeIp` | any | `"dns"` | 控制在本地代理开启 TUN Fake-IP (198.18.0.0/15) 时的沙箱网络代理放行策略。 |
 | `sandbox.escalation.mode` | enum: `"prompt"` \| `"deny"` | `"prompt"` | 选择在沙箱拒绝访问时提示人工授权放行，或严格拒绝。 |
 | `sandbox.escalation.rememberApprovedHosts` | boolean | `true` | 在同会话后续调用中记住人工审批放行过的主机名。 |
 | `sandbox.windows.engine` | enum: `"auto"` \| `"restricted-token"` \| `"elevated-user"` \| `"fallback"` | `"auto"` | Restart/reload required · 仅在 Windows 宿主上生效，决定进程令牌与作业对象隔离方案。 |
@@ -369,19 +369,19 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `observability.otlp.captureResponses` | boolean | `false` | — |
 | `observability.otlp.captureTools` | boolean | `false` | — |
 | `observability.otlp.captureThinking` | boolean | `false` | — |
-| `observability.otlp.maxContentBytes` | integer | `16384` | — |
-| `observability.persistMinLevel` | string | `"info"` | — |
+| `observability.otlp.maxContentBytes` | integer (min 512, max 65536) | `16384` | — |
+| `observability.persistMinLevel` | enum: `"debug"` \| `"info"` \| `"warn"` \| `"error"` | `"info"` | — |
 | `observability.localContentLink` | boolean | `true` | — |
-| `observability.captureLocalLlmIo` | string | `"off"` | — |
-| `observability.maxPayloadDirBytes` | integer | `104857600` | — |
-| `observability.maxPayloadFiles` | integer | `200` | — |
+| `observability.captureLocalLlmIo` | enum: `"off"` \| `"redacted"` \| `"raw"` | `"off"` | — |
+| `observability.maxPayloadDirBytes` | integer (min 5242880, max 2147483648) | `104857600` | — |
+| `observability.maxPayloadFiles` | integer (min 10, max 5000) | `200` | — |
 
 ### `ui`
 
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
 | `ui.builtinTui` | boolean | `true` | Restart/reload required · 关闭后将主动让出 Header/Footer/编辑器接管权，方便配合第三方全套 TUI 外壳扩展运行。 |
-| `ui.style` | string | `"rounded"` | 控制顶部 Header 与编辑器外观风格：rounded 展示官方图标与圆角边框，minimal 为极简紧凑横线模式。 |
+| `ui.style` | enum: `"rounded"` \| `"minimal"` | `"rounded"` | 控制顶部 Header 与编辑器外观风格：rounded 展示官方图标与圆角边框，minimal 为极简紧凑横线模式。 |
 | `ui.toolCards` | boolean | `true` | 开启后以无脏底色圆角卡片展示 bash/read/edit/todo/swarm 调用与折叠摘要；关闭则回退 Pi 默认渲染。 |
 | `ui.theme` | string | `""` | 选择 CLI 交互界面主题皮肤（支持 6 套桌面同源高定皮肤及跟随系统），保存后立即实时切换预览。 |
-| `ui.externalExtensions` | array | `[]` | Restart/reload required · 列出需在启动时追加加载的第三方 Pi UI 扩展包名或路径（如 pi-md-render）。 |
+| `ui.externalExtensions` | array<string> | `[]` | Restart/reload required · 列出需在启动时追加加载的第三方 Pi UI 扩展包名或路径（如 pi-md-render）。 |

@@ -752,7 +752,7 @@ export default function companionExtension(pi: ExtensionAPI): void {
   pi.registerCommand("companion", {
     description: "Persistent AI teammates: list | show <name> | status | feed [n] | logs <task> | files <task> [path] | patch <task> | revert <task> [--force] | topology | budget [team <usd|off> | <name> <usd|off>] | routines [add <name> <every> <instr> | remove <id>] | creds [issue <name> [ttl] | rotate <id> [ttl] | revoke <id>] | approvals [approve|deny <id>] | backends | export [names] | reset <name>.",
     handler: async (args, ctx) => {
-      const [subcommand, ...rest] = args.trim().split(/\s+/);
+      const [subcommand, ...rest] = args.trim().split(/\s+/).filter(Boolean);
       const cwd = resolveCwd(ctx);
       const store = openStore(cwd);
       try {

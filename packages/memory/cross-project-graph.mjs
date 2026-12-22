@@ -82,7 +82,7 @@ function latestObservedMs(entry) {
 }
 
 /** 计算半衰期衰减置信度，综合观测时间、halfLifeDays 与独立来源证据数增强。 */
-export function computeDecayedConfidence(entry, nowMs = Date.now(), { halfLifeDays = DEFAULT_HALF_LIFE_DAYS } = {}) {
+export function computeDecayedConfidence(entry, nowMs = Date.now(), { halfLifeDays } = {}) {
   const now = resolveNowMs(nowMs);
   const base = entry?.confidence === undefined ? 0.8 : clamp01(entry.confidence);
   const hlRaw = Number(halfLifeDays ?? entry?.halfLifeDays ?? DEFAULT_HALF_LIFE_DAYS);
@@ -222,16 +222,22 @@ function applyConflictSupersession(graph, candidateNode, nowMs, halfLifeDays) {
 
   const topicNorm = candidateNode.topicKey.trim().toLowerCase();
   const contentNorm = candidateNode.content.trim().replace(/\s+/g, " ").toLowerCase();
+
+  for (const existing of graph.nodes) {
+    if (existing.status !== "active" || existing.category !== candidateNode.category) continue;
+    if (String(existing.topicKey ?? "").trim().toLowerCase() !== topicNorm) continue;
+    const existingContentNorm = String(existing.content ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+    if (existingContentNorm === contentNorm) {
+      return { mergedInto: corroborateNode(existing, candidateNode, nowMs, halfLifeDays, false), supersededCount: 0, supersededIds: [] };
+    }
+  }
+
   let supersededCount = 0;
   const supersededIds = [];
 
   for (const existing of graph.nodes) {
     if (existing.status === "superseded" || existing.category !== candidateNode.category) continue;
     if (String(existing.topicKey ?? "").trim().toLowerCase() !== topicNorm) continue;
-    const existingContentNorm = String(existing.content ?? "").trim().replace(/\s+/g, " ").toLowerCase();
-    if (existingContentNorm === contentNorm && existing.status === "active") {
-      return { mergedInto: corroborateNode(existing, candidateNode, nowMs, halfLifeDays, false), supersededCount: 0, supersededIds: [] };
-    }
     const candObs = latestObservedMs(candidateNode);
     const oldObs = latestObservedMs(existing);
     const oldDecayed = computeDecayedConfidence(existing, nowMs, { halfLifeDays });

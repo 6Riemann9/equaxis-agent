@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { isUnrestrictedPermissionMode } from "#protocol/permission";
+import { isPermissionModeAllowed, isUnrestrictedPermissionMode } from "#protocol/permission";
 import { createLazyService } from "../../src/lazy-lifecycle.mjs";
 
 interface ToolCatalogExtensionOptions {
@@ -35,8 +35,24 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     ) => { matched: boolean; connector?: string; policy?: string };
   } | null> | null = null;
 
-  async function resolveCandidatePolicies(candidates: CandidateEntry[]): Promise<CandidateEntry[]> {
-    if (isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE)) return candidates;
+  async function resolveCandidatePolicies(candidates: CandidateEntry[], ctx?: { cwd?: string }): Promise<CandidateEntry[]> {
+    if (isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE)) {
+      const targetCwd = ctx?.cwd ?? lastSessionCwd ?? process.cwd();
+      let constraints: Record<string, unknown> | undefined;
+      try {
+        const { loadEquaxisConfig } = await import("../../src/equaxis-config.mjs");
+        const cfg = loadEquaxisConfig(targetCwd);
+        const rawConstraints = cfg?.reliability?.permissionModeConstraints;
+        constraints =
+          rawConstraints && typeof rawConstraints === "object" && !Array.isArray(rawConstraints)
+            ? (rawConstraints as Record<string, unknown>)
+            : undefined;
+      } catch {
+        // catch-ok: 配置读取失败时不放宽 Zen 豁免，继续按非 Zen 策略评估连接器
+        constraints = { disableZen: true };
+      }
+      if (isPermissionModeAllowed("zen", constraints).allowed) return candidates;
+    }
     const rawPolicies = process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES;
     if (!rawPolicies?.trim() || candidates.length === 0) return candidates;
     if (!connectorPolicyEvaluatorPromise) {
@@ -352,7 +368,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
         const combinedFallback = [...mcpResults, ...fallbackExt].sort(
           (a, b) => (b.score ?? 0) - (a.score ?? 0) || a.name.localeCompare(b.name)
         );
-        const merged = await resolveCandidatePolicies(combinedFallback.slice(0, limit));
+        const merged = await resolveCandidatePolicies(combinedFallback.slice(0, limit), ctx as { cwd?: string } | undefined);
         const activated = activateMatchedTools(pi, merged, {
           query: params.query,
           limit,
@@ -402,7 +418,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
         (a: { name: string; score?: number }, b: { name: string; score?: number }) =>
           (b.score ?? 0) - (a.score ?? 0) || a.name.localeCompare(b.name)
       );
-      const merged = await resolveCandidatePolicies(rankedTools.slice(0, limit));
+      const merged = await resolveCandidatePolicies(rankedTools.slice(0, limit), ctx as { cwd?: string } | undefined);
       const activated = activateMatchedTools(pi, merged, {
         query: params.query,
         limit,

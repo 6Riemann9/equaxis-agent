@@ -34,23 +34,26 @@ function redactEvidence(value, key = "", depth = 0, seen = new WeakSet()) {
   if (depth >= 12) return "[MAX_DEPTH]";
   if (seen.has(value)) return "[CIRCULAR]";
   seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactEvidence(item, "", depth + 1, seen));
+    }
 
-  if (Array.isArray(value)) {
-    return value.map((item) => redactEvidence(item, "", depth + 1, seen));
+    return Object.fromEntries(
+      Object.entries(value).map(([childKey, childValue]) => {
+        if (
+          !STRUCTURAL_METADATA_KEYS.has(childKey) &&
+          SENSITIVE_KEY_RE.test(childKey) &&
+          !NON_SECRET_TOKEN_COUNT_KEY_RE.test(childKey)
+        ) {
+          return [childKey, "[REDACTED]"];
+        }
+        return [childKey, redactEvidence(childValue, childKey, depth + 1, seen)];
+      })
+    );
+  } finally {
+    seen.delete(value);
   }
-
-  return Object.fromEntries(
-    Object.entries(value).map(([childKey, childValue]) => {
-      if (
-        !STRUCTURAL_METADATA_KEYS.has(childKey) &&
-        SENSITIVE_KEY_RE.test(childKey) &&
-        !NON_SECRET_TOKEN_COUNT_KEY_RE.test(childKey)
-      ) {
-        return [childKey, "[REDACTED]"];
-      }
-      return [childKey, redactEvidence(childValue, childKey, depth + 1, seen)];
-    })
-  );
 }
 
 export function buildAdvisorRequest(input = {}, config = {}) {

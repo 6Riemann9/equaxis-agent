@@ -9,6 +9,7 @@ import { checkExtensionContracts, inspectPiInstallation } from "./extension-comp
 import {
   isRuntimeProfile,
   resolveEffectiveExtensionSelection,
+  resolveEffectiveProfile,
   resolveSlimExtensionsState
 } from "./runtime-profiles.mjs";
 import { ownPackageRoot, resolveRuntimeRoot } from "./runtime-root.mjs";
@@ -131,10 +132,12 @@ export function createPreflightProbes() {
       category: "runtime",
       checkFn(c) {
         if (!c.unifiedConfig) return { ok: false, detail: "skipped because unified config failed" };
-        const profile = c.unifiedConfig.runtime?.profile;
-        if (!isRuntimeProfile(profile)) {
-          return { ok: false, detail: `unknown profile: ${String(profile)}` };
+        const rawEnvProfile = typeof c.env?.EQUAXIS_PROFILE === "string" ? c.env.EQUAXIS_PROFILE.trim() : "";
+        const rawCfgProfile = c.unifiedConfig.runtime?.profile;
+        if (rawEnvProfile ? !isRuntimeProfile(rawEnvProfile) : !isRuntimeProfile(rawCfgProfile)) {
+          return { ok: false, detail: `unknown profile: ${String(rawEnvProfile || rawCfgProfile)}` };
         }
+        const profile = resolveEffectiveProfile(rawCfgProfile, c.env);
         const selection = resolveEffectiveExtensionSelection(profile, c.unifiedConfig.extensions ?? {}, c.env);
         const slimState = resolveSlimExtensionsState(c.unifiedConfig.extensions ?? {}, c.env);
         const slimNote = slimState.enabled && profile !== "raw" ? " [slim]" : "";

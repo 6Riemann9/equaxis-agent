@@ -169,3 +169,37 @@ test("only a redundant cd to the same project may prefix test and diff evidence"
   assert.ok(assess("/elsewhere").length);
   assert.ok(assess("/workspace && echo nope").length);
 });
+
+test("packetIssues verifies all mutated paths across multi_edit, checkpoint_undo, and applied ast_rename", () => {
+  const diff = (paths) =>
+    shell(
+      "d",
+      "git diff HEAD -- " + paths.join(" "),
+      paths.map((p) => `diff --git a/${p} b/${p}\n@@ -1 +1 @@\n-old\n+new`).join("\n")
+    );
+  const okTest = shell("t", "node --test", "ℹ pass 1\nℹ fail 0");
+
+  // multi_edit 改动多个文件：仅 diff 覆盖其中一个必须报错
+  const multiEdit = cmd("m1", "multi_edit", { files: [{ path: "a.mjs", edits: [] }, { path: "b.mjs", edits: [] }] }, "ok");
+  assert.ok(decideReview(event(...multiEdit, ...diff(["a.mjs"]), ...okTest)).issues.length > 0);
+  assert.deepEqual(decideReview(event(...multiEdit, ...diff(["a.mjs", "b.mjs"]), ...okTest)).issues, []);
+
+  // checkpoint_undo 改动 paths[]：缺失任意路径必须报错
+  const undo = cmd("u1", "checkpoint_undo", { paths: ["x.mjs", "y.mjs"] }, "ok");
+  assert.ok(decideReview(event(...undo, ...diff(["x.mjs"]), ...okTest)).issues.length > 0);
+  assert.deepEqual(decideReview(event(...undo, ...diff(["x.mjs", "y.mjs"]), ...okTest)).issues, []);
+
+  // 已应用的 ast_rename：expectedHashes 中的全部文件均须被 diff 覆盖
+  const rename = cmd(
+    "ar1",
+    "ast_rename",
+    { path: "entry.ts", newName: "next", apply: true, expectedHashes: { "entry.ts": "h1", "consumer.ts": "h2" } },
+    "ok"
+  );
+  assert.ok(decideReview(event(...rename, ...diff(["entry.ts"]), ...okTest)).issues.length > 0);
+  assert.deepEqual(decideReview(event(...rename, ...diff(["entry.ts", "consumer.ts"]), ...okTest)).issues, []);
+
+  // 空路径写入记录不得通过
+  const emptyEdit = cmd("e0", "multi_edit", { files: [] }, "ok");
+  assert.ok(decideReview(event(...emptyEdit, ...diff(["a.mjs"]), ...okTest)).issues.length > 0);
+});

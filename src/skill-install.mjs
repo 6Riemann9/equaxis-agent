@@ -21,7 +21,7 @@ import { parseSkillFile } from "./skill-store.mjs";
 
 const RAW_BASE = "https://raw.githubusercontent.com";
 const ALLOWED_RAW_ORIGINS = Object.freeze([RAW_BASE]);
-const GITHUB_WEB_RE = /^https:\/\/github\.com\/([^/]+)\/([^/]+)(?:\/(?:tree|blob)\/([^/]+))?(?:\/(.+))?$/i;
+const GITHUB_WEB_RE = /^https:\/\/github\.com\/([^/]+)\/([^/]+)(?:\/(tree|blob)\/([^/]+))?(?:\/(.+))?$/i;
 const MAX_DEFAULT_BYTES = 512 * 1024;
 const TIMEOUT_DEFAULT_MS = 15000;
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
@@ -75,9 +75,14 @@ export function parseGitHubSkillRef(ref) {
     if (webMatch) {
       const owner = validateIdentifier(webMatch[1], OWNER_OR_REPO_RE, "owner");
       const repo = validateIdentifier(webMatch[2].replace(/\.git$/i, ""), OWNER_OR_REPO_RE, "repo");
-      if (webMatch[3] !== undefined) validateIdentifier(webMatch[3], BRANCH_RE, "branch");
-      const skillPath = normalizeSafeSkillPath(webMatch[4] ?? "");
-      return { owner, repo, path: skillPath };
+      const action = webMatch[3]?.toLowerCase() ?? null;
+      const branch = webMatch[4] !== undefined ? validateIdentifier(webMatch[4], BRANCH_RE, "branch") : null;
+      let rawSkillPath = webMatch[5] ?? "";
+      if (action === "blob") {
+        rawSkillPath = rawSkillPath.replace(/(?:^|\/)SKILL\.md$/i, "");
+      }
+      const skillPath = normalizeSafeSkillPath(rawSkillPath);
+      return { owner, repo, path: skillPath, ...(branch ? { branch } : {}) };
     }
     if (/^https?:/i.test(raw) || raw.includes("://")) return null;
     const parts = raw.split("/").filter(Boolean);
@@ -125,38 +130,76 @@ function assertAllowedSkillSourceUrl(rawUrl, allowedOrigins = ALLOWED_RAW_ORIGIN
 
 /**
  * Fetch a SKILL.md over HTTPS from raw.githubusercontent.com with timeout,
- * size caps, and redirect blocking. Injectable fetchImpl for tests.
+ * streaming size caps, and redirect blocking. Injectable fetchImpl for tests.
  */
 export async function fetchSkillMarkdown(url, { fetchImpl = fetch, timeoutMs = TIMEOUT_DEFAULT_MS, maxBytes = MAX_DEFAULT_BYTES, allowedOrigins = ALLOWED_RAW_ORIGINS } = {}) {
   const parsedUrl = assertAllowedSkillSourceUrl(url, allowedOrigins);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let response;
   try {
-    response = await fetchImpl(parsedUrl.href, { signal: controller.signal, redirect: "manual" });
-  } catch (error) {
-    throw new Error(`skill fetch failed: ${String(error?.message ?? error)}`);
+    let response;
+    try {
+      response = await fetchImpl(parsedUrl.href, { signal: controller.signal, redirect: "manual" });
+    } catch (error) {
+      throw new Error(`skill fetch failed: ${String(error?.message ?? error)}`);
+    }
+    if ([301, 302, 303, 307, 308].includes(Number(response.status)) || response.redirected) {
+      await response.body?.cancel?.();
+      throw new Error(`skill fetch refused redirect from ${parsedUrl.href}`);
+    }
+    if (response.url) {
+      assertAllowedSkillSourceUrl(response.url, allowedOrigins);
+    }
+    if (!response.ok) {
+      const error = new Error(`skill fetch failed: HTTP ${response.status} for ${parsedUrl.href}`);
+      error.status = Number(response.status);
+      throw error;
+    }
+    const declared = Number(response.headers?.get?.("content-length") ?? 0);
+    if (declared > maxBytes) {
+      await response.body?.cancel?.();
+      throw new Error(`skill too large: ${declared} bytes > ${maxBytes}`);
+    }
+    let text;
+    if (response.body?.getReader) {
+      const reader = response.body.getReader();
+      const chunks = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel?.().catch(() => {
+              // catch-ok: 超限时终止响应流，忽略取消阶段的底层断开错误
+            });
+            throw new Error(`skill too large: > ${maxBytes} bytes`);
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock?.();
+      }
+      const merged = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      text = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+    } else {
+      text = await response.text();
+      if (Buffer.byteLength(text, "utf8") > maxBytes) {
+        throw new Error(`skill too large: ${Buffer.byteLength(text, "utf8")} bytes > ${maxBytes}`);
+      }
+    }
+    if (!text.trim()) throw new Error(`skill fetch returned empty content for ${parsedUrl.href}`);
+    return text;
   } finally {
     clearTimeout(timer);
   }
-  if ([301, 302, 303, 307, 308].includes(Number(response.status)) || response.redirected) {
-    await response.body?.cancel?.();
-    throw new Error(`skill fetch refused redirect from ${parsedUrl.href}`);
-  }
-  if (response.url) {
-    assertAllowedSkillSourceUrl(response.url, allowedOrigins);
-  }
-  if (!response.ok) {
-    const error = new Error(`skill fetch failed: HTTP ${response.status} for ${parsedUrl.href}`);
-    error.status = Number(response.status);
-    throw error;
-  }
-  const declared = Number(response.headers?.get?.("content-length") ?? 0);
-  if (declared > maxBytes) throw new Error(`skill too large: ${declared} bytes > ${maxBytes}`);
-  const text = await response.text();
-  if (Buffer.byteLength(text, "utf8") > maxBytes) throw new Error(`skill too large: ${Buffer.byteLength(text, "utf8")} bytes > ${maxBytes}`);
-  if (!text.trim()) throw new Error(`skill fetch returned empty content for ${parsedUrl.href}`);
-  return text;
 }
 
 export function safeSkillName(value) {
@@ -198,6 +241,24 @@ export function buildInstallSkill({ raw, ref }) {
   if (hasUnsafeRefChars(ref) || String(ref).includes("..")) {
     throw new Error(`unsafe skill ref: ${ref}`);
   }
+  const cleanLine = (v) =>
+    String(v ?? "")
+      .replace(/[\r\n\0\u2028\u2029]+/g, " ")
+      .replace(/---+/g, " ")
+      .trim();
+  const cleanList = (arr) =>
+    Array.isArray(arr)
+      ? arr
+          .map((item) =>
+            String(item ?? "")
+              .replace(/[\r\n\0\u2028\u2029]+/g, " ")
+              .replace(/[\[\],]+/g, " ")
+              .replace(/---+/g, " ")
+              .trim()
+          )
+          .filter(Boolean)
+      : [];
+  const cleanRef = cleanLine(ref);
   const parsed = parseSkillFile(raw, "remote/SKILL.md");
   const name = safeSkillName(parsed.name);
   if (!name || name === "." || name === ".." || name.includes("..") || /[\\/\0]/.test(name)) {
@@ -205,14 +266,14 @@ export function buildInstallSkill({ raw, ref }) {
   }
   return {
     name,
-    description: String(parsed.description ?? ""),
-    triggers: Array.isArray(parsed.triggers) ? parsed.triggers : [],
+    description: cleanLine(parsed.description),
+    triggers: cleanList(parsed.triggers),
     body: String(parsed.body ?? ""),
-    category: String(parsed.category ?? ""),
-    dontUse: String(parsed.dontUse ?? ""),
-    related: Array.isArray(parsed.related) ? parsed.related : [],
-    source: `github:${ref}`,
-    evidence: [`github:${ref}`]
+    category: cleanLine(parsed.category),
+    dontUse: cleanLine(parsed.dontUse),
+    related: cleanList(parsed.related),
+    source: `github:${cleanRef}`,
+    evidence: [`github:${cleanRef}`]
   };
 }
 
@@ -221,7 +282,7 @@ export function buildInstallSkill({ raw, ref }) {
  * fetch → normalize → candidate → delete-only review gate → deploy.
  * Returns the applied artifact plus the fetched URL.
  */
-export async function installSkillFromGithub({ projectRoot, skillsDir = ".equaxis/skills", ref, branch = "main", fetchImpl = fetch, timeoutMs = TIMEOUT_DEFAULT_MS }) {
+export async function installSkillFromGithub({ projectRoot, skillsDir = ".equaxis/skills", ref, branch, fetchImpl = fetch, timeoutMs = TIMEOUT_DEFAULT_MS }) {
   if (!projectRoot || String(projectRoot).includes("\0") || !skillsDir || String(skillsDir).includes("\0")) {
     throw new Error("projectRoot and skillsDir must be valid paths");
   }
@@ -230,20 +291,31 @@ export async function installSkillFromGithub({ projectRoot, skillsDir = ".equaxi
 
   const parsed = parseGitHubSkillRef(ref);
   if (!parsed) throw new Error(`invalid skill ref: ${ref} (expected owner/repo/path/to/skill)`);
-  const url = skillRawUrl({ ...parsed, branch });
-  let raw;
-  try {
-    raw = await fetchSkillMarkdown(url, { fetchImpl, timeoutMs });
-  } catch (error) {
-    // main → master fallback only when the default branch yields HTTP 404
-    if (branch !== "master" && error?.status === 404) {
-      const masterUrl = skillRawUrl({ ...parsed, branch: "master" });
-      raw = await fetchSkillMarkdown(masterUrl, { fetchImpl, timeoutMs });
-      return finish(parsed, raw, masterUrl);
+  const branches = [];
+  const addBranch = (b) => {
+    if (b && !branches.includes(b)) branches.push(b);
+  };
+  if (parsed.branch) addBranch(parsed.branch);
+  if (branch) addBranch(branch);
+  addBranch("main");
+  addBranch("master");
+
+  let lastError;
+  for (let i = 0; i < branches.length; i += 1) {
+    const candidateBranch = branches[i];
+    const url = skillRawUrl({ ...parsed, branch: candidateBranch });
+    try {
+      const raw = await fetchSkillMarkdown(url, { fetchImpl, timeoutMs });
+      return finish(parsed, raw, url);
+    } catch (error) {
+      lastError = error;
+      if (error?.status === 404 && i < branches.length - 1) {
+        continue;
+      }
+      throw error;
     }
-    throw error;
   }
-  return finish(parsed, raw, url);
+  throw lastError ?? new Error(`skill fetch failed for ${ref}`);
 
   function finish(refParts, markdown, sourceUrl) {
     assertAllowedSkillSourceUrl(sourceUrl, ALLOWED_RAW_ORIGINS);
