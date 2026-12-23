@@ -1662,11 +1662,11 @@ mod tests {
         extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
+        #[cfg(target_os = "linux")]
         fn is_pid_running(pid: i32) -> bool {
             if unsafe { kill(pid, 0) } != 0 {
                 return false;
             }
-            #[cfg(target_os = "linux")]
             if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
                 if let Some(after_comm) = stat.rsplit(") ").next() {
                     if after_comm.starts_with("Z ") {
@@ -1675,6 +1675,11 @@ mod tests {
                 }
             }
             true
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn is_pid_running(pid: i32) -> bool {
+            unsafe { kill(pid, 0) == 0 }
         }
 
         let temp_dir = std::env::temp_dir().join(format!("equaxis-pty-pgid-{}", Uuid::new_v4()));
