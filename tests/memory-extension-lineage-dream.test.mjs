@@ -223,12 +223,16 @@ test("parseFrontmatter parses valid lineage/dream fields, omits invalid/absent o
 
 test("memory.ts isolates sibling fork notes until /memory promote and hides abandoned session_tree branch notes", async (t) => {
   const iso = withIsolatedHome(null, "eq-mem-lineage-home-");
-  const ws = makeTempDir(t, "eq-mem-lineage-ws-");
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "eq-mem-lineage-ws-"));
   const prevCwd = process.cwd();
   t.after(async () => {
-    await resetTelemetryHubs();
-    process.chdir(prevCwd);
-    await iso.restore();
+    try {
+      await resetTelemetryHubs();
+    } finally {
+      process.chdir(prevCwd);
+      await iso.restore();
+      fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
   });
 
   writeWorkspaceConfig(ws);
@@ -410,12 +414,16 @@ test("memory.ts isolates sibling fork notes until /memory promote and hides aban
 
 test("memory.ts Dream guard rejects hallucinations/protected edits, tags [dream-unverified], and /memory-dream history & rollback restore pre-Dream state", async (t) => {
   const iso = withIsolatedHome(null, "eq-mem-dream-int-home-");
-  const ws = makeTempDir(t, "eq-mem-dream-int-ws-");
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "eq-mem-dream-int-ws-"));
   const prevCwd = process.cwd();
   t.after(async () => {
-    await resetTelemetryHubs();
-    process.chdir(prevCwd);
-    await iso.restore();
+    try {
+      await resetTelemetryHubs();
+    } finally {
+      process.chdir(prevCwd);
+      await iso.restore();
+      fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
   });
 
   const headSha = initGitRepo(ws);
@@ -575,11 +583,16 @@ test("memory.ts Dream guard rejects hallucinations/protected edits, tags [dream-
 
 test("memory.ts calls pi.appendEntry on create, and syncSessionMemoryRewind/Fork rebuild MEMORY.md with zero side effects on uninitialized projects", async (t) => {
   const iso = withIsolatedHome(null, "eq-mem-sync-home-");
-  const uninitWs = makeTempDir(t, "eq-mem-uninit-");
-  const ws = makeTempDir(t, "eq-mem-sync-ws-");
+  const uninitWs = fs.mkdtempSync(path.join(os.tmpdir(), "eq-mem-uninit-"));
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "eq-mem-sync-ws-"));
   t.after(async () => {
-    await resetTelemetryHubs();
-    await iso.restore();
+    try {
+      await resetTelemetryHubs();
+    } finally {
+      await iso.restore();
+      fs.rmSync(uninitWs, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    }
   });
 
   // 1) Zero disk side effects on uninitialized memoryRoot
