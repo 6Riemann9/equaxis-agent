@@ -30,6 +30,33 @@ function makeTempDir(t, prefix = "equaxis-ssh-ws-") {
   return dir;
 }
 
+async function reserveFreeLoopbackPorts(count) {
+  const servers = [];
+  try {
+    const ports = [];
+    for (let i = 0; i < count; i += 1) {
+      const server = net.createServer();
+      server.unref();
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      servers.push(server);
+      ports.push(server.address().port);
+    }
+    return ports;
+  } finally {
+    await Promise.all(
+      servers.map(
+        (server) =>
+          new Promise((resolve) => {
+            server.close(() => resolve());
+          })
+      )
+    );
+  }
+}
+
 function createFakeChild({ pid = 42000, emitExitOnKill = true, immediateExitCode = null, startupError = null, stderrText = "" } = {}) {
   const child = new EventEmitter();
   child.pid = pid;
@@ -423,30 +450,31 @@ test("createSshTunnelManager enforces 127.0.0.1 binding, rejects non-loopback, d
   });
 
   // 1. 为 File / Diff / PTY / Preview 建立多条严格绑定 127.0.0.1 的隧道
+  const [filePort, diffPort, ptyPort, previewPort, racePort] = await reserveFreeLoopbackPorts(5);
   const tFile = await manager.openTunnel({
     channel: "file",
     host: "prod-gpu",
     user: "deploy",
-    localPort: 41201,
+    localPort: filePort,
     remotePort: 30241,
     bindHost: "localhost"
   });
   const tDiff = await manager.openTunnel({
     channel: "diff",
     host: "prod-gpu",
-    localPort: 41202,
+    localPort: diffPort,
     remotePort: 30242
   });
   const tPty = await manager.openTunnel({
     channel: "pty",
     host: "prod-gpu",
-    localPort: 41203,
+    localPort: ptyPort,
     remotePort: 30243
   });
   const tPreview = await manager.openTunnel({
     channel: "preview",
     host: "prod-gpu",
-    localPort: 41204,
+    localPort: previewPort,
     remotePort: 5173
   });
 
@@ -511,15 +539,15 @@ test("createSshTunnelManager enforces 127.0.0.1 binding, rejects non-loopback, d
       manager.openTunnel({
         channel: "preview",
         host: "prod-gpu",
-        localPort: 41201,
+        localPort: filePort,
         remotePort: 9999
       }),
     /conflicts|in use/i
   );
 
   const concurrent = await Promise.allSettled([
-    manager.openTunnel({ channel: "file", host: "prod-gpu", localPort: 41250, remotePort: 8001 }),
-    manager.openTunnel({ channel: "diff", host: "prod-gpu", localPort: 41250, remotePort: 8002 })
+    manager.openTunnel({ channel: "file", host: "prod-gpu", localPort: racePort, remotePort: 8001 }),
+    manager.openTunnel({ channel: "diff", host: "prod-gpu", localPort: racePort, remotePort: 8002 })
   ]);
   assert.equal(concurrent.filter((r) => r.status === "fulfilled").length, 1);
   assert.equal(concurrent.filter((r) => r.status === "rejected").length, 1);
@@ -565,10 +593,10 @@ test("createSshTunnelManager enforces 127.0.0.1 binding, rejects non-loopback, d
   const reopenedPty = await manager.openTunnel({
     channel: "pty",
     host: "prod-gpu",
-    localPort: 41203,
+    localPort: ptyPort,
     remotePort: 30243
   });
-  assert.equal(reopenedPty.localPort, 41203);
+  assert.equal(reopenedPty.localPort, ptyPort);
   assert.equal(manager.listTunnels().length, 5);
 
   // 7. stopAll 统一终止全部子进程并支持幂等重复调用
@@ -584,12 +612,13 @@ test("createSshTunnelManager enforces 127.0.0.1 binding, rejects non-loopback, d
 });
 
 test("createSshTunnelManager handles startup failure, default loopback TCP probe, and non-emitting mock kill", async (t) => {
+  const [failPort] = await reserveFreeLoopbackPorts(1);
   const failingManager = createSshTunnelManager({
     spawnImpl: () =>
       createFakeChild({
         pid: 52001,
         immediateExitCode: 255,
-        stderrText: "bind [127.0.0.1]:41300: Address already in use"
+        stderrText: `bind [127.0.0.1]:${failPort}: Address already in use`
       })
   });
 
@@ -598,7 +627,7 @@ test("createSshTunnelManager handles startup failure, default loopback TCP probe
       failingManager.openTunnel({
         channel: "preview",
         host: "prod-gpu",
-        localPort: 41300,
+        localPort: failPort,
         remotePort: 5173
       }),
     /failed to start/i
