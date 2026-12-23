@@ -6,10 +6,12 @@ import { spawnManaged } from "#sandbox/spawn-managed";
 import {
   createWorktree,
   diffWorktree,
+  inspectMergeConflicts,
   inspectWorktreeDirty,
   isGitRepository,
   mergeWorktreeBranch,
   removeWorktree,
+  syncWorktreeBranch,
   validateGitBranchName,
   worktreePath
 } from "#sandbox/worktree";
@@ -438,6 +440,62 @@ export async function mergeSwarmWorktree({
     execImpl
   });
   return verificationResults ? { ...mergeRes, verificationResults } : mergeRes;
+}
+
+/**
+ * 无副作用诊断 Swarm Worker Worktree 与目标分支的合并冲突与 hunk 明细。
+ */
+export async function inspectSwarmWorktreeConflicts({
+  projectRoot,
+  worktreeId,
+  worktreePath: wtPath,
+  branch,
+  targetBranch,
+  autoCommit = true,
+  maxFiles,
+  maxHunksPerFile,
+  maxSnippetChars,
+  execImpl
+} = {}) {
+  const resolvedRoot = path.resolve(projectRoot ?? process.cwd());
+  return await inspectMergeConflicts(resolvedRoot, {
+    id: worktreeId,
+    worktreePath: wtPath,
+    branch,
+    targetBranch,
+    autoCommit,
+    maxFiles,
+    maxHunksPerFile,
+    maxSnippetChars,
+    execImpl
+  });
+}
+
+/**
+ * 将目标分支安全同步至 Swarm Worker 隔离 Worktree（冲突预检失败时保持 worktree 干净）。
+ */
+export async function syncSwarmWorktree({
+  projectRoot,
+  worktreeId,
+  worktreePath: wtPath,
+  branch,
+  targetBranch,
+  strategy = "rebase",
+  autoCommit = true,
+  commitMessage,
+  execImpl
+} = {}) {
+  const resolvedRoot = path.resolve(projectRoot ?? process.cwd());
+  return await syncWorktreeBranch(resolvedRoot, {
+    id: worktreeId,
+    worktreePath: wtPath,
+    branch,
+    targetBranch,
+    strategy,
+    autoCommit,
+    commitMessage,
+    execImpl
+  });
 }
 
 /**

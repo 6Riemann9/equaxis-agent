@@ -662,7 +662,7 @@ const READ_ONLY_BROWSER_ACTIONS = new Set([
   "status", "snapshot", "console", "network", "tabs", "screenshot"
 ]);
 
-const SWARM_READ_ACTIONS = new Set(["status", "models", "diff"]);
+const SWARM_READ_ACTIONS = new Set(["status", "models", "diff", "conflicts"]);
 
 const SHELL_RISK_RANK = Object.freeze({
   [RISK.LOW]: 0,

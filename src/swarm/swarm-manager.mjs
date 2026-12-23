@@ -14,8 +14,10 @@ import {
 } from "./roster-store.mjs";
 import {
   assertMemberKillableWorktree, cleanupSwarmWorktree, createSwarmWorktree,
-  diffSwarmWorktree, mergeSwarmWorktree, requireWorktreeMember
+  diffSwarmWorktree, inspectSwarmWorktreeConflicts, mergeSwarmWorktree,
+  requireWorktreeMember, syncSwarmWorktree
 } from "./worktree-ops.mjs";
+import { buildSwarmConflictReport } from "./conflict-diagnostics.mjs";
 
 import {
   areAllWorkersIdle,
@@ -1104,6 +1106,25 @@ export function createSwarmManager({
     return { ok: true, killed: true, name: targetName, swarmId: ctx.swarmId, overview: compactOverviewForTool(emitUpdate(ctx)) };
   }
 
+  async function attachConflictReport(ctx, member, targetBranch, autoCommit, res, notifyOnConflict) {
+    const fileDetails = res?.conflictDetails ?? res?.fileDetails ?? (
+      await inspectSwarmWorktreeConflicts({
+        projectRoot: resolvedRoot, worktreeId: member.worktreeId, worktreePath: member.worktreePath,
+        branch: member.worktreeBranch, targetBranch, autoCommit, execImpl: gitImpl
+      }).catch(() => null)
+    )?.fileDetails ?? [];
+    const report = buildSwarmConflictReport({
+      swarmId: ctx.swarmId, workerName: member.name,
+      targetBranch: res?.targetBranch ?? targetBranch ?? "HEAD", sourceBranch: res?.sourceBranch ?? member.worktreeBranch,
+      conflictInspection: { hasConflicts: true, conflictedFiles: res?.conflictedFiles ?? [], fileDetails },
+      peerWorkers: ctx.store.listWorkers({ includeKilled: false })
+    });
+    if (notifyOnConflict && report.resolutionPrompt) {
+      await postMessage({ swarmId: ctx.swarmId, agent: "coordinator", text: report.resolutionPrompt });
+    }
+    return report;
+  }
+
   return {
     projectRoot: resolvedRoot,
     add,
@@ -1123,6 +1144,31 @@ export function createSwarmManager({
       const diff = await diffSwarmWorktree({ projectRoot: resolvedRoot, worktreeId: member.worktreeId, worktreePath: member.worktreePath, execImpl: gitImpl });
       return { ...diff, ...audit(ctx, member, diff.files.map(f => f.path)), swarmId: ctx.swarmId, workerName: member.name };
     },
+    worktreeConflicts: async ({ swarmId = "default", name, targetBranch, autoCommit = true } = {}) => {
+      const ctx = getContext(swarmId);
+      const member = requireWorktreeMember(ctx.store, name);
+      const inspection = await inspectSwarmWorktreeConflicts({
+        projectRoot: resolvedRoot, worktreeId: member.worktreeId, worktreePath: member.worktreePath,
+        branch: member.worktreeBranch, targetBranch, autoCommit, execImpl: gitImpl
+      });
+      const conflictReport = buildSwarmConflictReport({
+        swarmId: ctx.swarmId, workerName: member.name,
+        targetBranch: inspection.targetBranch, sourceBranch: inspection.sourceBranch ?? member.worktreeBranch,
+        conflictInspection: inspection, peerWorkers: ctx.store.listWorkers({ includeKilled: false })
+      });
+      return { ok: true, ...inspection, conflictReport, swarmId: ctx.swarmId, workerName: member.name };
+    },
+    worktreeSync: async ({ swarmId = "default", name, targetBranch, strategy = "rebase", autoCommit = true, commitMessage, notifyOnConflict = false } = {}) => {
+      const ctx = getContext(swarmId);
+      const member = requireWorktreeMember(ctx.store, name);
+      const res = await syncSwarmWorktree({
+        projectRoot: resolvedRoot, worktreeId: member.worktreeId, worktreePath: member.worktreePath,
+        branch: member.worktreeBranch, targetBranch, strategy, autoCommit, commitMessage, execImpl: gitImpl
+      });
+      const conflictReport = res.conflicted ? await attachConflictReport(ctx, member, targetBranch, autoCommit, res, notifyOnConflict) : null;
+      if (res.synced) emitUpdate(ctx);
+      return { ...res, ...(conflictReport ? { conflictReport } : {}), swarmId: ctx.swarmId, workerName: member.name };
+    },
     worktreeMerge: async ({
       swarmId = "default",
       name,
@@ -1134,7 +1180,8 @@ export function createSwarmManager({
       beforeMerge,
       enforceOwnership = false,
       verifyCommands,
-      verifyTimeoutMs
+      verifyTimeoutMs,
+      notifyOnConflict = false
     } = {}) => {
       const ctx = getContext(swarmId);
       const member = requireWorktreeMember(ctx.store, name);
@@ -1169,13 +1216,14 @@ export function createSwarmManager({
         verifyTimeoutMs,
         execImpl: gitImpl
       });
+      const conflictReport = res.conflicted ? await attachConflictReport(ctx, member, targetBranch, autoCommit, res, notifyOnConflict) : null;
       if (res.merged) {
         member.worktreeMerged = true;
         ctx.store.saveRoster();
         emitUpdate(ctx);
         void triggerReadyDependentWorkers(ctx);
       }
-      return { ...res, ...checked, swarmId: ctx.swarmId, workerName: member.name };
+      return { ...res, ...checked, ...(conflictReport ? { conflictReport } : {}), swarmId: ctx.swarmId, workerName: member.name };
     },
     listModels: () => listCatalogModels(modelCatalogLoader()),
     hasSwarm: (rawSwarmId = "default") => {

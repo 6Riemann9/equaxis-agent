@@ -9,7 +9,8 @@ export const SWARM_GET_ROUTES = new Set([
   "/swarms/status",
   "/swarms/models",
   "/swarms/board",
-  "/swarms/worktree/diff"
+  "/swarms/worktree/diff",
+  "/swarms/worktree/conflicts"
 ]);
 
 export const SWARM_POST_ROUTES = new Set([
@@ -20,6 +21,8 @@ export const SWARM_POST_ROUTES = new Set([
   "/swarms/kill",
   "/swarms/title",
   "/swarms/worktree/diff",
+  "/swarms/worktree/conflicts",
+  "/swarms/worktree/sync",
   "/swarms/worktree/merge",
   "/swarms/usage"
 ]);
@@ -204,6 +207,23 @@ export function createSwarmRoutes({ sessions, eventBuffer, stateDir = "", token 
           return mgr.setTitle(params);
         case "/swarms/worktree/diff":
           return { ok: true, ...(await mgr.worktreeDiff({ swarmId, name: params.name })) };
+        case "/swarms/worktree/conflicts":
+          return await mgr.worktreeConflicts({
+            swarmId,
+            name: params.name,
+            targetBranch: params.targetBranch,
+            autoCommit: params.autoCommit
+          });
+        case "/swarms/worktree/sync":
+          return await mgr.worktreeSync({
+            swarmId,
+            name: params.name,
+            targetBranch: params.targetBranch,
+            strategy: params.strategy,
+            autoCommit: params.autoCommit,
+            commitMessage: params.commitMessage,
+            notifyOnConflict: params.notifyOnConflict
+          });
         case "/swarms/worktree/merge":
           return await mgr.worktreeMerge(params);
         case "/swarms/usage":
@@ -222,6 +242,8 @@ export function createSwarmRoutes({ sessions, eventBuffer, stateDir = "", token 
       projectRoot: sp.get("projectRoot") || process.cwd(),
       swarmId: sp.get("swarmId") || "default",
       name: sp.get("name") || undefined,
+      targetBranch: sp.get("targetBranch") || undefined,
+      autoCommit: sp.get("autoCommit") === "false" ? false : true,
       since: parseOptionalInt(sp.get("since"), "since", { min: 0 }),
       limit: parseOptionalInt(sp.get("limit"), "limit", { min: 1 }),
       seqs: parseOptionalSeqs(sp.get("seqs"))

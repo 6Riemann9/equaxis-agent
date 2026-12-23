@@ -798,20 +798,165 @@ async function buildEphemeralDirtyCommit(execImpl, targetWorktree, commitMessage
   }
 }
 
-/**
- * 安全合并 Worktree 分支到主分支：强制先执行 `git merge-tree` 无副作用冲突预检。
- * 支持 `mode: "merge" | "squash" | "ff-only"`、`dryRun` 预检及 `autoCommit` 临时提交。
- */
-export async function mergeWorktreeBranch(projectRoot, branchOrOptions = {}, maybeOptions = {}) {
-  const opts = typeof branchOrOptions === "string"
-    ? { ...maybeOptions, branch: branchOrOptions }
-    : (branchOrOptions ?? {});
-  const execImpl = opts.execImpl ?? execFile;
-  const resolvedRoot = path.resolve(projectRoot);
-  if (!(await isGitRepository(resolvedRoot, { execImpl }))) {
-    throw new Error(`Not a git repository: ${resolvedRoot}`);
-  }
+function execGitRawAllowExit(execImpl, args, cwd, extraEnv) {
+  return new Promise((resolve) => {
+    const opts = {
+      cwd,
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+      encoding: "buffer",
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {})
+    };
+    execImpl("git", args, opts, (error, stdout, stderr) => {
+      const code = error
+        ? (typeof error.code === "number" ? error.code : Number.isInteger(error.status) ? error.status : 1)
+        : 0;
+      const outBuf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout ?? ""), "utf8");
+      const errStr = Buffer.isBuffer(stderr) ? stderr.toString("utf8") : String(stderr ?? "");
+      resolve({ code, stdout: outBuf, stderr: errStr });
+    });
+  });
+}
 
+function parseConflictHunks(mergedText, { maxHunksPerFile = 6, maxSnippetChars = 4000 } = {}) {
+  const lines = String(mergedText ?? "").split(/\r?\n/);
+  const hunks = [];
+  let hunkCount = 0;
+  let remainingChars = Math.max(0, Number.isFinite(maxSnippetChars) ? maxSnippetChars : 4000);
+  const hunkCap = Math.max(0, Number.isFinite(maxHunksPerFile) ? maxHunksPerFile : 6);
+  let startIdx = -1;
+  let depth = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^<{7}(?:\s|$)/.test(line)) {
+      if (depth === 0) startIdx = i;
+      depth += 1;
+    } else if (/^>{7}(?:\s|$)/.test(line) && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && startIdx >= 0) {
+        hunkCount += 1;
+        if (hunks.length < hunkCap && remainingChars > 0) {
+          let snippet = lines.slice(startIdx, i + 1).join("\n");
+          if (snippet.length > remainingChars) {
+            const suffix = "\n... [truncated]";
+            snippet = remainingChars > suffix.length
+              ? `${snippet.slice(0, remainingChars - suffix.length)}${suffix}`
+              : snippet.slice(0, remainingChars);
+          }
+          remainingChars -= snippet.length;
+          hunks.push({ startLine: startIdx + 1, endLine: i + 1, snippet });
+        }
+        startIdx = -1;
+      }
+    }
+  }
+  return { hunkCount, hunks };
+}
+
+async function readGitBlob(execImpl, repoRoot, ref, relPath) {
+  if (!ref) return { exists: false, buffer: Buffer.alloc(0) };
+  const posixRel = String(relPath ?? "").replaceAll("\\", "/");
+  const res = await execGitRawAllowExit(execImpl, ["show", `${ref}:${posixRel}`], repoRoot);
+  return res.code === 0 ? { exists: true, buffer: res.stdout } : { exists: false, buffer: Buffer.alloc(0) };
+}
+
+async function inspectSingleFileConflict(execImpl, resolvedRoot, {
+  baseSha,
+  targetBranch,
+  sourceBranch,
+  sourceRef,
+  relPath,
+  maxHunksPerFile,
+  maxSnippetChars
+}) {
+  const sourceLabel = sourceBranch ?? sourceRef.slice(0, 8);
+  try {
+    const [baseBlob, oursBlob, theirsBlob] = await Promise.all([
+      readGitBlob(execImpl, resolvedRoot, baseSha, relPath),
+      readGitBlob(execImpl, resolvedRoot, targetBranch, relPath),
+      readGitBlob(execImpl, resolvedRoot, sourceRef, relPath)
+    ]);
+    const conflictType =
+      !baseBlob.exists && oursBlob.exists && theirsBlob.exists
+        ? "add-add"
+        : baseBlob.exists && oursBlob.exists !== theirsBlob.exists
+          ? "modify-delete"
+          : "both-modified";
+    if (baseBlob.buffer.includes(0) || oursBlob.buffer.includes(0) || theirsBlob.buffer.includes(0)) {
+      return { path: relPath, conflictType, hunkCount: 0, hunks: [], note: "binary or non-text conflict" };
+    }
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-wt-conflict-"));
+    try {
+      const baseFile = path.join(tmpDir, "base");
+      const oursFile = path.join(tmpDir, "ours");
+      const theirsFile = path.join(tmpDir, "theirs");
+      fs.writeFileSync(baseFile, baseBlob.buffer);
+      fs.writeFileSync(oursFile, oursBlob.buffer);
+      fs.writeFileSync(theirsFile, theirsBlob.buffer);
+      const mergeRes = await execGitRawAllowExit(
+        execImpl,
+        ["merge-file", "-p", "-L", targetBranch, "-L", "base", "-L", sourceLabel, oursFile, baseFile, theirsFile],
+        resolvedRoot
+      );
+      if (mergeRes.code < 0 || mergeRes.code > 127) {
+        return { path: relPath, conflictType, hunkCount: 0, hunks: [], note: "binary or non-text conflict" };
+      }
+      const parsed = parseConflictHunks(mergeRes.stdout.toString("utf8"), { maxHunksPerFile, maxSnippetChars });
+      const note = parsed.hunkCount === 0 && conflictType === "modify-delete"
+        ? (oursBlob.exists
+            ? `deleted on ${sourceLabel}, modified on ${targetBranch}`
+            : `deleted on ${targetBranch}, modified on ${sourceLabel}`)
+        : undefined;
+      return { path: relPath, conflictType, hunkCount: parsed.hunkCount, hunks: parsed.hunks, ...(note ? { note } : {}) };
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } catch {
+    // catch-ok: 单文件三方冲突解析失败时降级为非文本摘要，保证其余冲突文件继续诊断
+    return { path: relPath, conflictType: "both-modified", hunkCount: 0, hunks: [], note: "binary or non-text conflict" };
+  }
+}
+
+async function inspectPrecheckedConflicts(execImpl, resolvedRoot, {
+  targetBranch,
+  sourceBranch,
+  precheckSourceRef,
+  precheck,
+  maxFiles = 10,
+  maxHunksPerFile = 6,
+  maxSnippetChars = 4000
+}) {
+  const baseRes = await execGitAllowExit(execImpl, ["merge-base", targetBranch, precheckSourceRef], resolvedRoot);
+  const baseSha = baseRes.code === 0 && baseRes.stdout.trim() ? baseRes.stdout.trim() : null;
+  const fileLimit = Math.max(0, Number.isFinite(maxFiles) ? maxFiles : 10);
+  const fileDetails = [];
+  for (const relPath of precheck.conflictedFiles.slice(0, fileLimit)) {
+    fileDetails.push(
+      await inspectSingleFileConflict(execImpl, resolvedRoot, {
+        baseSha,
+        targetBranch,
+        sourceBranch,
+        sourceRef: precheckSourceRef,
+        relPath,
+        maxHunksPerFile,
+        maxSnippetChars
+      })
+    );
+  }
+  return {
+    ok: true,
+    hasConflicts: true,
+    targetBranch,
+    sourceBranch,
+    baseSha,
+    conflictedFiles: precheck.conflictedFiles,
+    conflicts: precheck.conflicts.slice(0, 20),
+    fileDetails
+  };
+}
+
+async function resolveWorktreeRefs(execImpl, resolvedRoot, opts = {}) {
   const targetWorktree = opts.worktreePath
     ? path.resolve(opts.worktreePath)
     : opts.id
@@ -839,6 +984,195 @@ export async function mergeWorktreeBranch(projectRoot, branchOrOptions = {}, may
       ? currentRootBranch
       : "HEAD";
 
+  return {
+    targetWorktree,
+    sourceBranch,
+    sourceHeadSha,
+    currentRootBranch,
+    targetBranch,
+    sourceRef: sourceBranch ?? sourceHeadSha
+  };
+}
+
+/**
+ * 无副作用检查 Worktree 分支与目标分支的合并冲突，并提取三方冲突 hunk 明细（不修改主分支或 worktree）。
+ */
+export async function inspectMergeConflicts(projectRoot, {
+  id,
+  worktreePath: wtPath,
+  branch,
+  targetBranch: rawTargetBranch,
+  autoCommit = true,
+  maxFiles = 10,
+  maxHunksPerFile = 6,
+  maxSnippetChars = 4000,
+  execImpl = execFile
+} = {}) {
+  const resolvedRoot = path.resolve(projectRoot);
+  if (!(await isGitRepository(resolvedRoot, { execImpl }))) {
+    throw new Error(`Not a git repository: ${resolvedRoot}`);
+  }
+  const { targetWorktree, sourceBranch, targetBranch, sourceRef } = await resolveWorktreeRefs(execImpl, resolvedRoot, {
+    id,
+    worktreePath: wtPath,
+    branch,
+    targetBranch: rawTargetBranch
+  });
+
+  let precheckSourceRef = sourceRef;
+  if (autoCommit && targetWorktree && fs.existsSync(targetWorktree)) {
+    const dirtyInfo = await inspectWorktreeDirty(targetWorktree, { execImpl });
+    if (dirtyInfo.dirty) {
+      precheckSourceRef = await buildEphemeralDirtyCommit(execImpl, targetWorktree, "chore(swarm): ephemeral conflict inspection");
+    }
+  }
+
+  const precheck = await runMergeTreePrecheck(execImpl, resolvedRoot, targetBranch, precheckSourceRef);
+  if (precheck.ok) {
+    return { ok: true, hasConflicts: false, targetBranch, sourceBranch, baseSha: null, conflictedFiles: [], conflicts: [], fileDetails: [] };
+  }
+  return await inspectPrecheckedConflicts(execImpl, resolvedRoot, {
+    targetBranch,
+    sourceBranch,
+    precheckSourceRef,
+    precheck,
+    maxFiles,
+    maxHunksPerFile,
+    maxSnippetChars
+  });
+}
+
+/**
+ * 将目标分支安全同步进隔离 Worktree（先做无副作用 `merge-tree` 冲突预检，冲突时绝不脏化或半 rebase worktree）。
+ */
+export async function syncWorktreeBranch(projectRoot, {
+  id,
+  worktreePath: wtPath,
+  branch,
+  targetBranch: rawTargetBranch,
+  strategy = "rebase",
+  autoCommit = true,
+  commitMessage,
+  execImpl = execFile
+} = {}) {
+  if (strategy !== "rebase" && strategy !== "merge") {
+    throw new Error(`Invalid sync strategy "${String(strategy)}": expected "rebase" or "merge"`);
+  }
+  const resolvedRoot = path.resolve(projectRoot);
+  if (!(await isGitRepository(resolvedRoot, { execImpl }))) {
+    throw new Error(`Not a git repository: ${resolvedRoot}`);
+  }
+  const { targetWorktree, sourceBranch, targetBranch, sourceRef } = await resolveWorktreeRefs(execImpl, resolvedRoot, {
+    id,
+    worktreePath: wtPath,
+    branch,
+    targetBranch: rawTargetBranch
+  });
+  if (!targetWorktree || !fs.existsSync(targetWorktree)) {
+    throw new Error("syncWorktreeBranch requires an existing worktreePath");
+  }
+
+  const message = String(commitMessage ?? `chore(swarm): checkpoint ${sourceBranch ?? "worktree"} before sync`).trim();
+  const dirtyInfo = await inspectWorktreeDirty(targetWorktree, { execImpl });
+  let precheckSourceRef = sourceRef;
+  let needsAutoCommit = false;
+  if (dirtyInfo.dirty) {
+    if (!autoCommit) {
+      return {
+        ok: false,
+        synced: false,
+        conflicted: false,
+        dirty: true,
+        dirtyFiles: dirtyInfo.files,
+        strategy,
+        sourceBranch,
+        targetBranch,
+        error: "Worktree has uncommitted changes; commit them or pass autoCommit: true",
+        summary: `Worktree has ${dirtyInfo.files.length} uncommitted file(s)`
+      };
+    }
+    precheckSourceRef = await buildEphemeralDirtyCommit(execImpl, targetWorktree, message);
+    needsAutoCommit = true;
+  }
+
+  const precheck = await runMergeTreePrecheck(execImpl, resolvedRoot, targetBranch, precheckSourceRef);
+  if (!precheck.ok) {
+    const inspection = await inspectPrecheckedConflicts(execImpl, resolvedRoot, {
+      targetBranch,
+      sourceBranch,
+      precheckSourceRef,
+      precheck
+    });
+    return {
+      ok: false,
+      synced: false,
+      conflicted: true,
+      strategy,
+      sourceBranch,
+      targetBranch,
+      conflictedFiles: inspection.conflictedFiles,
+      conflicts: inspection.conflicts,
+      conflictDetails: inspection.fileDetails,
+      error: `Sync conflict precheck failed: ${inspection.conflictedFiles.join(", ") || inspection.conflicts[0] || "conflicts detected"}`,
+      summary: `Sync conflict precheck failed (${inspection.conflictedFiles.length || inspection.conflicts.length} conflict(s))`
+    };
+  }
+
+  if (needsAutoCommit) {
+    await execGit(execImpl, ["add", "-A"], targetWorktree);
+    await execGit(execImpl, ["commit", "-m", message], targetWorktree);
+  }
+
+  const syncArgs = strategy === "rebase" ? ["rebase", targetBranch] : ["merge", "--no-edit", targetBranch];
+  const syncRes = await execGitAllowExit(execImpl, syncArgs, targetWorktree);
+  if (syncRes.code !== 0) {
+    await execGitAllowExit(execImpl, [strategy, "--abort"], targetWorktree);
+    const conflictText = syncRes.stderr.trim() || syncRes.stdout.trim() || `git ${strategy} failed`;
+    return {
+      ok: false,
+      synced: false,
+      conflicted: true,
+      strategy,
+      sourceBranch,
+      targetBranch,
+      conflictedFiles: precheck.conflictedFiles,
+      conflicts: [conflictText],
+      conflictDetails: [],
+      error: `${strategy === "rebase" ? "Rebase" : "Merge"} sync with ${targetBranch} failed and was aborted cleanly`,
+      summary: `${strategy === "rebase" ? "Rebase" : "Merge"} sync conflict with ${targetBranch} (aborted)`
+    };
+  }
+
+  const headSha = (await execGit(execImpl, ["rev-parse", "HEAD"], targetWorktree)).stdout.trim();
+  return {
+    ok: true,
+    synced: true,
+    conflicted: false,
+    strategy,
+    sourceBranch,
+    targetBranch,
+    headSha,
+    summary: `Synced ${sourceBranch ?? headSha.slice(0, 8)} with ${targetBranch} via ${strategy} (${headSha.slice(0, 8)})`
+  };
+}
+
+/**
+ * 安全合并 Worktree 分支到主分支：强制先执行 `git merge-tree` 无副作用冲突预检。
+ * 支持 `mode: "merge" | "squash" | "ff-only"`、`dryRun` 预检及 `autoCommit` 临时提交。
+ */
+export async function mergeWorktreeBranch(projectRoot, branchOrOptions = {}, maybeOptions = {}) {
+  const opts = typeof branchOrOptions === "string"
+    ? { ...maybeOptions, branch: branchOrOptions }
+    : (branchOrOptions ?? {});
+  const execImpl = opts.execImpl ?? execFile;
+  const resolvedRoot = path.resolve(projectRoot);
+  if (!(await isGitRepository(resolvedRoot, { execImpl }))) {
+    throw new Error(`Not a git repository: ${resolvedRoot}`);
+  }
+
+  let { targetWorktree, sourceBranch, sourceHeadSha, currentRootBranch, targetBranch, sourceRef } =
+    await resolveWorktreeRefs(execImpl, resolvedRoot, opts);
+
   const dryRun = opts.dryRun === true;
   const autoCommit = opts.autoCommit === true;
   const mode =
@@ -847,7 +1181,6 @@ export async function mergeWorktreeBranch(projectRoot, branchOrOptions = {}, may
       : "merge";
   const commitMessage = String(opts.commitMessage ?? `chore(swarm): merge ${sourceBranch ?? "worktree"}`).trim();
 
-  let sourceRef = sourceBranch ?? sourceHeadSha;
   let precheckSourceRef = sourceRef;
   let needsAutoCommit = false;
   if (targetWorktree && fs.existsSync(targetWorktree)) {
@@ -878,6 +1211,18 @@ export async function mergeWorktreeBranch(projectRoot, branchOrOptions = {}, may
 
   const precheck = await runMergeTreePrecheck(execImpl, resolvedRoot, targetBranch, precheckSourceRef);
   if (!precheck.ok) {
+    let conflictDetails;
+    try {
+      const inspection = await inspectPrecheckedConflicts(execImpl, resolvedRoot, {
+        targetBranch,
+        sourceBranch,
+        precheckSourceRef,
+        precheck
+      });
+      conflictDetails = inspection.fileDetails;
+    } catch {
+      // catch-ok: 冲突详情解析失败不影响既有 merge-tree 冲突阻断返回值
+    }
     return {
       ok: false,
       merged: false,
@@ -886,6 +1231,7 @@ export async function mergeWorktreeBranch(projectRoot, branchOrOptions = {}, may
       conflicted: true,
       conflicts: precheck.conflicts.slice(0, 20),
       conflictedFiles: precheck.conflictedFiles,
+      ...(conflictDetails ? { conflictDetails } : {}),
       sourceBranch,
       targetBranch,
       error: `Merge conflict precheck failed: ${precheck.conflictedFiles.join(", ") || precheck.conflicts[0] || "conflicts detected"}`,

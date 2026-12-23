@@ -3,10 +3,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { DREAM_DEFAULTS, MEMORY_LIMITS } from "#protocol/memory-port";
 import { detectMemoryDrift } from "./drift.mjs";
-import { readMemoryIndex, scanMemoryFiles } from "./scanner.mjs";
+import {
+  appendDreamHistoryEntry,
+  capturePreDreamSnapshot,
+  listDreamHistory,
+  rollbackDreamCycle,
+  validateDreamCommand
+} from "./dream-guard.mjs";
+import { assertMemoryPathInside } from "./paths.mjs";
+import { parseFrontmatter, readMemoryIndex, scanMemoryFiles } from "./scanner.mjs";
 import { atomicWriteFile, ensureMemoryLayout, executeMemoryCommand, withMemoryWriteLock } from "./store.mjs";
 import { listTranscriptSessions, readRecentTranscripts } from "./transcripts.mjs";
 import { buildWikiGraph, collectFileTargetKeys, rewriteWikiLinksInContent } from "./wiki-graph.mjs";
+
+export { validateDreamCommand, listDreamHistory, rollbackDreamCycle };
 
 const DREAM_STATE_FILE = ".dream-state.json";
 const DREAM_LOCK_FILE = ".dream.lock";
@@ -368,11 +378,24 @@ function deterministicConsolidation(memoryRoot, files, { nowMs }) {
     groups.set(key, list);
   }
 
+  const dedupFilesByPath = new Map(files.map((f) => [f.relPath, f]));
+  const isProtectedDedupTarget = (file) =>
+    !validateDreamCommand(
+      { command: "delete", path: file.relPath },
+      { memoryRoot, existingFilesByPath: dedupFilesByPath }
+    ).ok;
+
   for (const group of groups.values()) {
     if (group.length <= 1) continue;
-    group.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath));
+    group.sort((a, b) => {
+      const aProt = isProtectedDedupTarget(a) ? 1 : 0;
+      const bProt = isProtectedDedupTarget(b) ? 1 : 0;
+      if (aProt !== bProt) return bProt - aProt;
+      return b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath);
+    });
     const keeper = group[0];
     for (const staleDup of group.slice(1)) {
+      if (isProtectedDedupTarget(staleDup)) continue;
       const delRes = executeMemoryCommand(
         memoryRoot,
         { command: "delete", path: staleDup.relPath },
@@ -541,12 +564,97 @@ export async function runDreamCycle(
       turnsSampled: transcripts.reduce((sum, item) => sum + item.turnCount, 0)
     };
 
-    // Phase 3: Consolidate（可选轻量模型整合 + 确定性去重、反向断链修复与时间锚点检测）
+    // Phase 3: Consolidate（先快照再执行受守卫保护的模型整合 + 确定性去重、反向断链修复与时间锚点检测）
+    const prevState = readJsonFileSafe(path.join(resolvedRoot, DREAM_STATE_FILE));
+    const cycleId = Number(prevState?.cycles ?? 0) + 1;
+    const snapshot = capturePreDreamSnapshot(resolvedRoot, cycleId, { nowMs });
+    const allowedSessionIds = transcripts
+      .map((t) => t.sessionId)
+      .filter((id) => typeof id === "string" && id.trim().length > 0);
+    const existingFilesByPath = new Map(initialFiles.map((f) => [f.relPath, f]));
+    const preExistingPaths = new Set(initialFiles.map((f) => f.relPath));
+    const appliedCommands = [];
+    const rejectedCommands = [];
+    const createdPathsSet = new Set();
+
     let modelApplied = false;
     let modelActions = 0;
     if (typeof consolidateModel === "function") {
-      // 透传 cwd 激活 create 时的自动 anchorCommit 锚定
-      const boundExecute = (cmd) => executeMemoryCommand(resolvedRoot, cmd, { cwd, now: () => nowMs });
+      const boundExecute = (cmd) => {
+        const verdict = validateDreamCommand(cmd, {
+          memoryRoot: resolvedRoot,
+          cwd,
+          cycleId,
+          allowedSessionIds,
+          existingFilesByPath,
+          nowMs
+        });
+        if (!verdict.ok) {
+          rejectedCommands.push({
+            command: cmd?.command,
+            path: cmd?.path ?? cmd?.old_path,
+            reason: verdict.reason,
+            details: verdict
+          });
+          return {
+            ok: false,
+            code: "DREAM_GUARD_REJECTED",
+            reason: verdict.reason,
+            error: verdict.error
+          };
+        }
+        const res = executeMemoryCommand(resolvedRoot, verdict.command, { cwd, now: () => nowMs });
+        if (res.ok) {
+          if (verdict.command.command === "create") {
+            const parsed = parseFrontmatter(verdict.command.file_text, verdict.relPath);
+            existingFilesByPath.set(verdict.relPath, {
+              ...parsed,
+              relPath: verdict.relPath,
+              raw: verdict.command.file_text
+            });
+            if (!preExistingPaths.has(verdict.relPath)) {
+              createdPathsSet.add(verdict.relPath);
+            }
+            appliedCommands.push({
+              command: "create",
+              path: verdict.relPath,
+              dreamVerified: verdict.dreamVerified
+            });
+          } else if (verdict.command.command === "delete") {
+            existingFilesByPath.delete(verdict.relPath);
+            appliedCommands.push({ command: "delete", path: verdict.relPath });
+          } else if (verdict.command.command === "rename") {
+            const prevEntry = existingFilesByPath.get(verdict.oldRelPath);
+            existingFilesByPath.delete(verdict.oldRelPath);
+            if (prevEntry) {
+              existingFilesByPath.set(verdict.relPath, { ...prevEntry, relPath: verdict.relPath });
+            }
+            if (!preExistingPaths.has(verdict.relPath)) {
+              createdPathsSet.add(verdict.relPath);
+            }
+            appliedCommands.push({
+              command: "rename",
+              oldPath: verdict.oldRelPath,
+              path: verdict.relPath
+            });
+          } else {
+            try {
+              const target = assertMemoryPathInside(resolvedRoot, verdict.relPath);
+              const freshRaw = fs.readFileSync(target.realPath, "utf8");
+              const parsed = parseFrontmatter(freshRaw, verdict.relPath);
+              existingFilesByPath.set(verdict.relPath, {
+                ...parsed,
+                relPath: verdict.relPath,
+                raw: freshRaw
+              });
+            } catch {
+              // catch-ok: refresh cache best-effort; validation falls back to disk if missing
+            }
+            appliedCommands.push({ command: verdict.command.command, path: verdict.relPath });
+          }
+        }
+        return res;
+      };
       const modelResult = await consolidateModel({
         orient,
         files: initialFiles.map((f) => ({
@@ -625,9 +733,14 @@ export async function runDreamCycle(
       };
     });
 
+    const createdPaths = [...createdPathsSet];
     const consolidate = {
+      cycleId,
+      snapshotId: snapshot.snapshotId,
       modelApplied,
       modelActions,
+      rejectedActions: rejectedCommands.length,
+      rejectedCommands,
       dedupedCount: detResult.dedupedPaths.length,
       dedupedPaths: detResult.dedupedPaths,
       repairedBrokenLinks,
@@ -636,25 +749,40 @@ export async function runDreamCycle(
     };
 
     const stats = {
+      cycleId,
+      snapshotId: snapshot.snapshotId,
       totalMemories: finalFiles.length,
       notesCount: finalFiles.filter((f) => f.area !== "wiki").length,
       wikiCount: finalFiles.filter((f) => f.area === "wiki").length,
       brokenLinks: finalGraph.brokenLinks.length,
       indexLines: rebuiltIndex.rawLines,
-      indexBytes: rebuiltIndex.rawBytes
+      indexBytes: rebuiltIndex.rawBytes,
+      rejectedActions: rejectedCommands.length,
+      rejectedCommands
     };
 
-    const prevState = readJsonFileSafe(path.join(resolvedRoot, DREAM_STATE_FILE));
     const nextState = {
       lastDreamAt: new Date(nowMs).toISOString(),
       lastDreamMs: nowMs,
-      cycles: Number(prevState?.cycles ?? 0) + 1,
+      cycles: cycleId,
       lastStats: stats
     };
     atomicWriteFile(
       path.join(resolvedRoot, DREAM_STATE_FILE),
       `${JSON.stringify(nextState, null, 2)}\n`
     );
+    appendDreamHistoryEntry(resolvedRoot, {
+      kind: "dream_cycle",
+      cycleId,
+      timestamp: new Date(nowMs).toISOString(),
+      snapshotId: snapshot.snapshotId,
+      snapshotDir: snapshot.snapshotDir,
+      appliedCommands,
+      rejectedCommands,
+      createdPaths,
+      dedupedPaths: detResult.dedupedPaths,
+      driftedNotes
+    });
 
     return {
       ok: true,

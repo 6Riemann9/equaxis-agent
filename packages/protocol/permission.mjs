@@ -1229,7 +1229,7 @@ export function evaluateDesktopPermissionMode({
     const isReadOnlyAstRename = name === "ast_rename" && safeInput.apply !== true;
     const isReadOnlyMemory = name === "memory" && safeInput.command === "view";
     const isInMemoryLsp = (name === "lsp_probe" || name === "dap_probe") && safeInput.mode !== "process";
-    const isReadOnlySwarm = name === "swarm" && (safeInput.action === "status" || safeInput.action === "models" || safeInput.action === "diff");
+    const isReadOnlySwarm = name === "swarm" && (safeInput.action === "status" || safeInput.action === "models" || safeInput.action === "diff" || safeInput.action === "conflicts");
 
     if ((name === "schedule_manage" && safeInput.action === "list") || PLAN_READ_ONLY_TOOLS.has(name) || isReadOnlyAstRename || isReadOnlyMemory || isInMemoryLsp || isReadOnlySwarm) {
       return {

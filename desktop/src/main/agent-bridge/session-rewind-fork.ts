@@ -12,6 +12,7 @@ import type {
   SessionRewindResult
 } from "../../shared/protocol.js";
 import { readDesktopSettings } from "../desktop-settings.js";
+import { importRepoModule } from "../paths.js";
 import { validatePermissionModeChange } from "../permission-modes.js";
 import { mapSessionMessagesToChat } from "./message-mapper.js";
 import {
@@ -179,10 +180,56 @@ export async function sessionRewindOperation(
       .slice(0, 48) || "manual";
   const backupPath = `${target.resolvedPath}.rewind-${safeTag}-${Date.now()}.bak`;
 
+  const sessionCwd =
+    typeof parsed.header.cwd === "string" && parsed.header.cwd.trim()
+      ? parsed.header.cwd.trim()
+      : typeof params?.cwd === "string" && params.cwd.trim()
+        ? path.resolve(params.cwd)
+        : "";
+  const keptEntryIds = new Set(
+    truncatedEntries
+      .map((entry) => entry.id)
+      .filter((id): id is string => typeof id === "string" && id.length > 0)
+  );
+  const removedEntryIds = parsed.entries
+    .map((entry) => entry.id)
+    .filter((id): id is string => typeof id === "string" && id.length > 0 && !keptEntryIds.has(id));
+  let cutoffTimestampMs: number | null = hasBeforeTimestamp ? params.beforeTimestampMs! : null;
+  if (cutoffTimestampMs === null) {
+    for (let i = truncatedEntries.length - 1; i >= 0; i -= 1) {
+      const ts = extractEntryTimestampMs(truncatedEntries[i]);
+      if (ts !== null) {
+        cutoffTimestampMs = ts;
+        break;
+      }
+    }
+  }
+
   fs.copyFileSync(target.resolvedPath, backupPath);
   const nextContent = serializeSessionJsonl(parsed.header, repairedEntries);
   atomicWriteTextFileSync(target.resolvedPath, nextContent);
   clearSessionReadRangeCache(target.resolvedPath);
+
+  if (sessionCwd && (removedEntryIds.length > 0 || cutoffTimestampMs !== null)) {
+    try {
+      const memoryMod = await importRepoModule<{
+        syncSessionMemoryRewind?: (args: {
+          cwd: string;
+          sessionId: string;
+          cutoffTimestampMs: number | null;
+          removedEntryIds: string[];
+        }) => unknown;
+      }>("packages/memory/index.mjs", ctx.repoRoot);
+      await memoryMod.syncSessionMemoryRewind?.({
+        cwd: sessionCwd,
+        sessionId: parsed.header.id || target.sessionId,
+        cutoffTimestampMs,
+        removedEntryIds
+      });
+    } catch {
+      // catch-ok: 记忆回滚同步尽力而为，不阻断会话 JSONL 回滚主流程
+    }
+  }
 
   await ctx.onSessionFileChanged?.(target.resolvedPath);
   const detail = await ctx.sessionsRead({ sessionPath: target.resolvedPath });
@@ -260,6 +307,23 @@ export async function sessionForkOperation(
   }
 
   const repairedEntries = repairParentChain(selectedEntries);
+  let forkPointEntryId: string | null = null;
+  let forkPointTimestampMs: number | null = hasUpToTimestamp ? params.upToTimestampMs! : null;
+  if (repairedEntries.length > 0) {
+    const lastSelected = repairedEntries[repairedEntries.length - 1];
+    if (typeof lastSelected?.id === "string" && lastSelected.id) {
+      forkPointEntryId = lastSelected.id;
+    }
+    if (forkPointTimestampMs === null) {
+      for (let i = repairedEntries.length - 1; i >= 0; i -= 1) {
+        const ts = extractEntryTimestampMs(repairedEntries[i]);
+        if (ts !== null) {
+          forkPointTimestampMs = ts;
+          break;
+        }
+      }
+    }
+  }
   const newSessionId = crypto.randomUUID();
   const nowIso = new Date().toISOString();
   const fileTimestamp = nowIso.replace(/[:.]/g, "-");
@@ -293,6 +357,29 @@ export async function sessionForkOperation(
   }
 
   atomicWriteTextFileSync(newPath, serializeSessionJsonl(newHeader, finalEntries));
+
+  if (sessionCwd && parentSessionId) {
+    try {
+      const memoryMod = await importRepoModule<{
+        syncSessionMemoryFork?: (args: {
+          cwd: string;
+          parentSessionId: string;
+          childSessionId: string;
+          forkPointTimestampMs: number | null;
+          forkPointEntryId: string | null;
+        }) => unknown;
+      }>("packages/memory/index.mjs", ctx.repoRoot);
+      await memoryMod.syncSessionMemoryFork?.({
+        cwd: sessionCwd,
+        parentSessionId,
+        childSessionId: newSessionId,
+        forkPointTimestampMs,
+        forkPointEntryId
+      });
+    } catch {
+      // catch-ok: 记忆分叉同步尽力而为，不阻断会话 JSONL 分叉主流程
+    }
+  }
 
   ctx.authorizedSessionPaths.add(newPath);
   ctx.sessionFiles.set(newSessionId, newPath);

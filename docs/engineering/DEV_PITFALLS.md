@@ -388,6 +388,13 @@
    - **`npm 12+` `npm pack --json` 格式变化**：`npm 12` 输出对象 `{ "<pkg>": { filename, files } }` 而非数组 `[{ ... }]`，`src/productization.mjs#packFilePaths` 与打包测试须兼容数组、直出对象与包名映射对象三种形态。
    - **LRU 排队豁免与孤立编辑草稿对齐**：`collectQueueExemptSessionIds` 按 `queuedPromptsBySession` 与活跃 `queueHolds` 豁免，避免无队列无 Hold 的孤立 `queueEditDraftsBySession` 永远逃避 LRU 淘汰。
 
+### 阶段性闭环与防回归红线（2026-12-22 记忆血缘、Dream 防失真与 Swarm 冲突闭环）
+
+1. **只读记忆 API 与未初始化 `memoryRoot` 同步钩子必须保持零磁盘副作用**：`readBranchLineage`、`computeBranchVisibility`、`listDreamHistory`、`rewindTranscriptTurns`、`forkTranscriptTurns` 以及 `syncSessionMemoryRewind` / `syncSessionMemoryFork` 在 `memoryRoot` 或目标文件不存在时严禁创建目录或写入任何状态文件。
+2. **分支可见性永不自动隐藏历史遗留、已晋升或 Dream 笔记**：`computeBranchVisibility` 仅屏蔽被 Rewind 隔离（`quarantinedByRewind: true`）、兄弟/后代未晋升或同会话已弃用 `branchEntryIds` 产生的笔记；无 `sourceSession` 的存量笔记、`promoted: true` 笔记及 `sourceKind: dream` 笔记必须始终保持可见。
+3. **Dreaming 强校验 `relatedFiles`、保护 `pinned`/人工笔记并保留运行前快照回滚**：`dream-guard.mjs` 拦截虚构 `relatedFiles`/`sourceSessions`、空正文、直写 `MEMORY.md` 或点路径及删改 `pinned: true`/`sourceKind: human` 笔记（未验证笔记标记 `dreamVerified: false` 并在召回附 `[dream-unverified]` 提示）；快照备份与回滚全链路走 `lstatSync` 防符号链接穿透，仅删除当轮新建且不在快照清单中的文件。
+4. **Swarm 冲突检查与冲突态同步绝不改写主分支或遗留半 rebase 脏工作树**：`inspectMergeConflicts` 只读调用 `git merge-tree` 与临时目录 `git merge-file` 并对 hunk 片段全量脱敏；`syncWorktreeBranch` 与 `mergeWorktreeBranch` 在预检冲突或脏树拒批时严禁落盘修改，仅通过 `conflictReport` / `notifyOnConflict` 引导对应 Worker 在隔离工作树内解决。
+
 ---
 
 ### 待拍板产品边界（Observations）

@@ -51,6 +51,24 @@ Equaxis 采用完全基于 Node.js 的本地双轨记忆与检索架构：由微
    - **剪枝（Prune）**：清理过时、冲突或被新事实替代的冗余记录；
    - **重建（Refresh）**：同步更新 `wiki/` 概念图谱与 `MEMORY.md` 入口索引。
 
+### 2.3 Session Fork / Rewind 分支血缘与防串味
+
+由 `packages/memory/branch-lineage.mjs`、`packages/memory/transcripts.mjs` 与 `desktop/src/main/agent-bridge/session-rewind-fork.ts` 协同维护，隔离多分支会话间的未晋升记忆：
+
+- **血缘账本（`.branch-lineage.json`）**：以 dot 前缀落盘（天然避开 `notes/` 常规扫描），记录分叉父子边（`sessions`：`parentSessionId` / `forkPointTimestampMs` / `forkPointEntryId`）与笔记来源元数据（`notes`：`sourceSession`、`sourceEntryId`、`createdAtMs`、`promoted`、`quarantinedByRewind`）；
+- **Session Rewind 同步回滚与隔离**：回溯会话时调用 `rewindTranscriptTurns` 原子截断本会话转录（按 `removedEntryIds` / `cutoffTimestampMs` 过滤），并将尾部未晋升笔记隔离备份至 `.rewind-quarantine/<safeSession>-<ts>/<relPath>` 后移除活跃文件、标记 `quarantinedByRewind: true`（已晋升笔记保留不变，`memoryRoot` 未初始化时零磁盘副作用）；
+- **Session Fork 分叉与可见性过滤**：分叉时记录父子边并由 `forkTranscriptTurns` 复制分叉点前转录；召回阶段通过 `computeBranchVisibility` 屏蔽兄弟/后代分支未晋升笔记及 `session_tree` 同会话已弃用分支（`branchEntryIds` 不命中）笔记；无 `sourceSession` 的历史遗留笔记、已晋升笔记与 Dream 生成笔记永远不会被自动隐藏；
+- **显式晋升**：执行 `/memory promote <relPath>` 将指定分支笔记晋升为项目共享记忆，同步更新 `.branch-lineage.json` 与笔记 YAML frontmatter 中的 `promoted: true`。
+
+### 2.4 Dreaming 防失真门禁与一键回滚
+
+`packages/memory/dream-guard.mjs` 协同 `packages/memory/dreamer.mjs` 为 **Dreaming** 增加写前核验、来源标记与运行前快照回滚：
+
+- **防失真与保护门禁（`validateDreamCommand`）**：拦截直写 `MEMORY.md` 或 dot 路径、虚构 `relatedFiles`（`hallucinated_related_file`）、伪造 `sourceSessions`（`hallucinated_source_session`）与空/过短正文（`empty_or_trivial_body`）；禁止删除或破坏性擦除/重命名 `pinned: true` 及 `sourceKind: human` 的人工保护笔记；
+- **强制来源标记与未验证提示**：新建 Dream 笔记自动写入 `sourceKind: dream`、`dreamCycle`、`sourceSessions` 与 `dreamVerified`（仅在提供 `cwd` 且全部 `relatedFiles` 存在并完成 `anchorCommit` 锚定时为 `true`；召回 `dreamVerified: false` 的笔记时附加 `[dream-unverified]` 提示）；
+- **运行前快照与审计流水**：每轮整理前由 `capturePreDreamSnapshot` 将 `MEMORY.md` 及 `notes/`、`wiki/` 备份至 `.dream-snapshots/cycle-<cycleId>-<ts>/`（保留上限 `10` 份，跳过符号链接），并向 `.dream-history.jsonl` 追加 `appliedCommands`、`rejectedCommands` 与 `createdPaths`；
+- **历史查询与回滚**：支持 `/memory-dream history` 查看巩固与回滚记录，以及 `/memory-dream rollback [cycleId]` 调用 `rollbackDreamCycle` 原子恢复快照文件、移除当轮新建笔记（经 `lstatSync` 校验拒绝跟随符号链接）。
+
 ---
 
 ## 3. M14 会话全文检索层（SQLite FTS5）
