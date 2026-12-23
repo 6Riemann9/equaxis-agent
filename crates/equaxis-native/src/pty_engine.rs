@@ -338,13 +338,46 @@ mod unix_pgid {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn kill_remaining_session_members(sid: i32) {
+        extern "C" {
+            fn proc_listallpids(buffer: *mut std::ffi::c_void, buffersize: i32) -> i32;
+            fn getsid(pid: i32) -> i32;
+        }
+        let self_pid = std::process::id() as i32;
+        let est = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+        if est <= 0 {
+            return;
+        }
+        let mut pids = vec![0i32; (est as usize).saturating_add(64)];
+        let Ok(buf_bytes) = i32::try_from(pids.len().saturating_mul(std::mem::size_of::<i32>()))
+        else {
+            return;
+        };
+        let count = unsafe { proc_listallpids(pids.as_mut_ptr().cast(), buf_bytes) };
+        if count <= 0 {
+            return;
+        }
+        let n = (count as usize).min(pids.len());
+        for &pid in &pids[..n] {
+            if pid <= 0 || pid == self_pid {
+                continue;
+            }
+            if unsafe { getsid(pid) } == sid {
+                unsafe {
+                    let _ = kill(pid, SIGKILL);
+                }
+            }
+        }
+    }
+
     pub(super) fn kill_process_group(pgid: i32) {
         if pgid > 0 {
             unsafe {
                 // portable-pty calls setsid() in the spawned child, so child PID == PGID == SID.
                 let _ = kill(-pgid, SIGKILL);
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             kill_remaining_session_members(pgid);
         }
     }
@@ -1699,7 +1732,7 @@ mod tests {
             })
             .expect("spawn pty shell");
 
-        let cmd = "sleep 30 &\nprintf '\\nGPID_MARK=%s\\n' \"$!\"\nwait\n";
+        let cmd = "sleep 30 &\ngpid=$!\nprintf '\\nGPID_MARK=%s\\n' \"$gpid\"\nwait\n";
         manager
             .write(PtyWriteParams {
                 id: spawned.id.clone(),

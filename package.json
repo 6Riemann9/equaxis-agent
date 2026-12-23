@@ -104,6 +104,7 @@
     "typebox": "^1.1.38"
   },
   "overrides": {
+    "axios": ">=1.23.0",
     "follow-redirects": ">=1.16.3",
     "minimatch": ">=11.0.10",
     "semver": ">=7.8.6"
