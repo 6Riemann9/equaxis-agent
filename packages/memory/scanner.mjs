@@ -113,13 +113,17 @@ export function parseFrontmatter(raw, relPath = "") {
         }
         const key = kvMatch[1].trim();
         const val = kvMatch[2].trim();
-        if (!val && (["tags","links","relatedFiles","related_files"].includes(key))) {
+        const listKeys = ["tags", "links", "relatedFiles", "related_files", "sourceSessions"];
+        if (!val && listKeys.includes(key)) {
           meta[key] = [];
           currentArrayKey = key;
-        } else if (["tags","links","relatedFiles","related_files"].includes(key)) {
-          if (key==="relatedFiles" || key==="related_files") {
-            try { meta[key]=JSON.parse(val); }
-            catch { meta[key]=parseListValue(val); }
+        } else if (listKeys.includes(key)) {
+          if (key === "relatedFiles" || key === "related_files" || key === "sourceSessions") {
+            try { meta[key] = JSON.parse(val); }
+            catch {
+              // catch-ok: 非严格 JSON 数组时回退到宽松 YAML 列表分割解析
+              meta[key] = parseListValue(val);
+            }
           } else meta[key] = parseListValue(val);
           currentArrayKey = null;
         } else {
@@ -145,10 +149,12 @@ export function parseFrontmatter(raw, relPath = "") {
     : "";
   const tags = Array.isArray(meta.tags) ? meta.tags : [];
   const links = Array.isArray(meta.links) ? meta.links : [];
+  const lineageMeta = extractOptionalLineageFields(meta);
 
   return {
     hasFrontmatter,
     ...cleanAnchors(meta),
+    ...lineageMeta,
     name,
     description,
     type,
@@ -159,6 +165,54 @@ export function parseFrontmatter(raw, relPath = "") {
     links,
     body
   };
+}
+
+function parseStrictBoolean(value) {
+  if (typeof value === "boolean") return value;
+  if (typeof value !== "string") return undefined;
+  const lower = value.trim().toLowerCase();
+  if (lower === "true") return true;
+  if (lower === "false") return false;
+  return undefined;
+}
+
+function parsePositiveInt(value) {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  }
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function extractOptionalLineageFields(meta) {
+  const out = {};
+  if (typeof meta?.sourceSession === "string" && meta.sourceSession.trim()) {
+    out.sourceSession = meta.sourceSession.trim();
+  }
+  if (typeof meta?.sourceEntryId === "string" && meta.sourceEntryId.trim()) {
+    out.sourceEntryId = meta.sourceEntryId.trim();
+  }
+  if (typeof meta?.sourceKind === "string" && meta.sourceKind.trim()) {
+    out.sourceKind = meta.sourceKind.trim();
+  }
+  if (Array.isArray(meta?.sourceSessions)) {
+    const cleaned = meta.sourceSessions
+      .map((item) => (typeof item === "string" ? item.trim() : ""))
+      .filter(Boolean);
+    if (cleaned.length > 0) out.sourceSessions = cleaned;
+  }
+  const dreamCycle = parsePositiveInt(meta?.dreamCycle);
+  if (dreamCycle !== undefined) out.dreamCycle = dreamCycle;
+  const dreamVerified = parseStrictBoolean(meta?.dreamVerified);
+  if (dreamVerified !== undefined) out.dreamVerified = dreamVerified;
+  const promoted = parseStrictBoolean(meta?.promoted);
+  if (promoted !== undefined) out.promoted = promoted;
+  const pinned = parseStrictBoolean(meta?.pinned);
+  if (pinned !== undefined) out.pinned = pinned;
+  return out;
 }
 
 /**
@@ -361,6 +415,7 @@ export function scanMemoryFiles(
       area: areaOfRelPath(relPath),
       hasFrontmatter: parsed.hasFrontmatter,
       ...cleanAnchors(parsed),
+      ...extractOptionalLineageFields(parsed),
       name: parsed.name,
       description: parsed.description,
       type: parsed.type,

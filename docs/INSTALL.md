@@ -10,7 +10,7 @@
 | **npm 公开注册表** | **`0.3.6`** | `npm install -g equaxis-agent` 当前实际拉取的已发布 CLI 版本（待 `v1.5.0` 正式 Tag 发布时由 `release.yml` 同步推新） |
 | **GitHub Releases 预发布** | **`v1.0.0-rc.1`** | 当前公开可见的桌面端预发布构建（unsigned `-rc` 产物；下方 `1.5.0` 文件名与签名为 `v1.5.0` 正式发布后的模板） |
 
-Equaxis 以纯 Node.js（ESM）为主体，提供 **CLI / TUI 2.0**、**Electron Desktop 工作台**（含可选 Rust 原生沙箱与向量辅助底座 `equaxis-native`）以及 **自托管 Hub Daemon** 三种形态。
+Equaxis 以纯 Node.js（ESM）为主体，提供 **CLI / TUI 2.0**、**Electron Desktop 工作台**（含可选 Rust 原生沙箱与文件系统/PTY/检查点辅助底座 `equaxis-native`）以及 **自托管 Hub Daemon** 三种形态。
 
 ---
 
@@ -21,7 +21,7 @@ Equaxis 以纯 Node.js（ESM）为主体，提供 **CLI / TUI 2.0**、**Electron
 | Node.js | `>= 22.19.0`（推荐 `24.x` LTS） | `package.json#engines` 硬约束，CLI 与四包微内核零 Python 依赖 |
 | npm | 随 Node.js 22+ 附带 | 执行 `--strict-lockfile` 依赖对齐与 `npm run equaxis` |
 | Git | `>= 2.30` | Worktree 隔离、Shadow Git Checkpoint 与 Swarm 分支合入所需 |
-| Rust toolchain *(可选)* | 稳定版 `cargo` / `rustc` | 仅从源码编译 `crates/equaxis-native`（AppContainer / WFP / HNSW / PathGuard）时需要；预打包桌面发行版已内嵌对应架构原生二进制 |
+| Rust toolchain *(可选)* | 稳定版 `cargo` / `rustc` | 仅从源码编译 `crates/equaxis-native`（AppContainer / PathGuard / PTY / Shadow Git Checkpoint）时需要；预打包桌面发行版已内嵌对应架构原生二进制 |
 
 ---
 

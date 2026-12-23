@@ -4,6 +4,18 @@ import { Type } from "typebox";
 import { createFileMemoryPort, createNullMemoryPort } from "#memory";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { beforeAgentStartText, isBeforeAgentStartUserRun, stripEquaxisControlBlocks } from "../../src/pi-event-utils.mjs";
+import {
+  collectBranchLineageContext,
+  extractTextContent,
+  extractTurnSummary,
+  formatDreamHistorySummary,
+  formatDreamRollbackOutcome,
+  formatMemoryTextSummary,
+  parseJsonBlock,
+  projectMemoryContextMessages
+} from "../../src/memory-extension-helpers.mjs";
+
+export { projectMemoryContextMessages };
 
 const MemoryCommandSchema = Type.Union([
   Type.Literal("view"),
@@ -72,134 +84,7 @@ interface DreamOutcome {
   stats?: unknown;
 }
 
-function extractTextContent(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .filter((block) => block && typeof block === "object" && (block as { type?: unknown }).type === "text")
-    .map((block) => String((block as { text?: unknown }).text ?? ""))
-    .join("\n")
-    .trim();
-}
-
-function extractTurnSummary(messages: unknown[], fallbackPrompt: string) {
-  let userPrompt = fallbackPrompt;
-  let assistantSummary = "";
-  const toolsUsed: string[] = [];
-  const filesTouched = new Set<string>();
-  const mutatingTools = new Set(["write", "edit", "multi_edit", "apply_patch", "ast_rename", "checkpoint_undo"]);
-
-  for (const item of messages) {
-    if (!item || typeof item !== "object") continue;
-    const msg = item as { role?: unknown; content?: unknown };
-    if (msg.role === "user") {
-      const text = stripEquaxisControlBlocks(extractTextContent(msg.content));
-      if (text) userPrompt = text;
-    } else if (msg.role === "assistant") {
-      const text = extractTextContent(msg.content);
-      if (text) assistantSummary = text;
-      if (Array.isArray(msg.content)) {
-        for (const block of msg.content) {
-          if (!block || typeof block !== "object") continue;
-          const b = block as { type?: unknown; name?: unknown; arguments?: Record<string, unknown>; input?: Record<string, unknown> };
-          if ((b.type === "toolCall" || b.type === "tool_use") && typeof b.name === "string" && b.name.trim()) {
-            const name = b.name.trim();
-            toolsUsed.push(name);
-            if (mutatingTools.has(name)) {
-              const args = (b.arguments ?? b.input ?? {}) as Record<string, any>;
-              if (typeof args.path === "string" && args.path.trim()) filesTouched.add(args.path.trim());
-              if (Array.isArray(args.files)) {
-                for (const f of args.files) if (typeof f?.path === "string" && f.path.trim()) filesTouched.add(f.path.trim());
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  const touchedList = [...filesTouched].slice(0, 20);
-  const enrichedSummary =
-    touchedList.length > 0 && assistantSummary
-      ? `${assistantSummary.trim()}\n[Files touched: ${touchedList.join(", ")}]`
-      : assistantSummary.trim();
-
-  return {
-    userPrompt: userPrompt.trim(),
-    assistantSummary: enrichedSummary,
-    toolsUsed: [...new Set(toolsUsed)]
-  };
-}
-
-function parseJsonBlock(rawText: string): unknown {
-  const trimmed = rawText.trim();
-  if (!trimmed) return null;
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1].trim() : trimmed;
-  try {
-    return JSON.parse(candidate);
-  } catch {
-    return null;
-  }
-}
-
-type ProjectionBlock = { type: string; text?: string; textSignature?: string; [k: string]: unknown };
 type ProjectionMsg = { role?: unknown; customType?: unknown; content?: unknown; [k: string]: unknown };
-const isPlainTextBlock = (b: unknown): b is ProjectionBlock & { type: "text"; text: string } =>
-  Boolean(b && typeof b === "object" && (b as ProjectionBlock).type === "text" && typeof (b as ProjectionBlock).text === "string" && !(b as ProjectionBlock).textSignature);
-
-function normalizeMemoryBlocks(content: unknown): ProjectionBlock[] {
-  if (typeof content === "string") return content.trim() ? [{ type: "text", text: content }] : [];
-  if (!Array.isArray(content)) return [];
-  return content.flatMap((item): ProjectionBlock[] => {
-    if (!item || typeof item !== "object") return [];
-    const b = item as ProjectionBlock;
-    return b.type !== "text" ? [{ ...b }] : typeof b.text === "string" && b.text.trim() ? [{ ...b, type: "text", text: b.text }] : [];
-  });
-}
-
-function mergeUserWithMemory<T>(userMsg: T & ProjectionMsg, memMsgs: ProjectionMsg[]): T {
-  const memBlocks = memMsgs.flatMap((m) => normalizeMemoryBlocks(m.content));
-  if (!memBlocks.length) return userMsg;
-  const plain = memBlocks.every(isPlainTextBlock);
-  const memText = plain ? memBlocks.map((b) => b.text).join("\n\n") : "";
-  const prefix = plain ? [{ type: "text", text: memText }] : memBlocks;
-  if (typeof userMsg.content === "string") {
-    return plain
-      ? { ...userMsg, content: userMsg.content ? `${memText}\n\n${userMsg.content}` : memText }
-      : { ...userMsg, content: [...memBlocks, ...(userMsg.content ? [{ type: "text", text: userMsg.content }] : [])] };
-  }
-  if (!Array.isArray(userMsg.content)) return { ...userMsg, content: prefix };
-  const blocks = userMsg.content as unknown[];
-  if (plain && blocks.length > 0 && isPlainTextBlock(blocks[0])) {
-    return { ...userMsg, content: [{ ...blocks[0], type: "text", text: blocks[0].text ? `${memText}\n\n${blocks[0].text}` : memText }, ...blocks.slice(1)] };
-  }
-  return { ...userMsg, content: [...prefix, ...blocks] };
-}
-
-/** 投影合并紧邻 `[user, custom(equaxis-memory)]` 为单条 `user`（记忆在前、提问在后），保持多轮前缀逐字节一致。 */
-export function projectMemoryContextMessages<T>(messages: T[]): T[] {
-  if (!Array.isArray(messages) || messages.length < 2) return messages;
-  let changed = false;
-  const out: T[] = [];
-  for (let i = 0; i < messages.length; i += 1) {
-    const cur = messages[i] as ProjectionMsg | undefined;
-    const mems: ProjectionMsg[] = [];
-    if (cur && typeof cur === "object" && cur.role === "user") {
-      while (i + 1 < messages.length) {
-        const next = messages[i + 1] as ProjectionMsg | undefined;
-        if (!next || typeof next !== "object" || next.role !== "custom" || next.customType !== "equaxis-memory") break;
-        mems.push(next);
-        i += 1;
-      }
-    }
-    if (mems.length > 0) {
-      out.push(mergeUserWithMemory(cur as T & ProjectionMsg, mems));
-      changed = true;
-    } else out.push(messages[i]);
-  }
-  return changed ? out : messages;
-}
 
 /**
  * Equaxis 文件式长期记忆扩展（对齐 Anthropic Engineering 四层架构 + memory_20250818 六命令）。
@@ -343,7 +228,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
       try {
         const res = await ctx.modelRegistry.complete(model, {
           systemPrompt:
-            "Consolidate durable facts and cross-linked notes using memory_20250818 commands (create/str_replace/insert/delete/rename). Always preserve valid YAML frontmatter (name, description, type, updatedAt). Inspect files[].backlinks, files[].bodyPreview, files[].hasFrontmatter, and orient.brokenLinkDetails: whenever deleting, renaming, or superseding an outdated note, update any referencing notes via str_replace as well. Reply strictly with a JSON array of command objects.",
+            "Consolidate durable facts and cross-linked notes using memory_20250818 commands (create/str_replace/insert/delete/rename). Always preserve valid YAML frontmatter (name, description, type, updatedAt). Cite ONLY real existing workspace paths in relatedFiles (never invent or guess paths), never fabricate sourceSessions, and never delete or overwrite pinned: true or sourceKind: human notes (enforced deterministically by dream-guard.mjs). Inspect files[].backlinks, files[].bodyPreview, files[].hasFrontmatter, and orient.brokenLinkDetails: whenever deleting, renaming, or superseding an outdated note, update any referencing notes via str_replace as well. Reply strictly with a JSON array of command objects.",
           messages: [
             {
               role: "user",
@@ -450,9 +335,36 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
       if (ctx?.cwd && ctx.cwd !== services.cwd) {
         memoryPort = buildPort(ctx.cwd);
       }
-      const result = memoryPort.executeToolCommand(params);
+      const sessionId = ctx?.sessionManager?.getSessionId?.() ?? "";
+      const sourceEntryId =
+        (ctx?.sessionManager as { getLeafId?: () => string | null } | undefined)?.getLeafId?.() ?? "";
+      const result = memoryPort.executeToolCommand(params, {
+        provenance: {
+          sourceSession: sessionId,
+          sourceEntryId,
+          sourceKind: "human"
+        }
+      });
       if (result.ok && params.command !== "view") {
         midTurnCompactMemoryText = null;
+        if (params.command === "create") {
+          try {
+            pi.appendEntry?.("equaxis-memory-mutation", {
+              command: "create",
+              relPath: result.relPath,
+              sessionId
+            });
+          } catch (err: unknown) {
+            // catch-ok: standalone extension tests or early tool invocations may not have an initialized Pi ExtensionRunner; note & provenance are already persisted on disk
+            const msg = err instanceof Error ? err.message : String(err ?? "");
+            if (!msg.includes("Extension runtime not initialized")) {
+              services.trace.record(ctx, "memory_mutation_entry_failed", {
+                level: "debug",
+                error: msg
+              });
+            }
+          }
+        }
         services.trace.record(ctx, "memory_mutated", { command: params.command, path: result.relPath ?? result.path ?? result.newPath });
         updateStatus(ctx);
       }
@@ -513,7 +425,16 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
           const cfg = memoryConfig();
           if (cfg.enabled !== false && cfg.autoRecall !== false && cfg.backend !== "unconfigured") {
             if (ctx?.cwd && ctx.cwd !== services.cwd) memoryPort = buildPort(ctx.cwd);
-            const injected = (await memoryPort.loadInjectedContext({ prompt: activePrompt, maxRelevant: Math.min(3, cfg.recallLimit ?? 5), maxChars: Math.min(4000, cfg.maxContextChars ?? 8000), alreadyLoaded: [...loadedMemoryPaths], previousIndexHash: injectedIndexHash })) as { empty: boolean; text: string };
+            const { sessionId, branchEntryIds } = collectBranchLineageContext(ctx);
+            const injected = (await memoryPort.loadInjectedContext({
+              prompt: activePrompt,
+              maxRelevant: Math.min(3, cfg.recallLimit ?? 5),
+              maxChars: Math.min(4000, cfg.maxContextChars ?? 8000),
+              alreadyLoaded: [...loadedMemoryPaths],
+              previousIndexHash: injectedIndexHash,
+              sessionId,
+              branchEntryIds
+            })) as { empty: boolean; text: string };
             midTurnCompactMemoryText = !injected.empty && injected.text ? injected.text : "";
           } else midTurnCompactMemoryText = "";
         }
@@ -556,9 +477,11 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     } catch {
       services.trace.record(ctx,"cross_project_recall_skipped",{reason:"invalid_config_or_graph"});
     }
+    const { sessionId, branchEntryIds } = collectBranchLineageContext(ctx);
     const injected = (await memoryPort.loadInjectedContext({
       crossProjectText, prompt: cleanPrompt, maxRelevant: cfg.recallLimit ?? 5, maxChars: cfg.maxContextChars ?? 8000,
-      alreadyLoaded: [...loadedMemoryPaths], previousIndexHash: injectedIndexHash
+      alreadyLoaded: [...loadedMemoryPaths], previousIndexHash: injectedIndexHash,
+      sessionId, branchEntryIds
     })) as { empty: boolean; indexHash?: string; indexIncluded?: boolean; text: string; chars: number; truncated: boolean; relevant: Array<{ path: string; drift?: { status: string } }> };
     if (injected.empty || !injected.text) return;
 
@@ -605,8 +528,11 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
       const messages = Array.isArray(event?.messages) ? event.messages : [];
       const summary = extractTurnSummary(messages, activePrompt);
       if (summary.userPrompt || summary.assistantSummary) {
+        const entryId =
+          (ctx?.sessionManager as { getLeafId?: () => string | null } | undefined)?.getLeafId?.() ?? "";
         memoryPort.recordTurn({
           sessionId: ctx?.sessionManager?.getSessionId?.() ?? "session",
+          entryId,
           userPrompt: summary.userPrompt,
           assistantSummary: summary.assistantSummary,
           toolsUsed: summary.toolsUsed,
@@ -703,26 +629,34 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     return { status, health, items };
   }
 
-  function formatMemoryTextSummary(status: Record<string, unknown>, health: Record<string, unknown>): string {
-    const warnings = Array.isArray(health.warnings) ? (health.warnings as string[]) : [];
-    const lines = [
-      `Equaxis 记忆系统 (${String(status.backend ?? "file")} · ${health.initialized ? "已初始化" : "未初始化"})`,
-      `笔记: ${Number(status.notesCount ?? 0)} · Wiki: ${Number(status.wikiCount ?? 0)} · 实体: ${Number(status.totalEntities ?? 0)} · 关系: ${Number(status.totalFacts ?? 0)}`,
-      `索引 MEMORY.md: ${Number(health.indexLines ?? 0)} 行 / ${Number(health.indexBytes ?? 0)} B${health.indexTruncated ? " (已截断)" : ""}`,
-      `Dream 状态: 最近整理 ${String(status.lastDreamAt ?? "暂无")} · 待整理新会话 ${Number(status.newSessionsSinceDream ?? 0)}`
-    ];
-    if (warnings.length > 0) lines.push(`健康告警: ${warnings.join("；")}`);
-    return lines.join("\n");
-  }
-
   pi.registerCommand("memory", {
-    description: "Show Equaxis file-based memory status, search, and dream panel",
+    description: "Show Equaxis file-based memory status, promote note (/memory promote <relPath>), search, and dream panel",
     handler: async (args, ctx: ExtensionContext) => {
       latestCtx = ctx;
       if (ctx?.cwd && ctx.cwd !== services.cwd) {
         memoryPort = buildPort(ctx.cwd);
       }
       const trimmed = String(args ?? "").trim();
+      const promoteMatch = trimmed.match(/^promote(?:\s+(.+))?$/i);
+      if (promoteMatch) {
+        const relPath = String(promoteMatch[1] ?? "").trim();
+        if (!relPath) {
+          ctx.ui.notify("Usage: /memory promote <relPath>", "warning");
+          return;
+        }
+        const promoted = memoryPort.promoteNote(relPath) as {
+          ok?: boolean;
+          relPath?: string;
+          error?: string;
+        };
+        if (promoted?.ok) {
+          updateStatus(ctx);
+          ctx.ui.notify(`Promoted /memories/${promoted.relPath ?? relPath} to project-shared memory.`, "info");
+        } else {
+          ctx.ui.notify(`Failed to promote ${relPath}: ${promoted?.error ?? "unknown error"}`, "warning");
+        }
+        return;
+      }
       if (!trimmed && (ctx as { mode?: string }).mode === "tui" && ctx.hasUI && typeof ctx.ui.custom === "function") {
         // 路由级懒加载记忆与知识浮层
         const { MemoryOverlayPanel } = await import("../../src/tui/memory-panel.mjs");
@@ -776,10 +710,46 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("memory-dream", {
-    description: "Consolidate transcripts, notes, and wiki into MEMORY.md (/memory-dream [--if-due])",
+    description: "Consolidate transcripts, notes, and wiki into MEMORY.md (/memory-dream [--if-due | history | rollback [cycleId]])",
     handler: async (args, ctx: ExtensionContext) => {
       latestCtx = ctx;
-      const ifDue = args.trim().split(/\s+/).includes("--if-due");
+      if (ctx?.cwd && ctx.cwd !== services.cwd) {
+        memoryPort = buildPort(ctx.cwd);
+      }
+      const trimmed = String(args ?? "").trim();
+      const tokens = trimmed ? trimmed.split(/\s+/) : [];
+      const subcommand = tokens[0]?.toLowerCase() ?? "";
+
+      if (subcommand === "rollback") {
+        const rawCycle = tokens[1];
+        let cycleId: number | undefined;
+        if (rawCycle !== undefined) {
+          if (!/^\d+$/.test(rawCycle) || Number(rawCycle) <= 0) {
+            ctx.ui.notify(`Invalid Dream cycleId: "${rawCycle}". Usage: /memory-dream rollback [cycleId]`, "warning");
+            return;
+          }
+          cycleId = Number(rawCycle);
+        }
+        const rollback = memoryPort.rollbackDream(cycleId !== undefined ? { cycleId } : {}) as {
+          ok?: boolean;
+          rolledBackCycleId?: number;
+          restoredFiles?: string[];
+          removedFiles?: string[];
+          error?: string;
+        };
+        updateStatus(ctx);
+        const outcome = formatDreamRollbackOutcome(rollback);
+        ctx.ui.notify(outcome.message, outcome.level);
+        return;
+      }
+
+      if (subcommand === "history") {
+        const entries = memoryPort.dreamHistory({ limit: 10 }) as Array<Record<string, unknown>>;
+        ctx.ui.notify(formatDreamHistorySummary(entries), "info");
+        return;
+      }
+
+      const ifDue = tokens.includes("--if-due");
       const result = (await memoryPort.dream({ force: !ifDue })) as DreamOutcome;
       updateStatus(ctx);
       const { formatDreamFeedbackText } = await import("../../src/tui/memory-panel.mjs");

@@ -2,12 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { MEMORY_LIMITS } from "#protocol/memory-port";
 import { redactSecretText } from "./secrets.mjs";
+import { atomicWriteFile, withMemoryWriteLock } from "./store.mjs";
 
 const DEFAULT_MAX_TRANSCRIPT_FILE_BYTES = 512 * 1024;
 const DEFAULT_MAX_ARCHIVE_FILES = 3;
 const DEFAULT_MAX_TAIL_READ_BYTES = 512 * 1024;
 
-function sanitizeSessionId(sessionId) {
+export function sanitizeSessionId(sessionId) {
   const cleaned = String(sessionId ?? "default")
     .trim()
     .replace(/[^A-Za-z0-9._-]+/g, "_")
@@ -55,6 +56,8 @@ export function appendTranscriptTurn(
     assistantSummary = "",
     toolsUsed = [],
     timestamp = new Date().toISOString(),
+    entryId = "",
+    parentSessionId = "",
     maxChars = MEMORY_LIMITS.MAX_TRANSCRIPT_CHARS,
     maxFileBytes = DEFAULT_MAX_TRANSCRIPT_FILE_BYTES,
     maxArchives = DEFAULT_MAX_ARCHIVE_FILES
@@ -81,10 +84,14 @@ export function appendTranscriptTurn(
   const cleanTools = Array.isArray(toolsUsed)
     ? [...new Set(toolsUsed.map((name) => String(name ?? "").trim()).filter(Boolean))].slice(0, 50)
     : [];
+  const cleanEntryId = String(entryId ?? "").trim();
+  const cleanParentSessionId = String(parentSessionId ?? "").trim();
 
   const entry = {
     timestamp: String(timestamp || new Date().toISOString()),
     sessionId: safeId,
+    ...(cleanEntryId ? { entryId: cleanEntryId } : {}),
+    ...(cleanParentSessionId ? { parentSessionId: sanitizeSessionId(cleanParentSessionId) } : {}),
     userPrompt: cleanUser,
     assistantSummary: cleanAssistant,
     toolsUsed: cleanTools
@@ -94,6 +101,160 @@ export function appendTranscriptTurn(
   rotateTranscriptIfNeeded(filePath, Buffer.byteLength(line, "utf8"), byteLimit, archiveCount);
   fs.appendFileSync(filePath, line, "utf8");
   return { ok: true, sessionId: safeId, filePath };
+}
+
+function filterTranscriptContent(raw, { afterTimestampMs, removedSet }) {
+  const hasCutoff = typeof afterTimestampMs === "number" && Number.isFinite(afterTimestampMs);
+  const keptLines = [];
+  let kept = 0;
+  let pruned = 0;
+
+  for (const line of String(raw ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      // catch-ok: JSONL 容错解析单行，保留无法解析的原始行避免静默误删
+      keptLines.push(trimmed);
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      keptLines.push(trimmed);
+      continue;
+    }
+    const entryId = typeof parsed.entryId === "string" ? parsed.entryId : "";
+    const entryTs = typeof parsed.timestamp === "string" ? Date.parse(parsed.timestamp) : NaN;
+    const dropByEntry = Boolean(entryId && removedSet.has(entryId));
+    const dropByTime = hasCutoff && Number.isFinite(entryTs) && entryTs > afterTimestampMs;
+    if (dropByEntry || dropByTime) {
+      pruned += 1;
+      continue;
+    }
+    keptLines.push(trimmed);
+    kept += 1;
+  }
+
+  return { keptLines, kept, pruned };
+}
+
+/**
+ * 原子回滚指定会话转录 JSONL 中命中被移除 `entryId` 或晚于 `afterTimestampMs` 的记录。
+ * 文件不存在时严格零磁盘副作用跳过；仅在 `pruned > 0` 时持锁原子覆写。
+ */
+export function rewindTranscriptTurns(
+  memoryRoot,
+  sessionId,
+  { afterTimestampMs = null, removedEntryIds = [] } = {}
+) {
+  const resolvedRoot = path.resolve(String(memoryRoot || ""));
+  const safeId = sanitizeSessionId(sessionId);
+  const filePath = path.join(resolvedRoot, "transcripts", `${safeId}.jsonl`);
+  const preStat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!preStat || preStat.isSymbolicLink() || !preStat.isFile()) {
+    return { ok: true, sessionId: safeId, pruned: 0, kept: 0, skipped: true };
+  }
+
+  const removedSet = new Set(
+    Array.isArray(removedEntryIds)
+      ? removedEntryIds.map((id) => String(id ?? "").trim()).filter(Boolean)
+      : []
+  );
+
+  // 先只读预检，无裁剪条目时避免创建 .memory-write.lock 写锁副作用
+  const preRaw = fs.readFileSync(filePath, "utf8");
+  const preCheck = filterTranscriptContent(preRaw, { afterTimestampMs, removedSet });
+  if (preCheck.pruned === 0) {
+    return { ok: true, sessionId: safeId, pruned: 0, kept: preCheck.kept, filePath };
+  }
+
+  return withMemoryWriteLock(resolvedRoot, () => {
+    const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
+      return { ok: true, sessionId: safeId, pruned: 0, kept: 0, skipped: true };
+    }
+    const raw = fs.readFileSync(filePath, "utf8");
+    const result = filterTranscriptContent(raw, { afterTimestampMs, removedSet });
+    if (result.pruned > 0) {
+      const nextContent = result.keptLines.length ? `${result.keptLines.join("\n")}\n` : "";
+      atomicWriteFile(filePath, nextContent);
+    }
+    return {
+      ok: true,
+      sessionId: safeId,
+      pruned: result.pruned,
+      kept: result.kept,
+      filePath
+    };
+  });
+}
+
+/**
+ * 将源会话分叉点之前的转录记录原子复制到新会话，重写 `sessionId` 并标注 `parentSessionId`。
+ * 源不存在、目标已存在或起止同会话时严格零磁盘副作用跳过。
+ */
+export function forkTranscriptTurns(
+  memoryRoot,
+  fromSessionId,
+  toSessionId,
+  { upToTimestampMs = null } = {}
+) {
+  const resolvedRoot = path.resolve(String(memoryRoot || ""));
+  const safeFrom = sanitizeSessionId(fromSessionId);
+  const safeTo = sanitizeSessionId(toSessionId);
+  const transcriptsDir = path.join(resolvedRoot, "transcripts");
+  const srcPath = path.join(transcriptsDir, `${safeFrom}.jsonl`);
+  const dstPath = path.join(transcriptsDir, `${safeTo}.jsonl`);
+
+  const srcStat = fs.lstatSync(srcPath, { throwIfNoEntry: false });
+  const dstStat = fs.lstatSync(dstPath, { throwIfNoEntry: false });
+  if (safeFrom === safeTo || !srcStat || srcStat.isSymbolicLink() || !srcStat.isFile() || dstStat) {
+    return { ok: true, copied: 0, skipped: true };
+  }
+
+  const hasCutoff = typeof upToTimestampMs === "number" && Number.isFinite(upToTimestampMs);
+
+  return withMemoryWriteLock(resolvedRoot, () => {
+    const lockedSrcStat = fs.lstatSync(srcPath, { throwIfNoEntry: false });
+    const lockedDstStat = fs.lstatSync(dstPath, { throwIfNoEntry: false });
+    if (
+      !lockedSrcStat ||
+      lockedSrcStat.isSymbolicLink() ||
+      !lockedSrcStat.isFile() ||
+      lockedDstStat
+    ) {
+      return { ok: true, copied: 0, skipped: true };
+    }
+
+    const turns = parseTurnLines(fs.readFileSync(srcPath, "utf8"));
+    const copiedLines = [];
+    for (const turn of turns) {
+      if (hasCutoff) {
+        const ts = typeof turn.timestamp === "string" ? Date.parse(turn.timestamp) : NaN;
+        if (Number.isFinite(ts) && ts > upToTimestampMs) continue;
+      }
+      copiedLines.push(
+        JSON.stringify({
+          ...turn,
+          sessionId: safeTo,
+          parentSessionId: safeFrom
+        })
+      );
+    }
+
+    if (copiedLines.length > 0) {
+      atomicWriteFile(dstPath, `${copiedLines.join("\n")}\n`);
+    }
+
+    return {
+      ok: true,
+      fromSessionId: safeFrom,
+      toSessionId: safeTo,
+      copied: copiedLines.length,
+      filePath: dstPath
+    };
+  });
 }
 
 /**

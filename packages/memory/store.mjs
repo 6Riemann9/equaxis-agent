@@ -245,7 +245,8 @@ export function executeMemoryCommand(
     now = () => Date.now(),
     maxFiles = MEMORY_LIMITS.MAX_MEMORY_FILES,
     maxFileBytes = MEMORY_LIMITS.MAX_FILE_BYTES,
-    overwrite = false
+    overwrite = false,
+    provenance = null
   } = {}
 ) {
   const validationError = validateMemoryCommandInput(input);
@@ -397,15 +398,41 @@ export function executeMemoryCommand(
       let frontmatterNormalized = false;
       if (/^(?:notes|wiki)\/.+\.md$/i.test(target.relPath)) {
         const parsed = parseFrontmatter(input.file_text, target.relPath);
+        const provenanceObj =
+          provenance && typeof provenance === "object" && !Array.isArray(provenance)
+            ? provenance
+            : null;
+        const formatYamlScalar = (rawVal) => {
+          const clean = String(rawVal ?? "").replace(/[\r\n]+/g, " ").trim();
+          if (!clean) return "";
+          return /^[A-Za-z0-9._-]+$/.test(clean) ? clean : JSON.stringify(clean);
+        };
+        const collectMissingProvenanceLines = (existingKeys) => {
+          if (!provenanceObj) return [];
+          const out = [];
+          for (const key of ["sourceSession", "sourceEntryId", "sourceKind"]) {
+            if (existingKeys.has(key.toLowerCase())) continue;
+            if (typeof provenanceObj[key] !== "string") continue;
+            const formatted = formatYamlScalar(provenanceObj[key]);
+            if (formatted) out.push(`${key}: ${formatted}`);
+          }
+          if (!existingKeys.has("promoted") && typeof provenanceObj.promoted === "boolean") {
+            out.push(`promoted: ${provenanceObj.promoted ? "true" : "false"}`);
+          }
+          return out;
+        };
+
         if (!parsed.hasFrontmatter) {
           const nowIso = new Date(resolveNowMs(now)).toISOString().slice(0, 10);
           const trimmedBody = String(input.file_text ?? "").replace(/^\r?\n+/, "");
+          const provLines = collectMissingProvenanceLines(new Set());
           const candidateText = [
             "---",
             `name: ${JSON.stringify(parsed.name)}`,
             `description: ${JSON.stringify(parsed.description)}`,
             "type: project",
             `updatedAt: ${nowIso}`,
+            ...provLines,
             "---",
             "",
             trimmedBody
@@ -416,16 +443,44 @@ export function executeMemoryCommand(
             effectiveBytes = candidateCheck.bytes;
             frontmatterNormalized = true;
           }
-        } else if (cwd && parsed.relatedFiles?.length && !parsed.anchorCommit) {
-          // 含 relatedFiles 但未写 anchorCommit 时自动锚定当前 Git HEAD，确保未来代码变更可被漂移检测捕获
-          const sha = autoAnchor(cwd);
-          if (sha) {
-            const anchoredText = effectiveText.replace(/^---\r?\n([\s\S]*?)\r?\n---/, `---\n$1\nanchorCommit: ${sha}\n---`);
-            const candidateCheck = checkMemoryFileByteLimit(anchoredText, maxFileBytes);
-            if (candidateCheck.ok && anchoredText !== effectiveText) {
-              effectiveText = anchoredText;
-              effectiveBytes = candidateCheck.bytes;
-              frontmatterNormalized = true;
+        } else {
+          const lines = effectiveText.split(/\r?\n/);
+          const searchLimit = Math.min(lines.length - 1, MEMORY_LIMITS.FRONTMATTER_MAX_LINES - 1);
+          let closeLine = -1;
+          for (let i = 1; i <= searchLimit; i += 1) {
+            if (lines[i].trim() === "---") {
+              closeLine = i;
+              break;
+            }
+          }
+          if (closeLine > 0) {
+            const existingKeys = new Set();
+            for (const line of lines.slice(1, closeLine)) {
+              const kvMatch = line.match(/^([A-Za-z0-9_-]+)\s*:/);
+              if (kvMatch) existingKeys.add(kvMatch[1].trim().toLowerCase());
+            }
+            const extraLines = [];
+            if (cwd && parsed.relatedFiles?.length && !parsed.anchorCommit && !existingKeys.has("anchorcommit") && !existingKeys.has("anchor_commit")) {
+              // 含 relatedFiles 但未写 anchorCommit 时自动锚定当前 Git HEAD，确保未来代码变更可被漂移检测捕获
+              const sha = autoAnchor(cwd);
+              if (sha) extraLines.push(`anchorCommit: ${sha}`);
+            }
+            extraLines.push(...collectMissingProvenanceLines(existingKeys));
+            const availableLines = Math.max(0, MEMORY_LIMITS.FRONTMATTER_MAX_LINES - 1 - closeLine);
+            const fittedLines = extraLines.slice(0, availableLines);
+            if (fittedLines.length > 0) {
+              const nextLines = [
+                ...lines.slice(0, closeLine),
+                ...fittedLines,
+                ...lines.slice(closeLine)
+              ];
+              const candidateText = nextLines.join("\n");
+              const candidateCheck = checkMemoryFileByteLimit(candidateText, maxFileBytes);
+              if (candidateCheck.ok && candidateText !== effectiveText) {
+                effectiveText = candidateText;
+                effectiveBytes = candidateCheck.bytes;
+                frontmatterNormalized = true;
+              }
             }
           }
         }

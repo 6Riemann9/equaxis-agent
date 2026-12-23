@@ -292,6 +292,9 @@ export function createSwarmClient({
       const err = new Error(message);
       if (res.json?.code) err.code = res.json.code;
       if (Array.isArray(res.json?.conflicts)) err.conflicts = res.json.conflicts;
+      if (typeof res.json?.conflicted === "boolean") err.conflicted = res.json.conflicted;
+      if (Array.isArray(res.json?.conflictedFiles)) err.conflictedFiles = res.json.conflictedFiles;
+      if (res.json?.conflictReport) err.conflictReport = res.json.conflictReport;
       if (diag) err.diagnostic = diag;
       err.statusCode = res.status;
       throw err;
@@ -348,6 +351,10 @@ export function createSwarmClient({
     setTitle: (params) => callHub("POST", "/swarms/title", withRoot(params), 10_000),
     worktreeDiff: (params) =>
       callHub("GET", `/swarms/worktree/diff${buildQuery(params)}`),
+    worktreeConflicts: (params) =>
+      callHub("GET", `/swarms/worktree/conflicts${buildQuery(params)}`),
+    worktreeSync: (params) =>
+      callHub("POST", "/swarms/worktree/sync", withRoot(params), 120_000),
     worktreeMerge: (params) =>
       callHub("POST", "/swarms/worktree/merge", withRoot(params), 120_000),
     recordUsage: (params) => callHub("POST", "/swarms/usage", withRoot(params), 5_000),

@@ -35,7 +35,12 @@ Swarm 由协调者（Coordinator）与若干专职 Worker 组成，所有状态�
   - 通过 `switchModel` 在保持 Worker 完整对话历史的条件下平滑切换底层模型（应对配额耗尽或按任务复杂度升降级）；
   - Swarm 全局受共享预算 `costBrake` 守卫约束，避免多个并发 Worker 失控消耗费用。
 - **Worktree 审查与合入（`worktreeDiff` / `worktreeMerge`）**：
-  - Coordinator 或审查者可在主分支不动的前提下检查特定 Worker 的 `worktreeDiff`，确认无误后通过 `worktreeMerge` 安全合并回目标工作树，随后再执行 `killWorker` 释放临时目录。
+  - Coordinator 或审查者可在主分支不动的前提下检查特定 Worker 的 `worktreeDiff`，确认无误后通过 `worktreeMerge` 安全合并回目标工作树，随后再执行 `killWorker` 释放临时目录；冲突时 `worktreeMerge` 附带 `conflictReport`，并支持 `notifyOnConflict: true` 推送解决提示至公告板。
+
+### 3. Worktree 冲突诊断与预检同步（`conflicts` / `sync`）
+
+- **`swarm conflicts`（只读三方冲突诊断）**：底层经 `git merge-tree` 预检与临时目录 `git merge-file` 生成结构化冲突 hunk（`<<<<<<<` / `=======` / `>>>>>>>`，受文件数、hunk 数与字符上限约束），结合 `ownedPaths` 标注同侪路径所有权归属，并对 hunk 片段执行 `redactSecretText` 全量脱敏后产出 `resolutionPrompt`。该操作**零主分支与工作区副作用**，在权限策略中归类为只读低风险（可在 Plan Mode 下调用），对应 Hub 路由 `GET/POST /swarms/worktree/conflicts`。
+- **`swarm sync`（预检优先的无损同步）**：支持 `strategy: "rebase"`（默认）或 `"merge"`，先执行临时脏提交 + `git merge-tree` 预检；检测到冲突或未授权脏树时立即拒绝执行，绝不改写 Worker 分支或遗留半 rebase 脏工作树。冲突结果附带 `conflictReport`，传入 `notifyOnConflict: true` 时向共享公告板发送 `@<worker>` 解决提示，对应 Hub 路由 `POST /swarms/worktree/sync`。
 
 ---
 

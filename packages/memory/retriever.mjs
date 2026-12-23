@@ -180,6 +180,10 @@ function toSearchItem(file, score) {
     ...(file.rationale ? {rationale:file.rationale} : {}),
     ...(file.relatedFiles ? {relatedFiles:file.relatedFiles} : {}),
     ...(file.anchorCommit ? {anchorCommit:file.anchorCommit} : {}),
+    ...(file.sourceKind !== undefined ? { sourceKind: file.sourceKind } : {}),
+    ...(file.dreamVerified !== undefined ? { dreamVerified: file.dreamVerified } : {}),
+    ...(file.sourceSession !== undefined ? { sourceSession: file.sourceSession } : {}),
+    ...(file.promoted !== undefined ? { promoted: file.promoted } : {}),
     stale: file.drift?.stale ?? file.age.stale,
     warning: file.drift?.warning ?? file.age.warning
   };
@@ -194,6 +198,7 @@ function searchMemoriesScored(
     maxFiles = null,
     files = null,
     excludePaths = null,
+    hiddenPaths = null,
     now = Date.now()
   } = {}
 ) {
@@ -218,10 +223,24 @@ function searchMemoriesScored(
     : snapshot;
   if (!filtered.length) return emptyResult;
 
+  const effectiveExclude = new Set();
+  if (excludePaths) {
+    for (const p of excludePaths) {
+      const norm = normalizeCandidatePath(p);
+      if (norm) effectiveExclude.add(norm);
+    }
+  }
+  if (hiddenPaths) {
+    for (const p of hiddenPaths) {
+      const norm = normalizeCandidatePath(p);
+      if (norm) effectiveExclude.add(norm);
+    }
+  }
+
   const trimmedQuery = String(query ?? "").trim();
   if (!trimmedQuery) {
-    const visible = excludePaths?.size
-      ? filtered.filter((file) => !excludePaths.has(file.relPath))
+    const visible = effectiveExclude.size
+      ? filtered.filter((file) => !effectiveExclude.has(file.relPath))
       : filtered;
     return {
       entries: visible.slice(0, cap).map((file) => ({
@@ -247,12 +266,12 @@ function searchMemoriesScored(
   const hasCjkBigram = scoringTokens.some((token) => CJK_CHAR_RE.test(token) && token.length === 2);
   const queryAsciiTokens = scoringTokens.filter((token) => !CJK_CHAR_RE.test(token));
 
-  // 基于未过滤 alreadyLoaded 的全量语料构建 BM25 IDF 与 totalDocs，防止长会话后期语料萎缩导致相关性门限退化为 0
+  // 基于未过滤 alreadyLoaded/hiddenPaths 的全量语料构建 BM25 IDF 与 totalDocs，防止长会话后期或分叉隔离导致相关性门限退化为 0
   const corpus = prepareCorpus(filtered);
   const ranked = [];
 
   for (const doc of corpus.docs) {
-    if (excludePaths?.has(doc.file.relPath)) continue;
+    if (effectiveExclude.has(doc.file.relPath)) continue;
     const titleScore = scoreFieldBm25(
       scoringTokens,
       hasCjkBigram,
@@ -358,6 +377,7 @@ export async function findRelevantMemories(
     maxFiles = MEMORY_LIMITS.MAX_RELEVANT_FILES,
     sideQuery = null,
     alreadyLoaded = [],
+    hiddenPaths = null,
     scanLimit = null,
     files = null,
     prefilterLimit = DEFAULT_SIDE_QUERY_CANDIDATE_CAP,
@@ -373,18 +393,24 @@ export async function findRelevantMemories(
     : scanMemoryFiles(memoryRoot, { maxFiles: scanLimit ?? Infinity, includeWiki: true, now });
   if (!snapshot.length) return [];
 
-  const loadedSet = new Set((alreadyLoaded ?? []).map(normalizeCandidatePath).filter(Boolean));
-  const candidates = snapshot.filter((file) => !loadedSet.has(file.relPath));
+  const excludedSet = new Set((alreadyLoaded ?? []).map(normalizeCandidatePath).filter(Boolean));
+  if (hiddenPaths) {
+    for (const p of hiddenPaths) {
+      const norm = normalizeCandidatePath(p);
+      if (norm) excludedSet.add(norm);
+    }
+  }
+  const candidates = snapshot.filter((file) => !excludedSet.has(file.relPath));
   if (!candidates.length) return [];
 
   const byRelPath = new Map(candidates.map((file) => [file.relPath, file]));
   const topKLimit = Math.max(cap, Number(prefilterLimit) || DEFAULT_SIDE_QUERY_CANDIDATE_CAP);
 
-  // 基于全量 snapshot 计算 BM25 IDF 与 totalDocs，仅在输出候选时排除 alreadyLoaded，防止剩余 < 3 篇放穿门限
+  // 基于全量 snapshot 计算 BM25 IDF 与 totalDocs，仅在输出候选时排除 alreadyLoaded 与 hiddenPaths，防止语料萎缩放穿门限
   const scored = searchMemoriesScored(memoryRoot, query, {
     limit: topKLimit,
     files: snapshot,
-    excludePaths: loadedSet,
+    excludePaths: excludedSet,
     now
   });
   const topLexicalScore = scored.entries.length > 0 ? scored.entries[0].lexicalScore : 0;

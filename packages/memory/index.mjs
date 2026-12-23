@@ -13,7 +13,26 @@ import {
   createEmptyMemoryStats,
   isValidMemoryType
 } from "#protocol/memory-port";
-import { buildMemoryIndexContent, checkDreamGates, runDreamCycle } from "./dreamer.mjs";
+import {
+  BRANCH_LINEAGE_FILE,
+  REWIND_QUARANTINE_DIR,
+  computeBranchVisibility,
+  promoteNoteToProject,
+  readBranchLineage,
+  recordNoteProvenance,
+  recordSessionFork,
+  rollbackSessionMemoryTail,
+  syncSessionMemoryFork,
+  syncSessionMemoryRewind as syncSessionMemoryRewindRaw
+} from "./branch-lineage.mjs";
+import {
+  buildMemoryIndexContent,
+  checkDreamGates,
+  listDreamHistory,
+  rollbackDreamCycle,
+  runDreamCycle,
+  validateDreamCommand
+} from "./dreamer.mjs";
 import { assertMemoryPathInside, projectSlugForRoot, resolveGitCommonRoot, resolveMemoryRoot } from "./paths.mjs";
 import { findRelevantMemories, searchMemories } from "./retriever.mjs";
 import { describeMemoryAge, readMemoryIndex, scanMemoryFiles } from "./scanner.mjs";
@@ -28,30 +47,84 @@ import {
   isProtectedMemoryTarget,
   withMemoryWriteLock
 } from "./store.mjs";
-import { appendTranscriptTurn, listTranscriptSessions, readRecentTranscripts } from "./transcripts.mjs";
+import {
+  appendTranscriptTurn,
+  forkTranscriptTurns,
+  listTranscriptSessions,
+  readRecentTranscripts,
+  rewindTranscriptTurns
+} from "./transcripts.mjs";
 import { buildWikiGraph, queryWikiEntity } from "./wiki-graph.mjs";
 
+function rebuildMemoryIndexLocked(memoryRoot, nowMs = Date.now()) {
+  return withMemoryWriteLock(memoryRoot, () => {
+    const files = scanMemoryFiles(memoryRoot, {
+      maxFiles: Infinity,
+      includeWiki: true,
+      now: nowMs
+    });
+    const existingIdx = readMemoryIndex(memoryRoot);
+    const nextIndex = buildMemoryIndexContent({
+      existingIndexRaw: existingIdx.content,
+      files
+    });
+    atomicWriteFile(path.join(memoryRoot, "MEMORY.md"), nextIndex);
+    return nextIndex;
+  });
+}
+
+/**
+ * Resolve project memory root and synchronize a session rewind (rebuilding `MEMORY.md` by default when notes are rolled back).
+ */
+export function syncSessionMemoryRewind(opts = {}) {
+  const { rebuildIndex, now, ...rest } = opts ?? {};
+  const effectiveNow = typeof now === "function" ? now : () => (now ?? Date.now());
+  const effectiveRebuild =
+    rebuildIndex === undefined
+      ? (root) => rebuildMemoryIndexLocked(root, Number(effectiveNow()))
+      : rebuildIndex;
+  return syncSessionMemoryRewindRaw({
+    ...rest,
+    now: effectiveNow,
+    rebuildIndex: effectiveRebuild
+  });
+}
+
 export {
+  BRANCH_LINEAGE_FILE,
+  REWIND_QUARANTINE_DIR,
   appendTranscriptTurn,
   assertMemoryPathInside,
   buildMemoryIndexContent,
   buildWikiGraph,
   checkDreamGates,
+  computeBranchVisibility,
   containsSecretText,
   describeMemoryAge,
   executeMemoryCommand,
   findRelevantMemories,
+  forkTranscriptTurns,
+  listDreamHistory,
   listTranscriptSessions,
   projectSlugForRoot,
+  promoteNoteToProject,
   queryWikiEntity,
+  readBranchLineage,
   readMemoryIndex,
   readRecentTranscripts,
+  recordNoteProvenance,
+  recordSessionFork,
   redactSecretText,
   resolveGitCommonRoot,
   resolveMemoryRoot,
+  rewindTranscriptTurns,
+  rollbackDreamCycle,
+  rollbackSessionMemoryTail,
   runDreamCycle,
   scanMemoryFiles,
-  searchMemories
+  searchMemories,
+  syncSessionMemoryFork,
+  validateDreamCommand
 };
 
 export {
@@ -108,7 +181,12 @@ function slugifyNoteName(raw) {
 
 function formatRelevantNote(item) {
   const ageLabel = item.age?.label ?? "today";
+  const unverifiedLine =
+    item.sourceKind === "dream" && item.dreamVerified === false
+      ? "\nNote: [dream-unverified] Synthesized during background Dreaming — verify against live code before acting."
+      : "";
   const staleLine = (item.warning ? "\nNote: "+item.warning : "") +
+    unverifiedLine +
     (item.rationale ? "\nRationale: "+item.rationale : "");
   return `### ${item.name} (${item.path} · type=${item.type} · updated ${ageLabel})${staleLine}\n${item.content}`;
 }
@@ -214,6 +292,21 @@ export function createNullMemoryPort({ rootDir = "" } = {}) {
     },
     async dream() {
       return { ok: true, ran: false, skippedReason: "memory_not_configured" };
+    },
+    rollbackDream() {
+      return { ok: false, code: "UNCONFIGURED", error: "Memory backend is unconfigured." };
+    },
+    dreamHistory() {
+      return [];
+    },
+    promoteNote() {
+      return { ok: false, code: "UNCONFIGURED", error: "Memory backend is unconfigured." };
+    },
+    rewindSession() {
+      return { ok: true, skipped: true, transcriptsPruned: 0, notesRolledBack: [], quarantineDir: null };
+    },
+    forkSession() {
+      return { ok: true, skipped: true, transcriptsCopied: 0 };
     },
     async dispose() {
       // no-op
@@ -475,13 +568,33 @@ export function createFileMemoryPort(options = {}) {
       return queryWikiEntity(memoryRoot, name, { now: getNowMs() });
     },
 
-    executeToolCommand(input) {
-      return executeMemoryCommand(memoryRoot, input, {
+    executeToolCommand(input, opts = {}) {
+      const provenance =
+        opts?.provenance && typeof opts.provenance === "object" && !Array.isArray(opts.provenance)
+          ? opts.provenance
+          : null;
+      const res = executeMemoryCommand(memoryRoot, input, {
         cwd,
         now: getNowMs,
         maxFiles,
-        maxFileBytes
+        maxFileBytes,
+        provenance
       });
+      if (
+        res?.ok &&
+        input?.command === "create" &&
+        typeof provenance?.sourceSession === "string" &&
+        provenance.sourceSession.trim() &&
+        /^(?:notes|wiki)\/.+\.md$/i.test(res.relPath)
+      ) {
+        recordNoteProvenance(memoryRoot, res.relPath, {
+          sourceSession: provenance.sourceSession,
+          sourceEntryId: provenance.sourceEntryId ?? "",
+          createdAtMs: getNowMs(),
+          promoted: Boolean(provenance.promoted)
+        });
+      }
+      return res;
     },
 
     async loadInjectedContext({
@@ -494,6 +607,9 @@ export function createFileMemoryPort(options = {}) {
       includeIndex = true,
       previousIndexHash = "",
       crossProjectText = "",
+      sessionId = "",
+      ancestorSessionIds = [],
+      branchEntryIds = null,
       sideQuery: turnSideQuery = sideQuery
     } = {}) {
       const nowMs = getNowMs();
@@ -520,6 +636,13 @@ export function createFileMemoryPort(options = {}) {
         };
       }
 
+      const visibility = computeBranchVisibility(memoryRoot, {
+        sessionId,
+        ancestorSessionIds,
+        branchEntryIds,
+        files
+      });
+
       const shouldIncludeIndex =
         Boolean(indexContent) &&
         includeIndex !== false &&
@@ -533,6 +656,7 @@ export function createFileMemoryPort(options = {}) {
             maxFiles: maxRelevant,
             sideQuery: turnSideQuery,
             alreadyLoaded,
+            hiddenPaths: visibility.hiddenNotePaths,
             files,
             now: nowMs
           })
@@ -633,6 +757,36 @@ export function createFileMemoryPort(options = {}) {
         now: getNowMs,
         ...opts
       });
+    },
+
+    rollbackDream(opts = {}) {
+      return rollbackDreamCycle(memoryRoot, { now: getNowMs, ...opts });
+    },
+
+    dreamHistory(opts = {}) {
+      return listDreamHistory(memoryRoot, opts);
+    },
+
+    promoteNote(relPath) {
+      return promoteNoteToProject(memoryRoot, relPath, { maxFileBytes });
+    },
+
+    rewindSession(opts = {}) {
+      const { rebuildIndex, now: rewindNow, ...rest } = opts ?? {};
+      const effectiveNow = typeof rewindNow === "function" ? rewindNow : () => (rewindNow ?? getNowMs());
+      const effectiveRebuild =
+        rebuildIndex === undefined
+          ? (root) => rebuildMemoryIndexLocked(root, Number(effectiveNow()))
+          : rebuildIndex;
+      return rollbackSessionMemoryTail(memoryRoot, {
+        ...rest,
+        rebuildIndex: effectiveRebuild,
+        now: effectiveNow
+      });
+    },
+
+    forkSession(opts = {}) {
+      return recordSessionFork(memoryRoot, opts);
     },
 
     inspectHealth,

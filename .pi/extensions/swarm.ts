@@ -175,7 +175,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     label: "Swarm Control",
     defaultActive: false,
     description:
-      "Coordinate multi-agent swarm workers sharing a message board: status, models, add (single/pool/tasks/fork/worktree), model (in-place hot switch), kill (guarded against unmerged worktree), title, diff, and conflict-prechecked merge. Wait for worker replies with swarm_wait / read_board (do NOT poll with bash sleep), and pass autoCommit: true on merge to commit worktree edits cleanly.",
+      "Coordinate multi-agent swarm workers sharing a message board: status, models, add (single/pool/tasks/fork/worktree), model (in-place hot switch), kill (guarded against unmerged worktree), title, diff, conflicts (read-only 3-way conflict diagnostics), sync (prechecked rebase/merge), and conflict-prechecked merge. Wait for worker replies with swarm_wait / read_board (do NOT poll with bash sleep), and pass autoCommit: true on merge to commit worktree edits cleanly.",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("status"),
@@ -185,6 +185,8 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
         Type.Literal("kill"),
         Type.Literal("title"),
         Type.Literal("diff"),
+        Type.Literal("conflicts"),
+        Type.Literal("sync"),
         Type.Literal("merge")
       ]),
       swarmId: Type.Optional(Type.String({ description: "Swarm namespace id (defaults to active swarm)" })),
@@ -209,11 +211,13 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
       plan: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: "Optional plan metadata object" })),
       force: Type.Optional(Type.Boolean({ description: "Force kill even if worktree has uncommitted/unmerged changes" })),
       maxCostUsd: Type.Optional(Type.Number({ minimum: 0.01, description: "Optional swarm USD budget brake" })),
-      targetBranch: Type.Optional(Type.String({ description: "Target git branch for merge" })),
+      targetBranch: Type.Optional(Type.String({ description: "Target git branch for merge/sync/conflicts" })),
       mode: Type.Optional(Type.Union([Type.Literal("merge"), Type.Literal("rebase"), Type.Literal("squash"), Type.Literal("ff-only")])),
+      strategy: Type.Optional(Type.Union([Type.Literal("rebase"), Type.Literal("merge")], { description: "Sync strategy for action=\"sync\" (default rebase)" })),
       dryRun: Type.Optional(Type.Boolean({ description: "Precheck merge conflicts without mutating target branch" })),
-      autoCommit: Type.Optional(Type.Boolean({ description: "Stage and commit worktree changes on worker branch before merge" })),
+      autoCommit: Type.Optional(Type.Boolean({ description: "Stage and commit worktree changes on worker branch before merge/sync (or ephemeral inspection on conflicts)" })),
       commitMessage: Type.Optional(Type.String({ description: "Commit message used when autoCommit is enabled" })),
+      notifyOnConflict: Type.Optional(Type.Boolean({ description: "Post redacted conflict resolution prompt to the swarm board when conflicts are detected" })),
       enforceOwnership: Type.Optional(Type.Boolean({ description: "Reject merge with 409 if worker modified files outside ownedPaths or conflicted with peer ownedPaths" })),
       verifyCommands: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 8, description: "Delivery Evidence Gate commands to run inside the worktree before merging" }))
     }),
@@ -319,6 +323,28 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
           result = await swarmClient.worktreeDiff({ swarmId, name: params.name });
           break;
         }
+        case "conflicts": {
+          result = await swarmClient.worktreeConflicts({
+            swarmId,
+            name: params.name,
+            targetBranch: params.targetBranch,
+            autoCommit: params.autoCommit
+          });
+          break;
+        }
+        case "sync": {
+          result = await swarmClient.worktreeSync({
+            swarmId,
+            name: params.name,
+            targetBranch: params.targetBranch,
+            strategy: params.strategy,
+            autoCommit: params.autoCommit,
+            commitMessage: params.commitMessage,
+            notifyOnConflict: params.notifyOnConflict
+          });
+          if (result.synced) broadcastOverview(ctx, (await swarmClient.overview(swarmId)).overview as SwarmOverviewView);
+          break;
+        }
         case "merge": {
           result = await swarmClient.worktreeMerge({
             swarmId,
@@ -328,6 +354,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
             dryRun: params.dryRun,
             autoCommit: params.autoCommit,
             commitMessage: params.commitMessage,
+            notifyOnConflict: params.notifyOnConflict,
             enforceOwnership: params.enforceOwnership,
             verifyCommands: params.verifyCommands
           });
