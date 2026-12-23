@@ -644,9 +644,7 @@ pub fn fs_read(params: FsReadParams) -> Result<FileReadResult, String> {
 const FS_WRITE_LOCK_STRIPES: usize = 64;
 static FS_WRITE_STRIPES: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
 
-fn fs_write_stripe_lock(path: &Path) -> &'static Mutex<()> {
-    let stripes = FS_WRITE_STRIPES
-        .get_or_init(|| (0..FS_WRITE_LOCK_STRIPES).map(|_| Mutex::new(())).collect());
+fn fs_write_stripe_index(path: &Path) -> usize {
     let raw = path.to_string_lossy();
     #[cfg(windows)]
     let key = raw.replace('/', "\\").to_ascii_lowercase();
@@ -657,7 +655,40 @@ fn fs_write_stripe_lock(path: &Path) -> &'static Mutex<()> {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    &stripes[(hash as usize) % FS_WRITE_LOCK_STRIPES]
+    (hash as usize) % FS_WRITE_LOCK_STRIPES
+}
+
+fn fs_write_stripe_mutex(idx: usize) -> &'static Mutex<()> {
+    let stripes = FS_WRITE_STRIPES
+        .get_or_init(|| (0..FS_WRITE_LOCK_STRIPES).map(|_| Mutex::new(())).collect());
+    &stripes[idx]
+}
+
+fn resolve_write_dest(
+    canon_root: &Path,
+    target_path: &Path,
+    rel_path: &str,
+) -> Result<(PathBuf, bool), String> {
+    if fs::symlink_metadata(target_path).is_ok() {
+        let canon_target = path_guard::canonical_path(target_path).map_err(|_| {
+            format!(
+                "Sandbox violation: '{}' is a broken or unreadable symlink",
+                rel_path
+            )
+        })?;
+        if !path_guard::is_within_root(canon_root, &canon_target) {
+            return Err(format!(
+                "Sandbox violation: '{}' resolves outside workspace root",
+                rel_path
+            ));
+        }
+        if canon_target.is_dir() {
+            return Err(format!("Path is a directory, not a file: '{}'", rel_path));
+        }
+        Ok((canon_target, true))
+    } else {
+        Ok((target_path.to_path_buf(), false))
+    }
 }
 
 struct TempWriteGuard {
@@ -783,6 +814,19 @@ pub fn fs_write(params: FsWriteParams) -> Result<FileWriteResult, String> {
         fs_conflict::parse_expected_hash(params.expected_hash.as_deref(), &params.rel_path)?;
 
     let clean_rel = path_guard::validate_non_empty_rel_path(&params.rel_path)?;
+
+    // 在调用 resolve_sandboxed / ensure_target_exists 前先锁住词法路径对应条带，
+    // 防止 Windows NTFS MoveFileExW 原子覆盖瞬间并发 canonicalize 误报断链或越界。
+    let lexical_target = canon_root.join(&clean_rel);
+    let lexical_stripe = fs_write_stripe_index(&lexical_target);
+    let mut primary_guard = Some(
+        fs_write_stripe_mutex(lexical_stripe)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    let mut secondary_guard: Option<std::sync::MutexGuard<'static, ()>> = None;
+    let mut held_stripes = (lexical_stripe, None::<usize>);
+
     let prechecked = path_guard::resolve_sandboxed(&canon_root, &params.rel_path)?;
 
     // 若调用方要求乐观锁校验，必须在创建缺失父目录前先确认目标仍存在，避免误建空目录
@@ -852,38 +896,41 @@ pub fn fs_write(params: FsWriteParams) -> Result<FileWriteResult, String> {
     }
 
     let target_path = current_dir.join(file_name);
-    let initial_lock_key = if fs::symlink_metadata(&target_path).is_ok() {
-        path_guard::canonical_path(&target_path).unwrap_or_else(|_| target_path.clone())
-    } else {
-        target_path.clone()
-    };
-    let _write_guard = fs_write_stripe_lock(&initial_lock_key)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-
-    let (write_dest, existed) = if fs::symlink_metadata(&target_path).is_ok() {
-        let canon_target = path_guard::canonical_path(&target_path).map_err(|_| {
-            format!(
-                "Sandbox violation: '{}' is a broken or unreadable symlink",
-                params.rel_path
-            )
-        })?;
-        if !path_guard::is_within_root(&canon_root, &canon_target) {
+    let mut attempt = 0usize;
+    let (write_dest, existed) = loop {
+        let (dest, exists) = resolve_write_dest(&canon_root, &target_path, &params.rel_path)?;
+        let dest_stripe = fs_write_stripe_index(&dest);
+        if dest_stripe == held_stripes.0 || held_stripes.1 == Some(dest_stripe) {
+            break (dest, exists);
+        }
+        attempt += 1;
+        if attempt > 3 {
             return Err(format!(
-                "Sandbox violation: '{}' resolves outside workspace root",
+                "Sandbox violation: '{}' target changed concurrently during write",
                 params.rel_path
             ));
         }
-        if canon_target.is_dir() {
-            return Err(format!(
-                "Path is a directory, not a file: '{}'",
-                params.rel_path
-            ));
-        }
-        (canon_target, true)
-    } else {
-        (target_path.clone(), false)
+        // 工作区内符号链接别名指向不同条带：先释放再按升序条带下标加双锁避免死锁
+        drop(secondary_guard.take());
+        drop(primary_guard.take());
+        let (first, second) = if lexical_stripe < dest_stripe {
+            (lexical_stripe, dest_stripe)
+        } else {
+            (dest_stripe, lexical_stripe)
+        };
+        primary_guard = Some(
+            fs_write_stripe_mutex(first)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        secondary_guard = Some(
+            fs_write_stripe_mutex(second)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        held_stripes = (first, Some(second));
     };
+    let _locks = (primary_guard, secondary_guard);
 
     fs_conflict::verify_expected_hash(
         &write_dest,
@@ -1321,6 +1368,73 @@ mod tests {
             let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755, "atomic rename must preserve Unix file mode");
         }
+
+        let leftovers: Vec<_> = fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".equaxis-write-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files leaked: {:?}", leftovers);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fs_write_concurrent_cas_via_symlink_alias_serializes_cleanly() {
+        let guard = TempDirGuard::new("equaxis-fs-cas-symlink");
+        let root = &guard.path;
+        let root_str = root.to_string_lossy().into_owned();
+        let real = root.join("real.txt");
+        let alias = root.join("alias.txt");
+        let seed = b"initial-value\n";
+        fs::write(&real, seed).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let initial_hash = sha256_hex(seed);
+        let workers = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+        let mut handles = Vec::new();
+        for idx in 0..workers {
+            let b = Arc::clone(&barrier);
+            let r = root_str.clone();
+            let h = initial_hash.clone();
+            let rel = if idx % 2 == 0 {
+                "real.txt"
+            } else {
+                "alias.txt"
+            };
+            handles.push(std::thread::spawn(move || {
+                let content = format!("winner-{}\n", idx);
+                b.wait();
+                (
+                    content.clone(),
+                    fs_write(FsWriteParams {
+                        root: r,
+                        rel_path: rel.to_string(),
+                        content,
+                        expected_hash: Some(h),
+                    }),
+                )
+            }));
+        }
+
+        let mut winners = Vec::new();
+        let mut conflicts = 0usize;
+        for handle in handles {
+            let (content, res) = handle.join().unwrap();
+            match res {
+                Ok(ok) => {
+                    assert!(ok.ok);
+                    winners.push(content);
+                }
+                Err(err) => {
+                    assert!(err.contains("FS_CONFLICT"), "unexpected error: {}", err);
+                    conflicts += 1;
+                }
+            }
+        }
+        assert_eq!(winners.len(), 1, "expected exactly 1 CAS winner");
+        assert_eq!(conflicts, workers - 1);
+        assert_eq!(fs::read_to_string(&real).unwrap(), winners[0]);
 
         let leftovers: Vec<_> = fs::read_dir(root)
             .unwrap()
