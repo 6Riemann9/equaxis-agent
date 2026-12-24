@@ -295,6 +295,10 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
                 deepAiError={ctrl.deepAiError}
                 onRunDeepAiAnalysis={() => void ctrl.handleRunDeepAiAnalysis()}
                 onExpandFindingSteps={ctrl.handleExpandFindingSteps}
+                onCreateProposalFromFinding={(finding) => void ctrl.handleCreateProposalFromFinding(finding)}
+                proposingFindingId={ctrl.proposingFindingId}
+                proposedFindingIds={ctrl.proposedFindingIds}
+                proposeError={ctrl.proposeError}
                 ot={ot}
                 t={t}
               />

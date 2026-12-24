@@ -108,24 +108,36 @@ export function buildCollapsibleInspectExpression({
   return `(${inspectCollapsibles.toString()})(${JSON.stringify(options)})`;
 }
 
+export function normalizeBrowserSelector(selector) {
+  const clean = String(selector ?? "").trim();
+  const refMatch = /^@?(e\d+)$/i.exec(clean);
+  if (refMatch) {
+    return `[data-equaxis-ref="${refMatch[1].toLowerCase()}"]`;
+  }
+  return clean;
+}
+
 export function buildSnapshotExpression(limit) {
   return `(() => {
       const title = document.title || "";
       const url = location.href || "";
       const text = (document.body ? document.body.innerText : "") || "";
-      const nodes = [...document.querySelectorAll("a[href], button, input, select, textarea, [role='button']")]
-        .slice(0, 40)
-        .map((el) => {
+      const nodes = [...document.querySelectorAll("a[href], button, input, select, textarea, [role='button'], [role='link'], [role='tab'], [role='menuitem'], [contenteditable='true']")]
+        .slice(0, 100)
+        .map((el, idx) => {
+          const ref = "e" + (idx + 1);
+          try { el.setAttribute("data-equaxis-ref", ref); } catch {}
           const tag = el.tagName.toLowerCase();
           const role = el.getAttribute("role") || tag;
           const label = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("name") || el.id || "").trim().slice(0, 80);
-          return { role, id: el.id || undefined, name: el.getAttribute("name") || undefined, type: el.getAttribute("type") || undefined, label };
+          return { ref, role, id: el.id || undefined, name: el.getAttribute("name") || undefined, type: el.getAttribute("type") || undefined, label };
         });
       return { url, title, text: text.slice(0, ${limit}), interactive: nodes };
     })()`;
 }
 
 export function buildClickExpression(cleanSelector) {
+  const resolved = normalizeBrowserSelector(cleanSelector);
   return `((sel) => {
       const el = document.querySelector(sel);
       if (!el) return { found: false };
@@ -136,10 +148,11 @@ export function buildClickExpression(cleanSelector) {
       }
       el.click();
       return { found: true, domClicked: true };
-    })(${JSON.stringify(cleanSelector)})`;
+    })(${JSON.stringify(resolved)})`;
 }
 
 export function buildFillExpression(cleanSelector, value) {
+  const resolved = normalizeBrowserSelector(cleanSelector);
   return `((sel, val) => {
       const el = document.querySelector(sel);
       if (!el) return { found: false };
@@ -154,7 +167,22 @@ export function buildFillExpression(cleanSelector, value) {
       el.dispatchEvent(new Event("input", { bubbles: true }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return { found: true };
-    })(${JSON.stringify(cleanSelector)}, ${JSON.stringify(String(value ?? ""))})`;
+    })(${JSON.stringify(resolved)}, ${JSON.stringify(String(value ?? ""))})`;
+}
+
+export function buildSelectOptionExpression(cleanSelector, value) {
+  const resolved = normalizeBrowserSelector(cleanSelector);
+  return `((sel, val) => {
+      const el = document.querySelector(sel);
+      if (!el || !(el instanceof HTMLSelectElement)) return { found: false };
+      const target = String(val ?? "");
+      const opt = [...el.options].find((o) => o.value === target || o.text.trim() === target);
+      if (!opt) return { found: true, matched: false };
+      el.value = opt.value;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return { found: true, matched: true, value: opt.value, label: opt.text.trim() };
+    })(${JSON.stringify(resolved)}, ${JSON.stringify(String(value ?? ""))})`;
 }
 
 export function buildManagedLaunchArgs(config, proxyConfig, userDataDir) {

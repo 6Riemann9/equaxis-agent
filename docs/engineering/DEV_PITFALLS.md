@@ -396,6 +396,22 @@
 4. **Swarm 冲突检查与冲突态同步绝不改写主分支或遗留半 rebase 脏工作树**：`inspectMergeConflicts` 只读调用 `git merge-tree` 与临时目录 `git merge-file` 并对 hunk 片段全量脱敏；`syncWorktreeBranch` 与 `mergeWorktreeBranch` 在预检冲突或脏树拒批时严禁落盘修改，仅通过 `conflictReport` / `notifyOnConflict` 引导对应 Worker 在隔离工作树内解决。
 5. **Rust `fs_write` 词法条带锁前置与 macOS Clippy `cfg` 分支隔离**：`fs_write` 必须在调用 `resolve_sandboxed` / `ensure_target_exists` **前**先持有 `fs_write_stripe_mutex(lexical_stripe)`，遇到内部符号链接别名时按升序 `(min, max)` 双条带锁升级复核（最多 3 次，失稳 fail-closed），避免 Windows NTFS `MoveFileExW` 覆盖与并发 `canonicalize` 竞态误报 `broken or unreadable symlink` 或 `resolves outside workspace root`；同时 `#[cfg(unix)]` 函数内若含 `#[cfg(target_os = "linux")]` 早返回分支，必须拆出独立的 `#[cfg(not(target_os = "linux"))]` 实现，防止 macOS 剥离 Linux 代码后触发 `clippy::needless_bool`（PR 跳过 `macos-verify`，易在合入 `main` 后暴露）。此外 macOS `/bin/sh` 实为交互式 Bash 3.2（默认开启 `set -H` 历史展开与 `set -m` 作业控制），PTY 测试严禁在双引号内直接写 `"$!"`（需先赋值为 `gpid=$!`），且 `unix_pgid::kill_process_group` 在 macOS 上必须经 `proc_listallpids` + `getsid` 清理同 session 残留后台子进程。
 
+### 阶段性闭环与防回归红线（2026-12-24 人机协同 RSI 与通用 Agent 能力闭环）
+
+1. **人机协同 RSI 目标白名单与人类审批门禁不可绕过**：`src/refine-store.mjs` 的 `kind: "prompt"` 仅允许命中 `AGENTS.md` / `CLAUDE.md` / `EQUAXIS.md` / `.equaxis/instructions.md` / `docs/**/*.md`，`kind: "skill"` 严格限定 `.equaxis/skills/<slug>/SKILL.md` 且禁止声明 `mcp:`；`editProposal` 强制校验 `editedBy === "human"`，`approveAndApplyProposal`/`rejectProposal`/`rollbackProposal` 强制校验 `approvedBy === "human"`；前端（如 Trace 诊断转提案）生成技能提案时须落入白名单路径而非自定义子目录。
+2. **技能自动提炼禁止固定 slug 撞名或绕过候选池直激活**：`.pi/extensions/skills.ts` 在 `agent_start` 清空跨轮步骤（不得在 `turn_start` 提前丢弃排错轨迹），`agent_end` 按真实脱敏报错签名生成唯一语义 slug `recover-<tool>-<hash6>`（消灭旧版固定 `reliability-tool-error` 相互覆盖），且仅写入 `VersionStore` 待审候选池，严禁自动激活 `SKILL.md`。
+3. **`doc-wiki` 必须保持外部工作区零污染与中文安全分词/双链**：`src/doc-index.mjs` 与 `.pi/extensions/doc-wiki.ts` 的索引路径须经 `resolveProjectRuntimeDir` 落盘 `~/.equaxis/projects/<slug>-<hash12>/runtime/wiki/index.json`（不得在外部目录新建 `.equaxis/wiki/`）；`slugify` 须保留 Unicode/CJK 字符防止中文标题全撞 `page-2`，查询采用 CJK bigram 分词并默认仅对明确 opt-in 的 `fallbackToWorkspaceRoot: true` 回退扫描根目录。
+4. **`document_inspect`/`document_query` 坚持纯 Node 防炸弹与敏感文件拦截**：`src/document-parser.mjs` 须校验路径边界与敏感凭证黑名单（`.env`/私钥/`auth.json`），ZIP 解压受条数与解压总字节上限约束，且不得将外源文档解析工具放入 `TRUSTED_LOCAL_TOOLS` 免检清单。
+5. **外部目录自动唤醒脚本定位与非代码写作任务隔离**：`src/wake-scheduler.mjs` 面向真实存在的外部非 Equaxis 仓库时须自动指向 Equaxis 包内 `scripts/equaxis-wake.mjs` 并附加 `--cwd`（仅在目录真实存在且无本地脚本时回退，保留虚拟路径单元测试兼容性）；`src/repair-context.mjs` 的 `isRepairTask` 须排除纯写作/润色/翻译任务误触发代码 Repair Review。
+
+### 阶段性闭环与防回归红线（2026-12-24 五大病灶架构收敛与真评测攻坚）
+
+1. **上游 Pi 1.8.0 契约统一收口至防腐适配层**：`src/pi-kernel-adapter.mjs` 封装 `applySystemPromptOptionsPatch`、`extractTurnEndAnchors`、`extractAgentEndLifecycle`、`normalizeCompactionFileOps`、`createBoundedAbortSignal` 与 `probePiKernelContract` 六类原语，`.pi/extensions/{intent-gate,goal-state,context-hygiene}.ts` 已完成迁移并由 `src/runtime-doctor.mjs` 新增非阻断 `pi-kernel-contract` 探针监控；后续新增或升级 Pi 扩展严禁再直接耦合上游易变内部字段。
+2. **治理契约回归（`eval:bench`）与真实端到端评测（`eval:live`）严格分离**：`scripts/eval-benchmark.mjs` 显式标注 `benchmarkKind: "governance-contract"`；真实 Agent 端到端能力评测由 `scripts/live-bench-tasks.mjs`（30 题沙盒 + 确定性打分器）与 `scripts/live-agent-bench.mjs` 承接，支持 `npm run eval:live:dry` 双边防假绿校验（未解题 0/30 FAIL、参考解 30/30 PASS）以及隔离 `EQUAXIS_HOME` 的 `--compare raw,full` A/B 负优化告警（注：本地已通过真实 CLI 桩完成 `live` 子进程全链实测，带真实付费模型 API Key 的 30 题实时 LLM 对照待用户实跑）。
+3. **多代理选型、双源知识检索与工作流任务图单一事实源**：`src/agent-orchestration-router.mjs` 明确划清 `subagent` / `swarm` / `companion` 三种生命周期边界；`src/unified-knowledge-search.mjs` 统一查询 `#memory` 与 `DocWiki`（保留中文 bigram 与外部工作区零 `.equaxis/` 污染不变量）；桌面 `workflow-engine.ts` 的 `launchWorkflowPipeline` 自动写入带 `blockedBy` DAG 的 `SessionTaskGraph` 与 `TodoProgressDock` 联动。
+4. **非 Git 通用目录渐进降噪与桌面单栈传输收敛**：`desktop/src/renderer/lib/workspace-profile.ts` 区分 `git_repo` 与 `general_folder`，在非 Git 目录隐藏无效 Git 控件；`ComposerPermissionMenu.tsx` 保持 `permission-defaults.ts` 向后兼容并按「日常推荐 / 高危直通 / 折叠高级策略」三层呈现；`src/runtime-transport-policy.mjs` 收敛 Direct/Hub 传输策略并向 `config-signature.ts` 注入 `transportDiagnostic`（不改变既有配置签名哈希）。
+5. **发布就绪门禁实证检出跨端色板漂移（待后续独立对齐）**：`npm run check:release`（`scripts/check-release-readiness.mjs`）动态核对 4 处版本号、npm 分发卫生及三套主题主强调色对齐；当前仓实测默认模式如实告警、`--strict` 模式硬阻断 3 项真实漂移——`desktop/src/renderer/styles/globals.css` 已切换新 OKLCH 色板（obsidian `#7BD1BE` / celadon `#286383` / atelier `#9D4219`），而 `src/pa-relay/pwa-styles.mjs` 仍停留在旧色板（`#7DCFB6` / `#2E6485` / `#A8411D`）；且源码已推进至 `1.5.0` 而 `README.md` / 公开渠道需随正式发版同步。
+
 ---
 
 ### 待拍板产品边界（Observations）

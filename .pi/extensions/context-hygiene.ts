@@ -30,7 +30,15 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
-import { beforeAgentStartUserText } from "../../src/pi-event-utils.mjs";
+import {
+  appendProjectedCustomMessage,
+  beforeAgentStartUserText,
+  buildBeforeAgentStartMessageResult,
+  createBoundedAbortSignal,
+  extractAgentEndLifecycle,
+  extractTurnEndAnchors,
+  normalizeCompactionFileOps
+} from "../../src/pi-kernel-adapter.mjs";
 import { isDoubleBlindRequest, isRepairTask, projectRepairContext, repairBrief, testResult } from "../../src/repair-context.mjs";
 import { BLIND_REVIEW, blindBrief, freezeTools } from "../../src/double-blind.mjs";
 import { reviewRepair, skipHistory } from "../../src/repair-review.mjs";
@@ -294,7 +302,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
     }
   });
 
-  let activeReview: AbortController | undefined;
+  let activeReview: ReturnType<typeof createBoundedAbortSignal> | undefined;
   let exploration: {historyCount?:number; recentQueries?:string[]; explorations?:number} | undefined;
   function cancelReview() {
     frozen = undefined;
@@ -331,7 +339,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
   function evaluateSafeCompact(
     ctx: ExtensionContext | undefined,
     source: "turn_end" | "agent_settled",
-    event?: { toolResults?: unknown[] }
+    anchors?: { hasToolResults?: boolean }
   ) {
     if (!ctx) return;
     const settings = readCompactionSettings(ctx);
@@ -346,7 +354,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
     if (source === "turn_end") {
       if (!settings.midTurnEnabled) return;
       // Pi 的 ctx.compact() 会先 abort 在途运行；仅在已空闲或无后续工具轮次时在 turn_end 直接触发，否则留待 agent_settled 安全收口
-      const isIdle = typeof ctx.isIdle === "function" ? ctx.isIdle() : (!Array.isArray(event?.toolResults) || event.toolResults.length === 0);
+      const isIdle = typeof ctx.isIdle === "function" ? ctx.isIdle() : !anchors?.hasToolResults;
       if (!isIdle) {
         if (!pendingSafeCompact) pendingSafeCompact = { reason, projectedBytes, usagePercent };
         return;
@@ -414,13 +422,10 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
     const reciteText = recite ? buildPostCompactReciteText() : "";
     recite = false;
     if (!reciteText && !repair) return;
-    return {
-      message: {
-        customType: reciteText ? COMPACT_DIRECTIVE_CUSTOM_TYPE : "equaxis-repair-brief",
-        display: false,
-        content: [repair ? brief : "", reciteText].filter(Boolean).join("\n\n")
-      }
-    };
+    return buildBeforeAgentStartMessageResult(
+      reciteText ? COMPACT_DIRECTIVE_CUSTOM_TYPE : "equaxis-repair-brief",
+      [repair ? brief : "", reciteText].filter(Boolean).join("\n\n")
+    );
   });
 
   pi.on("context", (event, ctx) => {
@@ -452,23 +457,10 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
 
     // mid-turn 自动压缩后在本轮剩余步骤持续通过 context 投影补注（不在此处清 recite，待下次 before_agent_start 持久化接棒后清零）
     if (recite) {
-      const alreadyProjected = nextMessages.some(
-        (m: any) => m?.role === "custom" && m?.customType === COMPACT_DIRECTIVE_CUSTOM_TYPE
-      );
-      if (!alreadyProjected) {
-        const reciteText = buildPostCompactReciteText();
-        if (reciteText) {
-          nextMessages = [
-            ...nextMessages,
-            {
-              role: "custom" as const,
-              customType: COMPACT_DIRECTIVE_CUSTOM_TYPE,
-              display: false,
-              timestamp: Date.now(),
-              content: reciteText
-            }
-          ];
-        }
+      const reciteText = buildPostCompactReciteText();
+      if (reciteText) {
+        const projected = appendProjectedCustomMessage(nextMessages, COMPACT_DIRECTIVE_CUSTOM_TYPE, reciteText);
+        if (projected) nextMessages = projected;
       }
     }
 
@@ -507,12 +499,14 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
   });
 
   pi.on("turn_end", (event, ctx) => {
-    evaluateSafeCompact(ctx, "turn_end", event as { toolResults?: unknown[] });
+    const anchors = extractTurnEndAnchors(event);
+    evaluateSafeCompact(ctx, "turn_end", anchors);
   });
 
   pi.on("agent_settled", (event, ctx) => {
     cancelReview();
-    if (!(event as { aborted?: boolean })?.aborted) {
+    const lifecycle = extractAgentEndLifecycle(event);
+    if (!lifecycle.aborted && !lifecycle.willRetry) {
       evaluateSafeCompact(ctx, "agent_settled");
     }
   });
@@ -536,31 +530,28 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
       return;
     }
     if (activeReview || ctx.hasPendingMessages?.()) return;
-    const controller = new AbortController();
-    activeReview = controller;
-    const signal = ctx.signal;
-    const abort = () => controller.abort();
-    signal?.addEventListener("abort", abort, { once: true });
-    let timedOut = false;
+    // Pi 触发 agent_before_settle 时已清空 activeRun 致 ctx.signal 恒为 undefined，经防腐适配层提供有界超时与联动中止
+    const bounded = createBoundedAbortSignal(ctx.signal, reviewTimeoutMs);
+    activeReview = bounded;
     let abortResolve: (() => void) | undefined;
     const abortRace = new Promise<undefined>((resolve) => {
+      if (bounded.signal.aborted) {
+        resolve(undefined);
+        return;
+      }
       abortResolve = () => resolve(undefined);
-      controller.signal.addEventListener("abort", abortResolve, { once: true });
+      bounded.signal.addEventListener("abort", abortResolve, { once: true });
     });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, reviewTimeoutMs);
     try {
       const recordDiscarded = (reviews: unknown) => services.trace.record(ctx, "repair_review_requested", {
         phase: "equaxis-review-incomplete", reviews
       });
-      const reviewPromise = Promise.resolve(runReviewRepair(event, ctx, controller.signal, recordDiscarded)).catch(() => undefined);
+      const reviewPromise = Promise.resolve(runReviewRepair(event, ctx, bounded.signal, recordDiscarded)).catch(() => undefined);
       const review = await Promise.race([reviewPromise, abortRace]);
-      if (timedOut) {
+      if (bounded.isTimedOut()) {
         services.trace.record(ctx, "repair_review_timeout", { level: "warn", timeoutMs: reviewTimeoutMs });
       }
-      if (!review || controller.signal.aborted || activeReview !== controller || ctx.hasPendingMessages?.()) {
+      if (!review || bounded.signal.aborted || activeReview !== bounded || ctx.hasPendingMessages?.()) {
         if (review?.details?.reviews) recordDiscarded(review.details.reviews);
         return;
       }
@@ -570,10 +561,9 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
       });
       return { entries: [...(event.entries ?? []), { ...review, type: "custom_message" as const }], continue: !review.display };
     } finally {
-      clearTimeout(timer);
-      if (abortResolve) controller.signal.removeEventListener("abort", abortResolve);
-      signal?.removeEventListener("abort", abort);
-      if (activeReview === controller) activeReview = undefined;
+      if (abortResolve) bounded.signal.removeEventListener("abort", abortResolve);
+      bounded.cleanup();
+      if (activeReview === bounded) activeReview = undefined;
     }
   });
 
@@ -603,6 +593,13 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
       traceDir: services.config?.reliability?.traceDir,
       protectPaths: services.config?.reliability?.protectPaths
     });
+    // 经防腐层统一提取并回补 Pi fileOps.edited（兼容旧版 modified 字段，确保下游 computeFileLists 永不漏 edited）
+    const normalizedFileOps = normalizeCompactionFileOps(event.preparation?.fileOps);
+    if (event.preparation?.fileOps?.edited instanceof Set) {
+      for (const editedPath of normalizedFileOps.edited) {
+        event.preparation.fileOps.edited.add(editedPath);
+      }
+    }
     lastCapsuleContent = capsule?.content ?? "";
     const directive = compactionDirectives(state);
     const additions = [capsule, directive].filter((m): m is NonNullable<typeof m> => Boolean(m)).map((m) => ({ ...m, role: "custom" as const }));
@@ -620,7 +617,10 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
         pinnedBytes: state.pinnedBytes,
         droppedPins: state.dropped,
         protectedToolCalls: protectedIds.size,
-        capsuleIncluded: Boolean(capsule)
+        capsuleIncluded: Boolean(capsule),
+        fileOpsRead: normalizedFileOps.read.size,
+        fileOpsWritten: normalizedFileOps.written.size,
+        fileOpsEdited: normalizedFileOps.edited.size
       });
     }
     if (prunedCount > 0 && traceCtx) {

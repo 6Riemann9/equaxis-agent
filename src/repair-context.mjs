@@ -40,6 +40,14 @@ export function isRepairTask(text) {
   const prompt = stripEquaxisControlBlocks(text).slice(0, 4000);
   if (/(?:只读|只分析|只解释|(?:别|不要|禁止|暂不|先不)改(?:动)?代码|\bread.only\b|\b(?:don't|do not) modify (?:the )?(?:files?|code)\b)/i.test(prompt)) return false;
   if (/(?:不要|不用|别|无需|不允许|先不|禁止|暂不).{0,12}(?:测试|执行|运行|修改|动代码)|(?:do not|don't|never|skip|without|avoid|no)\s+(?:test(?:s|ing)?|(?:run(?:ning)?|execut\w*)\s+(?:(?:any|the|unit|automated)\s+){0,3}(?:tests?|commands?)|(?:chang\w*|edit\w*)\s+(?:the )?(?:code|files?))\b/i.test(prompt)) return false;
+  // 纯文案/翻译/排版/语气润色场景（未提及代码/测试/报错）不误触发软件工程 Repair Review
+  if (
+    !isDoubleBlindRequest(prompt) &&
+    /(?:文章|文案|段落|翻译|语病|错别字|标点|排版|润色|简历|邮件|周报|\b(?:grammar|typo|typos|prose|essay|translation|wording|phrasing|punctuation)\b)/i.test(prompt) &&
+    !/(?:代码|函数|测试|单测|接口|编译|报错|异常|bug|regression|stack\s*trace|\.(?:[cm]?[jt]sx?|py|rs|go|java|cpp)\b)/i.test(prompt)
+  ) {
+    return false;
+  }
   return isDoubleBlindRequest(prompt) || /(?:修复|修好|解决.{0,14}(?:bug|报错|回归)|修正.{0,12}(?:代码|错误)|改完.{0,12}测试)|\b(?:fix|repair|resolve)\s+(?:(?:this|a|the|these|an|my|our)\s+)?(?:repository|issue|bug|broken|failing|error|code|regression|test|failure)\b/i.test(prompt);
 }
 

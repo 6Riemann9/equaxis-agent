@@ -20,9 +20,14 @@ const BROWSER_ACTION_PARAMS = Type.Object({
       Type.Literal("status"),
       Type.Literal("launch"),
       Type.Literal("navigate"),
+      Type.Literal("back"),
+      Type.Literal("forward"),
+      Type.Literal("reload"),
+      Type.Literal("wait_for"),
       Type.Literal("snapshot"),
       Type.Literal("click"),
       Type.Literal("fill"),
+      Type.Literal("select_option"),
       Type.Literal("press"),
       Type.Literal("scroll"),
       Type.Literal("screenshot"),
@@ -38,8 +43,10 @@ const BROWSER_ACTION_PARAMS = Type.Object({
     { description: "Browser action to perform" }
   ),
   url: Type.Optional(Type.String({ description: "HTTP or HTTPS URL for navigate or inspect_preview" })),
-  selector: Type.Optional(Type.String({ description: "CSS selector for click or fill" })),
-  value: Type.Optional(Type.String({ description: "Input text value for fill" })),
+  selector: Type.Optional(Type.String({ description: "CSS selector or @eN snapshot ref for click, fill, select_option, or wait_for" })),
+  value: Type.Optional(Type.String({ description: "Input text value for fill or option value/label for select_option" })),
+  text: Type.Optional(Type.String({ description: "Expected visible text substring for wait_for" })),
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 200, maximum: 30000, default: 8000, description: "Wait timeout in ms for wait_for" })),
   key: Type.Optional(Type.String({ description: "Keyboard key name for press (e.g. Enter, Tab, Escape)" })),
   deltaY: Type.Optional(Type.Number({ description: "Vertical scroll delta in pixels" })),
   expression: Type.Optional(Type.String({ description: "JavaScript expression to run in active page" })),
@@ -201,6 +208,18 @@ export default function browserExtension(
         case "navigate":
           result = await controller.navigate(params.url ?? "");
           break;
+        case "back":
+          result = await controller.back();
+          break;
+        case "forward":
+          result = await controller.forward();
+          break;
+        case "reload":
+          result = await controller.reload();
+          break;
+        case "wait_for":
+          result = await controller.waitFor({ selector: params.selector, text: params.text, timeoutMs: params.timeoutMs });
+          break;
         case "snapshot":
           result = await controller.snapshot({
             maxChars: params.maxChars, includeCollapsibles: params.includeCollapsibles,
@@ -212,6 +231,9 @@ export default function browserExtension(
           break;
         case "fill":
           result = await controller.fill(params.selector ?? "", params.value ?? "");
+          break;
+        case "select_option":
+          result = await controller.selectOption(params.selector ?? "", params.value ?? "");
           break;
         case "press":
           result = await controller.press(params.key ?? "Enter");

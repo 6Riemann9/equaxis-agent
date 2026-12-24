@@ -155,7 +155,30 @@ export const enChat = {
   "inspector.ask": "Ask",
   "inspector.blockedRulesOne": "{count} connector rule blocked",
   "inspector.blockedRulesMany": "{count} connector rules blocked",
-  "inspector.outputs": "Outputs",
+  "inspector.outputs": "Outputs & Artifacts",
+  "inspector.sessionOutputs": "Session output",
   "inspector.noOutputs": "No outputs yet",
-  "inspector.outputsTruncated": "Showing 20 of {count} changed files"
+  "inspector.outputsTruncated": "Showing 20 of {count} files",
+
+  // Workspace UI Profile & Progressive Header
+  "workspace.profile.generalFolderBadge": "General folder",
+  "workspace.profile.generalFolderHint": "Non-Git workspace: Git branch and Diff controls are hidden to focus on files, artifacts, and preview",
+  "workspace.profile.inspectorArtifacts": "Artifacts & Files",
+  "workspace.profile.inspectorContext": "Context",
+  "workspace.profile.branchTitle": "Current Git branch: {branch}",
+  "workspace.profile.openFiles": "Files",
+  "workspace.profile.openPreview": "Preview",
+  "workspace.profile.openDiff": "Diff",
+  "workspace.profile.openFilesTitle": "Toggle files explorer pane",
+  "workspace.profile.openInspectorTitle": "Toggle {label} pane",
+  "workspace.profile.openPreviewTitle": "Toggle artifacts & app preview pane",
+  "workspace.profile.openDiffTitle": "Toggle Git diff changes pane",
+
+  // ComposerPermissionMenu Progressive Disclosure
+  "perm.group.recommendedTitle": "Recommended ({count})",
+  "perm.group.recommendedHint": "Covers everyday tasks & read-only planning",
+  "perm.group.highRiskTitle": "High-Risk Direct",
+  "perm.group.highRiskWarning": "Bypasses approvals & path guards",
+  "perm.group.advancedTitle": "Advanced Policies",
+  "perm.group.advancedDesc": "Fine-grained policies for automation and isolated sandboxes"
 } as const satisfies Record<keyof typeof zhChat, string>;

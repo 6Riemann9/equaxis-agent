@@ -11,7 +11,7 @@ import { RISK, classifyToolCall, isOutsideWorkspace } from "../../src/policy.mjs
 import { createToolInvocation } from "../../src/tool-contract.mjs";
 import { createHarnessRunController, recordL1GateDecision, requestSessionForkApproval, requestToolApproval } from "../../src/harness/approval-flow.mjs";
 import { annotateToolTiming, evaluateBudgetWatermark, mergeBudgetMessage, applyCostBrakeAtTurnEnd, checkCostBrakeBeforeCall, checkTurnToolLimits, commitHighRiskToolCall, sessionUsageSummary } from "../../src/harness/budget-guard.mjs";
-import { checkRepeatedCallLimit, createLoopGuardState, evaluateConnectorPolicy, evaluateToolResultContractFromEvent, extractMutationTargetPaths, formatValidationFailureTrace, observeToolResultForLoopGuard, resetLoopGuardRun, resetLoopGuardTurn, syncStaleEditAfterToolResult, updateTurnProgress, validateAndTrackRepair, validateStaleEditAfterPolicy } from "../../src/harness/loop-guard.mjs";
+import { checkRepeatedCallLimit, createLoopGuardState, evaluateConnectorPolicy, evaluateToolResultContractFromEvent, extractMutationTargetPaths, extractToolErrorSignature, formatValidationFailureTrace, observeToolResultForLoopGuardDetailed, resetLoopGuardRun, resetLoopGuardTurn, syncStaleEditAfterToolResult, updateTurnProgress, validateAndTrackRepair, validateStaleEditAfterPolicy } from "../../src/harness/loop-guard.mjs";
 import { buildPlanModeMessage, createPermissionModeController, handlePlanModeAgentEnd, registerPermissionModeCommand, resolveEffectiveShellSandboxed } from "../../src/harness/permission-cli.mjs";
 import { STATE_ENTRY, buildEvalSnapshot, capabilityForTool, classifyTurnErrorClass, compactToolInput, createStatePersistController, currentModelFromContext, initialHarnessState, isHarnessMode, reactivateMissionForRun, registerHarnessCommands, resolveEffectiveSettledAborted, restoreHarnessState, settleMissionOnAgentSettled, snapshotToolCheckpoint, updateMissionFromPrompt } from "../../src/harness/session-state.mjs";
 import { buildEquaxisSystemPrompt, compactColdStartSkillsSection, stripPiBranding } from "../../src/harness/system-prompt.mjs";
@@ -35,13 +35,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
 
   pi.registerFlag("equaxis-mode", { description: "Equaxis governance mode: enforce, audit, or off", type: "string" });
 
-  const updateStatus = (ctx: ExtensionContext) => {
-    const risk = state.lastRisk === RISK.LOW ? "" : ` · ${state.lastRisk}`;
-    const activePerm = permMode.get();
-    services.status.set(ctx, STATUS_KEY, `Equaxis ${state.mode}${activePerm ? ` (${activePerm})` : ""} · ${state.phase}${risk} · blocked ${state.blockedCalls}`);
-  };
-  const statePersist = createStatePersistController({ append: (snap) => pi.appendEntry(STATE_ENTRY, snap) });
-  statePersist.reset(state);
+  const updateStatus = (ctx: ExtensionContext) => services.status.set(ctx, STATUS_KEY, `Equaxis ${state.mode}${permMode.get() ? ` (${permMode.get()})` : ""} · ${state.phase}${state.lastRisk === RISK.LOW ? "" : ` · ${state.lastRisk}`} · blocked ${state.blockedCalls}`);
+  const statePersist = createStatePersistController({ append: (snap) => pi.appendEntry(STATE_ENTRY, snap) }); statePersist.reset(state);
   const saveState = () => statePersist.maybeSave(state, { force: true });
   const recordBlockedL1 = (ctx: ExtensionContext, event: { toolCallId: string; toolName: string }, classification: { risk: string; reason: string }, blockReason: string) => {
     if (!recordL1GateDecision({ projectRoot: services.paths.workspace, traceDir: config.traceDir, toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, reason: `blocked: ${blockReason.slice(0, 200)}`, config, sessionId: ctx?.sessionManager?.getSessionId?.(), decision: "block" })) trace(ctx, "l1_audit_write_failed", { kind: "policy", level: "warn", toolName: event.toolName, toolCallId: event.toolCallId });
@@ -272,8 +267,9 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const execEstMs = call ? Math.max(0, Math.round(now - call.execStartedAt)) : null;
     const closedSpan = services.telemetry.endSpan(event.toolCallId, { status: event.isError && !aborted ? "error" : "ok", ...(execEstMs !== null ? { durationMs: execEstMs } : {}) });
     const { execDurationMs, payload } = runCtl.buildToolResultRecord({ event, call, closedSpan, aborted, activeModel, capability: call?.capability ?? capabilityForTool(event.toolName), now });
+    const errorSignature = event.isError && !aborted ? extractToolErrorSignature(event) : null;
     // 先于 state.phase 切回 planning 发事件，避免 tool_result 自身错标为 planning
-    trace(ctx, "tool_result", payload);
+    trace(ctx, "tool_result", errorSignature ? { ...payload, errorSignature } : payload);
     state.phase = pending.size === 0 ? "planning" : "executing";
     const contractRes = evaluateToolResultContractFromEvent(event);
     if (contractRes && !contractRes.complete) trace(ctx, "tool_result_contract_failed", { kind: "tool", level: "warn", target: event.toolName, toolCallId: event.toolCallId, toolName: event.toolName, missing: contractRes.missing, warnings: contractRes.warnings, confidence: contractRes.confidence });
@@ -284,8 +280,9 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     }
     if (!aborted) await hooks.onPostToolUse(ctx, event, piGuard.result?.content ?? event.content, Boolean(piGuard.result?.isError ?? event.isError), execDurationMs);
     updateStatus(ctx);
-    const loopGuidance = observeToolResultForLoopGuard(loopGuard, { event, execDurationMs, aborted });
-    return annotateToolTiming({ event, config: gov.effectiveCfg, state, ctx, execDurationMs, result: piGuard.result, aborted, blocked: piGuard.action === "block", loopGuidance, effectiveMode: gov.effectiveMode, isZen: gov.isZen }) as ToolResultEventResult | undefined;
+    const loopObservation = observeToolResultForLoopGuardDetailed(loopGuard, { event, execDurationMs, aborted });
+    for (const iv of loopObservation.interventions) trace(ctx, "loop_guard_intervention", { kind: "diagnostic", level: "warn", target: event.toolName, toolName: event.toolName, toolCallId: event.toolCallId, interventionKind: iv.kind, detail: iv.detail, ...(iv.signature ? { errorSignature: iv.signature } : {}), ...(closedSpan ? { traceId: closedSpan.traceId, spanId: closedSpan.spanId } : {}) });
+    return annotateToolTiming({ event, config: gov.effectiveCfg, state, ctx, execDurationMs, result: piGuard.result, aborted, blocked: piGuard.action === "block", loopGuidance: loopObservation.guidance, effectiveMode: gov.effectiveMode, isZen: gov.isZen }) as ToolResultEventResult | undefined;
   });
 
   pi.on("turn_end", async (event, ctx) => {
@@ -302,7 +299,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const deltaFailed = state.failedCalls - state.failedCallsAtTurnStart;
     const outcome = runCtl.resolveTurnEndOutcome({ deltaFailed, deltaBlocked: state.blockedCalls - blockedCallsAtTurnStart, toolCallsThisTurn: state.toolCallsThisTurn, ctx, stopReason, prevOutcome: state.mission.lastOutcome }) as "ok" | "failed" | "blocked" | "aborted";
     const errorClass = classifyTurnErrorClass({ errorMessage, stopReason, outcome, deltaFailed });
-    updateTurnProgress(loopGuard, { failedCallsThisTurn: deltaFailed, hadProgress: loopGuard.madeProgressThisTurn, maxConsecutiveFailedTurns: config.limits?.maxConsecutiveFailedTurns ?? 0 });
+    const progress = updateTurnProgress(loopGuard, { failedCallsThisTurn: deltaFailed, hadProgress: loopGuard.madeProgressThisTurn, maxConsecutiveFailedTurns: config.limits?.maxConsecutiveFailedTurns ?? 3 });
+    if (progress.noProgress) trace(ctx, "turn_no_progress", { kind: "diagnostic", level: "warn", turnIndex: event.turnIndex, consecutiveFailedTurns: progress.consecutiveFailedTurns, ...(activeTurn ? { traceId: activeTurn.traceId, spanId: activeTurn.spanId } : {}) });
     state.mission.lastOutcome = outcome;
     const turnGov = resolveGovernance(); applyCostBrakeAtTurnEnd({ state, config: turnGov.effectiveCfg, ctx, trace, effectiveMode: turnGov.effectiveMode, isZen: turnGov.isZen });
     const usage = sessionUsageSummary(ctx);

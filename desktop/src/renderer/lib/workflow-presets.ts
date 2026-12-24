@@ -429,6 +429,172 @@ export function createBuiltinWorkflows(locale: Locale): WorkflowDefinition[] {
               "Run the test suite and report exact counts of passed, failed, skipped, and unverified scenarios."
           }
         ]
+      },
+      {
+        id: "research",
+        name: "Deep Research & Brief",
+        description: "Decompose questions -> gather & cross-check sources -> audit gaps & conflicts -> deliver cited decision brief.",
+        icon: "research",
+        builtin: true,
+        isolatedWorktree: false,
+        inputs: [
+          { key: "topic", label: "Research question", placeholder: "e.g. Compare local vector stores for desktop apps", required: true },
+          { key: "audience", label: "Audience & decision goal", placeholder: "e.g. Product & engineering leads choosing Q3 stack" },
+          { key: "constraints", label: "Scope / constraints", placeholder: "e.g. Offline-first, Node.js, Apache/MIT only (optional)" }
+        ],
+        steps: [
+          {
+            id: "res-plan",
+            title: "Question & Source Plan",
+            kind: "plan",
+            enabled: true,
+            gateHint: "Define sub-questions, evaluation criteria, and authoritative sources before drafting.",
+            prompt:
+              "Topic: {{topic}}\nAudience: {{audience}}\nConstraints: {{constraints}}\nBreak the research into concrete sub-questions, define comparison dimensions, and list local docs or web sources to inspect."
+          },
+          {
+            id: "res-gather",
+            title: "Multi-Source Evidence Synthesis",
+            kind: "implement",
+            enabled: true,
+            prompt:
+              "Gather primary evidence for {{topic}} (using workspace docs, structured files, or web tools as needed). Record source URLs or file paths for every quantitative claim and highlight conflicting data."
+          },
+          {
+            id: "res-verify",
+            title: "Fact & Bias Audit",
+            kind: "verify",
+            enabled: true,
+            prompt:
+              "Audit all findings for {{topic}}: separate verified facts from estimates, call out missing evidence or outdated numbers, and verify every citation."
+          },
+          {
+            id: "res-deliver",
+            title: "Decision Brief Delivery",
+            kind: "review",
+            enabled: true,
+            prompt:
+              "Produce an executive-ready brief for {{audience}} covering TL;DR recommendation, comparison matrix, risks/trade-offs, next actions, and explicit references."
+          }
+        ]
+      },
+      {
+        id: "writing",
+        name: "Structured Writing",
+        description: "Lock outline & tone -> draft section by section -> verify claims & clarity -> deliver polished final copy.",
+        icon: "writing",
+        builtin: true,
+        isolatedWorktree: false,
+        inputs: [
+          { key: "subject", label: "Document topic & goal", placeholder: "e.g. Q3 Product RFC or customer announcement", required: true },
+          { key: "audience", label: "Target reader & tone", placeholder: "e.g. Executive stakeholders, concise and direct" },
+          { key: "outputPath", label: "Output file (optional)", placeholder: "e.g. docs/proposal.md" }
+        ],
+        steps: [
+          {
+            id: "wrt-outline",
+            title: "Outline & Key Arguments",
+            kind: "plan",
+            enabled: true,
+            gateHint: "Lock structure, key takeaways, and open questions before drafting full prose.",
+            prompt:
+              "Subject: {{subject}}\nReader & tone: {{audience}}\nOutput path: {{outputPath}}\nBuild a crisp section-by-section outline with the core thesis of each section and list any facts still needing confirmation."
+          },
+          {
+            id: "wrt-draft",
+            title: "Full Draft Authoring",
+            kind: "implement",
+            enabled: true,
+            prompt:
+              "Draft the full document for {{subject}} matching {{audience}}. Use concrete examples, structured headings, and clear transitions. If {{outputPath}} is specified, write the draft there."
+          },
+          {
+            id: "wrt-edit",
+            title: "Clarity & Evidence Polish",
+            kind: "review",
+            enabled: true,
+            prompt:
+              "Edit the draft for {{subject}}: tighten verbose prose, eliminate unsupported absolutes, verify consistency of terminology/numbers, and present a short executive summary."
+          }
+        ]
+      },
+      {
+        id: "data_analysis",
+        name: "Document & Data Analysis",
+        description: "Inspect schema & quality -> query metrics & anomalies -> cross-verify figures -> output structured takeaways.",
+        icon: "data",
+        builtin: true,
+        isolatedWorktree: false,
+        inputs: [
+          { key: "filePath", label: "Document / dataset path", placeholder: "e.g. reports/q2-sales.xlsx or data.csv", required: true },
+          { key: "question", label: "Analysis objective", placeholder: "e.g. Top growth segments, outliers, and YoY delta", required: true }
+        ],
+        steps: [
+          {
+            id: "dat-inspect",
+            title: "Schema & Data Quality Audit",
+            kind: "plan",
+            enabled: true,
+            gateHint: "Use document_inspect / document_query first to inspect real sheets, columns, row counts, and missing values.",
+            prompt:
+              "Target file: {{filePath}}\nQuestion: {{question}}\nInspect the document structure (sheets/sections/columns/types), note missing or malformed rows, and outline the exact queries needed."
+          },
+          {
+            id: "dat-query",
+            title: "Structured Queries & Breakdown",
+            kind: "implement",
+            enabled: true,
+            prompt:
+              "Execute structured filtering, grouping, and aggregation on {{filePath}} to answer {{question}}. Capture exact row counts, totals, averages, and notable outliers."
+          },
+          {
+            id: "dat-verify",
+            title: "Sanity Check & Report",
+            kind: "verify",
+            enabled: true,
+            prompt:
+              "Re-check totals and edge rows for {{filePath}}, distinguish observed numbers from assumptions, and deliver a concise summary table with actionable conclusions."
+          }
+        ]
+      },
+      {
+        id: "rsi_audit",
+        name: "Human-in-the-Loop RSI Audit",
+        description: "Scan friction, policy hotspots & memory drift -> draft reviewable proposals -> verify before human approval.",
+        icon: "rsi",
+        builtin: true,
+        isolatedWorktree: false,
+        inputs: [
+          { key: "focus", label: "Audit focus (optional)", placeholder: "e.g. Repeated tool failures, prompt rules, or drifted memories" }
+        ],
+        steps: [
+          {
+            id: "rsi-scan",
+            title: "Collect Evidence & Scan Signals",
+            kind: "plan",
+            enabled: true,
+            gateHint: "Read-only audit: call rsi_scan (via tool_search if inactive) and do NOT modify workspace or core safety files directly.",
+            prompt:
+              "Focus: {{focus}}\nRun an RSI scan over project telemetry friction clusters, policy hotspots, memory drift, skill candidates, and past applied proposal outcomes. Rank the top concrete improvement opportunities with evidence."
+          },
+          {
+            id: "rsi-draft",
+            title: "Draft Reviewable Proposals",
+            kind: "implement",
+            enabled: true,
+            gateHint: "Submit changes strictly as pending proposals via refine_propose; human approval is always required.",
+            prompt:
+              "For the highest-value root causes found in {{focus}}, draft focused pending proposals (prompt/config/skill) via refine_propose with explicit rationale and evidence links. Never auto-apply."
+          },
+          {
+            id: "rsi-verify",
+            title: "Pre-Approval Verification Summary",
+            kind: "review",
+            enabled: true,
+            prompt:
+              "Summarize every drafted proposal, its pre-apply verification status, rollback safety, and any degraded historical proposals that the user should consider rolling back."
+          }
+        ]
       }
     ];
   }
@@ -612,6 +778,172 @@ export function createBuiltinWorkflows(locale: Locale): WorkflowDefinition[] {
           verifyCommand: "{{verifyCmd}}",
           prompt:
             "执行测试命令，分别报告实际通过、失败、跳过与无法验证的场景及具体输出。"
+        }
+      ]
+    },
+    {
+      id: "research",
+      name: "深度调研与研报",
+      description: "拆解调研维度与检索计划 → 多源采集交叉验证 → 核查分歧与局限 → 输出带出处决策简报。",
+      icon: "research",
+      builtin: true,
+      isolatedWorktree: false,
+      inputs: [
+        { key: "topic", label: "调研主题", placeholder: "例如：对比 2026 年桌面端本地向量检索方案", required: true },
+        { key: "audience", label: "目标读者与决策目的", placeholder: "例如：面向技术负责人，用于 Q3 选型拍板" },
+        { key: "constraints", label: "约束边界（可选）", placeholder: "例如：需离线可用、支持 Windows、开源协议友好" }
+      ],
+      steps: [
+        {
+          id: "res-plan",
+          title: "拆解问题与证据计划",
+          kind: "plan",
+          enabled: true,
+          gateHint: "先明确评估维度、子问题清单与检索来源，不急于下结论。",
+          prompt:
+            "调研主题：{{topic}}\n目标读者：{{audience}}\n约束边界：{{constraints}}\n请拆解核心子问题与横向对比维度，并列出需要核查的本地资料或外部来源清单。"
+        },
+        {
+          id: "res-gather",
+          title: "多源取证与对比汇总",
+          kind: "implement",
+          enabled: true,
+          prompt:
+            "围绕「{{topic}}」检索并整理一手证据（工作区文档、结构化数据或网页资料），为每项关键数据标注出处，并显式标出不同来源之间的分歧点。"
+        },
+        {
+          id: "res-verify",
+          title: "事实核验与偏差审计",
+          kind: "verify",
+          enabled: true,
+          prompt:
+            "逐条复核「{{topic}}」中的关键结论：区分已实证事实与推断估算，标注缺失数据、时效风险与适用前提。"
+        },
+        {
+          id: "res-deliver",
+          title: "交付决策简报",
+          kind: "review",
+          enabled: true,
+          prompt:
+            "面向「{{audience}}」输出结构化决策简报：一页结论摘要、方案横向对比矩阵、核心风险与取舍、下一步行动建议及完整出处列表。"
+        }
+      ]
+    },
+    {
+      id: "writing",
+      name: "结构化写作与方案",
+      description: "锁定读者与大纲 → 分节撰写初稿 → 逻辑事实与措辞审校 → 交付成稿与摘要。",
+      icon: "writing",
+      builtin: true,
+      isolatedWorktree: false,
+      inputs: [
+        { key: "subject", label: "写作主题与目标", placeholder: "例如：产品架构 RFC 或季度复盘报告", required: true },
+        { key: "audience", label: "目标读者与语气", placeholder: "例如：管理层与跨部门伙伴，克制直接" },
+        { key: "outputPath", label: "落盘文件路径（可选）", placeholder: "例如：docs/rfc-summary.md" }
+      ],
+      steps: [
+        {
+          id: "wrt-outline",
+          title: "大纲与核心论点",
+          kind: "plan",
+          enabled: true,
+          gateHint: "先对齐结构、每节核心主张与待确认信息，再展开全文写作。",
+          prompt:
+            "写作主题：{{subject}}\n读者与语气：{{audience}}\n目标路径：{{outputPath}}\n请给出分节大纲、每节要传达的核心观点，以及仍需补充或核实的数据点。"
+        },
+        {
+          id: "wrt-draft",
+          title: "分节撰写初稿",
+          kind: "implement",
+          enabled: true,
+          prompt:
+            "按确认的大纲完成「{{subject}}」完整初稿，语气贴合「{{audience}}」，避免空泛套话；若指定了 {{outputPath}}，请将成稿写入该路径。"
+        },
+        {
+          id: "wrt-edit",
+          title: "逻辑与清晰度审校",
+          kind: "review",
+          enabled: true,
+          prompt:
+            "对「{{subject}}」初稿做独立审校：压缩冗余句子、核对术语与数字一致性、剔除缺乏依据的绝对化表述，并附上简明摘要。"
+        }
+      ]
+    },
+    {
+      id: "data_analysis",
+      name: "文档与数据分析",
+      description: "盘点文档结构与脏数据 → 分组过滤与异常计算 → 复核口径与交付洞见。",
+      icon: "data",
+      builtin: true,
+      isolatedWorktree: false,
+      inputs: [
+        { key: "filePath", label: "文档或数据文件路径", placeholder: "例如：reports/sales.xlsx 或 data/metrics.csv", required: true },
+        { key: "question", label: "分析问题与指标", placeholder: "例如：按区域汇总营收、识别异常波动并分析原因", required: true }
+      ],
+      steps: [
+        {
+          id: "dat-inspect",
+          title: "结构与数据质量盘点",
+          kind: "plan",
+          enabled: true,
+          gateHint: "优先通过 document_inspect / document_query 核查真实表头、行数、空值与异常格式。",
+          prompt:
+            "目标文件：{{filePath}}\n分析目标：{{question}}\n先检视文档结构（工作表/章节/列名/数据类型）、记录缺失值或异常格式，并给出具体的筛选与分组查询计划。"
+        },
+        {
+          id: "dat-query",
+          title: "结构化查询与指标拆解",
+          kind: "implement",
+          enabled: true,
+          prompt:
+            "对 {{filePath}} 执行过滤、分组与聚合查询以回答「{{question}}」，输出真实统计数值、关键对比项与异常记录明细。"
+        },
+        {
+          id: "dat-verify",
+          title: "口径复核与结论摘要",
+          kind: "verify",
+          enabled: true,
+          prompt:
+            "复核 {{filePath}} 的汇总口径与边界行，明确区分实测数值与业务推论，交付简洁的结构化结论表与后续建议。"
+        }
+      ]
+    },
+    {
+      id: "rsi_audit",
+      name: "人机协同 RSI 自进化巡检",
+      description: "扫描摩擦聚类、策略热点与记忆漂移 → 起草可审查提案 → 写前校验并交人类拍板。",
+      icon: "rsi",
+      builtin: true,
+      isolatedWorktree: false,
+      inputs: [
+        { key: "focus", label: "巡检重点（可选）", placeholder: "例如：高频工具报错、策略规则或漂移记忆" }
+      ],
+      steps: [
+        {
+          id: "rsi-scan",
+          title: "采集摩擦与漂移证据",
+          kind: "plan",
+          enabled: true,
+          gateHint: "本阶段仅只读巡检（按需通过 tool_search 激活 rsi_scan），严禁直接修改业务文件或安全核心配置。",
+          prompt:
+            "巡检重点：{{focus}}\n执行 RSI 信号巡检，汇总遥测摩擦聚类、权限策略热点、记忆漂移、待审技能候选以及历史已应用提案的前后对照归因，按影响排序列出证据。"
+        },
+        {
+          id: "rsi-draft",
+          title: "起草待审改进提案",
+          kind: "implement",
+          enabled: true,
+          gateHint: "所有改动必须通过 refine_propose 落盘为 pending 待审提案，严禁绕过人类审批自动应用。",
+          prompt:
+            "针对「{{focus}}」中排名前列的高价值根因，通过 refine_propose 起草最小闭环的待审提案（提示词/允许的配置项/技能文件），附清晰理由与证据链。"
+        },
+        {
+          id: "rsi-verify",
+          title: "写前校验与审批简报",
+          kind: "review",
+          enabled: true,
+          prompt:
+            "汇总所有已起草的待审提案、校验状态与回滚保障；若发现历史已应用提案出现退化，显式提醒用户前往提案台核对并回滚。"
         }
       ]
     }

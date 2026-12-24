@@ -218,6 +218,23 @@ export const CommandPalette: React.FC = () => {
         run: () => setSidebarView("customize")
       },
       {
+        id: "open-rsi-workbench",
+        label: translate(locale, "cmdOpenRsi"),
+        icon: "sparkles",
+        run: () => {
+          setSidebarView("customize");
+          window.setTimeout(() => {
+            window.dispatchEvent(new CustomEvent("equaxis:customize-tab", { detail: { tab: "refine" } }));
+          }, 0);
+        }
+      },
+      {
+        id: "open-workflows",
+        label: translate(locale, "cmdOpenWorkflows"),
+        icon: "tasks",
+        run: () => setSidebarView("scheduled")
+      },
+      {
         id: "toggle-sidebar",
         label: translate(locale, "cmdToggleSidebar"),
         icon: "monitor",

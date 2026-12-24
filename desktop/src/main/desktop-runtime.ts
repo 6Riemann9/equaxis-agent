@@ -488,49 +488,37 @@ export class DesktopRuntime implements DesktopRpcApi {
   observabilityOtlpConfigSave: DesktopRpcApi["observabilityOtlpConfigSave"] = (params) => observabilityOps.observabilityOtlpConfigSaveOperation(this.getObservabilityContext(), params);
   observabilityOtlpExport: DesktopRpcApi["observabilityOtlpExport"] = (params) => observabilityOps.observabilityOtlpExportOperation(this.getObservabilityContext(), params);
 
-  refineList = ({cwd}: {cwd:string}) => settingsOps.listRefineProposals(this.contexts.getSettingsOpsContext(), cwd);
+  refineList = ({ cwd }: { cwd: string }) => settingsOps.listRefineProposals(this.contexts.getSettingsOpsContext(), cwd);
+  refineGet = (p: { cwd: string; id: string }) => settingsOps.getRefineProposalDetail(this.contexts.getSettingsOpsContext(), p);
+  refineCreate = (p: P.RefineCreateInput) => settingsOps.createRefineProposal(this.contexts.getSettingsOpsContext(), p);
+  refineEdit = (p: P.RefineEditInput) => settingsOps.editRefineProposal(this.contexts.getSettingsOpsContext(), p);
+  refineVerify = (p: { cwd: string; id: string }) => settingsOps.verifyRefineProposal(this.contexts.getSettingsOpsContext(), p);
+  refineScan = (p: { cwd: string; includeArchives?: boolean; persistOutcomes?: boolean }) => settingsOps.scanRsiSignals(this.contexts.getSettingsOpsContext(), p);
   refineApprove = (p: P.RefineAction) => settingsOps.reviewRefineProposal(this.contexts.getSettingsOpsContext(), p, "approveAndApplyProposal");
   refineReject = (p: P.RefineAction) => settingsOps.reviewRefineProposal(this.contexts.getSettingsOpsContext(), p, "rejectProposal");
   refineRollback = (p: P.RefineAction) => settingsOps.reviewRefineProposal(this.contexts.getSettingsOpsContext(), p, "rollbackProposal");
+  skillsCandidatesList = ({ cwd }: { cwd: string }) => settingsOps.listSkillCandidatesOps(this.contexts.getSettingsOpsContext(), cwd);
+  skillsCandidateReview = (p: P.SkillCandidateReviewInput) => settingsOps.reviewSkillCandidateOps(this.contexts.getSettingsOpsContext(), p);
+  skillsRetire = (p: { cwd: string; name: string; reason: string }) => settingsOps.retireSkillOps(this.contexts.getSettingsOpsContext(), p);
+  memoryDreamStatus = ({ cwd }: { cwd: string }) => settingsOps.getMemoryDreamStatusOps(this.contexts.getSettingsOpsContext(), cwd);
+  memoryDreamRollback = (p: { cwd: string; cycleId?: string }) => settingsOps.rollbackMemoryDreamOps(this.contexts.getSettingsOpsContext(), p);
   crossProjectMemoryGet = () => settingsOps.getCrossProjectMemoryOverview(this.contexts.getSettingsOpsContext());
   crossProjectMemoryUpdate = (p: P.CrossProjectChange) => settingsOps.updateCrossProjectMemorySettings(this.contexts.getSettingsOpsContext(),p);
   crossProjectMemoryForget = ({id}: {id:string}) => settingsOps.forgetCrossProjectMemoryEntity(this.contexts.getSettingsOpsContext(),id);
 
-  memoryStats = (params: { cwd: string }): Promise<P.MemoryStatsData> =>
-    this.services.memoryStats(this.assertAuthorizedWorkspace(params.cwd));
+  memoryStats = (params: { cwd: string }): Promise<P.MemoryStatsData> => this.services.memoryStats(this.assertAuthorizedWorkspace(params.cwd));
+  memorySearch = (params: { cwd: string; query: string; limit?: number }): Promise<P.MemorySearchItem[]> => this.services.memorySearch(this.assertAuthorizedWorkspace(params.cwd), params.query, params.limit);
+  memoryGraph = (params: { cwd: string; limit?: number }): Promise<P.MemoryGraphData> => this.services.memoryGraph(this.assertAuthorizedWorkspace(params.cwd), params.limit);
+  memoryEntity = (params: { cwd: string; entity: string }): Promise<P.MemoryEntityDetail> => this.services.memoryEntity(this.assertAuthorizedWorkspace(params.cwd), params.entity);
 
-  memorySearch = (params: { cwd: string; query: string; limit?: number }): Promise<P.MemorySearchItem[]> =>
-    this.services.memorySearch(this.assertAuthorizedWorkspace(params.cwd), params.query, params.limit);
-
-  memoryGraph = (params: { cwd: string; limit?: number }): Promise<P.MemoryGraphData> =>
-    this.services.memoryGraph(this.assertAuthorizedWorkspace(params.cwd), params.limit);
-
-  memoryEntity = (params: { cwd: string; entity: string }): Promise<P.MemoryEntityDetail> =>
-    this.services.memoryEntity(this.assertAuthorizedWorkspace(params.cwd), params.entity);
-
-  async approvalsList(params: { cwd: string }): Promise<P.ApprovalItem[]> {
-    return await backgroundOps.approvalsListOperation(
-      { workspaceAuth: this.workspaceAuth, services: this.services, agentBridge: this.agentBridge },
-      params
-    );
-  }
-
-  async approvalsResolve(params: { cwd: string; id: string; decision: P.ApprovalDecision; sessionId?: string; responseValue?: string }): Promise<{ ok: boolean; rememberedRule?: P.SessionApprovalRuleItem }> {
-    return await backgroundOps.approvalsResolveOperation(
-      { workspaceAuth: this.workspaceAuth, services: this.services, agentBridge: this.agentBridge },
-      params
-    );
-  }
-
-  async sessionApprovalRulesList(params: { sessionId?: string; cwd?: string }): Promise<P.SessionApprovalRuleItem[]> {
-    const cwd = params.cwd?.trim() ? this.assertAuthorizedWorkspace(params.cwd) : undefined;
-    return await this.agentBridge.listSessionApprovalRulesAsync(params.sessionId, cwd);
-  }
-
-  async sessionApprovalRulesRevoke(params: { sessionId?: string; cwd?: string; id?: string; signature?: string }): Promise<{ ok: boolean; removed: number; rules: P.SessionApprovalRuleItem[] }> {
-    const cwd = params.cwd?.trim() ? this.assertAuthorizedWorkspace(params.cwd) : undefined;
-    return await this.agentBridge.revokeSessionApprovalRule({ ...params, cwd });
-  }
+  approvalsList = (params: { cwd: string }): Promise<P.ApprovalItem[]> =>
+    backgroundOps.approvalsListOperation({ workspaceAuth: this.workspaceAuth, services: this.services, agentBridge: this.agentBridge }, params);
+  approvalsResolve = (params: { cwd: string; id: string; decision: P.ApprovalDecision; sessionId?: string; responseValue?: string }): Promise<{ ok: boolean; rememberedRule?: P.SessionApprovalRuleItem }> =>
+    backgroundOps.approvalsResolveOperation({ workspaceAuth: this.workspaceAuth, services: this.services, agentBridge: this.agentBridge }, params);
+  sessionApprovalRulesList = (params: { sessionId?: string; cwd?: string }): Promise<P.SessionApprovalRuleItem[]> =>
+    this.agentBridge.listSessionApprovalRulesAsync(params.sessionId, params.cwd?.trim() ? this.assertAuthorizedWorkspace(params.cwd) : undefined);
+  sessionApprovalRulesRevoke = (params: { sessionId?: string; cwd?: string; id?: string; signature?: string }): Promise<{ ok: boolean; removed: number; rules: P.SessionApprovalRuleItem[] }> =>
+    this.agentBridge.revokeSessionApprovalRule({ ...params, cwd: params.cwd?.trim() ? this.assertAuthorizedWorkspace(params.cwd) : undefined });
 
   async backgroundTasksSnapshot(params?: { cwd?: string }): Promise<P.BackgroundTasksSnapshot> {
     return await backgroundOps.backgroundTasksSnapshotOperation(
@@ -777,6 +765,8 @@ export class DesktopRuntime implements DesktopRpcApi {
   tasksGet = (params: Parameters<DesktopRpcApi["tasksGet"]>[0]) => tasksOps.tasksGetOperation(this.getTasksOpsContext(), params);
   tasksUpdate = (params: Parameters<DesktopRpcApi["tasksUpdate"]>[0]) => tasksOps.tasksUpdateOperation(this.getTasksOpsContext(), params);
   tasksClear = (params: Parameters<DesktopRpcApi["tasksClear"]>[0]) => tasksOps.tasksClearOperation(this.getTasksOpsContext(), params);
+  goalGet = (params: Parameters<DesktopRpcApi["goalGet"]>[0]) => tasksOps.goalGetOperation(this.getTasksOpsContext(), params);
+  goalUpdate = (params: Parameters<DesktopRpcApi["goalUpdate"]>[0]) => tasksOps.goalUpdateOperation(this.getTasksOpsContext(), params);
   marketplaceCatalog = (params: Parameters<DesktopRpcApi["marketplaceCatalog"]>[0]) => marketplaceOps.marketplaceCatalogOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
   marketplaceReview = (params: Parameters<DesktopRpcApi["marketplaceReview"]>[0]) => marketplaceOps.marketplaceReviewOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
   marketplaceInstall = (params: Parameters<DesktopRpcApi["marketplaceInstall"]>[0]) => marketplaceOps.marketplaceInstallOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);

@@ -1,11 +1,20 @@
 import type { DesktopSessionInfo } from "@shared/protocol";
 import type { Locale } from "./i18n";
-import type { DesktopState } from "../store/slices/types";
+import type { DesktopState, UpdateSessionTaskInput } from "../store/slices/types";
 import { matchingSession } from "./task-center";
 import { createBuiltinWorkflows, WORKFLOW_UI_COPY } from "./workflow-presets";
 
 export type WorkflowStepKind = "plan" | "implement" | "verify" | "review" | "custom";
-export type WorkflowIconKey = "develop" | "refactor" | "debug" | "test" | "custom";
+export type WorkflowIconKey =
+  | "develop"
+  | "refactor"
+  | "debug"
+  | "test"
+  | "research"
+  | "writing"
+  | "data"
+  | "rsi"
+  | "custom";
 
 export interface WorkflowInputField {
   key: string;
@@ -93,7 +102,9 @@ export type WorkflowLaunchStore = Pick<
   | "enqueuePrompt"
   | "setQueueHold"
   | "setSidebarView"
->;
+> & {
+  updateSessionTask?: DesktopState["updateSessionTask"];
+};
 
 const STORE_PREFIX = "equaxis.workflows.v2.";
 const HISTORY_KEY = "equaxis.workflow.history.v1";
@@ -223,7 +234,17 @@ function isValidStepKind(value: unknown): value is WorkflowStepKind {
 }
 
 function isValidIcon(value: unknown): value is WorkflowIconKey {
-  return value === "develop" || value === "refactor" || value === "debug" || value === "test" || value === "custom";
+  return (
+    value === "develop" ||
+    value === "refactor" ||
+    value === "debug" ||
+    value === "test" ||
+    value === "research" ||
+    value === "writing" ||
+    value === "data" ||
+    value === "rsi" ||
+    value === "custom"
+  );
 }
 
 /** 校验并归一化单个工作流定义（用于本地反序列化与 JSON 导入） */
@@ -470,11 +491,53 @@ export function appendWorkflowHistory(
 }
 
 /**
+ * 将编译后的多阶段工作流流水线映射为会话 Task Graph 写入载荷：
+ * objective = workflow.name，focus = 第 1 阶段标题，
+ * 第 1 阶段置为 in_progress，第 2..N 阶段置为 pending 且 blockedBy 指向前驱阶段 ID。
+ */
+export function buildWorkflowTaskGraphInput(
+  workflow: Pick<WorkflowDefinition, "name">,
+  steps: readonly CompiledWorkflowStep[],
+  sessionId: string,
+  cwd: string
+): UpdateSessionTaskInput {
+  const usedIds = new Set<string>();
+  const stageIds = steps.map((step, idx) => {
+    const raw = typeof step.id === "string" ? step.id.trim() : "";
+    const base = raw || `wf-stage-${idx + 1}`;
+    let candidate = base;
+    let suffix = 2;
+    while (usedIds.has(candidate)) {
+      candidate = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(candidate);
+    return candidate;
+  });
+
+  const items = steps.map((step, idx) => ({
+    id: stageIds[idx],
+    title: step.title,
+    status: (idx === 0 ? "in_progress" : "pending") as "in_progress" | "pending",
+    blockedBy: idx === 0 ? [] : [stageIds[idx - 1]]
+  }));
+
+  return {
+    sessionId,
+    cwd,
+    objective: workflow.name,
+    focus: steps[0]?.title,
+    items
+  };
+}
+
+/**
  * 真正启动多阶段工作流流水线：
  * 1. 校验必填参数与启用步骤，编译有序多阶段提示词；
  * 2. 按需创建独立会话（可选独立 Git Worktree 隔离）并自动命名，或校验复用当前会话；
  * 3. 第 1 阶段立即触发 sendPrompt（会话空闲时），第 2..N 阶段顺序写入持久化队列，支持首步/步骤前暂停门控；
- * 4. 切换回会话视图并写入运行历史记录。
+ * 4. 若 store.updateSessionTask 可用，将编译后的多阶段流水线写入会话 SessionTaskGraph 以联动底部 TodoProgressDock；
+ * 5. 切换回会话视图并写入运行历史记录。
  */
 export async function launchWorkflowPipeline(
   store: WorkflowLaunchStore,
@@ -559,6 +622,16 @@ export async function launchWorkflowPipeline(
     }
     if (shouldGateAfterFirst || Boolean(steps[0]?.pauseBefore)) {
       store.setQueueHold(sessionId, "manual");
+    }
+  }
+
+  if (typeof store.updateSessionTask === "function") {
+    try {
+      await store.updateSessionTask(
+        buildWorkflowTaskGraphInput(workflow, steps, sessionId, expectedCwd)
+      );
+    } catch {
+      /* catch-ok: 任务图同步失败不阻断工作流主派发 */
     }
   }
 

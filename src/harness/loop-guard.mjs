@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { redactSecretText } from "#protocol/secrets";
 import { StaleEditGuard } from "#sandbox/workspace-guard";
 import { isOutsideWorkspace, resolveConnectorToolPolicy, RISK, validateToolInput } from "../policy.mjs";
 import { evaluateResultContract } from "../tool-contract.mjs";
@@ -346,7 +347,7 @@ function extractResultText(event) {
     .join("\n");
 }
 
-function normalizeErrorSignature(toolName, text) {
+export function normalizeErrorSignature(toolName, text) {
   const firstMeaningful =
     text
       .split(/\r?\n/)
@@ -354,7 +355,8 @@ function normalizeErrorSignature(toolName, text) {
       .find((line) => /(?:error|fail|exception|panic|not found|multiple matches|stale_edit|timed out|enoent|eperm)/i.test(line)) ??
     text.trim().split(/\r?\n/)[0] ??
     "error";
-  const normalized = firstMeaningful
+  const redacted = redactSecretText(firstMeaningful, { mode: "full" });
+  const normalized = redacted
     .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<ts>")
     .replace(/:\d+:\d+\b/g, ":<line>:<col>")
     .replace(/\bline \d+\b/gi, "line <n>")
@@ -365,14 +367,25 @@ function normalizeErrorSignature(toolName, text) {
 }
 
 /**
- * 观测单次工具执行结果，执行四维防死循环检测（错误签名震荡、只读空转、edit 漂移失败、连环超时），
- * 返回建设性纠偏尾注供模型主动跳出僵局（绝不污染静态 systemPrompt）。
+ * 纯函数提取工具失败事件的短脱敏错误签名（Metadata-Only，长度有界），供遥测与跨会话摩擦聚类使用。
+ */
+export function extractToolErrorSignature(event) {
+  if (!event || !event.isError) return null;
+  const toolName = String(event.toolName ?? "unknown").trim() || "unknown";
+  const text = extractResultText(event);
+  return normalizeErrorSignature(toolName, text);
+}
+
+/**
+ * 观测单次工具执行结果，执行四维防死循环检测并返回结构化干预详情与纠偏尾注。
  * @param {any} loopState
  * @param {{ event?: any; execDurationMs?: number | null; aborted?: boolean }} [options]
- * @returns {string | null}
+ * @returns {{ guidance: string | null; interventions: Array<{ kind: string; detail: string; signature?: string }>; errorSignature: string | null }}
  */
-export function observeToolResultForLoopGuard(loopState, { event, execDurationMs = 0, aborted = false } = {}) {
-  if (!loopState || !event || aborted) return null;
+export function observeToolResultForLoopGuardDetailed(loopState, { event, execDurationMs = 0, aborted = false } = {}) {
+  if (!loopState || !event || aborted) {
+    return { guidance: null, interventions: [], errorSignature: null };
+  }
   const toolName = String(event.toolName ?? "");
   const isError = Boolean(event.isError);
   const text = extractResultText(event);
@@ -384,6 +397,7 @@ export function observeToolResultForLoopGuard(loopState, { event, execDurationMs
     toolName === "ast_rename" ||
     toolName === "checkpoint_undo";
   const guidance = [];
+  const interventions = [];
 
   if (!isError) {
     loopState.consecutiveTimeouts = 0;
@@ -403,16 +417,22 @@ export function observeToolResultForLoopGuard(loopState, { event, execDurationMs
         guidance.push(
           `[equaxis:loop-guard] Repeated read-only query (${targetKey}, ${hits}x). Reuse prior observations or switch to code_graph_query / ast_inspect / concrete implementation.`
         );
+        interventions.push({ kind: "repeated_read_query", detail: targetKey.slice(0, 120) });
       } else if (loopState.readOnlyStreak === 10 || loopState.readOnlyStreak === 16) {
         guidance.push(
           `[equaxis:loop-guard] ${loopState.readOnlyStreak} consecutive read-only calls without edits or verification. Synthesize findings, update tasks, or apply a minimal scoped change.`
         );
+        interventions.push({ kind: "read_only_streak", detail: `${loopState.readOnlyStreak} consecutive read-only calls` });
       }
     } else if (toolName === "bash" || toolName === "powershell") {
       loopState.madeProgressThisTurn = true;
       loopState.readOnlyStreak = 0;
     }
-    return guidance.length > 0 ? guidance.join("\n") : null;
+    return {
+      guidance: guidance.length > 0 ? guidance.join("\n") : null,
+      interventions,
+      errorSignature: null
+    };
   }
 
   // 1) 超时连环检测
@@ -426,6 +446,7 @@ export function observeToolResultForLoopGuard(loopState, { event, execDurationMs
       guidance.push(
         `[equaxis:loop-guard] ${loopState.consecutiveTimeouts} consecutive command timeouts (${Math.round(execDurationMs / 1000)}s). Narrow test scope (single file/filter), disable watch/interactive mode, or inspect hanging child processes.`
       );
+      interventions.push({ kind: "consecutive_timeouts", detail: `${loopState.consecutiveTimeouts}x timeout` });
     }
   } else {
     loopState.consecutiveTimeouts = 0;
@@ -443,10 +464,12 @@ export function observeToolResultForLoopGuard(loopState, { event, execDurationMs
       guidance.push(
         `[equaxis:loop-guard] Edit match failed on ${targetPath}. Read the exact surrounding line window with read(offset, limit) before retrying.`
       );
+      interventions.push({ kind: "edit_match_drift", detail: String(targetPath).slice(0, 120) });
     } else if (fails >= 2) {
       guidance.push(
         `[equaxis:loop-guard] ${fails} consecutive edit match failures on ${targetPath}. Re-read the target region and include larger unique anchor context or switch to multi_edit / ast_rename.`
       );
+      interventions.push({ kind: "edit_match_drift_repeated", detail: `${fails}x @ ${String(targetPath).slice(0, 100)}` });
     }
   }
 
@@ -466,13 +489,38 @@ export function observeToolResultForLoopGuard(loopState, { event, execDurationMs
     guidance.push(
       `[equaxis:loop-guard] ${oscillating ? "Error oscillation (A-B-A-B)" : `Persistent error loop (${occurrences}x)`} detected: "${sig}". Stop repeating this hypothesis—record it in ruledOut, isolate a minimal reproduction, or roll back via checkpoint_undo.`
     );
+    interventions.push({
+      kind: oscillating ? "error_oscillation" : "persistent_error_loop",
+      detail: `${occurrences}x`,
+      signature: sig
+    });
   } else if (occurrences === 2) {
     guidance.push(
       `[equaxis:loop-guard] Same error signature repeated (2x): "${sig}". Re-evaluate root cause before retrying the same approach.`
     );
+    interventions.push({
+      kind: "repeated_error_signature",
+      detail: "2x",
+      signature: sig
+    });
   }
 
-  return guidance.length > 0 ? guidance.join("\n") : null;
+  return {
+    guidance: guidance.length > 0 ? guidance.join("\n") : null,
+    interventions,
+    errorSignature: sig
+  };
+}
+
+/**
+ * 观测单次工具执行结果，执行四维防死循环检测（错误签名震荡、只读空转、edit 漂移失败、连环超时），
+ * 返回建设性纠偏尾注供模型主动跳出僵局（绝不污染静态 systemPrompt）。
+ * @param {any} loopState
+ * @param {{ event?: any; execDurationMs?: number | null; aborted?: boolean }} [options]
+ * @returns {string | null}
+ */
+export function observeToolResultForLoopGuard(loopState, options = {}) {
+  return observeToolResultForLoopGuardDetailed(loopState, options).guidance;
 }
 
 const VALID_CONNECTOR_POLICIES = new Set(["allow", "ask", "block"]);

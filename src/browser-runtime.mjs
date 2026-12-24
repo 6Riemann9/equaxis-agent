@@ -22,7 +22,9 @@ import {
   buildCollapsibleInspectExpression,
   buildFillExpression,
   buildManagedLaunchArgs,
+  buildSelectOptionExpression,
   buildSnapshotExpression,
+  normalizeBrowserSelector,
   waitForDevToolsWebSocketUrl
 } from "./browser-runtime/page-actions.mjs";
 import {
@@ -569,6 +571,69 @@ export class BrowserController {
     });
     if (!res?.result?.value?.found) throw new Error(`Element not found for selector: ${cleanSel}`);
     return { ok: true, selector: cleanSel };
+  }
+
+  async selectOption(selector, value) {
+    const cleanSel = String(selector ?? "").trim();
+    if (!cleanSel) throw new Error("selector is required for browser select_option");
+    const session = await this.ensureConnected();
+    const res = await session.send("Runtime.evaluate", {
+      expression: buildSelectOptionExpression(cleanSel, value),
+      returnByValue: true
+    });
+    const info = res?.result?.value;
+    if (!info?.found) throw new Error(`Select element not found for selector: ${cleanSel}`);
+    if (!info.matched) throw new Error(`Option not found in ${cleanSel}: ${String(value ?? "")}`);
+    return { ok: true, selector: cleanSel, value: info.value, label: info.label };
+  }
+
+  async back(opts = {}) {
+    const session = await this.ensureConnected();
+    await session.send("Runtime.evaluate", { expression: "history.back()", returnByValue: true });
+    await this.waitForDocumentReady(opts.timeoutMs ?? this.config.timeoutMs);
+    await this.refreshActiveMetadata();
+    if (this.activeUrl && this.activeUrl !== "about:blank") validateBrowserUrl(this.activeUrl, this.config);
+    return { ok: true, url: this.activeUrl, title: this.activeTitle };
+  }
+
+  async forward(opts = {}) {
+    const session = await this.ensureConnected();
+    await session.send("Runtime.evaluate", { expression: "history.forward()", returnByValue: true });
+    await this.waitForDocumentReady(opts.timeoutMs ?? this.config.timeoutMs);
+    await this.refreshActiveMetadata();
+    if (this.activeUrl && this.activeUrl !== "about:blank") validateBrowserUrl(this.activeUrl, this.config);
+    return { ok: true, url: this.activeUrl, title: this.activeTitle };
+  }
+
+  async reload(opts = {}) {
+    const session = await this.ensureConnected();
+    await session.send("Page.reload", { ignoreCache: false });
+    await this.waitForDocumentReady(opts.timeoutMs ?? this.config.timeoutMs);
+    await this.refreshActiveMetadata();
+    return { ok: true, url: this.activeUrl, title: this.activeTitle };
+  }
+
+  async waitFor({ selector, text, timeoutMs = 8000 } = {}) {
+    const cleanSel = typeof selector === "string" && selector.trim() ? normalizeBrowserSelector(selector) : "";
+    const cleanText = typeof text === "string" ? text.trim() : "";
+    if (!cleanSel && !cleanText) throw new Error("selector or text is required for browser wait_for");
+    const session = await this.ensureConnected();
+    const limitMs = clampInt(timeoutMs, 200, 30000, 8000);
+    const deadline = Date.now() + limitMs;
+    while (Date.now() < deadline) {
+      const expr = `(() => {
+        const selOk = ${cleanSel ? `Boolean(document.querySelector(${JSON.stringify(cleanSel)}))` : "true"};
+        const txtOk = ${cleanText ? `Boolean((document.body?.innerText || "").includes(${JSON.stringify(cleanText)}))` : "true"};
+        return selOk && txtOk;
+      })()`;
+      const res = await session.send("Runtime.evaluate", { expression: expr, returnByValue: true });
+      if (res?.result?.value === true) {
+        await this.refreshActiveMetadata();
+        return { ok: true, matched: true, url: this.activeUrl, title: this.activeTitle };
+      }
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    throw new Error(`Timed out after ${limitMs}ms waiting for ${cleanSel || cleanText}`);
   }
 
   async press(key) {

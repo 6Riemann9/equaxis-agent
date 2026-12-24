@@ -101,6 +101,7 @@ export {
   computeBranchVisibility,
   containsSecretText,
   describeMemoryAge,
+  detectMemoryDrift,
   executeMemoryCommand,
   findRelevantMemories,
   forkTranscriptTurns,

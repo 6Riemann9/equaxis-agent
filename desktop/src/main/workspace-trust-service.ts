@@ -22,6 +22,7 @@ const BUILTIN_EXTENSION_NAMES = new Set([
   "dashboard-command.ts",
   "desktop.ts",
   "doc-wiki.ts",
+  "document-tools.ts",
   "equaxis-event-router.mjs",
   "equaxis-tui.ts",
   "goal-state.ts",

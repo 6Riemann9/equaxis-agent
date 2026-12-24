@@ -4,6 +4,7 @@ import type {
   EvalBenchSnapshotResult,
   ObservabilityTracesResult,
   PermissionMode,
+  TraceAnalysisFinding,
   TraceLlmPayloadsResult,
   TraceRegressionCase,
   TraceRegressionSnapshot,
@@ -113,6 +114,9 @@ export function useTraceRegressionController({
   >({});
   const [snapshotLoadingByCaseId, setSnapshotLoadingByCaseId] = useState<Record<string, boolean>>({});
   const [snapshotErrorByCaseId, setSnapshotErrorByCaseId] = useState<Record<string, string | null>>({});
+  const [proposingFindingId, setProposingFindingId] = useState<string | null>(null);
+  const [proposedFindingIds, setProposedFindingIds] = useState<Record<string, boolean>>({});
+  const [proposeError, setProposeError] = useState<string | null>(null);
 
   useEffect(() => {
     if (models.length === 0) void refreshModels();
@@ -488,6 +492,55 @@ export function useTraceRegressionController({
     void selectSession(matched);
   };
 
+  const handleCreateProposalFromFinding = async (finding: TraceAnalysisFinding) => {
+    if (!activeTrace || proposingFindingId) return;
+    const targetCwd = activeTrace.projectCwd || cwd;
+    if (!targetCwd) return;
+    setProposingFindingId(finding.id);
+    setProposeError(null);
+    try {
+      const slug = `trace-${finding.category.replace(/[^a-z0-9_-]/gi, "-").toLowerCase()}-${finding.id.replace(/[^a-z0-9_-]/gi, "").slice(0, 12).toLowerCase() || "rule"}`;
+      const target = `.equaxis/skills/${slug}/SKILL.md`;
+      const content = [
+        "---",
+        `name: ${slug}`,
+        `description: Prevent repeated ${finding.category} issue observed in trace ${activeTrace.traceId.slice(0, 12)}`,
+        "---",
+        `# Trace Improvement Skill (${finding.category})`,
+        "",
+        `## Finding: ${finding.title}`,
+        finding.detail,
+        "",
+        "## Actionable Guidance",
+        finding.suggestion || "Avoid repeating the failing pattern observed in this trace and verify inputs before retrying.",
+        ""
+      ].join("\n");
+      const res = await getDesktopClient().refineCreate({
+        cwd: targetCwd,
+        kind: "skill",
+        target,
+        title: `Trace ${finding.category}: ${finding.title}`.slice(0, 120),
+        reason: `${finding.detail}${finding.suggestion ? ` | Suggestion: ${finding.suggestion}` : ""}`,
+        content,
+        source: "trace_analysis",
+        fingerprint: `trace:${finding.category}:${finding.id}`,
+        evidence: {
+          traceIds: [activeTrace.traceId],
+          summary: finding.detail
+        }
+      });
+      setProposedFindingIds((prev) => ({ ...prev, [finding.id]: true }));
+      const pendingCount = res.proposals.filter((p) => p.status === "pending").length;
+      if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+        window.dispatchEvent(new CustomEvent("equaxis:refine-updated", { detail: { cwd: targetCwd, pendingCount } }));
+      }
+    } catch (err) {
+      setProposeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProposingFindingId(null);
+    }
+  };
+
   const cacheRatePct = computeCacheRatePct(data?.metrics);
   const { issueCount, slowCount } = useMemo(() => countTraceCategories(traces), [traces]);
 
@@ -567,6 +620,10 @@ export function useTraceRegressionController({
     handleSaveCase,
     handleDeleteCase,
     handleCopyTraceId,
-    handleOpenSession
+    handleOpenSession,
+    proposingFindingId,
+    proposedFindingIds,
+    proposeError,
+    handleCreateProposalFromFinding
   };
 }

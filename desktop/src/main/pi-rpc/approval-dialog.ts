@@ -144,6 +144,9 @@ export function resolvePendingApprovalDialog(
     recordSessionApprovalRuleInList(host.sessionApprovalRules, dialog.toolName, sig, host.sessionId);
   }
 
+  const trimmedSteerNote =
+    decision === "deny" && typeof responseValue === "string" ? responseValue.trim().slice(0, 400) : "";
+
   const responsePayload: ExtensionUiResponsePayload = !dialog.isApproval
     ? dialog.method === "confirm"
       ? { confirmed: decision === "approve" || decision === "approve_session" }
@@ -161,7 +164,9 @@ export function resolvePendingApprovalDialog(
     : dialog.method === "confirm"
       ? { confirmed: decision === "approve" || decision === "approve_session" }
       : dialog.method === "select"
-        ? pickSelectOptionForDecision(dialog.options, decision)
+        ? trimmedSteerNote
+          ? { value: `Deny and rephrase: ${trimmedSteerNote}` }
+          : pickSelectOptionForDecision(dialog.options, decision)
         : decision === "deny"
           ? { cancelled: true }
           : { value: responseValue ?? "" };
@@ -176,7 +181,9 @@ export function resolvePendingApprovalDialog(
     outcome,
     reason:
       decision === "deny"
-        ? "Denied by user"
+        ? trimmedSteerNote
+          ? `Denied with guidance: ${trimmedSteerNote}`
+          : "Denied by user"
         : decision === "approve_session"
           ? "Approved for this session"
           : "Approved by user"

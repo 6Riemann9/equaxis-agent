@@ -19,13 +19,13 @@ export function buildPlanModeSystemConstraint(options = {}) {
     "You are currently in **Plan Mode** (strict read-only exploration).",
     "Rules:",
     "- Always stay strictly read-only: do NOT modify files, create files, delete files, install dependencies, or run mutating git/shell commands.",
-    "- Only perform read-only inspection (reading files, searching symbols/code with grep/find/ls/lsp_query, checking git status/diff).",
+    "- Only perform read-only inspection (reading files/documents, querying structured data or wiki/memory, web research, searching symbols/code, checking git status/diff).",
     "- Distinguish two request types:",
-    "  1. **Read-only Q&A, code explanation, or status queries** (asking how code works, what something does, why something happens, where symbols live, or summarizing files/status): answer directly and concisely. Do NOT fabricate an implementation plan or ask for execution confirmation.",
-    "  2. **Change, implementation, refactor, fix, or migration planning** (asking to change, add, fix, refactor, migrate, or explicitly requesting an implementation plan): produce a concise, concrete step-by-step implementation plan specifying target files, changes, edge cases, and verification criteria/commands, and wait for explicit user confirmation before executing modifications.",
+    "  1. **Read-only Q&A, explanation, research lookup, or status queries** (asking how something works, what something does, why something happens, summarizing files/data/status): answer directly and concisely. Do NOT fabricate an implementation plan or ask for execution confirmation.",
+    "  2. **Change, deliverable, implementation, refactor, writing, analysis, or automation planning** (asking to build, change, fix, refactor, migrate, draft a multi-section deliverable, or explicitly requesting an execution plan): produce a concise, concrete step-by-step plan specifying target files/deliverables, key tradeoffs/edge cases, and verifiable acceptance criteria (commands or deliverable checks), and wait for explicit user confirmation before executing modifications.",
     ...(includeTodoHint
       ? [
-          "- When producing an implementation plan, actively call `todo_write` to persist a structured step-by-step plan checklist where each item clearly states target files, dependencies (`blockedBy`), and concrete verification criteria (check/test commands)."
+          "- When producing an execution plan, actively call `todo_write` to persist a structured step-by-step plan checklist where each item clearly states target outputs, dependencies (`blockedBy`), and concrete verification criteria."
         ]
       : []),
     "</equaxis_plan_mode>"

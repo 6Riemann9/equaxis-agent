@@ -23,6 +23,150 @@ import type { ProxyRuntimeConfig, RuntimeConfigSnapshot } from "./types.js";
 const VALID_EXECUTION_ENVS = new Set<ExecutionEnv>(["local", "cloud", "ssh"]);
 const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._@:\-[\]]+$/;
 
+export const DESKTOP_TRANSPORT_MODES = Object.freeze({
+  HUB: "hub",
+  DIRECT: "direct",
+  SSH: "ssh"
+} as const);
+
+export type DesktopTransportMode =
+  (typeof DESKTOP_TRANSPORT_MODES)[keyof typeof DESKTOP_TRANSPORT_MODES];
+
+export interface DesktopTransportDiagnostic {
+  preferred: DesktopTransportMode;
+  fallback: "direct" | null;
+  reason: string;
+  consolidationHint: string;
+  executionEnv: ExecutionEnv;
+  hubDaemonManaged: boolean;
+  forceDirectRpc: boolean;
+  isLegacyBypass: boolean;
+  targetTransport: "hub" | "ssh";
+  platform: string;
+  isPackaged: boolean;
+}
+
+function parseTruthyFlag(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
+}
+
+function buildTransportPlatformSuffix(platform: string, isPackaged: boolean): string {
+  if (isPackaged && platform === "win32") {
+    return " Windows 打包态下 Hub Daemon 通过 #sandbox/spawn-managed (ELECTRON_RUN_AS_NODE=1) 托管启动，如回环启动失败仅允许记录遥测后回退 Direct。";
+  }
+  if (isPackaged) {
+    return ` ${platform} 打包态下由受管派生通道拉起本地 Hub Daemon，并持续采集回退事件以验证单栈稳定性。`;
+  }
+  return "";
+}
+
+/**
+ * 基于当前桌面设置与运行环境生成传输模式诊断元数据（纯逻辑，不参与签名哈希计算，
+ * 与 `src/runtime-transport-policy.mjs` 决策表严格同源且不引入跨仓 `src/` 静态依赖）。
+ */
+export function buildTransportDiagnosticSnapshot(
+  settings: DesktopSettings,
+  options?: {
+    executionEnv?: ExecutionEnv;
+    hubDaemonManaged?: boolean;
+    forceDirectRpc?: boolean;
+    isPackaged?: boolean;
+    platform?: string;
+    env?: NodeJS.ProcessEnv;
+  }
+): DesktopTransportDiagnostic {
+  const env = options?.env ?? process.env;
+  const executionEnv = validateExecutionEnv(options?.executionEnv);
+  const hubDaemonManaged =
+    options?.hubDaemonManaged !== undefined
+      ? Boolean(options.hubDaemonManaged)
+      : Boolean(settings.system?.hubDaemonManaged);
+  const forceDirectRpc =
+    options?.forceDirectRpc !== undefined
+      ? Boolean(options.forceDirectRpc)
+      : parseTruthyFlag(env?.EQUAXIS_DESKTOP_FORCE_DIRECT_RPC);
+  const isPackaged = Boolean(options?.isPackaged);
+  const platform =
+    typeof options?.platform === "string" && options.platform.trim()
+      ? options.platform.trim().toLowerCase()
+      : process.platform;
+  const platformSuffix = buildTransportPlatformSuffix(platform, isPackaged);
+
+  if (executionEnv === "ssh") {
+    return {
+      preferred: DESKTOP_TRANSPORT_MODES.SSH,
+      fallback: null,
+      reason: forceDirectRpc
+        ? "ssh_remote_overrides_force_direct"
+        : "ssh_remote_execution_env",
+      consolidationHint: forceDirectRpc
+        ? "SSH 远端工作区强制锁定 ssh 通道，已忽略 forceDirectRpc 标志以避免误落盘或误执行到本机。"
+        : "SSH 远端工作区保持独立 ssh 隔离通道；本地工作区应统一收敛至单实例受管 Hub Daemon。",
+      executionEnv,
+      hubDaemonManaged,
+      forceDirectRpc,
+      isLegacyBypass: false,
+      targetTransport: "ssh",
+      platform,
+      isPackaged
+    };
+  }
+
+  if (forceDirectRpc) {
+    return {
+      preferred: DESKTOP_TRANSPORT_MODES.DIRECT,
+      fallback: null,
+      reason: "force_direct_rpc_override",
+      consolidationHint: `当前由 forceDirectRpc 强制锁定 Direct RPC 旁路（已标记遥测降级）。排障完成后请移除该覆盖开关并收敛至单实例受管 Hub Daemon，避免双栈能力漂移与失去 Detach/Reattach 保活能力。${platformSuffix}`,
+      executionEnv,
+      hubDaemonManaged,
+      forceDirectRpc,
+      isLegacyBypass: true,
+      targetTransport: "hub",
+      platform,
+      isPackaged
+    };
+  }
+
+  if (!hubDaemonManaged) {
+    return {
+      preferred: DESKTOP_TRANSPORT_MODES.DIRECT,
+      fallback: null,
+      reason:
+        executionEnv === "cloud"
+          ? "hub_daemon_managed_disabled_cloud"
+          : "hub_daemon_managed_disabled",
+      consolidationHint: `当前因 hubDaemonManaged=false 仍走历史 Direct RPC 旁路。建议开启单实例受管 Hub Daemon（system.hubDaemonManaged=true）以统一 Desktop/CLI/PA 控制面、支持关窗 Detach/Reattach 保活并推动淘汰 Direct 旁路。${platformSuffix}`,
+      executionEnv,
+      hubDaemonManaged,
+      forceDirectRpc,
+      isLegacyBypass: true,
+      targetTransport: "hub",
+      platform,
+      isPackaged
+    };
+  }
+
+  return {
+    preferred: DESKTOP_TRANSPORT_MODES.HUB,
+    fallback: DESKTOP_TRANSPORT_MODES.DIRECT,
+    reason:
+      executionEnv === "cloud"
+        ? "hub_daemon_managed_cloud"
+        : "hub_daemon_managed_enabled",
+    consolidationHint: `已对齐单栈化收敛路线（首选单实例受管 Hub Daemon）。仅在 Hub 进程启动或回环健康检查失败时触发受审计的 direct 降级，待 Direct 缺失能力清零且降级率为 0 后可正式下线 Direct RPC 旁路。${platformSuffix}`,
+    executionEnv,
+    hubDaemonManaged,
+    forceDirectRpc,
+    isLegacyBypass: false,
+    targetTransport: "hub",
+    platform,
+    isPackaged
+  };
+}
+
 export function validateExecutionEnv(raw: unknown): ExecutionEnv {
   if (raw === undefined || raw === null || raw === "") return "local";
   if (typeof raw === "string" && VALID_EXECUTION_ENVS.has(raw as ExecutionEnv)) {
@@ -375,7 +519,12 @@ export function buildRuntimeSnapshotForCwd(params: {
   userSkillsDir: string;
   piAgentHomeDir?: string;
   globalEquaxisConfigFile?: string;
-}): RuntimeConfigSnapshot {
+  executionEnv?: ExecutionEnv;
+  forceDirectRpc?: boolean;
+  isPackaged?: boolean;
+  platform?: string;
+  env?: NodeJS.ProcessEnv;
+}): RuntimeConfigSnapshot & { transportDiagnostic: DesktopTransportDiagnostic } {
   const policySnapshot = buildConnectorPolicySnapshot(params.connectorPoliciesFile);
   const projectOverrides = readProjectRuntimeOverrides(params.cwd, {
     settingsFile: params.settingsFile
@@ -394,7 +543,15 @@ export function buildRuntimeSnapshotForCwd(params: {
       params.settingsFile,
       params.globalEquaxisConfigFile,
       params.piAgentHomeDir
-    )
+    ),
+    env: params.env
+  });
+  const transportDiagnostic = buildTransportDiagnosticSnapshot(desktopSettings, {
+    executionEnv: params.executionEnv,
+    forceDirectRpc: params.forceDirectRpc,
+    isPackaged: params.isPackaged,
+    platform: params.platform,
+    env: params.env
   });
   return {
     policySnapshot,
@@ -402,6 +559,7 @@ export function buildRuntimeSnapshotForCwd(params: {
     desktopSettings,
     proxySnapshot,
     browserSnapshot,
-    runtimeConfigSignature
+    runtimeConfigSignature,
+    transportDiagnostic
   };
 }

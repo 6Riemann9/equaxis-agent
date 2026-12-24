@@ -1,4 +1,5 @@
 import { performance } from "node:perf_hooks";
+import { extractPdfTextFromBuffer } from "./document-parser.mjs";
 import { compactWhitespace, detectSpaShellHint, extractHtmlContent } from "./web-crawler/html.mjs";
 import {
   DEFAULT_MAX_RESPONSE_BYTES,
@@ -137,6 +138,24 @@ async function fetchPage(url, options, dependencies) {
       }
 
       const contentType = getHeader(response.headers, "content-type");
+      if (/\bapplication\/pdf\b/i.test(contentType) && typeof response.arrayBuffer === "function") {
+        const rawBuf = Buffer.from(await response.arrayBuffer());
+        const clipped = rawBuf.length > DEFAULT_MAX_RESPONSE_BYTES;
+        const pdfResult = extractPdfTextFromBuffer(rawBuf.subarray(0, DEFAULT_MAX_RESPONSE_BYTES));
+        const pdfText = pdfResult.text || pdfResult.note || "PDF response detected (no extractable embedded text).";
+        return {
+          finalUrl: currentUrl,
+          status: response.status,
+          ok: response.ok,
+          contentType,
+          source: pdfText,
+          responseTruncated: clipped,
+          pdfMeta: {
+            estimatedPages: pdfResult.estimatedPages,
+            extractionQuality: pdfResult.extractionQuality
+          }
+        };
+      }
       const { text, truncated } = await readResponseText(response, DEFAULT_MAX_RESPONSE_BYTES);
       return {
         finalUrl: currentUrl,

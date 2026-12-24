@@ -410,9 +410,13 @@ const PI_TOOL_ALIAS = {
     if (!task?.prompt) throw new Error("subagent prompt is required");
     // 默认启用 --no-extensions（可叠加受控白名单扩展），防止子进程隐式继承全部项目扩展
     const hasNoExtFlag = baseArgs.includes("--no-extensions") || baseArgs.includes("-ne");
+    const taskExtraExts = Array.isArray(task.extraExtensions)
+      ? task.extraExtensions.filter((item) => typeof item === "string" && item.trim().length > 0)
+      : [];
+    const effectiveExtensions = [...new Set([...controlledExtensions, ...taskExtraExts])];
     const extArgs = [
       ...(noExtensions && !hasNoExtFlag ? ["--no-extensions"] : []),
-      ...controlledExtensions.flatMap((extPath) => ["--extension", extPath])
+      ...effectiveExtensions.flatMap((extPath) => ["--extension", extPath])
     ];
     const hasApproveFlag = baseArgs.some((a) =>
       ["--approve", "-a", "--no-approve", "-na"].includes(a)

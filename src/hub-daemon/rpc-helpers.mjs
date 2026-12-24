@@ -978,6 +978,9 @@ export function resolveApprovalDialogEntry({
   pendingApprovalDialogs.delete(dialogKey);
   syncHold?.();
 
+  const trimmedSteerNote =
+    decision === "deny" && typeof responseValue === "string" ? responseValue.trim().slice(0, 400) : "";
+
   const responsePayload =
     dialog.isApproval === false
       ? dialog.method === "confirm"
@@ -996,7 +999,9 @@ export function resolveApprovalDialogEntry({
       : dialog.method === "confirm"
         ? { confirmed: decision === "approve" || decision === "approve_session" }
         : dialog.method === "select"
-          ? pickSelectOptionForDecision(dialog.options, decision)
+          ? trimmedSteerNote
+            ? { value: `Deny and rephrase: ${trimmedSteerNote}` }
+            : pickSelectOptionForDecision(dialog.options, decision)
           : decision === "deny"
             ? { cancelled: true }
             : { value: typeof responseValue === "string" ? responseValue : "" };
@@ -1007,7 +1012,8 @@ export function resolveApprovalDialogEntry({
     type: "approval_resolved",
     id: dialog.approvalId,
     decision,
-    outcome: decision === "deny" ? "denied" : "approved"
+    outcome: decision === "deny" ? "denied" : "approved",
+    ...(trimmedSteerNote ? { reason: `Denied with guidance: ${trimmedSteerNote}` } : {})
   });
   return true;
 }

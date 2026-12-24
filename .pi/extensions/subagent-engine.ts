@@ -8,7 +8,7 @@ import { createExtensionRuntimeServices } from "../../src/extension-runtime-serv
 import { SubagentRuntime } from "../../src/subagent-runtime.mjs";
 import { createPiJsonExecutor } from "../../src/subagent-executor.mjs";
 import { SubagentStateStore } from "../../src/subagent-state-store.mjs";
-import { buildRolePrompt, roleTools } from "../../src/role-templates.mjs";
+import { buildRolePrompt, roleExtensions, roleTools } from "../../src/role-templates.mjs";
 import { createDeferredResultDelivery } from "../../src/deferred-result-delivery.mjs";
 import { readDesktopPermissionMode } from "../../src/harness/permission-cli.mjs";
 import { resolvePiEntry } from "../../src/extension-compat.mjs";
@@ -423,16 +423,29 @@ export default function subagentEngine(pi: ExtensionAPI): void {
 
   // --- Tools ---
 
-  const applyRoleRouting = <T extends { role?: string; prompt: string; allowedTools?: string[] }>(node: T): T => {
+  const applyRoleRouting = <T extends { role?: string; prompt: string; allowedTools?: string[]; extraExtensions?: string[] }>(node: T): T => {
     if (!node.role) return node;
     const allowed = roleTools(node.role) as string[];
+    const extraExts = (roleExtensions(node.role) as string[])
+      .map((entry) => {
+        try {
+          return assertPathInsideBase(path.join(packageRoot, ".pi", "extensions", entry), packageRoot, {
+            allowAbsolute: true,
+            rejectTraversal: true
+          }).absPath;
+        } catch {
+          return null;
+        }
+      })
+      .filter((item): item is string => Boolean(item));
     const roleDirective = allowed.length > 0
       ? `\n\n[Role Tool Policy (${node.role})]: Allowed tools are restricted to: ${allowed.join(", ")}.`
       : "";
     return {
       ...node,
       prompt: `${buildRolePrompt(node.role, node.prompt)}${roleDirective}`,
-      ...(allowed.length > 0 ? { allowedTools: allowed } : {})
+      ...(allowed.length > 0 ? { allowedTools: allowed } : {}),
+      ...(extraExts.length > 0 ? { extraExtensions: extraExts } : {})
     };
   };
 
@@ -449,7 +462,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         dependsOn: Type.Optional(Type.Array(Type.String(), { description: "Node names this node waits for" })),
         model: Type.Optional(Type.String({ description: "Model bucket key for per-model concurrency limits (optional)" })),
         category: Type.Optional(Type.String({ description: "Work category routed to a model via the category table (optional)" })),
-        role: Type.Optional(Type.String({ description: "Role template (architect/analyst/engineer/expert) wrapping the prompt (optional)" })),
+        role: Type.Optional(Type.String({ description: "Role template (architect/analyst/engineer/expert/researcher/writer/data_analyst/reviewer) wrapping the prompt and mounting role extensions (optional)" })),
         workspace: Type.Optional(Type.Union([Type.Literal("inherit"), Type.Literal("worktree")], { description: "Optional git worktree isolation mode" })),
         timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 600000, description: "Per-node timeout in milliseconds" })),
         maxRetries: Type.Optional(Type.Integer({ minimum: 0, maximum: 5, description: "Per-node retry count after failures" })),

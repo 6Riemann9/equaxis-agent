@@ -7,6 +7,12 @@ import {
   normalizeProviderRequestPayload,
   readTraceLlmPayloads
 } from "./llm-payload-store.mjs";
+import {
+  analyzeProjectFriction,
+  clusterFrictionSignals,
+  compareRsiWindowMetrics,
+  extractFrictionSignals
+} from "./friction.mjs";
 import { computeMetricsSnapshot } from "./metrics.mjs";
 import {
   buildOtlpTracesPayload,
@@ -29,9 +35,12 @@ import { createRotatingJsonlStore } from "./store.mjs";
 
 export {
   STRUCTURAL_METADATA_KEYS,
+  analyzeProjectFriction,
   buildOtlpAuditLogsPayload,
   buildOtlpMetricsPayload,
   buildOtlpTracesPayload,
+  clusterFrictionSignals,
+  compareRsiWindowMetrics,
   computeMetricsSnapshot,
   createBasicRuntimeChecks,
   createDiagnosticBundle,
@@ -43,6 +52,7 @@ export {
   createRotatingJsonlStore,
   createSpanTracker,
   createTelemetryHub,
+  extractFrictionSignals,
   extractTraceEnv,
   formatDoctorReport,
   generateSpanId,

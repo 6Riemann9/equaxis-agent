@@ -52,6 +52,8 @@ export const enCommon = {
   cmdOpenScheduled: "Open Scheduled Tasks View",
   cmdOpenObservability: "Open Observability & Memory Center (Traces / OTLP / Graph)",
   cmdOpenCustomize: "Open Customize Extensions View",
+  cmdOpenRsi: "Open Human-in-the-Loop RSI Workbench",
+  cmdOpenWorkflows: "Open Multi-Stage Workflow Pipelines (Dev / Research / Writing / Data / RSI)",
   cmdOpenSettings: "Open Settings Modal",
   cmdModeChat: "Switch to Top Chat Mode",
   cmdModeCowork: "Open Cowork Console",

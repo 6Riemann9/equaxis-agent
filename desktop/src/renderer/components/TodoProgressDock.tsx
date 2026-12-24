@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from "react";
-import { AlertTriangle, CheckCircle2, Circle, Loader2, MinusCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Circle, Loader2, MinusCircle, Trash2 } from "lucide-react";
 import type { EquaxisTaskItem, EquaxisTaskStatus, SessionTaskGraph } from "@shared/protocol";
 import { translate, useT, type I18nKey, type Locale } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
+import { GoalGateInlineBar } from "./GoalGateInlineBar";
 import { NerdChevronIcon } from "./NerdIcons";
 
 export interface TodoProgressDockProps {
@@ -108,34 +109,34 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
   defaultEvidenceExpanded = false
 }) => {
   const storeLocale = useDesktopStore((s) => s.locale);
+  const cwd = useDesktopStore((s) => s.cwd);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const taskGraphsBySession = useDesktopStore((s) => s.taskGraphsBySession);
+  const updateSessionTask = useDesktopStore((s) => s.updateSessionTask);
+  const clearSessionTasks = useDesktopStore((s) => s.clearSessionTasks);
 
   const locale = localeProp ?? storeLocale;
   const t = useT(locale);
   const targetSessionId = sessionId === undefined ? activeSessionId : sessionId;
-  const graph =
-    graphProp !== undefined
-      ? graphProp
-      : targetSessionId
-        ? taskGraphsBySession[targetSessionId] ?? null
-        : null;
+  const isControlled = graphProp !== undefined;
+  const graph = isControlled
+    ? graphProp
+    : targetSessionId
+      ? taskGraphsBySession[targetSessionId] ?? null
+      : null;
 
   const [expanded, setExpanded] = useState(defaultExpanded);
 
   const itemMap = useMemo(() => {
     const map = new Map<string, EquaxisTaskItem>();
-    if (graph) {
-      for (const item of graph.items) map.set(item.id, item);
-    }
+    for (const item of graph?.items ?? []) map.set(item.id, item);
     return map;
   }, [graph]);
 
-  if (!graph || !Array.isArray(graph.items) || graph.items.length === 0) return null;
-  const hasUnfinished = graph.items.some(
-    (item) => item.status !== "completed" && item.status !== "cancelled"
-  );
-  if (!hasUnfinished) return null;
+  const hasUnfinished = Boolean(graph?.items?.some((item) => item.status !== "completed" && item.status !== "cancelled"));
+  if (!hasUnfinished || !graph) {
+    return isControlled ? null : <GoalGateInlineBar cwd={cwd} locale={locale} widthClass={widthClass} className={className} />;
+  }
 
   const stats = computeTodoProgressStats(graph, locale);
   const allCompleted = stats.total > 0 && stats.completed === stats.total;
@@ -148,10 +149,9 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
         : "bg-[var(--text-muted)]";
 
   return (
-    <div
-      data-testid="todo-progress-dock"
-      className={`mx-auto w-full ${widthClass} rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/88 backdrop-blur-sm ${className}`}
-    >
+    <>
+      {!isControlled && <GoalGateInlineBar cwd={cwd} locale={locale} widthClass={widthClass} className={className ? `${className} mb-1.5` : "mb-1.5"} />}
+      <div data-testid="todo-progress-dock" className={`mx-auto w-full ${widthClass} rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/88 backdrop-blur-sm ${className}`}>
       <button
         type="button"
         data-testid="todo-progress-dock-toggle"
@@ -190,7 +190,12 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
           {graph.objective && (
             <div className="mb-2 flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
               <span className="truncate font-medium text-[var(--text-primary)]">{graph.objective}</span>
-              <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">r{graph.revision}</span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <span className="font-mono text-[10px] text-[var(--text-muted)]">r{graph.revision}</span>
+                {targetSessionId && !isControlled && (
+                  <button type="button" aria-label={t("vm.todo.clearAll")} title={t("vm.todo.clearAll")} onClick={() => void clearSessionTasks(targetSessionId)} className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)]"><Trash2 className="h-3 w-3" /></button>
+                )}
+              </div>
             </div>
           )}
           <ul className="max-h-[min(16vh,224px)] space-y-1.5 overflow-y-auto overscroll-contain pr-0.5">
@@ -207,7 +212,11 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
                 <li key={item.id} data-testid={`todo-item-${item.id}`} className="rounded-lg border border-[var(--border-subtle)]/80 bg-[var(--bg-canvas)]/70 px-2.5 py-1.5 text-[11.5px]">
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex min-w-0 flex-1 items-start gap-2">
-                      <span className="mt-0.5"><StatusIcon className={meta.iconCls} /></span>
+                      {targetSessionId && !isControlled ? (
+                        <button type="button" aria-label={t("vm.todo.toggleComplete")} title={t("vm.todo.toggleComplete")} onClick={() => void updateSessionTask({ sessionId: targetSessionId, taskId: item.id, patch: { status: item.status === "completed" ? "pending" : "completed" } })} className="mt-0.5 rounded hover:opacity-80"><StatusIcon className={meta.iconCls} /></button>
+                      ) : (
+                        <span className="mt-0.5"><StatusIcon className={meta.iconCls} /></span>
+                      )}
                       <div className="min-w-0 flex-1">
                         <div className={`leading-snug ${titleCls}`}>{item.title}</div>
                         {(item.owner || item.blockedBy.length > 0) && (
@@ -257,6 +266,7 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
           </ul>
         </div>
       )}
-    </div>
+      </div>
+    </>
   );
 };

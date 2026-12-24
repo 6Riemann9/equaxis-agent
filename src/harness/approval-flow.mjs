@@ -288,6 +288,7 @@ export async function requestToolApproval({ event, ctx, state, config, projectRo
   let batchApproved = false;
   let sessionRuleApproved = false;
   let rephrase = false;
+  let userSteerNote = "";
   let resolvedOutcome = null;
   let resolvedReason = "";
   let webDecisionSynced = false;
@@ -443,14 +444,21 @@ export async function requestToolApproval({ event, ctx, state, config, projectRo
           } else if (choice.startsWith("Deny and rephrase")) {
             approved = false;
             resolvedOutcome = "denied";
+            const rawTail = choice.slice("Deny and rephrase".length).replace(/^\s*[:：\-—]\s*/, "").trim();
+            const parsedNote = rawTail && !/^this call$/i.test(rawTail) ? redactApprovalText(rawTail, 300, { singleLine: true }) : "";
+            userSteerNote = parsedNote;
             if (maxDenyRephrase > 0 && rephraseUsed < maxDenyRephrase) {
               state.denyRephraseCountThisTurn = rephraseUsed + 1;
               rephrase = true;
-              resolvedReason = `High-risk action denied; rephrase to avoid: ${classification.reason}`;
+              resolvedReason = parsedNote
+                ? `High-risk action denied by user with guidance: ${parsedNote}`
+                : `High-risk action denied; rephrase to avoid: ${classification.reason}`;
             } else {
               state.denyRephraseCountThisTurn = Math.max(rephraseUsed + 1, maxDenyRephrase + 1);
               rephrase = false;
-              resolvedReason = `High-risk action denied; per-turn rephrase limit (${maxDenyRephrase}) reached`;
+              resolvedReason = parsedNote
+                ? `High-risk action denied by user (${parsedNote}); per-turn rephrase limit (${maxDenyRephrase}) reached`
+                : `High-risk action denied; per-turn rephrase limit (${maxDenyRephrase}) reached`;
             }
           } else {
             approved = false;
@@ -524,7 +532,20 @@ export async function requestToolApproval({ event, ctx, state, config, projectRo
 
     if (rephrase) {
       ensureWebDecisionSynced("deny");
-      return rejectBlockedCall({ eventName: "approval_denied_rephrase", outcome: "denied", reason: resolvedReason || "Denied and rephrased", blockReason: `Reliability Harness: ${resolvedReason}`, rephraseFlag: true, extra: { reason: resolvedReason, rephraseCount: Number(state.denyRephraseCountThisTurn ?? 0), maxDenyRephrase } });
+      return rejectBlockedCall({
+        eventName: "approval_denied_rephrase",
+        outcome: "denied",
+        reason: resolvedReason || "Denied and rephrased",
+        blockReason: `Reliability Harness: ${resolvedReason}`,
+        rephraseFlag: true,
+        extra: {
+          reason: resolvedReason,
+          ...(userSteerNote ? { userReason: userSteerNote } : {}),
+          ruleId,
+          rephraseCount: Number(state.denyRephraseCountThisTurn ?? 0),
+          maxDenyRephrase
+        }
+      });
     }
   } else if (!webRequestPath) {
     return rejectBlockedCall({ eventName: "tool_blocked", outcome: "cancelled", reason: "high-risk action has no approval UI", blockReason: "Reliability Harness: high-risk action blocked because approval UI is unavailable" });

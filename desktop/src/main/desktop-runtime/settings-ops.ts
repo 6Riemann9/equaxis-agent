@@ -1,5 +1,18 @@
 export { getCrossProjectMemoryOverview, updateCrossProjectMemorySettings, forgetCrossProjectMemoryEntity } from "../settings/cross-project-memory.js";
-export { listRefineProposals, reviewRefineProposal } from "../settings/refine.js";
+export {
+  listRefineProposals,
+  getRefineProposalDetail,
+  createRefineProposal,
+  editRefineProposal,
+  verifyRefineProposal,
+  scanRsiSignals,
+  reviewRefineProposal,
+  listSkillCandidatesOps,
+  reviewSkillCandidateOps,
+  retireSkillOps,
+  getMemoryDreamStatusOps,
+  rollbackMemoryDreamOps
+} from "../settings/refine.js";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import { runPiCliCompareTarget } from "../model-eval-service.js";

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -6,6 +6,7 @@ import { createExtensionRuntimeServices } from "../../src/extension-runtime-serv
 import { containsSecretLikeInput } from "../../src/policy.mjs";
 import { defaultUserSkillsDir } from "#protocol/equaxis-paths";
 import { beforeAgentStartText, isBeforeAgentStartUserRun, stripEquaxisControlBlocks } from "../../src/pi-event-utils.mjs";
+import { extractToolErrorSignature } from "../../src/harness/loop-guard.mjs";
 import {
   deriveSkillFromRun,
   loadSkillsFromDirectory,
@@ -13,7 +14,16 @@ import {
   requestedSkillNames,
   selectRelevantSkills
 } from "../../src/skill-store.mjs";
-import { applySkillCandidateGuarded, createSkillCandidate } from "../../src/skill-lifecycle.mjs";
+import {
+  applySkillCandidate,
+  applySkillCandidateGuarded,
+  createSkillCandidate,
+  listRetiredSkills,
+  listSkillCandidates,
+  rejectSkillCandidate,
+  retireSkill,
+  rollbackSkillCandidate
+} from "../../src/skill-lifecycle.mjs";
 import { installSkillFromGithub } from "../../src/skill-install.mjs";
 import { isWorkspaceTrusted } from "../../src/workspace-trust.mjs";
 
@@ -67,7 +77,7 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
   });
   let config = services.config.skills as SkillsConfig;
   let skillsDir = path.join(services.paths.workspace, config.rootDir);
-  const turnSteps: Array<{ id: string; toolName: string; status: string; errorCode?: string }> = [];
+  const turnSteps: Array<{ id: string; toolName: string; status: string; errorCode?: string; errorSignature?: string }> = [];
   const runGoal = { current: "" };
   const injectedSkillNames = new Set<string>();
 
@@ -316,7 +326,7 @@ async function ensureSkillMcpServers(
   return count;
 }
 
-  pi.on("turn_start", async () => {
+  pi.on("agent_start", async () => {
     turnSteps.length = 0;
   });
 
@@ -328,49 +338,90 @@ async function ensureSkillMcpServers(
     const step = turnSteps.find((s) => s.id === event.toolCallId);
     if (step) {
       step.status = event.isError ? "failed" : "completed";
-      if (event.isError) step.errorCode = "TOOL_ERROR";
+      if (event.isError) {
+        const sig = extractToolErrorSignature(event);
+        step.errorSignature = sig ?? `${step.toolName}:error`;
+        step.errorCode = sig ? sig.slice(0, 64) : "TOOL_ERROR";
+      }
     }
   });
 
   pi.on("agent_end", async (event, ctx) => {
     if ((event as { willRetry?: boolean } | undefined)?.willRetry === true) return;
     syncWorkspace(ctx);
-    if (!config.enabled || !turnSteps.length) return;
-    const failed = turnSteps.filter((step) => step.status === "failed");
+    const snapshotSteps = turnSteps.splice(0, turnSteps.length);
+    if (!config.enabled || !snapshotSteps.length) return;
+    const failed = snapshotSteps.filter((step) => step.status === "failed");
     if (!failed.length) return;
+    const primary = failed[0];
+    const primarySig = primary.errorSignature ?? `${primary.toolName ?? "tool"}:error`;
+    const firstFailIdx = snapshotSteps.indexOf(primary);
+    const recoverySteps = snapshotSteps
+      .slice(firstFailIdx + 1)
+      .filter((s) => s.status === "completed")
+      .map((s) => s.toolName)
+      .slice(0, 4);
+    const slugHash = createHash("sha256").update(primarySig).digest("hex").slice(0, 6);
+    const safeTool = String(primary.toolName ?? "tool").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "tool";
+    const uniqueSkillName = `recover-${safeTool}-${slugHash}`;
+    const recoveryNote = recoverySteps.length
+      ? `Observed recovery sequence after failure: ${recoverySteps.join(" -> ")}.`
+      : "Inspect exact error message, verify preconditions/inputs, and narrow scope before retrying.";
     const reflection = {
       goal: runGoal.current,
-      status: "completed",
+      status: recoverySteps.length ? "recovered" : "completed",
       lessons: [{
-        type: failed[0].errorCode ?? "tool_recovery",
-        lesson: `Recover carefully after failure in tool "${failed[0].toolName ?? "unknown"}".`,
-        evidence: failed.map((step) => step.id || step.toolName || "step").slice(0, 5)
+        type: primarySig,
+        lesson: `When "${primary.toolName}" fails with "${primarySig}", apply targeted mitigation. ${recoveryNote}`,
+        evidence: failed.map((step) => `${step.toolName}:${step.id || "step"}`).slice(0, 5)
       }]
     };
     const draft = deriveSkillFromRun(reflection);
     if (!draft) return;
-    const exists = loadSkills().some((skill) => skill.name === draft.name);
-    if (exists) return;
+    const candidateName = uniqueSkillName;
+    const existingSkills = loadSkills();
+    if (existingSkills.some((skill) => skill.name === candidateName)) return;
+    // 防止同签名重复堆积候选
+    const existingCandidates = listSkillCandidates({ projectRoot: services.paths.workspace }) as Array<Record<string, any>>;
+    if (existingCandidates.some((c: Record<string, any>) => c.skillName === candidateName && (c.status === "candidate" || c.status === "reviewed" || c.status === "rejected"))) {
+      return;
+    }
     // 严禁在 agent_end 自动落盘激活 SKILL.md：仅写入 candidate 版本库供后续审核激活
     const candidate = createSkillCandidate({
-      id: `${draft.name}-${Date.now()}-${randomUUID().slice(0, 6)}`,
+      id: `${candidateName}-${Date.now()}-${randomUUID().slice(0, 6)}`,
       projectRoot: services.paths.workspace,
       skillsDir: config.rootDir,
       skill: {
-        name: draft.name,
-        description: draft.description,
-        triggers: draft.triggers,
-        body: draft.body,
+        name: candidateName,
+        description: `Recovery playbook for ${primary.toolName}: ${primarySig.slice(0, 96)}`,
+        triggers: [...new Set([safeTool, ...draft.triggers])].slice(0, 6),
+        body: [
+          `# Recovery: ${primary.toolName}`,
+          "",
+          `Observed failure signature: \`${primarySig}\``,
+          ...(runGoal.current ? [`Task context: ${runGoal.current}`] : []),
+          "",
+          "## Recommended Steps",
+          `1. ${recoveryNote}`,
+          "2. Verify inputs, target paths, and runtime preconditions before repeating the failed call.",
+          "3. Confirm resolution with a targeted check."
+        ].join("\n"),
         evidence: draft.evidence,
         source: draft.sourceRun
       },
       evidence: draft.evidence ?? [],
-      provenance: { source: "agent_end", autoExtracted: true }
+      provenance: {
+        source: "agent_end",
+        autoExtracted: true,
+        recovered: recoverySteps.length > 0,
+        errorSignature: primarySig
+      }
     });
     services.trace.record(ctx, "skill_candidate_created", {
-      name: draft.name,
+      name: candidateName,
       candidateId: candidate.id,
       status: candidate.status,
+      recovered: recoverySteps.length > 0,
       versionArtifact: candidate.path,
       evidenceCount: (draft.evidence ?? []).length
     });
@@ -601,14 +652,70 @@ async function ensureSkillMcpServers(
   });
 
   pi.registerCommand("skills", {
-    description: "Show Equaxis skill status and registered skills",
+    description: "Manage skills: [list] | candidates | approve <id> | reject <id> [reason] | rollback <id> | retire <name> [reason] | retired",
     handler: async (args, ctx) => {
       syncWorkspace(ctx);
-      if (!String(args ?? "").trim() && (ctx as { mode?: string }).mode === "tui" && ctx.hasUI && typeof ctx.ui?.custom === "function") {
+      const rawArgs = String(args ?? "").trim();
+      if (!rawArgs && (ctx as { mode?: string }).mode === "tui" && ctx.hasUI && typeof ctx.ui?.custom === "function") {
         const { openCustomizeCenterOverlay } = await import("../../src/tui/customize-center.mjs");
         await openCustomizeCenterOverlay(ctx, pi, { initialTab: "skills", cwd: ctx.cwd });
         syncWorkspace(ctx);
         updateStatus(ctx, loadSkills().length);
+        return;
+      }
+      const [sub, target, ...rest] = rawArgs.split(/\s+/).filter(Boolean);
+      const projectRoot = services.paths.workspace;
+      try {
+        if (sub === "candidates") {
+          const rows = listSkillCandidates({ projectRoot }) as Array<Record<string, any>>;
+          ctx.ui.notify(
+            rows.length
+              ? rows.slice(0, 20).map((c: Record<string, any>) => `- [${c.status}] ${c.id} (${c.skillName}): ${c.description}`).join("\n")
+              : "No skill candidates recorded.",
+            "info"
+          );
+          return;
+        }
+        if (sub === "retired") {
+          const rows = listRetiredSkills({ projectRoot }) as Array<Record<string, any>>;
+          ctx.ui.notify(
+            rows.length
+              ? rows.slice(0, 20).map((r: Record<string, any>) => `- ${r.skillName} (${r.retiredAt}): ${r.reason}`).join("\n")
+              : "No retired skills.",
+            "info"
+          );
+          return;
+        }
+        if (sub === "approve" || sub === "reject" || sub === "rollback") {
+          if (!target) throw new Error(`${sub} requires a candidate ID prefix`);
+          const matches = (listSkillCandidates({ projectRoot }) as Array<Record<string, any>>).filter((c: Record<string, any>) => c.id.startsWith(target));
+          if (matches.length !== 1) throw new Error("Use a unique skill candidate ID prefix");
+          const match = matches[0];
+          if (ctx.hasUI && typeof ctx.ui.confirm === "function") {
+            const ok = await ctx.ui.confirm(`${sub} skill candidate ${match.id}`, match.contentPreview || match.description);
+            if (!ok) return;
+          }
+          if (sub === "approve") {
+            applySkillCandidate({ projectRoot, skillsDir: config.rootDir, id: match.id, decision: { action: "deploy", reason: "approved by human via /skills" } });
+          } else if (sub === "reject") {
+            rejectSkillCandidate({ projectRoot, id: match.id, reason: rest.join(" ") || "rejected via /skills" });
+          } else {
+            rollbackSkillCandidate({ projectRoot, skillsDir: config.rootDir, id: match.id, decision: { action: "rollback", reason: "rolled back via /skills" } });
+          }
+          updateStatus(ctx, loadSkills().length);
+          ctx.ui.notify(`Skill candidate ${match.id}: ${sub} completed.`, "info");
+          return;
+        }
+        if (sub === "retire") {
+          if (!target) throw new Error("retire requires <skillName> [reason]");
+          const reason = rest.join(" ") || "retired via /skills";
+          retireSkill({ projectRoot, skillsDir: config.rootDir, name: target, reason });
+          updateStatus(ctx, loadSkills().length);
+          ctx.ui.notify(`Skill "${target}" retired (${reason}).`, "info");
+          return;
+        }
+      } catch (err) {
+        ctx.ui.notify(`skills ${sub}: ${err instanceof Error ? err.message : String(err)}`, "error");
         return;
       }
       const skills = loadSkills();

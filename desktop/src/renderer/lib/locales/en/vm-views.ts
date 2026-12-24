@@ -327,6 +327,11 @@ export const enVmViews = {
   "vm.todo.statusBlocked": "Blocked",
   "vm.todo.statusCancelled": "Cancelled",
   "vm.todo.statusPending": "Pending",
+  "vm.todo.toggleComplete": "Toggle task completion",
+  "vm.todo.clearAll": "Clear tasks",
+  "vm.todo.goalGateBadge": "Goal Gate",
+  "vm.todo.goalGatePlaceholder": "Enter your decision to unlock this gate...",
+  "vm.todo.goalGateResolve": "Resolve gate",
 
   // ChangesDiffHelpers
   "vm.diffHelper.posAuto": "Automatic",

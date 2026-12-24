@@ -32,6 +32,10 @@ _Avoid_: `@equaxis/agent`（错误包名，CI 门禁会拦截）、Pi Fork（Equ
 上游模型对话与工具循环内核三件套：`@earendil-works/pi-coding-agent`、`@earendil-works/pi-ai`、`@earendil-works/pi-tui`（当前锁对齐 `1.8.0`），通过公开启动器与 Extension API 集成。
 _Avoid_: 旧包名 `@mariozechner/pi-coding-agent`
 
+**Pi Kernel Adapter（Pi 内核防腐适配层）**:
+`src/pi-kernel-adapter.mjs` 提供的上游 Pi 契约隔离原语（涵盖 `applySystemPromptOptionsPatch`、`extractTurnEndAnchors`、`extractAgentEndLifecycle`、`normalizeCompactionFileOps`、`createBoundedAbortSignal` 与 `probePiKernelContract`），用于隔离上游事件字段与生命周期怪癖并由 `runtime-doctor` 的 `pi-kernel-contract` 探针监控。
+_Avoid_: 在业务扩展里直接散落手写 `event.systemPromptOptions` / `fileOps` / `ctx.signal` 等内部兼容补丁
+
 **Microkernel Packages（四包微内核）**:
 `packages/` 下零循环依赖的 4 个纯 Node ESM 内核包，通过 `package.json#imports` 暴露子路径别名：`#protocol`（零内部依赖共享契约）、`#sandbox`（隔离与受管派生）、`#memory`（四层文件记忆）、`#observability`（遥测与诊断）。外围代码严禁使用相对路径直引 `packages/*`。
 _Avoid_: `core/`、`common/`、`shared/`（特指桌面端 `desktop/src/shared/` 时应写全称）
@@ -220,6 +224,10 @@ _Avoid_: Companion Routine（Routine 隶属 Companion Teammate 队列，Schedule
 `src/handoff-packet.mjs` 定义的跨代理/跨会话结构化任务交接载荷，打包目标、当前进展、已产文件与约束，避免下游只凭一句话盲干。
 _Avoid_: 把整段原始对话历史直接硬拼进子代理 Prompt
 
+**Orchestration Router（统一多代理选型路由）**:
+`src/agent-orchestration-router.mjs` 定义的多代理生命周期选型单一事实源（`ORCHESTRATION_MODES` 与 `routeOrchestrationMode`），将 `subagent`（`ephemeral` 单会话子任务）、`swarm`（`collaborative` 共享板多代理协作）与 `companion`（`persistent` 跨会话持久队友）的触发边界收口到统一模型，并与桌面 `launchWorkflowPipeline` -> `SessionTaskGraph` 联动。
+_Avoid_: 在扩展或 UI 中各写一套互相矛盾的多代理触发说明
+
 ---
 
 ## 5. 记忆系统、上下文卫生与模型体系
@@ -239,6 +247,10 @@ _Avoid_: 在主对话每轮热路径里直接同步全量重写记忆库
 **`sideQuery` JIT Recall（按需即时记忆召回）**:
 `packages/memory/retriever.mjs` 结合中英双语词法/BM25 检索与相关度门控，仅按当前任务即时召回少量相关笔记注入尾段上下文，附带 `memoryAge` 新鲜度提示，不把整库塞进静态系统提示词。
 _Avoid_: 把易变的 `MEMORY.md` 或动态召回块直接拼进 `systemPrompt` 前缀（会击穿 KV Cache）
+
+**Unified Knowledge Search（跨源统一知识检索）**:
+`src/unified-knowledge-search.mjs` 提供的统一知识查寻入口（`searchUnifiedKnowledge`），同时检索 `#memory` 四层文件记忆与项目 `DocWiki` 索引，执行中文 bigram 匹配、跨源去重排序并坚守外部工作区零 `.equaxis/` 瞬态污染红线。
+_Avoid_: 让用户在记忆 Wiki 与文档 Wiki 之间分别手工查询且重复维护索引
 
 **M14 Session Index（SQLite FTS5 `trigram` 会话全文索引）**:
 桌面主进程维护的 `~/.equaxis/session-index.sqlite`（基于 `node:sqlite`，不可用时降级 `.json`），后台 `worker_threads` 盘扫 + `500ms` 防抖 `fs.watch`；单条索引文本上限 `64 KB`，查询 `>= 3` 字符走 FTS5 `trigram` + BM25，`< 3` 字符自动退回 `LIKE` 精确子串以兼容短中文和短标识符。
@@ -288,9 +300,13 @@ _Avoid_: 夸大单次双盲通过为“证明需求 100% 无缺陷”
 `docs/verification/TASK_BENCH.md` 定义的单函数（Python 3.12 `solve`）多模型隔离评测工作台：在空临时目录禁用工具/MCP/记忆运行模型，在断网只读本地镜像容器（`python:3.12-slim`）内由宿主独立判分，区分首次运行与已见回归集，导出代号化（`M1`/`M2`）脱敏报告。
 _Avoid_: 把 TaskBench 混同于仓库级 SWE-bench 补丁评测或 `eval:bench`
 
-**`eval:bench`（零依赖离线基准评测）**:
-`scripts/eval-benchmark.mjs` 运行的本地确定性策略、权限、协议与轨迹离线基准套件，用于回归门禁，不依赖外网模型。
-_Avoid_: `harbor_eval`（已彻底移除的历史评测目录）
+**`eval:bench`（治理契约离线基准评测）**:
+`scripts/eval-benchmark.mjs` 运行的本地确定性策略、权限、协议与轨迹离线基准套件（`benchmarkKind: "governance-contract"`），用于治理规则与协议回归门禁，不依赖外网模型，不能替代真实端到端 Agent 智商评测。
+_Avoid_: `harbor_eval`（已彻底移除的历史评测目录）、把离线治理规则 100% 通过当成真实 LLM 端到端能力证明
+
+**Live Agent Benchmark（真实端到端智能体评测 `eval:live`）**:
+`scripts/live-bench-tasks.mjs`（30 道跨编码/通用文档/研究综合/长程恢复真实沙盒任务与确定性机器打分器）与 `scripts/live-agent-bench.mjs` 组成的真评测框架，支持零 API Key 双边防假绿验证（`npm run eval:live:dry`：空解必 0/30 FAIL、参考解必 30/30 PASS）及带隔离 `EQUAXIS_HOME` 的 `raw` vs `full` 实时 A/B 对照（自动触发负优化与 Token 膨胀预警）。
+_Avoid_: 用无真实解题过程的静态规则单测充当 Agent 端到端效果评测
 
 **ModelEvalWorkbench（模型横向对比面板）**:
 桌面端 `models:compare` 多模型并行输出对比工作台，对比时必须先判断各目标是否执行失败，绝不能把两个都报错的空输出标为「100% 一致」。
@@ -371,3 +387,28 @@ _Avoid_: 在高频钩子热路径里未缓存地同步调用 `spawnSync("git")`
 **CI Static Gates & Ratchets（十项静态门禁与棘轮）**:
 `npm run check` 串行执行的 10 项门禁：`check-types`、`check-arch-deps`（四包 DAG 与桌面白名单）、`check-spawn-hygiene`、`check-pi-versions --strict-lockfile`、`check-error-visibility`（TS AST 禁止未注释空 `catch`，合法忽略必须写 `// catch-ok: <原因>`）、`check-file-size`（1500 行非阻断告警与基线棘轮）、`check-extension-commands`、`check-i18n-ratchet --strict`、`check-a11y-icon-buttons`、`check-docs-drift`。
 _Avoid_: 靠裸空 `catch {}` 吞错、删测试或绕过门禁强行合入
+
+**Workspace UI Profile（工作区渐进式 UI 形态）**:
+`desktop/src/renderer/lib/workspace-profile.ts` 依据当前目录是否为 Git 仓库派生的界面形态（`git_repo` vs `general_folder`），在非 Git 通用目录自动隐藏分支/Diff 噪音控件并展示克制「通用目录」胶囊，配合三层渐进权限菜单降低非代码用户心智负担。
+_Avoid_: 在纯文档或通用目录中强行铺满不可用的 Git 分支与 Diff 按钮
+
+**Desktop Transport Policy（桌面传输单栈策略）**:
+`src/runtime-transport-policy.mjs` 定义的桌面运行态后端偏好事实源（`resolvePreferredDesktopTransport` / `auditDesktopBypassDrift`），收敛 Direct Pi RPC 与 Hub Daemon 双栈决策并在 `config-signature.ts` 输出非破坏性传输诊断，便于演进至单栈架构。
+_Avoid_: 在主进程多处各写一套互不对齐的 Direct/Hub 选择分支
+
+**Release Readiness Gate（发布就绪门禁 `check:release`）**:
+`scripts/check-release-readiness.mjs` 执行的跨包版本对齐（4 处版本源）、Desktop `globals.css` 与 PA `pwa-styles.mjs` 三套主题主强调色比对、npm 分发文件白名单卫生及公开渠道滞后审计；默认模式输出告警，`--strict` / `--strict-theme-sync` 遇漂移直接硬阻断（exit 1）。
+_Avoid_: 仅口头核对版本号或漏检跨端视觉主题漂移即直接发版
+
+---
+
+## 9. 人机协同 RSI 与通用 Agent 能力
+
+**Human-in-the-Loop RSI（人机协同递归自进化）**:
+由 `#observability/friction`（8 类脱敏摩擦信号提取、确定性聚类与前后对照窗口归因）、`src/rsi-engine.mjs`（跨遥测、策略热点、模型路由纯建议、记忆漂移与技能候选的统一巡检）、`src/refine-store.mjs`（含 `skill` 白名单、人类协同编辑、写前校验、带批注驳回与冲突保护回滚的提案账本）及桌面端 `RefineTab.tsx` 构成的受控自进化闭环。任何改进仅在人类显式审核（`approvedBy: "human"` / `editedBy: "human"`）后生效，安全策略内核严禁自改，模型选择严守“模型由用户决定”仅输出建议。
+_Avoid_: 无人值守自动改写系统提示词/安全策略，或缺乏前后对照样本校验即宣称“效果提升”
+
+**Document Tools（零重依赖通用文档与结构化数据工具）**:
+`src/document-parser.mjs` 与惰性扩展 `.pi/extensions/document-tools.ts`（`document_inspect` / `document_query`，`defaultActive: false`）提供的纯 Node 文档解析能力：基于内置 `zlib` 安全解压 ZIP 中央目录（含条数与解压体积炸弹防护）解析 XLSX/DOCX/PPTX，同时支持 CSV/TSV/JSON/JSONL/HTML/PDF 文本提取与结构化过滤分组聚合；严格拦截越界路径与 `.env`/私钥等高敏凭证文件，输出保持受间接提示词注入防线守护。
+_Avoid_: 在主运行时引入重型二进制解析器或将外源文档工具列入 `TRUSTED_LOCAL_TOOLS` 免检清单
+

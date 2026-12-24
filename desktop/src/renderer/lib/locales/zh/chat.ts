@@ -153,7 +153,30 @@ export const zhChat = {
   "inspector.ask": "执行确认",
   "inspector.blockedRulesOne": "另有 {count} 项工具策略处于拦截 (block) 状态",
   "inspector.blockedRulesMany": "另有 {count} 项工具策略处于拦截 (block) 状态",
-  "inspector.outputs": "变更文件",
-  "inspector.noOutputs": "暂无变更文件",
-  "inspector.outputsTruncated": "仅展示前 20 项（共 {count} 个变更文件）"
+  "inspector.outputs": "变更与产出文件",
+  "inspector.sessionOutputs": "本会话产出",
+  "inspector.noOutputs": "暂无变更或产出文件",
+  "inspector.outputsTruncated": "仅展示前 20 项（共 {count} 个文件）",
+
+  // Workspace UI Profile & Progressive Header
+  "workspace.profile.generalFolderBadge": "通用目录",
+  "workspace.profile.generalFolderHint": "非 Git 目录：已隐藏分支与 Diff 控件，仅保留文件、产物与预览入口",
+  "workspace.profile.inspectorArtifacts": "产物与文件",
+  "workspace.profile.inspectorContext": "上下文",
+  "workspace.profile.branchTitle": "当前 Git 分支：{branch}",
+  "workspace.profile.openFiles": "文件",
+  "workspace.profile.openPreview": "预览",
+  "workspace.profile.openDiff": "变更",
+  "workspace.profile.openFilesTitle": "切换文件浏览面板",
+  "workspace.profile.openInspectorTitle": "切换{label}视窗",
+  "workspace.profile.openPreviewTitle": "切换产物与网页预览面板",
+  "workspace.profile.openDiffTitle": "切换 Git 变更对比面板",
+
+  // ComposerPermissionMenu Progressive Disclosure
+  "perm.group.recommendedTitle": "日常推荐（{count} 档）",
+  "perm.group.recommendedHint": "覆盖常规协作与只读规划",
+  "perm.group.highRiskTitle": "高危直通",
+  "perm.group.highRiskWarning": "跳过审批与路径保护",
+  "perm.group.advancedTitle": "高级策略",
+  "perm.group.advancedDesc": "面向自动化与隔离沙箱的进阶授权策略"
 } as const;

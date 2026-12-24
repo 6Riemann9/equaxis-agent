@@ -1,6 +1,6 @@
 import React from "react";
 import { AlertCircle, AlertTriangle, CheckCircle2, GitCompare, Info, Loader2, ShieldCheck, Sparkles, XCircle } from "lucide-react";
-import type { TraceAnalysisResult, TraceDiffSummary } from "@shared/protocol";
+import type { TraceAnalysisFinding, TraceAnalysisResult, TraceDiffSummary } from "@shared/protocol";
 import {
   formatDuration,
   formatCost,
@@ -23,6 +23,10 @@ export interface TraceAnalysisSectionProps {
   deepAiError: string | null;
   onRunDeepAiAnalysis: () => void;
   onExpandFindingSteps: (stepIds: string[]) => void;
+  onCreateProposalFromFinding?: (finding: TraceAnalysisFinding) => void;
+  proposingFindingId?: string | null;
+  proposedFindingIds?: Record<string, boolean>;
+  proposeError?: string | null;
   ot: ObsTranslator;
   t: AppTranslator;
 }
@@ -36,6 +40,10 @@ export const TraceAnalysisSection: React.FC<TraceAnalysisSectionProps> = ({
   deepAiError,
   onRunDeepAiAnalysis,
   onExpandFindingSteps,
+  onCreateProposalFromFinding,
+  proposingFindingId,
+  proposedFindingIds,
+  proposeError,
   ot,
   t
 }) => (
@@ -318,15 +326,33 @@ export const TraceAnalysisSection: React.FC<TraceAnalysisSectionProps> = ({
                                   {finding.title}
                                 </span>
                               </div>
-                              {finding.stepIds && finding.stepIds.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => onExpandFindingSteps(finding.stepIds!)}
-                                  className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-                                >
-                                  {ot("obs.analysis.expandSteps", { count: finding.stepIds.length })}
-                                </button>
-                              )}
+                              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                {finding.stepIds && finding.stepIds.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onExpandFindingSteps(finding.stepIds!)}
+                                    className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                                  >
+                                    {ot("obs.analysis.expandSteps", { count: finding.stepIds.length })}
+                                  </button>
+                                )}
+                                {onCreateProposalFromFinding && (
+                                  <button
+                                    type="button"
+                                    disabled={proposingFindingId === finding.id || Boolean(proposedFindingIds?.[finding.id])}
+                                    onClick={() => onCreateProposalFromFinding(finding)}
+                                    className={`shrink-0 rounded-md border px-2 py-0.5 text-[10.5px] font-medium transition-colors disabled:opacity-60 ${
+                                      proposedFindingIds?.[finding.id]
+                                        ? "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                                        : "border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-ink)]"
+                                    }`}
+                                  >
+                                    {proposedFindingIds?.[finding.id]
+                                      ? ot("obs.analysis.proposeCreated")
+                                      : ot("obs.analysis.proposeBtn")}
+                                  </button>
+                                )}
+                              </div>
                             </div>
                             <p className="mt-1 leading-relaxed text-[var(--text-secondary)]">
                               {finding.detail}
@@ -341,6 +367,13 @@ export const TraceAnalysisSection: React.FC<TraceAnalysisSectionProps> = ({
                             )}
                           </div>
                         ))}
+                      </div>
+                    )}
+
+                    {proposeError && (
+                      <div className="flex items-center gap-2 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-2 text-[11.5px] text-[var(--status-danger)]">
+                        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                        <span>{ot("obs.analysis.proposeFailed", { error: proposeError })}</span>
                       </div>
                     )}
 

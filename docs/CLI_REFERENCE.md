@@ -101,7 +101,7 @@ Profiles filter optional extensions (`degrade`). Unless `raw` is chosen, `fatal`
 
 ## 4. Extension Contracts (`.pi/extensions/contracts.json`)
 
-Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0"`, `31` contracted extensions.
+Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0"`, `32` contracted extensions.
 
 | Extension ID | Entry | Failure Mode | Tools | Commands |
 |---|---|---|---|---|
@@ -125,7 +125,7 @@ Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 |
 | `intent-gate` | `intent-gate.ts` | `degrade` | — | `/staged` |
 | `code-graph` | `code-graph.ts` | `degrade` | `code_graph_query`, `code_graph_rebuild` | `/equaxis-code-graph` |
 | `goal-state` | `goal-state.ts` | `degrade` | `goal_status`, `goal_manage` | `/equaxis-goal` |
-| `refine` | `refine.ts` | `degrade` | `refine_propose` | `/equaxis-refine` |
+| `refine` | `refine.ts` | `degrade` | `refine_propose`, `rsi_scan` | `/equaxis-refine` |
 | `doc-wiki` | `doc-wiki.ts` | `degrade` | `wiki_search`, `wiki_graph`, `wiki_ingest` | `/equaxis-wiki` |
 | `settings-panel` | `settings-panel.ts` | `degrade` | `settings_panel` | `/config`, `/models`, `/customize`, `/search`, `/export`, `/rewind`, `/equaxis-settings` |
 | `prefix-stability` | `prefix-stability.ts` | `degrade` | — | `/equaxis-prefix` |
@@ -136,6 +136,7 @@ Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 |
 | `swarm` | `swarm.ts` | `degrade` | `swarm`, `post_message`, `read_board`, `swarm_wait` | `/swarm` |
 | `checkpoint-tools` | `checkpoint-tools.ts` | `degrade` | `checkpoint_diff`, `checkpoint_undo` | — |
 | `automation-tools` | `automation-tools.ts` | `degrade` | `schedule_manage`, `notify_user` | — |
+| `document-tools` | `document-tools.ts` | `degrade` | `document_inspect`, `document_query` | — |
 
 ---
 
