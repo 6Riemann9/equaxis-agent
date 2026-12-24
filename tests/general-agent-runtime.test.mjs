@@ -144,19 +144,20 @@ test("document-parser 真实解析 CSV/XLSX/DOCX/PPTX/HTML/PDF 与分组聚合�
     assert.equal(xlsxInfo.preview[0].Team, "Alpha");
     assert.equal(xlsxInfo.preview[0].Score, "95");
 
-    // 3. 真实最小合法 DOCX
+    // 3. 真实最小合法 DOCX（同时校验单遍实体解码不产生双次解码）
     const docxBuf = buildRealZip([
       {
         name: "word/document.xml",
         content:
-          '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>Equaxis 通用代理方案</w:t></w:r></w:p><w:p><w:r><w:t>第二段核心指标 &amp; 结论</w:t></w:r></w:p></w:body></w:document>'
+          '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>Equaxis 通用代理方案</w:t></w:r></w:p><w:p><w:r><w:t>第二段核心指标 &amp; 结论 &amp;lt;literal&amp;gt;</w:t></w:r></w:p></w:body></w:document>'
       }
     ]);
     fs.writeFileSync(path.join(dir, "brief.docx"), docxBuf);
     const docxInfo = inspectDocument({ projectRoot: dir, filePath: "brief.docx" });
     assert.equal(docxInfo.format, "docx");
     assert.match(docxInfo.text, /Equaxis 通用代理方案/);
-    assert.match(docxInfo.text, /第二段核心指标 & 结论/);
+    assert.match(docxInfo.text, /第二段核心指标 & 结论 &lt;literal&gt;/);
+    assert.doesNotMatch(docxInfo.text, /<literal>/);
 
     // 4. 真实最小合法 PPTX
     const pptxBuf = buildRealZip([

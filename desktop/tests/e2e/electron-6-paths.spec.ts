@@ -243,7 +243,7 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       await expect(approvalsBar).toContainText("bash");
       await expect(approvalsBar).toContainText("rm -rf ./tmp-e2e-artifact");
 
-      await approvalsBar.getByRole("button", { name: /拒绝|Deny/i }).click();
+      await approvalsBar.getByRole("button", { name: /^(?:拒绝|Deny)$/i }).click();
       await expect(approvalsBar).toBeHidden({ timeout: 15_000 });
       await expect(window.locator("main")).toContainText("[APPROVAL_DENIED]");
       await expect(window.getByTestId("composer-send-btn")).toBeVisible({ timeout: 15_000 });
@@ -679,7 +679,7 @@ test("陪伴 · mascot settings, persistence and session reactions", async ({}, 
     await expect(mascot).toHaveAttribute("data-pose", "offer");
     await expect(speech).toHaveAttribute("data-kind", "approval");
     await screenshot("approval", newPet);
-    await page.getByTestId("inline-approvals-bar").getByRole("button", { name: /拒绝|Deny/i }).click();
+    await page.getByTestId("inline-approvals-bar").getByRole("button", { name: /^(?:拒绝|Deny)$/i }).click();
     await expect(page.getByTestId("inline-approvals-bar")).toBeHidden();
     await expect(page.getByTestId("composer-send-btn")).toBeVisible();
     await expect(mascot).toHaveAttribute("data-pose", "rest");

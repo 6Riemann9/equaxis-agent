@@ -17,21 +17,37 @@ const DEFAULT_MAX_ZIP_ENTRIES = 512;
 const DEFAULT_MAX_ZIP_UNCOMPRESSED_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_OUTPUT_CHARS = 16_000;
 
+const XML_NAMED_ENTITIES = Object.freeze({
+  lt: "<",
+  gt: ">",
+  amp: "&",
+  quot: '"',
+  apos: "'"
+});
+
 function decodeXmlEntities(text) {
-  return String(text ?? "")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
-    })
-    .replace(/&#(\d+);/g, (_m, dec) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
-    });
+  return String(text ?? "").replace(
+    /&(lt|gt|amp|quot|apos|#x[0-9a-f]+|#\d+);/gi,
+    (match, token) => {
+      const lower = token.toLowerCase();
+      if (Object.hasOwn(XML_NAMED_ENTITIES, lower)) {
+        return XML_NAMED_ENTITIES[lower];
+      }
+      if (lower.startsWith("#x")) {
+        const code = Number.parseInt(lower.slice(2), 16);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : "";
+      }
+      if (lower.startsWith("#")) {
+        const code = Number.parseInt(lower.slice(1), 10);
+        return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code)
+          : "";
+      }
+      return match;
+    }
+  );
 }
 
 /**

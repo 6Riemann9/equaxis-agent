@@ -404,7 +404,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
       await window.getByTestId("composer-send-btn").click();
 
       await expect(approvalsBar).toBeVisible({ timeout: 15_000 });
-      await approvalsBar.getByRole("button", { name: /拒绝|Deny/i }).click();
+      await approvalsBar.getByRole("button", { name: /^(?:拒绝|Deny)$/i }).click();
       await expect(approvalsBar).toBeHidden({ timeout: 15_000 });
       await expect(window.locator("main")).toContainText("[mode:default]", { timeout: 15_000 });
       await expect(window.getByTestId("composer-send-btn")).toBeVisible({ timeout: 15_000 });
