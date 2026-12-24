@@ -19,7 +19,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_BASELINE_PATH = path.join(__dirname, "eval-baseline.json");
 
 /**
- * 运行完整离线评估基准并返回统一报告对象（支持隔离临时目录与 --cwd 隔离运行子目录）。
+ * 离线确定性治理契约与安全策略回归基准（`benchmarkKind: "governance-contract"`）。
+ *
+ * 注意定位边界：本套件用于离线验证策略白名单、路径沙箱、记忆栈、前缀稳定性、遥测与审批契约，
+ * 不替代真实模型端到端解题智商评测（端到端真实 Agent 评测请使用 `scripts/live-agent-bench.mjs`）。
+ * 支持隔离临时目录与 `--cwd` 隔离运行子目录。
  */
 export async function runEvalBenchmark({ cwd } = {}) {
   const start = performance.now();
@@ -45,6 +49,7 @@ export async function runEvalBenchmark({ cwd } = {}) {
     const passedChecks = suites.reduce((sum, s) => sum + s.passedChecks, 0);
 
     return {
+      benchmarkKind: "governance-contract",
       ok: passedSuites === suites.length && passedChecks === totalChecks,
       generatedAt: new Date().toISOString(),
       durationMs: Number((performance.now() - start).toFixed(2)),

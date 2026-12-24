@@ -121,12 +121,20 @@ export function reviewSkillCandidate(options = {}) {
   const current = String(change.content ?? "").split(/\r?\n/).filter((line) => line.trim().length > 0);
   const prevSet = new Set(previous);
   const addedLines = current.filter((line) => !prevSet.has(line));
-  const evidence = Array.isArray(artifact.metadata?.evidence) ? artifact.metadata.evidence
-    : Array.isArray(options.evidence) ? options.evidence : [];
+  const rawEvidence = Array.isArray(artifact.metadata?.evidence)
+    ? artifact.metadata.evidence
+    : Array.isArray(options.evidence)
+      ? options.evidence
+      : [];
+  // 过滤空白与单字符无效占位证据，防止空壳字符串绕过写前审查门
+  const evidence = rawEvidence.filter((item) => typeof item === "string" && item.trim().length >= 2);
 
   let verdict = "pass";
   let reason = "create or delete-only change";
-  if (change.previousContent !== null && addedLines.length > 0 && evidence.length === 0) {
+  if (/^mcp\s*:/im.test(String(change.content ?? ""))) {
+    verdict = "needs_review";
+    reason = "skill declares mcp servers and cannot be auto-deployed";
+  } else if (change.previousContent !== null && addedLines.length > 0 && evidence.length === 0) {
     // Update that adds content without any evidence trail: needs explicit review.
     verdict = "needs_review";
     reason = `${addedLines.length} net-new line(s) with no evidence trail (delete-only hardening)`;
@@ -134,6 +142,63 @@ export function reviewSkillCandidate(options = {}) {
   const review = { verdict, reason, addedLines, removedLines: previous.filter((line) => !new Set(current).has(line)), reviewedAt: new Date().toISOString() };
   store.updateStatus("skill", artifact.id, "reviewed", { decision: { action: "review", verdict, reason } });
   return { ...review, artifactId: artifact.id };
+}
+
+/**
+ * 列出项目版本库中的全部技能候选与演化记录（零磁盘写副作用）。
+ */
+export function listSkillCandidates(options = {}) {
+  const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
+  const store = storeFor({ ...options, projectRoot });
+  return store
+    .list("skill")
+    .map((artifact) => ({
+      id: artifact.id,
+      status: artifact.status,
+      createdAt: artifact.createdAt,
+      updatedAt: artifact.updatedAt ?? null,
+      skillName: artifact.metadata?.skillName ?? artifact.id,
+      description: artifact.metadata?.description ?? "",
+      evidence: Array.isArray(artifact.metadata?.evidence) ? artifact.metadata.evidence : [],
+      provenance: artifact.provenance ?? {},
+      decision: artifact.decision ?? null,
+      targetPath: artifact.changes?.[0]?.path ?? "",
+      op: artifact.changes?.[0]?.op ?? "create",
+      contentPreview: String(artifact.changes?.[0]?.content ?? "").slice(0, 1200)
+    }))
+    .reverse();
+}
+
+/**
+ * 人工驳回某个技能候选并写入不可篡改审计理由。
+ */
+export function rejectSkillCandidate(options = {}) {
+  const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
+  const store = storeFor({ ...options, projectRoot });
+  const artifact = store.read("skill", options.id);
+  if (artifact.kind !== "skill") throw new Error(`not a skill candidate: ${options.id}`);
+  const reason = String(options.reason ?? "rejected by human review").trim() || "rejected by human review";
+  return store.updateStatus("skill", artifact.id, "rejected", {
+    decision: { action: "reject", reason, reviewedBy: options.reviewedBy ?? "human" }
+  });
+}
+
+/**
+ * 列出项目已退役技能记录（合并版本库退役日志与当前磁盘 retired: true 技能文件）。
+ */
+export function listRetiredSkills(options = {}) {
+  const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
+  const store = storeFor({ ...options, projectRoot });
+  return store
+    .list("skill_retirement")
+    .map((artifact) => ({
+      id: artifact.id,
+      skillName: artifact.metadata?.skillName ?? artifact.id,
+      reason: artifact.metadata?.reason ?? "",
+      retiredAt: artifact.createdAt,
+      targetPath: artifact.changes?.[0]?.path ?? ""
+    }))
+    .reverse();
 }
 
 /** Apply a skill candidate; refuses deployment when a review gate exists and fails. */

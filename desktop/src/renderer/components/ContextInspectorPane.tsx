@@ -16,6 +16,7 @@ import {
   Wrench
 } from "lucide-react";
 import { type ConnectorPolicyMap, type McpConfigData } from "../../shared/protocol";
+import { resolveChatFileTarget } from "../lib/chat-file-links";
 import { getDesktopClient } from "../lib/client";
 import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
@@ -53,7 +54,17 @@ interface OutputFileEntry {
   added: number;
   removed: number;
   staged: boolean;
+  fromSession?: boolean;
 }
+
+const SESSION_WRITE_TOOLS = new Set([
+  "write",
+  "edit",
+  "multi_edit",
+  "notebook_edit",
+  "apply_patch",
+  "create_file"
+]);
 
 export const ContextInspectorPane: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
@@ -239,8 +250,31 @@ export const ContextInspectorPane: React.FC = () => {
         staged: existing?.staged ?? false
       });
     }
+    // 非 Git 通用目录（写作、调研、表格分析等）下，回退提取本会话实际写入/编辑过的本地产出文件
+    if (merged.size === 0 && !gitStatus?.isRepo) {
+      for (const msg of messages) {
+        for (const tool of msg.tools ?? []) {
+          if (tool.status !== "done") continue;
+          const toolName = String(tool.name ?? "").trim().toLowerCase();
+          if (!SESSION_WRITE_TOOLS.has(toolName)) continue;
+          const rawTarget = tool.filePath?.trim() || tool.argsSummary?.trim() || "";
+          if (!rawTarget) continue;
+          const resolved = resolveChatFileTarget(rawTarget, cwd);
+          const relPath = resolved?.relPath || (tool.filePath ? tool.filePath.trim() : "");
+          if (!relPath || merged.has(relPath)) continue;
+          merged.set(relPath, {
+            path: relPath,
+            status: toolName === "write" || toolName === "create_file" ? "added" : "modified",
+            added: 0,
+            removed: 0,
+            staged: false,
+            fromSession: true
+          });
+        }
+      }
+    }
     return Array.from(merged.values());
-  }, [gitStatus, gitDiff]);
+  }, [gitStatus, gitDiff, messages, cwd]);
 
   const handleCompact = async () => {
     if (compacting || !activeSessionId || messages.length === 0) return;
@@ -639,6 +673,11 @@ export const ContextInspectorPane: React.FC = () => {
                       </span>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10px]">
+                      {item.fromSession ? (
+                        <span className="rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9.5px] text-[var(--accent-primary)]">
+                          {t("inspector.sessionOutputs")}
+                        </span>
+                      ) : null}
                       {item.added > 0 ? <span className="text-[var(--status-ok)]">+{item.added}</span> : null}
                       {item.removed > 0 ? <span className="text-[var(--status-danger)]">-{item.removed}</span> : null}
                       <ChevronRight className="h-3 w-3 text-[var(--text-muted)] opacity-0 transition group-hover:opacity-100" />

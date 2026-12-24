@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, ShieldAlert, ShieldCheck, X } from "lucide-react";
+import { Check, MessageSquareWarning, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import { isSameCommandOrSummary } from "@shared/approval-notice";
 import type {
   ApprovalDecision,
@@ -8,6 +8,7 @@ import type {
 } from "@shared/protocol";
 import { localizeApprovalReason } from "../lib/approval-display";
 import { type Locale, type TranslatorFn, useT } from "../lib/i18n";
+import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { AskUserPromptCard } from "./chat/AskUserPromptCard";
 
 function formatApprovalRiskBadge(risk: string | undefined, t: TranslatorFn) {
@@ -56,6 +57,8 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
 }) => {
   const t = useT(locale);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [steerOpenId, setSteerOpenId] = useState<string | null>(null);
+  const [steerNotes, setSteerNotes] = useState<Record<string, string>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [pendingIds, setPendingIds] = useState<Record<string, boolean>>({});
   const inFlightIdsRef = useRef<Set<string>>(new Set());
@@ -72,12 +75,13 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
     return null;
   }
 
-  const handleResolveClick = async (id: string, decision: ApprovalDecision) => {
+  const handleResolveClick = async (id: string, decision: ApprovalDecision, responseValue?: string) => {
     if (inFlightIdsRef.current.has(id)) return;
     inFlightIdsRef.current.add(id);
     setPendingIds((prev) => ({ ...prev, [id]: true }));
     try {
-      await onResolveApproval(id, decision);
+      await onResolveApproval(id, decision, responseValue);
+      if (steerOpenId === id) setSteerOpenId(null);
     } finally {
       inFlightIdsRef.current.delete(id);
       setPendingIds((prev) => {
@@ -199,6 +203,17 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
               </div>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              {!blocked && (
+                <button
+                  type="button"
+                  disabled={isPendingAction}
+                  onClick={() => setSteerOpenId((prev) => (prev === item.id ? null : item.id))}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <MessageSquareWarning className="h-3 w-3" />
+                  {t("ccs.approvals.denySteer")}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={isPendingAction || blocked}
@@ -229,6 +244,37 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
                 {t("ccs.approvals.deny")}
               </button>
             </div>
+            {steerOpenId === item.id && (
+              <div className="mt-1.5 flex w-full items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2">
+                <input
+                  value={steerNotes[item.id] ?? ""}
+                  onChange={(e) => setSteerNotes((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                  onKeyDown={(e) => {
+                    if (isImeComposingKeyEvent(e)) return;
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      const note = (steerNotes[item.id] ?? "").trim();
+                      void handleResolveClick(item.id, "deny", note || undefined);
+                    } else if (e.key === "Escape") {
+                      setSteerOpenId(null);
+                    }
+                  }}
+                  placeholder={t("ccs.approvals.denySteerPlaceholder")}
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--border-focus)]"
+                />
+                <button
+                  type="button"
+                  disabled={isPendingAction}
+                  onClick={() => {
+                    const note = (steerNotes[item.id] ?? "").trim();
+                    void handleResolveClick(item.id, "deny", note || undefined);
+                  }}
+                  className="shrink-0 rounded-lg border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger)]/15 disabled:opacity-50"
+                >
+                  {t("ccs.approvals.denySteerSubmit")}
+                </button>
+              </div>
+            )}
           </div>
         );
       })}

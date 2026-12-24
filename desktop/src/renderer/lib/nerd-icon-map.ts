@@ -72,6 +72,12 @@ const EXT_MAP: Record<string, NerdFileIconMeta> = {
   jsonl: { kind: "json", colorClass: "text-amber-600 dark:text-amber-300" },
   md: { kind: "markdown", colorClass: "text-teal-700 dark:text-teal-300" },
   mdx: { kind: "markdown", colorClass: "text-teal-700 dark:text-teal-300" },
+  csv: { kind: "database", colorClass: "text-emerald-600 dark:text-emerald-400" },
+  tsv: { kind: "database", colorClass: "text-emerald-600 dark:text-emerald-400" },
+  xlsx: { kind: "database", colorClass: "text-emerald-600 dark:text-emerald-400" },
+  docx: { kind: "markdown", colorClass: "text-sky-600 dark:text-sky-400" },
+  pptx: { kind: "markdown", colorClass: "text-orange-600 dark:text-orange-400" },
+  pdf: { kind: "file", colorClass: "text-rose-600 dark:text-rose-400" },
   toml: { kind: "config", colorClass: "text-slate-600 dark:text-slate-300" },
   yaml: { kind: "config", colorClass: "text-rose-600 dark:text-rose-300" },
   yml: { kind: "config", colorClass: "text-rose-600 dark:text-rose-300" },
@@ -193,6 +199,7 @@ export function resolveToolIconKind(toolName: string): NerdToolIconKind {
     name.includes("glob") ||
     name.includes("find") ||
     name.includes("search") ||
+    name.includes("query") ||
     name.includes("list")
   ) {
     return "search";

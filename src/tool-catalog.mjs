@@ -1,10 +1,22 @@
 import { selectWithinBudget } from "./context-budget.mjs";
+import { ORCHESTRATION_MODES } from "./agent-orchestration-router.mjs";
 import { parseConnectorToolTarget, resolveConnectorToolPolicy } from "./policy.mjs";
 
 const DEFAULT_TOOLS = [
   { name:"context_pin", namespace:"context", connector:"context", summary:"Pin key facts or discard an exploration before compaction.", keywords:["pin","discard","compaction","钉选","上下文","压缩"] },
-  { name:"cross_project_memory", namespace:"memory", connector:"memory", summary:"Search or share experience across authorized projects.", keywords:["cross-project","experience","跨项目","经验"] },
-  { name:"refine_propose", namespace:"refine", connector:"refine", summary:"Propose an editable file or config change for human review.", keywords:["propose","proposal","提案","建议","样板"] },
+  { name:"cross_project_memory", namespace:"memory", connector:"memory", summary:"[Cross-Project Memory] Search or share durable experience across authorized projects.", keywords:["cross-project","experience","跨项目","经验"] },
+  { name:"refine_propose", namespace:"refine", connector:"refine", summary:"Propose an editable rule, skill, file, or safe config change for human review.", keywords:["propose","proposal","refine","rsi","self-improve","提案","建议","自进化","样板","改进"] },
+  { name:"rsi_scan", namespace:"refine", connector:"refine", summary:"Scan telemetry friction clusters, approval hotspots, routing advice, memory drift, and post-apply proposal outcomes.", keywords:["rsi","friction","scan","audit","improve","evolution","自进化","摩擦","巡检","复盘","归因","退化"] },
+  { name:"document_inspect", namespace:"document", connector:"document", summary:"Inspect structured office and data files (CSV, TSV, XLSX, DOCX, PPTX, PDF, JSONL, HTML, Markdown).", keywords:["document","doc","docx","pdf","excel","xlsx","csv","tsv","pptx","slide","table","spreadsheet","report","文档","表格","数据","幻灯片","论文","报表","解析"] },
+  { name:"document_query", namespace:"document", connector:"document", summary:"Filter, group, aggregate (count/sum/avg/min/max), and sort rows in CSV/TSV/XLSX/JSONL files.", keywords:["query","csv","xlsx","table","data","aggregate","stats","group","filter","sql","数据分析","表格查询","统计","聚合","筛选"] },
+  { name:"wiki_search", namespace:"wiki", connector:"doc-wiki", summary:"[Workspace DocWiki] Search workspace Markdown documentation with CJK and [[wikilink]] support.", keywords:["wiki","docs","knowledge","notes","markdown","文档库","知识库","笔记","双链","检索"] },
+  { name:"wiki_graph", namespace:"wiki", connector:"doc-wiki", summary:"[Workspace DocWiki] Traverse multi-hop [[wikilink]] relationships across workspace documents.", keywords:["wiki","graph","wikilink","knowledge","图谱","关联","知识图谱"] },
+  { name:"wiki_ingest", namespace:"wiki", connector:"doc-wiki", summary:"[Workspace DocWiki] Rebuild the workspace Markdown document wiki index in runtime storage.", keywords:["wiki","ingest","reindex","rebuild","知识库重建","索引"] },
+  { name:"skill_search", namespace:"skills", connector:"skills", summary:"Search reusable procedural skills (SKILL.md) across user and project skill libraries.", keywords:["skill","playbook","sop","workflow","技能","经验","流程"] },
+  { name:"skill_list", namespace:"skills", connector:"skills", summary:"List installed procedural skills and triggers.", keywords:["skill","list","技能列表"] },
+  { name:"skill_learn", namespace:"skills", connector:"skills", summary:"Create or update a reusable procedural skill through the guarded review lifecycle.", keywords:["skill","learn","teach","沉淀技能","经验沉淀","学习"] },
+  { name:"skill_install", namespace:"skills", connector:"skills", summary:"Install a procedural skill from GitHub with versioned rollback.", keywords:["skill","install","github","安装技能"] },
+  { name:"ask_user", namespace:"interaction", connector:"ui", summary:"Ask the user a focused decision or clarification question with structured options.", keywords:["ask","clarify","question","confirm","询问","确认","决策"] },
   { name:"schedule_manage", namespace:"automation", connector:"automation", summary:"List or request individual approval to change a scheduled task.", keywords:["cron","schedule","automation","定时","计划任务","自动化"] },
   { name:"notify_user", namespace:"automation", connector:"automation", summary:"Notify the user through existing channels.", keywords:["notify","notification","通知","提醒"] },
   { name: "code_graph_query", namespace: "code_graph", connector: "code_graph", summary: "Trace symbol callers, callees, importers and impact across files.", keywords: ["impact","dead_code","callers","callees","importers","refactor","truncat","调用链","影响面","跨文件","重构","大文件","截断","死代码"] },
@@ -27,28 +39,50 @@ const DEFAULT_TOOLS = [
   { name: "ls", namespace: "workspace", connector: "filesystem", summary: "List files and directories inside the current workspace.", keywords: ["ls", "list", "directory", "folder", "目录列表"] },
   { name: "bash", namespace: "execution", connector: "shell", summary: "Run a shell command in the current workspace.", keywords: ["shell", "command", "terminal", "命令", "执行"] },
   { name: "lsp_query", namespace: "code-intelligence", connector: "lsp-adapter", summary: "Query persistent LSP session for definition, references, hover, symbols, or diagnostics.", keywords: ["lsp", "lsp_query", "definition", "references", "hover", "symbols", "diagnostics", "跳转", "引用"] },
-  { name: "todo_write", namespace: "tasks", connector: "task-graph", summary: "Create or replace structured session checklist items with dependencies.", keywords: ["todo", "todo_write", "checklist", "plan", "待办", "任务清单"] },
-  { name: "task_update", namespace: "tasks", connector: "task-graph", summary: "Atomically update a task item status, dependencies, owner, or completion evidence.", keywords: ["task", "task_update", "progress", "blocked", "任务更新"] },
-  { name: "task_list", namespace: "tasks", connector: "task-graph", summary: "Query the session task graph filtered by status, owner, or readiness.", keywords: ["task", "task_list", "todos", "status", "任务列表"] },
-  { name: "goal_status", namespace: "goal", connector: "goal-state", summary: "Inspect active persistent project goals, milestones, and progress.", keywords: ["goal", "goal_status", "milestone", "objective", "target", "长期目标", "目标状态", "里程碑"] },
-  { name: "goal_manage", namespace: "goal", connector: "goal-state", summary: "Create, update, advance milestones, or close a persistent project goal.", keywords: ["goal", "goal_manage", "milestone", "objective", "create", "complete", "目标管理", "设置目标", "推进里程碑"] },
-  { name: "subagent_schedule", namespace: "subagent", connector: "subagent-runtime", summary: "Schedule a DAG of isolated subagents with automatic upstream result handoff.", keywords: ["subagent", "subagent_schedule", "dag", "parallel", "delegate", "pipeline", "子代理", "并行编排", "委派"] },
-  { name: "subagent_spawn", namespace: "subagent", connector: "subagent-runtime", summary: "Spawn a single isolated subagent with optional worktree, role, and dependencies.", keywords: ["subagent", "subagent_spawn", "spawn", "delegate", "background", "子代理", "派生"] },
-  { name: "subagent_wait", namespace: "subagent", connector: "subagent-runtime", summary: "Wait for one or more subagents to settle with optional timeoutMs and abort support.", keywords: ["subagent", "subagent_wait", "wait", "collect", "join", "子代理", "等待结果"] },
-  { name: "subagent_check", namespace: "subagent", connector: "subagent-runtime", summary: "Non-blocking progress and status peek for a running or settled subagent.", keywords: ["subagent", "subagent_check", "check", "poll", "progress", "子代理", "进度检查"] },
-  { name: "swarm", namespace: "swarm", connector: "swarm-runtime", summary: "Coordinate named swarm workers, shared message board, worktrees, and model switching.", keywords: ["swarm", "worker", "multi-agent", "worktree", "协作", "多智能体"] },
-  { name: "post_message", namespace: "swarm", connector: "swarm-runtime", summary: "Post a message onto the shared swarm board and wake @mentioned workers.", keywords: ["swarm", "post", "message", "board", "reply", "mention", "公告板", "消息板", "回报"] },
-  { name: "read_board", namespace: "swarm", connector: "swarm-runtime", summary: "Read swarm message board entries oldest first (supports since cursor or seqs).", keywords: ["swarm", "read", "board", "messages", "reply", "replies", "公告板", "消息板"] },
-  { name: "swarm_wait", namespace: "swarm", connector: "swarm-runtime", summary: "Park cleanly at zero tokens until a matching swarm board message or worker reply arrives.", keywords: ["swarm", "wait", "swarm_wait", "board", "reply", "replies", "等待", "唤醒"] },
+  { name: "todo_write", namespace: "tasks", connector: "task-graph", summary: "[Session Task Graph] Create or replace structured in-session checklist items with dependencies.", keywords: ["todo", "todo_write", "checklist", "plan", "待办", "任务清单"] },
+  { name: "task_update", namespace: "tasks", connector: "task-graph", summary: "[Session Task Graph] Atomically update an in-session task item status, dependencies, owner, or completion evidence.", keywords: ["task", "task_update", "progress", "blocked", "任务更新"] },
+  { name: "task_list", namespace: "tasks", connector: "task-graph", summary: "[Session Task Graph] Query the in-session task graph filtered by status, owner, or readiness.", keywords: ["task", "task_list", "todos", "status", "任务列表"] },
+  { name: "goal_status", namespace: "goal", connector: "goal-state", summary: "[Persistent Goal] Inspect active cross-session project goals, milestones, and progress.", keywords: ["goal", "goal_status", "milestone", "objective", "target", "长期目标", "目标状态", "里程碑"] },
+  { name: "goal_manage", namespace: "goal", connector: "goal-state", summary: "[Persistent Goal] Create, update, advance milestones, or close a persistent project goal.", keywords: ["goal", "goal_manage", "milestone", "objective", "create", "complete", "目标管理", "设置目标", "推进里程碑"] },
+  { name: "subagent_schedule", namespace: "subagent", connector: "subagent-runtime", summary: "[Ephemeral Subagent] Schedule a DAG of isolated in-session subagents with automatic upstream result handoff (no shared board).", keywords: ["subagent", "subagent_schedule", "dag", "parallel", "delegate", "pipeline", "子代理", "并行编排", "委派"] },
+  { name: "subagent_spawn", namespace: "subagent", connector: "subagent-runtime", summary: "[Ephemeral Subagent] Spawn a single isolated in-session subagent with optional worktree, role, and dependencies (no shared board).", keywords: ["subagent", "subagent_spawn", "spawn", "delegate", "background", "子代理", "派生"] },
+  { name: "subagent_wait", namespace: "subagent", connector: "subagent-runtime", summary: "[Ephemeral Subagent] Wait for one or more in-session subagents to settle with optional timeoutMs and abort support.", keywords: ["subagent", "subagent_wait", "wait", "collect", "join", "子代理", "等待结果"] },
+  { name: "subagent_check", namespace: "subagent", connector: "subagent-runtime", summary: "[Ephemeral Subagent] Non-blocking progress and status peek for a running or settled in-session subagent.", keywords: ["subagent", "subagent_check", "check", "poll", "progress", "子代理", "进度检查"] },
+  { name: "swarm", namespace: "swarm", connector: "swarm-runtime", summary: "[Collaborative Swarm] Coordinate a single-task named worker team via shared message board, isolated worktrees, and model switching.", keywords: ["swarm", "worker", "multi-agent", "worktree", "协作", "多智能体"] },
+  { name: "post_message", namespace: "swarm", connector: "swarm-runtime", summary: "[Collaborative Swarm] Post a message onto the shared swarm board and wake @mentioned workers.", keywords: ["swarm", "post", "message", "board", "reply", "mention", "公告板", "消息板", "回报"] },
+  { name: "read_board", namespace: "swarm", connector: "swarm-runtime", summary: "[Collaborative Swarm] Read swarm message board entries oldest first (supports since cursor or seqs).", keywords: ["swarm", "read", "board", "messages", "reply", "replies", "公告板", "消息板"] },
+  { name: "swarm_wait", namespace: "swarm", connector: "swarm-runtime", summary: "[Collaborative Swarm] Park cleanly at zero tokens until a matching swarm board message or worker reply arrives.", keywords: ["swarm", "wait", "swarm_wait", "board", "reply", "replies", "等待", "唤醒"] },
+  { name: "companion_create_teammate", namespace: "companion", connector: "companion-runtime", summary: "[Persistent Companion] Create or update a cross-session persistent AI teammate with its own persona, workspace, and optional model.", keywords: ["companion", "teammate", "persistent", "persona", "跨会话", "持久队友", "常驻队友"] },
+  { name: "companion_submit_task", namespace: "companion", connector: "companion-runtime", summary: "[Persistent Companion] Queue an asynchronous task for a cross-session persistent AI teammate in its dedicated workspace.", keywords: ["companion", "teammate", "persistent", "inbox", "routine", "跨会话", "持久队友", "异步队列"] },
   { name: "web_search", namespace: "web", connector: "web-crawler", summary: "Search the web via multi-engine zero-config cascade (DuckDuckGo/Bing/Wikipedia/API) with optional top-page extraction.", keywords: ["web", "search", "internet", "query", "research", "google", "bing", "duckduckgo", "联网", "搜索", "查询", "调研"] },
   { name: "web_crawl", namespace: "web", connector: "web-crawler", summary: "Fetch public HTTP/HTTPS pages (single or batch URLs) as structured Markdown with proxy/TUN and SSRF checks.", keywords: ["web", "http", "https", "url", "fetch", "scrape", "read", "markdown", "docs", "网页", "抓取", "正文"] },
-  { name: "memory", namespace: "memory", connector: "memory-mcp", summary: "View, create, replace, insert, delete, or rename durable project memory files (MEMORY.md, notes/, wiki/).", keywords: ["memory", "view", "create", "notes", "wiki", "search", "记忆", "笔记", "搜索"] },
+  { name: "memory", namespace: "memory", connector: "memory-mcp", summary: "[Project Memory] View, create, replace, insert, delete, or rename durable cross-session project memory files (MEMORY.md, notes/, wiki/).", keywords: ["memory", "view", "create", "notes", "wiki", "search", "记忆", "笔记", "搜索"] },
   { name: "advisor_consult", namespace: "advisor", connector: "mcp-bridge", summary: "Prepare a redacted recommendation-only advisor request for risky decisions.", keywords: ["advisor", "review", "recommend", "risk", "建议", "审查"] },
   { name: "lsp_probe", namespace: "protocol", connector: "lsp-adapter", summary: "Run an LSP initialize/definition/diagnostics probe using memory or a configured stdio server.", keywords: ["lsp", "language", "definition", "diagnostics", "语言服务器"] },
   { name: "dap_probe", namespace: "protocol", connector: "dap-adapter", summary: "Launch or attach through DAP and inspect breakpoints, threads, stacks, scopes, variables, and session state.", keywords: ["dap", "debug", "breakpoint", "stack", "调试"] }
 ];
 
-const tokenize = (value) => String(value ?? "").toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);
+const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+const tokenize = (value) => {
+  const base = String(value ?? "").toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);
+  const out = [];
+  for (const part of base) {
+    if (CJK_RE.test(part)) {
+      const segs = part.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu) ?? [part];
+      for (const seg of segs) {
+        out.push(seg);
+        if (CJK_RE.test(seg) && seg.length >= 2) {
+          const chars = [...seg];
+          for (let i = 0; i < chars.length - 1; i += 1) out.push(chars[i] + chars[i + 1]);
+        }
+      }
+    } else {
+      out.push(part);
+    }
+  }
+  return [...new Set(out)];
+};
 
 export function scoreScenarioBoost(tool, query, tokens) {
   if (tokens.includes(tool.name)) return 40;
@@ -59,9 +93,23 @@ export function scoreScenarioBoost(tool, query, tokens) {
     if (tool.name === "ast_rename") return 4;
     if (inspect || graph) return 3;
   }
-  if (/truncat|large file|cross.file|大文件|截断|跨文件|符号定位/.test(query)) return graph ? 3 : inspect ? 2 : 0;
+  if (/truncat|large file|cross.file|大文件|截断|跨文件|符号定位/.test(query)) return graph ? 5 : inspect ? 2 : 0;
+  if (/csv|tsv|xlsx|excel|docx|pptx|pdf|spreadsheet|表格|数据|幻灯片|报表|论文/.test(query)) {
+    if (tool.name === "document_inspect" || tool.name === "document_query") return 4;
+  }
+  if (/rsi|friction|self-improve|evolve|自进化|摩擦|复盘|改进提案|退化/.test(query)) {
+    if (tool.name === "rsi_scan" || tool.name === "refine_propose") return 4;
+  }
+  if (/wiki|knowledge|知识库|双链|文档库/.test(query)) {
+    if (tool.name === "wiki_search" || tool.name === "wiki_graph") return 4;
+  }
+  if (/goal|milestone|长期目标|里程碑|阻塞门/.test(query)) {
+    if (tool.name === "goal_status" || tool.name === "goal_manage") return 4;
+  }
   return 0;
 }
+
+const GENERIC_VERB_TOKENS = new Set(["search", "list", "query", "get", "check", "run", "read", "write", "update", "status", "manage"]);
 
 function scoreTool(tool, queryTokens) {
   const nameTokens = tokenize(tool.name.replaceAll("_", " "));
@@ -75,7 +123,7 @@ function scoreTool(tool, queryTokens) {
   ];
   let score = 0;
   for (const token of queryTokens) {
-    if (nameTokens.includes(token)) score += 5;
+    if (nameTokens.includes(token)) score += GENERIC_VERB_TOKENS.has(token) ? 2 : 5;
     else if (searchable.includes(token)) score += 2;
     else if (
       searchable.some(
@@ -217,10 +265,73 @@ export function createToolCatalog(entries = DEFAULT_TOOLS) {
      * not consume the whole prompt budget. The tail can be expanded via search.
      */
     contextPreview() {
+      const toolNames = new Set(tools.map((tool) => tool.name));
+      const pickPresent = (names) => names.filter((name) => toolNames.has(name));
+
+      const orchestration = Object.values(ORCHESTRATION_MODES)
+        .map((meta) => ({
+          mode: meta.mode,
+          name: meta.name,
+          lifecycle: meta.lifecycle,
+          scope: meta.scope,
+          sharedBoard: meta.sharedBoard,
+          supportsWorktree: meta.supportsWorktree,
+          crossSession: meta.crossSession,
+          defaultTool: meta.defaultTool,
+          tools: pickPresent(meta.primaryTools),
+          summary: meta.summary
+        }))
+        .filter((entry) => entry.tools.length > 0);
+
+      const knowledge = [
+        {
+          source: "memory",
+          name: "Project Memory",
+          scope: "cross-session durable notes & memory wiki (~/.equaxis/projects/<slug>/memory/)",
+          tools: pickPresent(["memory", "cross_project_memory"]),
+          summary:
+            "Manage durable cross-session facts, preferences, feedback, and project memory wiki entries."
+        },
+        {
+          source: "doc_wiki",
+          name: "Workspace DocWiki",
+          scope: "workspace Markdown documentation & [[wikilink]] graph (runtime-indexed, zero workspace pollution)",
+          tools: pickPresent(["wiki_search", "wiki_graph", "wiki_ingest"]),
+          summary:
+            "Search and traverse workspace Markdown documentation and [[wikilink]] relationships."
+        }
+      ].filter((entry) => entry.tools.length > 0);
+
+      const tasks = [
+        {
+          layer: "task_graph",
+          name: "Session Task Graph",
+          scope: "in-session DAG checklist & workflow pipeline progress",
+          tools: pickPresent(["todo_write", "task_update", "task_list"])
+        },
+        {
+          layer: "goal",
+          name: "Persistent Goal",
+          scope: "cross-session project milestones & gates",
+          tools: pickPresent(["goal_status", "goal_manage"])
+        },
+        {
+          layer: "scheduled",
+          name: "Scheduled Tasks",
+          scope: "cron-driven isolated worktree governance tasks",
+          tools: pickPresent(["schedule_manage"])
+        }
+      ].filter((entry) => entry.tools.length > 0);
+
       return {
         common: common.map((tool) => ({ name: tool.name, namespace: tool.namespace, summary: tool.summary })),
         tail: tail.map((tool) => tool.name),
-        total: tools.length
+        total: tools.length,
+        roleGuides: {
+          orchestration,
+          knowledge,
+          tasks
+        }
       };
     },
     annotatePolicy,

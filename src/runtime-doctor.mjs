@@ -20,6 +20,7 @@ import { checkExtensionContracts } from "./extension-compat.mjs";
 import { hasCredentials } from "./model-slots.mjs";
 import { resolveCliHomeDir } from "./cli-subcommands.mjs";
 import { discoverProtocolAdapters, summarizeProtocolAdapters } from "./protocol-adapters.mjs";
+import { probePiKernelContract } from "./pi-kernel-adapter.mjs";
 import { buildPreflightContext, createPreflightProbes, runStartupPreflight } from "./startup-preflight.mjs";
 
 export { formatDoctorReport, runStartupPreflight };
@@ -528,6 +529,33 @@ export function createEquaxisDoctorRegistry(options = {}) {
     "extensions"
   );
 
+  registry.register(
+    "pi-kernel-contract",
+    "Pi kernel contract",
+    (c) => {
+      // 探测上游 Pi 关键导出与事件锚点契约；仅在缺失或漂移时发 WARN，不阻断既有 doctor 流程
+      const piPkgDir = c.piResolution?.packages?.["@earendil-works/pi-coding-agent"]?.packageDir;
+      const probe = probePiKernelContract({
+        repoRoot: c.runtimeRoot,
+        ...(piPkgDir ? { packageDir: piPkgDir } : {}),
+        expectedVersion: c.piResolution?.expectedVersion ?? c.expectedPiVersion ?? undefined
+      });
+      c.piKernelContract = probe;
+      if (probe.status === "pass") {
+        return {
+          ok: true,
+          detail: probe.summary
+        };
+      }
+      return {
+        ok: true,
+        warning: true,
+        detail: probe.summary
+      };
+    },
+    "runtime"
+  );
+
   return { registry, ctx };
 }
 
@@ -541,6 +569,7 @@ export function runDoctor(options = {}) {
     ...report,
     unifiedConfig: ctx.unifiedConfig,
     extensionContracts: ctx.extensionContracts,
-    extensionTrust: ctx.extensionTrust ?? null
+    extensionTrust: ctx.extensionTrust ?? null,
+    piKernelContract: ctx.piKernelContract ?? null
   };
 }

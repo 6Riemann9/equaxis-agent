@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { isValidSpanId, isValidTraceId, redactSensitiveValue } from "#observability";
+import { withFileLeaseSync } from "#protocol/file-lease";
 import { TRACE_ENV_KEYS } from "#protocol/telemetry";
 import {
   checkpointIdFor,
@@ -930,22 +931,24 @@ export function registerHarnessCommands(pi, deps) {
         saveState();
         try {
           const { filePath } = resolveGoalPacketFile(cwd, getConfig);
-          const packet = loadGoalState(filePath);
-          if (packet?.activeGoalId) {
-            const now = new Date().toISOString();
-            const prev = packet.goals?.[packet.activeGoalId];
-            if (prev) {
-              prev.updatedAt = now;
-              if (!prev.completedAt) {
-                prev.completedAt = now;
-                prev.completionSummary = prev.completionSummary || "cleared via /goal clear";
+          withFileLeaseSync(`${filePath}.lock`, () => {
+            const packet = loadGoalState(filePath);
+            if (packet?.activeGoalId) {
+              const now = new Date().toISOString();
+              const prev = packet.goals?.[packet.activeGoalId];
+              if (prev) {
+                prev.updatedAt = now;
+                if (!prev.completedAt) {
+                  prev.completedAt = now;
+                  prev.completionSummary = prev.completionSummary || "cleared via /goal clear";
+                }
+                if (!Array.isArray(prev.history)) prev.history = [];
+                prev.history.push({ at: now, kind: "completed", detail: "cleared via /goal clear" });
               }
-              if (!Array.isArray(prev.history)) prev.history = [];
-              prev.history.push({ at: now, kind: "completed", detail: "cleared via /goal clear" });
+              packet.activeGoalId = null;
+              saveGoalState(filePath, packet);
             }
-            packet.activeGoalId = null;
-            saveGoalState(filePath, packet);
-          }
+          });
           trace(ctx, "goal_cleared", { persisted: true });
           ctx.ui.notify("Goal cleared.", "info");
         } catch (error) {
@@ -968,17 +971,20 @@ export function registerHarnessCommands(pi, deps) {
       saveState();
       try {
         const { filePath, quotaConfig } = resolveGoalPacketFile(cwd, getConfig);
-        const packet = loadGoalState(filePath) ?? {
-          schemaVersion: GOAL_STATE_SCHEMA_VERSION,
-          activeGoalId: null,
-          goals: {}
-        };
-        const goal = createGoal({ objective, quota: quotaConfig }, { now: () => now });
-        goal.updatedAt = now;
-        goal.history.push({ at: now, kind: "activated", detail: goal.objective });
-        packet.goals[goal.id] = goal;
-        packet.activeGoalId = goal.id;
-        saveGoalState(filePath, packet);
+        const goal = withFileLeaseSync(`${filePath}.lock`, () => {
+          const packet = loadGoalState(filePath) ?? {
+            schemaVersion: GOAL_STATE_SCHEMA_VERSION,
+            activeGoalId: null,
+            goals: {}
+          };
+          const created = createGoal({ objective, quota: quotaConfig }, { now: () => now });
+          created.updatedAt = now;
+          created.history.push({ at: now, kind: "activated", detail: created.objective });
+          packet.goals[created.id] = created;
+          packet.activeGoalId = created.id;
+          saveGoalState(filePath, packet);
+          return created;
+        });
         trace(ctx, "goal_set", { objective, goalId: goal.id, persisted: true });
         ctx.ui.notify(`Goal set: ${objective}`, "info");
       } catch (error) {

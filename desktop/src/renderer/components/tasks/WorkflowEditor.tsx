@@ -11,6 +11,7 @@ import {
   Copy,
   CornerDownLeft,
   Download,
+  FileText,
   FlaskConical,
   GitBranch,
   History,
@@ -19,7 +20,10 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Search,
   Sliders,
+  Sparkles,
+  TableProperties,
   Terminal,
   Trash2,
   Upload,
@@ -66,6 +70,14 @@ function renderWorkflowIcon(icon: WorkflowIconKey) {
       return <Bug aria-hidden className="h-4 w-4 text-[var(--accent-primary)]" />;
     case "test":
       return <FlaskConical aria-hidden className="h-4 w-4 text-[var(--accent-primary)]" />;
+    case "research":
+      return <Search aria-hidden className="h-4 w-4 text-[var(--accent-primary)]" />;
+    case "writing":
+      return <FileText aria-hidden className="h-4 w-4 text-[var(--accent-primary)]" />;
+    case "data":
+      return <TableProperties aria-hidden className="h-4 w-4 text-[var(--accent-primary)]" />;
+    case "rsi":
+      return <Sparkles aria-hidden className="h-4 w-4 text-[var(--accent-primary)]" />;
     default:
       return <WorkflowIcon aria-hidden className="h-4 w-4 text-[var(--accent-primary)]" />;
   }

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { createLazyService } from "../../src/lazy-lifecycle.mjs";
 
@@ -68,7 +69,32 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
   }
 
   function indexFile(): string {
-    return path.join(path.resolve(services.paths.workspace), config.rootDir, "index.json");
+    const dir = resolveProjectRuntimeDir(path.resolve(services.paths.workspace), {
+      rawDir: config.rootDir,
+      defaultSubdir: "wiki"
+    });
+    return path.join(dir, "index.json");
+  }
+
+  function isIndexStale(index: DocIndex | null, mod: DocIndexModule): boolean {
+    if (!index) return true;
+    const builtMs = Date.parse(String(index.builtAt ?? ""));
+    if (!Number.isFinite(builtMs)) return true;
+    const files = mod.collectDocFiles(services.paths.workspace, {
+      includeDirs: config.includeDirs,
+      extensions: config.extensions,
+      maxFiles: config.maxFiles,
+      fallbackToWorkspaceRoot: true
+    });
+    if (files.length !== (index.stats?.docs ?? 0)) return true;
+    for (const file of files) {
+      try {
+        if (fs.statSync(file).mtimeMs > builtMs + 1000) return true;
+      } catch {
+        // catch-ok: 跳过瞬时不可读文件以防误中断检索
+      }
+    }
+    return false;
   }
 
   function readIndexStatusMeta(): { stats?: DocIndex["stats"] } | null {
@@ -106,7 +132,8 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
     const files = mod.collectDocFiles(services.paths.workspace, {
       includeDirs: config.includeDirs,
       extensions: config.extensions,
-      maxFiles: config.maxFiles
+      maxFiles: config.maxFiles,
+      fallbackToWorkspaceRoot: true
     });
     const docs = files.map((file) => ({ text: fs.readFileSync(file, "utf8"), path: path.relative(services.paths.workspace, file).replaceAll("\\", "/") }));
     const index = mod.buildDocIndex(docs) as DocIndex;
@@ -131,7 +158,7 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
       }
       const mod = await docWikiService.ensure();
       let index = loadIndex(mod);
-      if (!index) {
+      if (!index || isIndexStale(index, mod)) {
         index = ingestWorkspace(mod);
         trace(ctx ?? ({} as ExtensionContext), "wiki_built", { pages: index.stats.pages, docs: index.stats.docs, links: index.stats.linkEdges });
       }
@@ -169,7 +196,7 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
       }
       const mod = await docWikiService.ensure();
       let index = loadIndex(mod);
-      if (!index) {
+      if (!index || isIndexStale(index, mod)) {
         index = ingestWorkspace(mod);
         trace(ctx ?? ({} as ExtensionContext), "wiki_built", { pages: index.stats.pages, docs: index.stats.docs, links: index.stats.linkEdges });
       }

@@ -31,7 +31,7 @@ const TRUSTED_LOCAL_TOOLS = new Set([
   "bash", "powershell", "ast_inspect", "ast_rename", "lsp_query",
   "code_graph_query", "code_graph_rebuild", "wiki_search", "wiki_graph", "wiki_ingest",
   "todo_write", "task_update", "task_list", "goal_status", "goal_manage",
-  "context_pin", "memory", "cross_project_memory", "refine_propose", "schedule_manage",
+  "context_pin", "memory", "cross_project_memory", "refine_propose", "rsi_scan", "schedule_manage",
   "notify_user", "ask_user", "advisor_consult", "lsp_probe", "dap_probe",
   "settings_panel", "skill_search", "skill_list", "skill_learn",
   "subagent_schedule", "subagent_spawn", "subagent_wait", "subagent_list",

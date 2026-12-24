@@ -18,6 +18,7 @@ import type { WorktreeExitAction } from "../lib/worktree-exit";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EqChatIcon, EqCodeIcon, EqCustomizeIcon, EqIcon, EqNewProjectIcon, EqObservabilityIcon, EqTasksIcon } from "./EquaxisIcons";
 import { clampPopoverPosition } from "./sidebar/menu-position";
+import { usePendingRefineCount } from "./sidebar/usePendingRefineCount";
 
 const loadPaChrome = () => import("./pa/lazy-chrome");
 const SidebarNodeBanner = React.lazy(() => loadPaChrome().then((m) => ({ default: m.SidebarNodeBanner })));
@@ -93,6 +94,7 @@ export const SessionSidebar: React.FC = () => {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readCollapsedGroups);
   const [expandedLongGroups, setExpandedLongGroups] = useState<Record<string, boolean>>({});
   const [showSearch, setShowSearch] = useState(false);
+  const pendingRefineCount = usePendingRefineCount(cwd);
   const sessionSearchRef = useRef<HTMLInputElement>(null);
   useEffect(() => { if (showSearch) sessionSearchRef.current?.focus(); }, [showSearch]);
   const [query, setQuery] = useState("");
@@ -536,7 +538,7 @@ export const SessionSidebar: React.FC = () => {
           {[
             { id: "scheduled" as const, labelKey: "vm.center.title" as const, icon: EqTasksIcon, count: pendingApprovalSessionIds.size || runningSessionIds.size, warn: pendingApprovalSessionIds.size > 0 },
             { id: "observability" as const, labelKey: "navObservability" as const, icon: EqObservabilityIcon, count: 0, warn: false },
-            { id: "customize" as const, labelKey: "navCustomize" as const, icon: EqCustomizeIcon, count: 0, warn: false }
+            { id: "customize" as const, labelKey: "navCustomize" as const, icon: EqCustomizeIcon, count: pendingRefineCount, warn: pendingRefineCount > 0 }
           ].map(({ id, labelKey, icon: Icon, count, warn }) => {
             const active = sidebarView === id;
             return (

@@ -8,6 +8,7 @@ import {
   SlidersHorizontal,
   Sparkles
 } from "lucide-react";
+import { getDesktopClient } from "../lib/client";
 import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { RefineTab } from "./RefineTab";
@@ -32,11 +33,44 @@ export const CustomizeView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<CustomizeTab>("connectors");
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
+  const [pendingRefineCount, setPendingRefineCount] = useState(0);
 
   useEffect(() => {
     if (!cwd) return;
     void refreshGovernance(cwd);
   }, [cwd, refreshGovernance]);
+
+  useEffect(() => {
+    if (!cwd) {
+      setPendingRefineCount(0);
+      return;
+    }
+    let cancelled = false;
+    void getDesktopClient()
+      .refineList({ cwd })
+      .then((list) => {
+        if (!cancelled) {
+          setPendingRefineCount(list.filter((r) => r.status === "pending").length);
+        }
+      })
+      .catch(() => {
+        // catch-ok: pending badge count is best-effort
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [cwd, refreshNonce]);
+
+  useEffect(() => {
+    const onTabSwitch = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ tab?: CustomizeTab }>).detail;
+      if (detail?.tab === "connectors" || detail?.tab === "skills" || detail?.tab === "refine") {
+        setActiveTab(detail.tab);
+      }
+    };
+    window.addEventListener("equaxis:customize-tab", onTabSwitch);
+    return () => window.removeEventListener("equaxis:customize-tab", onTabSwitch);
+  }, []);
 
   const handleRefresh = async () => {
     if (refreshing) return;
@@ -55,10 +89,11 @@ export const CustomizeView: React.FC = () => {
     id: CustomizeTab;
     label: string;
     icon: React.FC<{ className?: string }>;
+    badge?: number;
   }> = [
-    { id: "connectors", label: "Connectors (MCP)", icon: Plug },
-    { id: "skills", label: "Skills & Commands", icon: Sparkles },
-    { id: "refine", label: t("sx.refine.title"), icon: ClipboardCheck }
+    { id: "connectors", label: t("sx.customize.tabConnectors"), icon: Plug },
+    { id: "skills", label: t("sx.customize.tabSkills"), icon: Sparkles },
+    { id: "refine", label: t("sx.refine.title"), icon: ClipboardCheck, badge: pendingRefineCount }
   ];
 
   return (
@@ -129,6 +164,11 @@ export const CustomizeView: React.FC = () => {
                     }`}
                   />
                   <span>{tab.label}</span>
+                  {typeof tab.badge === "number" && tab.badge > 0 && (
+                    <span className="tabular-nums rounded-full bg-[var(--status-warn-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--status-warn)]">
+                      {tab.badge}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -140,7 +180,7 @@ export const CustomizeView: React.FC = () => {
       <div className="flex-1 overflow-y-auto px-6 py-6">
         <div className="@container mx-auto max-w-6xl">
           {activeTab === "refine" ? (
-            <RefineTab key={cwd} cwd={cwd} refreshing={refreshing} />
+            <RefineTab key={cwd} cwd={cwd} refreshing={refreshing} onPendingCountChange={setPendingRefineCount} />
           ) : (
             <Suspense
               fallback={

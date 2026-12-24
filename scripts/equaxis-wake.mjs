@@ -19,8 +19,12 @@ import { loadEquaxisConfig } from "../src/equaxis-config.mjs";
 import { createGoalStore } from "../src/goal-state.mjs";
 import { buildWakePlan, runScheduledWake } from "../src/wake-scheduler.mjs";
 
-const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
+const cwdIdx = args.indexOf("--cwd");
+const explicitCwd = cwdIdx >= 0 && typeof args[cwdIdx + 1] === "string" && args[cwdIdx + 1].trim()
+  ? path.resolve(args[cwdIdx + 1].trim())
+  : null;
+const projectRoot = explicitCwd ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const asJson = args.includes("--json");
 const scheduled = args.includes("--scheduled");
 

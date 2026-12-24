@@ -50,6 +50,8 @@ export const zhCommon = {
   cmdOpenScheduled: "打开 Scheduled 定时任务视图",
   cmdOpenObservability: "打开 观测与记忆中心（Trace 回归 / OTLP / 记忆图谱）",
   cmdOpenCustomize: "打开 Customize 扩展视图",
+  cmdOpenRsi: "打开人机协同 RSI 自进化工作台",
+  cmdOpenWorkflows: "打开多阶段工作流流水线（开发 / 调研 / 写作 / 数据 / RSI）",
   cmdOpenSettings: "打开桌面端设置 (Settings)",
   cmdModeChat: "切换到顶部 Chat 通用对话模式",
   cmdModeCowork: "打开 Cowork 协同控制台",

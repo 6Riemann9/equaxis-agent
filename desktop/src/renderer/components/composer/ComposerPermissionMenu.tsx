@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EqIcon } from "../EquaxisIcons";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -91,11 +92,14 @@ export const ComposerPermissionMenu: React.FC<{
     sandboxed,
     currentMode: permissionMode
   });
+  const recommendedModes = primary.filter((meta) => !meta.unrestricted && meta.id !== "zen");
+  const highRiskModes = primary.filter((meta) => meta.unrestricted || meta.id === "zen");
   const advancedOpen = advancedOverride ?? isCurrentAdvanced;
 
   useIsomorphicLayoutEffect(() => {
     if (!open) {
       setMenuBounds({});
+      setAdvancedOverride(null);
       return;
     }
     const updateBounds = () => {
@@ -140,10 +144,12 @@ export const ComposerPermissionMenu: React.FC<{
   const renderModeOption = (meta: PermissionModeMeta) => {
     const selected = meta.id === permissionMode;
     const bypassBlocked = Boolean(meta.requiresSandbox && !sandboxed);
+    const isUnrestricted = Boolean(meta.unrestricted || meta.id === "zen");
     return (
       <button
         key={meta.id}
         type="button"
+        data-testid={`composer-perm-option-${meta.id}`}
         disabled={bypassBlocked}
         onClick={async () => {
           if (meta.id === "zen" && permissionMode !== "zen") {
@@ -162,8 +168,12 @@ export const ComposerPermissionMenu: React.FC<{
           bypassBlocked
             ? "cursor-not-allowed border-transparent opacity-45"
             : selected
-              ? "border-[var(--accent-primary)]/45 bg-[var(--bg-active)]"
-              : "border-transparent hover:bg-[var(--bg-hover)]"
+              ? isUnrestricted
+                ? "border-[var(--status-danger)]/55 bg-[var(--status-danger-soft)]/65"
+                : "border-[var(--accent-primary)]/45 bg-[var(--bg-active)]"
+              : isUnrestricted
+                ? "border-transparent hover:bg-[var(--status-danger-soft)]/45"
+                : "border-transparent hover:bg-[var(--bg-hover)]"
         }`}
       >
         <div className="mt-0.5 shrink-0">
@@ -244,30 +254,69 @@ export const ComposerPermissionMenu: React.FC<{
             </div>
           </div>
 
-          <div className="space-y-1">
-            {primary.map(renderModeOption)}
+          <div data-testid="composer-perm-recommended-group" className="space-y-1">
+            <div className="flex items-center justify-between gap-2 px-2 pb-0.5">
+              <span className="text-[10.5px] font-semibold text-[var(--text-secondary)]">
+                {t("perm.group.recommendedTitle", { count: recommendedModes.length })}
+              </span>
+              <span className="truncate text-[10px] text-[var(--text-muted)]">
+                {t("perm.group.recommendedHint")}
+              </span>
+            </div>
+            {recommendedModes.map(renderModeOption)}
           </div>
 
+          {highRiskModes.length > 0 && (
+            <div
+              data-testid="composer-perm-high-risk-group"
+              className="mt-2 rounded-lg border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)]/30 p-1.5"
+            >
+              <div className="mb-1 flex items-center justify-between gap-2 px-1.5 py-0.5">
+                <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[var(--status-danger)]">
+                  <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span>{t("perm.group.highRiskTitle")}</span>
+                </span>
+                <span className="truncate text-[10px] text-[var(--status-danger)]">
+                  {t("perm.group.highRiskWarning")}
+                </span>
+              </div>
+              <div className="space-y-1">
+                {highRiskModes.map(renderModeOption)}
+              </div>
+            </div>
+          )}
+
           {advanced.length > 0 && (
-            <div className="mt-1.5 border-t border-[var(--border-subtle)] pt-1.5">
+            <div
+              data-testid="composer-perm-advanced-drawer"
+              className="mt-2 border-t border-[var(--border-subtle)] pt-1.5"
+            >
               <button
                 type="button"
                 data-testid="composer-perm-advanced-toggle"
                 aria-expanded={advancedOpen}
                 onClick={() => setAdvancedOverride(!advancedOpen)}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span className="flex items-center gap-1.5">
+                <span className="flex min-w-0 items-center gap-1.5">
                   {advancedOpen ? (
                     <ChevronDown className="h-3.5 w-3.5 shrink-0" />
                   ) : (
                     <ChevronRight className="h-3.5 w-3.5 shrink-0" />
                   )}
-                  <span>{t("ccs.composer.advancedPermToggle", { count: advanced.length })}</span>
+                  <span className="truncate font-semibold text-[var(--text-secondary)]">
+                    {t("perm.group.advancedTitle")}
+                  </span>
+                </span>
+                <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                  {t("ccs.composer.advancedPermToggle", { count: advanced.length })}
                 </span>
               </button>
               {advancedOpen && (
                 <div data-testid="composer-perm-advanced-list" className="mt-1 space-y-1">
+                  <p className="px-2 pb-0.5 text-[10px] text-[var(--text-muted)]">
+                    {t("perm.group.advancedDesc")}
+                  </p>
                   {advanced.map(renderModeOption)}
                 </div>
               )}

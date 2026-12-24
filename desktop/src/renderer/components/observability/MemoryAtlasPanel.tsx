@@ -1,14 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   BrainCircuit,
+  CheckCircle2,
   Database,
   ExternalLink,
+  History,
+  RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   Trash2
 } from "lucide-react";
 import type {
   CrossProjectOverview,
+  MemoryDreamStatusResult,
   MemoryEntityDetail,
   MemoryGraphData,
   MemorySearchItem,
@@ -42,6 +48,11 @@ export const MemoryAtlasPanel: React.FC<MemoryAtlasPanelProps> = ({
 
   const [crossData, setCrossData] = useState<CrossProjectOverview | null>(null);
   const [crossBusy, setCrossBusy] = useState(false);
+  const [dreamStatus, setDreamStatus] = useState<MemoryDreamStatusResult | null>(null);
+  const [dreamLoading, setDreamLoading] = useState(false);
+  const [dreamRollingId, setDreamRollingId] = useState<string | null>(null);
+  const [dreamNotice, setDreamNotice] = useState<string | null>(null);
+  const dreamReqSeqRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -96,11 +107,69 @@ export const MemoryAtlasPanel: React.FC<MemoryAtlasPanelProps> = ({
     setSelectedEntity(null);
     setEntityTrail([]);
     setEntityDetail(null);
+    setDreamNotice(null);
     return () => {
       entityReqSeqRef.current += 1;
       searchReqSeqRef.current += 1;
+      dreamReqSeqRef.current += 1;
     };
   }, [cwd]);
+
+  const loadDreamStatus = async (targetCwd: string) => {
+    if (!targetCwd) {
+      setDreamStatus(null);
+      return;
+    }
+    const seq = ++dreamReqSeqRef.current;
+    setDreamLoading(true);
+    try {
+      const res = await getDesktopClient().memoryDreamStatus({ cwd: targetCwd });
+      if (dreamReqSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
+      setDreamStatus(res);
+    } catch {
+      // catch-ok: dream status panel degrades gracefully when memory dir is absent
+      if (dreamReqSeqRef.current === seq && activeCwdRef.current === targetCwd) {
+        setDreamStatus(null);
+      }
+    } finally {
+      if (dreamReqSeqRef.current === seq && activeCwdRef.current === targetCwd) {
+        setDreamLoading(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    void loadDreamStatus(cwd);
+  }, [cwd]);
+
+  const handleRollbackDream = async (cycleId: string) => {
+    if (!cwd || dreamRollingId) return;
+    const targetCwd = cwd;
+    setDreamRollingId(cycleId);
+    setDreamNotice(null);
+    try {
+      const res = await getDesktopClient().memoryDreamRollback({ cwd: targetCwd, cycleId });
+      if (activeCwdRef.current !== targetCwd) return;
+      if (res.ok) {
+        setDreamNotice(
+          ot("obs.memory.dreamRollbackOk", {
+            cycleId: res.cycleId ?? cycleId,
+            restored: res.restoredFiles ?? 0,
+            removed: res.removedFiles ?? 0
+          })
+        );
+        await loadDreamStatus(targetCwd);
+      } else if (res.error) {
+        setDreamNotice(res.error);
+      }
+    } catch (err) {
+      if (activeCwdRef.current === targetCwd) {
+        setDreamNotice(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (activeCwdRef.current === targetCwd) setDreamRollingId(null);
+    }
+  };
 
   const inspectEntity = async (entityName: string, pushTrail = true) => {
     if (!cwd || !entityName) return;
@@ -371,7 +440,7 @@ export const MemoryAtlasPanel: React.FC<MemoryAtlasPanelProps> = ({
                           textAnchor="middle"
                           fill="var(--accent-primary)"
                           fontSize="8.5"
-                          fontFamily="JetBrains Mono, monospace"
+                          fontFamily="var(--font-code)"
                         >
                           {edge.predicate}
                         </text>
@@ -407,7 +476,7 @@ export const MemoryAtlasPanel: React.FC<MemoryAtlasPanelProps> = ({
                         fill={isCenterOrSelected ? "var(--text-primary)" : "var(--text-secondary)"}
                         fontSize={isCenterOrSelected ? "10" : "9"}
                         fontWeight={isCenterOrSelected ? "600" : "400"}
-                        fontFamily="JetBrains Mono, monospace"
+                        fontFamily="var(--font-code)"
                       >
                         {node.label.slice(0, 18)}
                       </text>
@@ -543,6 +612,104 @@ export const MemoryAtlasPanel: React.FC<MemoryAtlasPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Dream 记忆巩固回滚与漂移治理 */}
+      <section data-testid="obs-memory-dream-section" className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <History className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
+            <h3 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
+              {ot("obs.memory.dreamTitle")}
+            </h3>
+          </div>
+          <button
+            type="button"
+            disabled={!cwd || dreamLoading}
+            onClick={() => void loadDreamStatus(cwd)}
+            className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${dreamLoading ? "animate-spin" : ""}`} />
+            <span>{ot("obs.memory.dreamRefresh")}</span>
+          </button>
+        </div>
+
+        {dreamNotice && (
+          <div className="mb-3 rounded-lg border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)]/50 px-3 py-1.5 text-[11.5px] text-[var(--text-primary)]">
+            {dreamNotice}
+          </div>
+        )}
+
+        {dreamStatus && (
+          <div className="mb-3">
+            {dreamStatus.drifted.length > 0 ? (
+              <div className="space-y-1.5 rounded-xl border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)]/40 p-3">
+                <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--status-warn)]">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>{ot("obs.memory.dreamDriftTitle", { count: dreamStatus.drifted.length })}</span>
+                </div>
+                <div className="max-h-36 space-y-1 overflow-y-auto">
+                  {dreamStatus.drifted.map((item) => (
+                    <div key={item.relPath} className="rounded-lg bg-[var(--bg-canvas)]/80 px-2.5 py-1.5 text-[11.5px]">
+                      <span className="font-mono font-medium text-[var(--text-primary)]">{item.relPath}</span>
+                      <span className="ml-2 text-[var(--text-secondary)]">{item.warning}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 rounded-lg border border-[var(--status-ok)]/30 bg-[var(--status-ok-soft)]/35 px-3 py-2 text-[11.5px] text-[var(--status-ok)]">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                <span>{ot("obs.memory.dreamDriftNone", { count: dreamStatus.totalNotes })}</span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {!dreamStatus?.history?.length ? (
+          <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-3 py-4 text-center text-[12px] text-[var(--text-muted)]">
+            {ot("obs.memory.dreamEmpty")}
+          </div>
+        ) : (
+          <div className="max-h-52 space-y-1.5 overflow-y-auto">
+            {dreamStatus.history.slice(0, 8).map((cycle) => {
+              const canRollback = Boolean(cycle.snapshotId) && !cycle.rolledBack;
+              return (
+                <div
+                  key={cycle.cycleId}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 py-2 text-[11.5px]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 font-mono">
+                      <span className="font-medium text-[var(--text-primary)]">{cycle.cycleId}</span>
+                      <span className="text-[10.5px] text-[var(--text-muted)]">
+                        {cycle.startedAt ? cycle.startedAt.slice(0, 16).replace("T", " ") : ""}
+                      </span>
+                      <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                        {cycle.rolledBack ? ot("obs.memory.dreamRolledBack") : cycle.status}
+                      </span>
+                    </div>
+                  </div>
+                  {canRollback && (
+                    <button
+                      type="button"
+                      disabled={Boolean(dreamRollingId)}
+                      onClick={() => void handleRollbackDream(cycle.cycleId)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>
+                        {dreamRollingId === cycle.cycleId
+                          ? ot("obs.memory.dreamRollingBack")
+                          : ot("obs.memory.dreamRollback")}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {/* 跨项目共享记忆摘要与快捷治理（自包含渲染，不拆出跨入口微 chunk） */}
       <section className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">

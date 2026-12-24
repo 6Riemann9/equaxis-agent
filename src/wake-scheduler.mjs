@@ -11,9 +11,35 @@
  * default; the probe + scheduler registration are the default posture.
  */
 
+import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { shouldRunGoal } from "./goal-state.mjs";
+
+const OWN_PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function resolveWakeScript(projectRoot) {
+  const resolved = path.resolve(projectRoot);
+  const localScript = path.join(resolved, "scripts", "equaxis-wake.mjs");
+  if (fs.existsSync(localScript)) {
+    return { script: localScript, externalCwdArg: null };
+  }
+  const ownScript = path.join(OWN_PACKAGE_ROOT, "scripts", "equaxis-wake.mjs");
+  if (fs.existsSync(resolved) && fs.existsSync(ownScript)) {
+    return { script: ownScript, externalCwdArg: resolved };
+  }
+  return { script: localScript, externalCwdArg: null };
+}
+
+function resolveEquaxisEntry(projectRoot) {
+  const resolved = path.resolve(projectRoot);
+  const localEntry = path.join(resolved, "scripts", "equaxis.mjs");
+  if (fs.existsSync(localEntry)) return "scripts/equaxis.mjs";
+  const ownEntry = path.join(OWN_PACKAGE_ROOT, "scripts", "equaxis.mjs");
+  if (fs.existsSync(resolved) && fs.existsSync(ownEntry)) return ownEntry;
+  return "scripts/equaxis.mjs";
+}
 
 /**
  * Combine the goal eligibility decision with the autoWake config into one
@@ -55,12 +81,14 @@ export function buildWakePlan({ goal, config = {}, now = () => new Date().toISOS
  * @param {{ projectRoot: string, intervalMinutes?: number, taskName?: string, nodeCmd?: string }} options
  */
 export function scheduledTaskCommand({ projectRoot, intervalMinutes = 30, taskName = "EquaxisWake", nodeCmd = process.execPath, platform = process.platform } = {}) {
-  const script = path.join(path.resolve(projectRoot), "scripts", "equaxis-wake.mjs");
+  const { script, externalCwdArg } = resolveWakeScript(projectRoot);
+  const cwdFlag = externalCwdArg ? ` --cwd "${externalCwdArg}"` : "";
   if (platform !== "win32") {
-    return systemdUserTimerSnippet({ projectRoot, intervalMinutes, taskName, nodeCmd, script });
+    return systemdUserTimerSnippet({ projectRoot, intervalMinutes, taskName, nodeCmd, script: `${script}${cwdFlag}` });
   }
   const winPath = (value) => String(value).replaceAll("/", "\\");
-  const task = `"${winPath(nodeCmd)}" "${winPath(script)}" --scheduled`;
+  const winCwdFlag = externalCwdArg ? ` --cwd "${winPath(externalCwdArg)}"` : "";
+  const task = `"${winPath(nodeCmd)}" "${winPath(script)}" --scheduled${winCwdFlag}`;
   return `schtasks /Create /TN "${taskName}" /TR ${task} /SC MINUTE /MO ${Math.max(1, Math.floor(intervalMinutes))} /F`;
 }
 
@@ -130,7 +158,8 @@ export async function runScheduledWake({ projectRoot, config = {}, goal, spawnIm
     log(`wake skipped: ${error}`);
     return { ...plan, started: false, args: null, error };
   }
-  const args = ["scripts/equaxis.mjs", "--mode", "json", "--thinking", "off", "--provider", provider, "--model", model, String(plan.nextAction)];
+  const entryScript = spawnImpl ? "scripts/equaxis.mjs" : resolveEquaxisEntry(projectRoot);
+  const args = [entryScript, "--mode", "json", "--thinking", "off", "--provider", provider, "--model", model, String(plan.nextAction)];
   const launch = spawnImpl ?? ((cmd, argv) => new Promise((resolve) => {
     const child = spawn(cmd, argv, { cwd: path.resolve(projectRoot), stdio: "inherit", windowsHide: true });
     child.on("close", resolve);

@@ -325,6 +325,11 @@ export const zhVmViews = {
   "vm.todo.statusBlocked": "已阻塞",
   "vm.todo.statusCancelled": "已取消",
   "vm.todo.statusPending": "待开始",
+  "vm.todo.toggleComplete": "切换任务完成状态",
+  "vm.todo.clearAll": "清空任务",
+  "vm.todo.goalGateBadge": "目标待确认",
+  "vm.todo.goalGatePlaceholder": "输入确认决策以解开阻塞门...",
+  "vm.todo.goalGateResolve": "确认解门",
 
   // ChangesDiffHelpers
   "vm.diffHelper.posAuto": "自动",

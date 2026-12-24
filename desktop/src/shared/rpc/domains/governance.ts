@@ -1,5 +1,18 @@
 import type {
-  RefineProposal, RefineAction, RefineResult,
+  RefineProposal,
+  RefineProposalDetail,
+  RefineAction,
+  RefineCreateInput,
+  RefineEditInput,
+  RefineResult,
+  RefineVerifyResult,
+  RsiScanReport,
+  SkillsCandidatesResult,
+  SkillCandidateReviewInput,
+  MemoryDreamStatusResult,
+  MemoryDreamRollbackResult,
+  GoalStateSnapshot,
+  GoalUpdateInput,
   ApprovalDecision,
   ApprovalItem,
   CompanionOverviewData,
@@ -52,7 +65,22 @@ export const GOVERNANCE_RPC_METHODS = [
   "observabilityOtlpConfigGet",
   "observabilityOtlpConfigSave",
   "observabilityOtlpExport",
-  "refineList", "refineApprove", "refineReject", "refineRollback",
+  "refineList",
+  "refineGet",
+  "refineCreate",
+  "refineEdit",
+  "refineVerify",
+  "refineScan",
+  "refineApprove",
+  "refineReject",
+  "refineRollback",
+  "skillsCandidatesList",
+  "skillsCandidateReview",
+  "skillsRetire",
+  "memoryDreamStatus",
+  "memoryDreamRollback",
+  "goalGet",
+  "goalUpdate",
   "memoryStats",
   "memorySearch",
   "memoryGraph",
@@ -134,10 +162,22 @@ export interface GovernanceRpcSchema {
     params: OtlpExportActionInput;
     result: OtlpExportActionResult;
   };
-  refineList: { params: {cwd:string}; result: RefineProposal[] };
+  refineList: { params: { cwd: string }; result: RefineProposal[] };
+  refineGet: { params: { cwd: string; id: string }; result: RefineProposalDetail };
+  refineCreate: { params: RefineCreateInput; result: { proposal: RefineProposal; proposals: RefineProposal[] } };
+  refineEdit: { params: RefineEditInput; result: { proposal: RefineProposal; proposals: RefineProposal[] } };
+  refineVerify: { params: { cwd: string; id: string }; result: RefineVerifyResult };
+  refineScan: { params: { cwd: string; includeArchives?: boolean; persistOutcomes?: boolean }; result: RsiScanReport };
   refineApprove: { params: RefineAction; result: RefineResult };
   refineReject: { params: RefineAction; result: RefineResult };
   refineRollback: { params: RefineAction; result: RefineResult };
+  skillsCandidatesList: { params: { cwd: string }; result: SkillsCandidatesResult };
+  skillsCandidateReview: { params: SkillCandidateReviewInput; result: SkillsCandidatesResult };
+  skillsRetire: { params: { cwd: string; name: string; reason: string }; result: SkillsCandidatesResult };
+  memoryDreamStatus: { params: { cwd: string }; result: MemoryDreamStatusResult };
+  memoryDreamRollback: { params: { cwd: string; cycleId?: string }; result: MemoryDreamRollbackResult };
+  goalGet: { params: { cwd: string }; result: GoalStateSnapshot };
+  goalUpdate: { params: GoalUpdateInput; result: GoalStateSnapshot };
   memoryStats: {
     params: { cwd: string };
     result: MemoryStatsData;

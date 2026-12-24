@@ -2,6 +2,11 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-
 import { Type } from "typebox";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { createGoalStore } from "../../src/goal-state.mjs";
+import {
+  appendProjectedCustomMessage,
+  buildBeforeAgentStartMessageResult,
+  extractTurnEndAnchors
+} from "../../src/pi-kernel-adapter.mjs";
 import { buildWakePlan, scheduledTaskCommand } from "../../src/wake-scheduler.mjs";
 
 interface GoalStateConfig {
@@ -86,21 +91,37 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
     return store;
   }
 
+  let lastRecordedSessionTokens = 0;
+
   function buildActiveGoalText(): string | null {
     if (!config.enabled) return null;
-    const status = ensureStore().status();
+    const current = ensureStore();
+    const status = current.status();
     const active = status.active;
     if (!active || active.completedAt) return null;
+    const full = current.activeGoal() as {
+      nextAction?: string;
+      priorityStack?: string[];
+      nonGoals?: string[];
+    } | null;
     const gates = active.openGates.length
-      ? `Open gates: ${active.openGates.map((g) => `${g.name} (${g.kind})`).join(", ")}`
+      ? `Open gates: ${active.openGates.map((g) => `${g.name} (${g.kind})${g.question ? ` — ${g.question}` : ""}`).join(" | ")}`
       : "Open gates: none";
-    return [
+    const lines = [
       "<equaxis_active_goal>",
       `Goal [${active.id}]: ${active.objective}`,
+      ...(full?.nextAction?.trim() ? [`Next action: ${full.nextAction.trim()}`] : []),
+      ...(Array.isArray(full?.priorityStack) && full.priorityStack.length
+        ? [`Priorities: ${full.priorityStack.slice(0, 3).join(" > ")}`]
+        : []),
+      ...(Array.isArray(full?.nonGoals) && full.nonGoals.length
+        ? [`Non-goals: ${full.nonGoals.slice(0, 3).join("; ")}`]
+        : []),
       gates,
-      `Todos: ${active.todos.open} open / ${active.todos.claimed} claimed / ${active.todos.done} done · Evidence: ${active.evidenceCount}`,
+      `Todos: ${active.todos.open} open / ${active.todos.claimed} claimed / ${active.todos.done} done · Evidence: ${active.evidenceCount} · Quota: ${active.quota.spent}/${active.quota.budget} tokens`,
       "</equaxis_active_goal>"
-    ].join("\n");
+    ];
+    return lines.join("\n");
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -108,6 +129,7 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
     stopSettledListener?.();
     stopSettledListener = null;
     store = null;
+    lastRecordedSessionTokens = 0;
     services.configure(ctx.cwd);
     config = services.config.goalState as GoalStateConfig;
     if (!config.enabled) {
@@ -152,22 +174,11 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
   // mid-turn 压缩后在本轮剩余步骤持续通过 context 投影补注 <equaxis_active_goal>，直到下次 before_agent_start 接棒清零
   pi.on("context", (event) => {
     if (!config.enabled || !needsGoalInject) return;
-    const msgs = Array.isArray(event.messages) ? event.messages : [];
-    if (msgs.some((m: any) => m?.role === "custom" && m?.customType === ACTIVE_GOAL_CUSTOM_TYPE)) return;
     const text = buildActiveGoalText();
     if (!text) return;
-    return {
-      messages: [
-        ...msgs,
-        {
-          role: "custom" as const,
-          customType: ACTIVE_GOAL_CUSTOM_TYPE,
-          display: false,
-          timestamp: Date.now(),
-          content: text
-        }
-      ]
-    };
+    const nextMessages = appendProjectedCustomMessage(event.messages, ACTIVE_GOAL_CUSTOM_TYPE, text);
+    if (!nextMessages || nextMessages === event.messages) return;
+    return { messages: nextMessages };
   });
 
   pi.on("before_agent_start", () => {
@@ -175,19 +186,39 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
     needsGoalInject = false;
     const text = buildActiveGoalText();
     if (!text) return;
-    return {
-      message: {
-        customType: ACTIVE_GOAL_CUSTOM_TYPE,
-        display: false,
-        content: text
+    // 通过 Pi 防腐适配层构造隐式动态消息，避免误用旧版 { systemPrompt } 击穿 KV Cache
+    return buildBeforeAgentStartMessageResult(ACTIVE_GOAL_CUSTOM_TYPE, text);
+  });
+
+  pi.on("turn_end", async (event, ctx) => {
+    if (!config.enabled) return;
+    try {
+      const current = ensureStore();
+      const active = current.activeGoal();
+      if (!active) return;
+      // 经防腐层归一化 turn_end 锚点与用量，屏蔽上游字段变动与非数值脏数据
+      const anchors = extractTurnEndAnchors(event);
+      if (anchors.usage.turnTokens > 0) {
+        current.spendTokens(active.id, anchors.usage.turnTokens);
+        return;
       }
-    };
+      const usageSummary = (ctx as { getSessionUsage?: () => { totalTokens?: number } } | undefined)?.getSessionUsage?.();
+      const total = Number(usageSummary?.totalTokens ?? 0);
+      if (Number.isFinite(total) && total > lastRecordedSessionTokens) {
+        const delta = Math.round(total - lastRecordedSessionTokens);
+        lastRecordedSessionTokens = total;
+        if (delta > 0) current.spendTokens(active.id, delta);
+      }
+    } catch {
+      // catch-ok: 自动记账目标配额属于尽力而为，不阻断主会话结算
+    }
   });
 
   pi.on("session_shutdown", () => {
     stopSettledListener?.();
     stopSettledListener = null;
     store = null;
+    lastRecordedSessionTokens = 0;
     needsGoalInject = true;
   });
 

@@ -78,10 +78,22 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
   }
 
   function tokenizeSearchQuery(query: string): string[] {
-    return String(query ?? "")
+    const base = String(query ?? "")
       .toLowerCase()
       .split(/[^\p{L}\p{N}_.-]+/u)
       .filter((token) => token.length > 1);
+    const out: string[] = [];
+    const cjkRe = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+    for (const part of base) {
+      out.push(part);
+      if (cjkRe.test(part)) {
+        const chars = [...part];
+        for (let i = 0; i < chars.length - 1; i += 1) {
+          out.push(chars[i] + chars[i + 1]);
+        }
+      }
+    }
+    return [...new Set(out)];
   }
 
   /** Live MCP tools (mcp__server__tool) from the kernel's registry. Pi < 1.x

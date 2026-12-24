@@ -17,6 +17,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 
 const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
 const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
@@ -40,16 +41,47 @@ const STOPWORDS = new Set([
 const LINK_RE = /\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g;
 const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*\s*$/gm;
 
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+function expandCjkTokens(rawToken) {
+  if (!CJK_CHAR_RE.test(rawToken)) return [rawToken];
+  const chars = [...rawToken];
+  if (chars.length <= 1) return [rawToken];
+  const out = [rawToken];
+  // 切出 CJK 连续 bigram，兼顾中文词组检索精度与零外部词典依赖
+  for (let i = 0; i < chars.length - 1; i += 1) {
+    out.push(chars[i] + chars[i + 1]);
+  }
+  return out;
+}
+
 function tokenize(value) {
-  return String(value ?? "").toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);
+  const base = String(value ?? "").toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);
+  const out = [];
+  for (const part of base) {
+    if (CJK_CHAR_RE.test(part)) {
+      // 将中英混排片段拆出连续 CJK 子串与非 CJK 子串分别建索引
+      for (const seg of part.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu) ?? [part]) {
+        out.push(...expandCjkTokens(seg));
+      }
+    } else {
+      out.push(part);
+    }
+  }
+  return out;
 }
 
 function queryTokensFor(value) {
-  return tokenize(value).filter((token) => !STOPWORDS.has(token));
+  return [...new Set(tokenize(value).filter((token) => !STOPWORDS.has(token)))];
 }
 
 function slugify(value) {
-  return String(value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "page";
+  return (
+    String(value ?? "")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, "-")
+      .replace(/^-+|-+$/g, "") || "page"
+  );
 }
 
 function relative(cwd, filePath) {
@@ -113,11 +145,17 @@ export function extractWikiLinks(body) {
 }
 
 /** Recursively collect doc files under includeDirs (sorted, capped). */
-export function collectDocFiles(cwd, { includeDirs = ["docs"], extensions = DEFAULT_EXTENSIONS, maxFiles = 2000 } = {}) {
+export function collectDocFiles(
+  cwd,
+  { includeDirs = ["docs"], extensions = DEFAULT_EXTENSIONS, maxFiles = 2000, fallbackToWorkspaceRoot = false } = {}
+) {
   const extSet = new Set(extensions.map((ext) => ext.toLowerCase()));
-  const roots = includeDirs.length ? includeDirs.map((dir) => path.resolve(cwd, dir)) : [cwd];
+  const existingRoots = includeDirs.length
+    ? includeDirs.map((dir) => path.resolve(cwd, dir)).filter((dir) => fs.existsSync(dir))
+    : [cwd];
+  const roots = existingRoots.length > 0 ? existingRoots : (fallbackToWorkspaceRoot ? [cwd] : []);
   const files = [];
-  const ignored = new Set([".git", "node_modules", ".pi", ".equaxis", "dist", "build", "coverage", "desktop", "vendor"]);
+  const ignored = new Set([".git", "node_modules", ".pi", ".equaxis", "dist", "build", "coverage", "vendor"]);
   const visit = (directory) => {
     let entries;
     try { entries = fs.readdirSync(directory, { withFileTypes: true }); } catch { return; }
@@ -234,6 +272,21 @@ export function buildDocIndex(docs, { now = () => new Date().toISOString() } = {
  * @param {{limit?: number}} [options]
  * @returns {Array<{pageId: string, title: string, path: string, score: number, snippet: string}>}
  */
+function extractSnippetAroundMatch(body, queryTokens) {
+  const raw = String(body ?? "");
+  if (raw.length <= 200) return raw;
+  const lower = raw.toLowerCase();
+  let hitIdx = -1;
+  for (const tok of queryTokens) {
+    const idx = lower.indexOf(tok);
+    if (idx >= 0 && (hitIdx < 0 || idx < hitIdx)) hitIdx = idx;
+  }
+  if (hitIdx <= 24) return raw.slice(0, 200);
+  const start = Math.max(0, hitIdx - 48);
+  const end = Math.min(raw.length, start + 200);
+  return `${start > 0 ? "..." : ""}${raw.slice(start, end)}${end < raw.length ? "..." : ""}`;
+}
+
 export function searchDocIndex(index, query, { limit = 5 } = {}) {
   const queryTokens = queryTokensFor(query);
   if (!queryTokens.length) return [];
@@ -241,11 +294,11 @@ export function searchDocIndex(index, query, { limit = 5 } = {}) {
     .map((page) => {
       const titleTokens = tokenize(page.title.replaceAll("-", " "));
       const titleSet = new Set(titleTokens);
-      const bodyTokens = tokenize(page.body);
+      const bodySet = new Set(tokenize(page.body));
       let score = 0;
       for (const token of queryTokens) {
         if (titleSet.has(token)) score += 5;
-        else if (bodyTokens.includes(token)) score += 1;
+        else if (bodySet.has(token)) score += 1;
       }
       return { page, score };
     })
@@ -256,7 +309,7 @@ export function searchDocIndex(index, query, { limit = 5 } = {}) {
     title: page.title,
     path: page.path,
     score,
-    snippet: page.body.slice(0, 160)
+    snippet: extractSnippetAroundMatch(page.body, queryTokens)
   }));
 }
 
@@ -315,8 +368,12 @@ export function docGraphSearch(index, seeds, { maxHops = 2, hopDecay = 0.5, minS
   };
 }
 
-export function docIndexPath(projectRoot, rootDir) {
-  return path.join(path.resolve(projectRoot), rootDir, "index.json");
+export function docIndexPath(projectRoot, rootDir = ".equaxis/runtime/wiki") {
+  const dir = resolveProjectRuntimeDir(path.resolve(projectRoot), {
+    rawDir: rootDir,
+    defaultSubdir: "wiki"
+  });
+  return path.join(dir, "index.json");
 }
 
 export function saveDocIndex(index, filePath) {
