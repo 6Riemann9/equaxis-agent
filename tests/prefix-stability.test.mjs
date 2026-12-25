@@ -281,7 +281,7 @@ test("Issue #211: all defaultActive: false tools omit promptSnippet & promptGuid
       new URL("../node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js", import.meta.url)
     );
     const rendered = buildSystemPrompt(beforeResult.systemPromptOptions);
-    assert.ok(rendered.startsWith("You are Equaxis, an expert coding assistant."));
+    assert.ok(rendered.startsWith("You are Equaxis, a local AI agent"));
     assert.equal(rendered.includes("Pi documentation"), false);
     assert.equal(rendered.includes("<equaxis_controls>"), true);
 

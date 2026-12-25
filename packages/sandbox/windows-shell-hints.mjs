@@ -221,7 +221,7 @@ export function describeWindowsSandboxShell({
   if (shellKind === "pwsh") {
     return "Windows os-sandbox uses PowerShell 7 (pwsh); '&&' and '||' are supported, use '$null' instead of '/dev/null'.";
   }
-  return "Windows os-sandbox uses Windows PowerShell 5.1; do not use '&&', '||', or '/dev/null'—use ';', '$LASTEXITCODE', and '$null'. Prefer built-in read/edit/write for source files. Use '-Encoding UTF8' for non-ASCII UTF-8 files.";
+  return "Windows os-sandbox uses Windows PowerShell 5.1; do not use '&&', '||', or '/dev/null'. Semicolons (';') do not short-circuit—check $LASTEXITCODE before dependent steps (e.g., if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }) and use '$null' instead of '/dev/null'. Prefer built-in read/edit/write for source files. Use '-Encoding UTF8' for non-ASCII UTF-8 files.";
 }
 
 /**

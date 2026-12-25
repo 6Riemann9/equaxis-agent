@@ -39,6 +39,8 @@ test("UTF-8 file guidance only applies to commands routed to Windows PowerShell 
   const legacy = describeWindowsSandboxShell({ platform: "win32" });
   assert.match(legacy, /-Encoding UTF8/);
   assert.match(legacy, /read\/edit\/write/);
+  assert.match(legacy, /do not short-circuit/);
+  assert.match(legacy, /\$LASTEXITCODE/);
   const modern = describeWindowsSandboxShell({ platform: "win32", shellKind: "pwsh" });
   assert.match(modern, /PowerShell 7/);
   assert.doesNotMatch(modern, /-Encoding|read\/edit\/write/);
