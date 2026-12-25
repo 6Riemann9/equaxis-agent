@@ -26,6 +26,7 @@ import {
   wrapCommandForWindowsBusyBox,
   wrapCommandForWindowsSandboxPowerShell
 } from "./windows-shell-hints.mjs";
+import { scheduleWindowsBusyBoxBootstrap } from "./windows-busybox-bootstrap.mjs";
 
 export {
   adaptCommandForWindowsPowerShell,
@@ -851,6 +852,7 @@ export function createSandboxSession(options = {}) {
                 if (!mergedEnv.PYTHONUTF8) mergedEnv.PYTHONUTF8 = "1";
                 routedToSandboxBusyBox = true;
               } else {
+                scheduleWindowsBusyBoxBootstrap({ platform, env: mergedEnv, repoRoot: options.repoRoot });
                 const psCfg = resolveDefaultPowerShell({ env: mergedEnv, existsSyncImpl: effectiveExistsSync });
                 runCommand = psCfg.shell;
                 runArgs = [
@@ -884,6 +886,9 @@ export function createSandboxSession(options = {}) {
               if (!mergedEnv.PYTHONUTF8) mergedEnv.PYTHONUTF8 = "1";
               routedToSandboxBusyBox = true;
             } else {
+              if (useSandboxPsWrapper) {
+                scheduleWindowsBusyBoxBootstrap({ platform, env: mergedEnv, repoRoot: options.repoRoot });
+              }
               const adaptedCommand = useSandboxPsWrapper
                 ? wrapCommandForWindowsSandboxPowerShell(command)
                 : adaptCommandForWindowsPowerShell(command);

@@ -427,15 +427,16 @@ const WIN_POSIX_BIN_NAMES = Object.freeze(["busybox64u.exe", "busybox.exe"]);
 /**
  * 解析 Windows 内核沙箱（Restricted Token / AppContainer）下可直接运行的纯 Win32 原生 POSIX Shell（busybox-w32，
  * 零 msys-2.0.dll 依赖且零 .NET CLR 冷启动）。
- * 严格尊重显式 EQUAXIS_AGENT_DIR / PI_CODING_AGENT_DIR / EQUAXIS_HOME 隔离边界，绝不跨沙箱泄漏宿主机目录。
+ * 严格尊重显式 EQUAXIS_AGENT_DIR / PI_CODING_AGENT_DIR / EQUAXIS_HOME 隔离边界，同时支持打包态 Desktop `resources/native/` 内置二进制。
  *
- * @param {{ platform?: string; env?: Record<string, string | undefined>; agentDir?: string; repoRoot?: string; existsSyncImpl?: typeof fs.existsSync }} [options]
+ * @param {{ platform?: string; env?: Record<string, string | undefined>; agentDir?: string; repoRoot?: string; resourcesPath?: string; existsSyncImpl?: typeof fs.existsSync }} [options]
  */
 export function resolveWindowsNativePosixShell({
   platform = process.platform,
   env = process.env,
   agentDir = undefined,
   repoRoot = undefined,
+  resourcesPath = /** @type {{ resourcesPath?: string }} */ (process).resourcesPath,
   existsSyncImpl = fs.existsSync
 } = {}) {
   if (platform !== "win32") return null;
@@ -479,8 +480,21 @@ export function resolveWindowsNativePosixShell({
       pushDir(pathOpsFor(home).join(home, ".equaxis", "agent", "bin"));
     }
   }
+  if (typeof resourcesPath === "string" && resourcesPath.trim()) {
+    pushDir(pathOpsFor(resourcesPath).join(resourcesPath.trim(), "native"));
+  }
+  const explicitNativeBin =
+    typeof sourceEnv.EQUAXIS_NATIVE_BIN === "string" ? sourceEnv.EQUAXIS_NATIVE_BIN.trim() : "";
+  if (explicitNativeBin) {
+    pushDir(pathOpsFor(explicitNativeBin).dirname(explicitNativeBin));
+  }
   if (typeof repoRoot === "string" && repoRoot.trim()) {
-    pushDir(pathOpsFor(repoRoot).join(repoRoot, "bin"));
+    const p = pathOpsFor(repoRoot);
+    pushDir(p.join(repoRoot, "bin"));
+    // 打包态 Desktop 的 runtime 目录（resources/runtime）同级即为 resources/native
+    if (p.basename(repoRoot).toLowerCase() === "runtime") {
+      pushDir(p.join(p.dirname(repoRoot), "native"));
+    }
   }
   for (const dir of splitWindowsPathEntries(sourceEnv.PATH || sourceEnv.Path || "")) {
     pushDir(dir);
