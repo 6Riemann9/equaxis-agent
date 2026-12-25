@@ -256,7 +256,7 @@ export function buildWindowsSandboxBashToolMetadata(
   // 纯 Win32 原生 POSIX sh（busybox-w32）：提供标准 POSIX sh 体验，同时简明交代 Windows 边界，避免误用 /tmp、/dev/fd 或管道掩盖测试退出码
   if (shellKind === "busybox") {
     const busyboxGuideline =
-      "Windows BusyBox POSIX sh: in bash use $TMPDIR (never /tmp) for temporary files (never pass $TMPDIR to the write tool), avoid /dev/fd process substitution, and run project tests (e.g. node --test or explicit test file paths) directly without | head/| tail pipes or && chains.";
+      "Windows BusyBox POSIX sh: prefer inline stdin/eval (e.g. node --input-type=module <<'EOF') over temp files; if using $TMPDIR in bash (never /tmp or with the write tool), create and run in the same command ($TMPDIR is ephemeral per call). Run tests (e.g. node --test or explicit test file paths) directly without | head/| tail pipes or && chains.";
     return {
       description: baseDef?.description,
       promptSnippet: "Execute shell commands (Windows BusyBox POSIX sh)",
@@ -484,6 +484,27 @@ export function resolveWindowsNativePosixShell({
   }
   for (const dir of splitWindowsPathEntries(sourceEnv.PATH || sourceEnv.Path || "")) {
     pushDir(dir);
+  }
+  if (!explicitAgentDir && !explicitEquaxisHome) {
+    const home =
+      (typeof sourceEnv.USERPROFILE === "string" && sourceEnv.USERPROFILE.trim()) ||
+      (typeof sourceEnv.HOME === "string" && sourceEnv.HOME.trim()) ||
+      "";
+    const localAppData =
+      typeof sourceEnv.LOCALAPPDATA === "string" ? sourceEnv.LOCALAPPDATA.trim() : "";
+    const programFiles =
+      typeof sourceEnv.ProgramFiles === "string" ? sourceEnv.ProgramFiles.trim() : "";
+    if (home) {
+      const p = pathOpsFor(home);
+      pushDir(p.join(home, "scoop", "shims"));
+      pushDir(p.join(home, "scoop", "apps", "busybox", "current"));
+    }
+    if (localAppData) {
+      pushDir(pathOpsFor(localAppData).join(localAppData, "Programs", "Git", "ucrt64", "bin"));
+    }
+    if (programFiles) {
+      pushDir(pathOpsFor(programFiles).join(programFiles, "Git", "ucrt64", "bin"));
+    }
   }
 
   for (const dir of binDirs) {

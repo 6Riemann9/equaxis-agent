@@ -17,6 +17,13 @@ function shellReport(platform, existsSyncImpl) {
   return registry.runAll(ctx);
 }
 
+test("doctor detects native Win32 busybox.exe as PASS without PowerShell 5.1 warning", () => {
+  const report = shellReport("win32", name => name === "C:\\tools\\busybox.exe");
+  assert.equal(report.ok, true);
+  assert.equal(report.checks[0].warning, undefined);
+  assert.match(formatDoctorReport(report), /PASS  Windows sandbox shell: Native Win32 POSIX sh \(busybox\)/);
+});
+
 test("doctor uses the sandbox PATH resolver to detect PowerShell 7 without launching it", () => {
   const report = shellReport("win32", name => name === "C:\\Program Files\\PowerShell\\7\\pwsh.exe");
   assert.equal(report.ok, true);

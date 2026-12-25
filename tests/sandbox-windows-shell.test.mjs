@@ -724,6 +724,15 @@ test("Windows os-sandbox 检测到原生 Win32 busybox.exe 时优先直跑 POSIX
   });
   assert.equal(isolatedEmpty, null);
 
+  // 未设置显式隔离目录时可自动发现 Scoop / MinGit UCRT 路径下的 busybox.exe
+  const scoopBb = resolveWindowsNativePosixShell({
+    platform: "win32",
+    env: { USERPROFILE: "C:\\Users\\Dev", PATH: "" },
+    existsSyncImpl: (p) => p === "C:\\Users\\Dev\\scoop\\shims\\busybox.exe"
+  });
+  assert.equal(scoopBb?.kind, "busybox");
+  assert.equal(scoopBb?.shell, "C:\\Users\\Dev\\scoop\\shims\\busybox.exe");
+
   // 2) 元数据简洁不注入 PowerShell 5.1 禁忌清单，明确 Windows BusyBox 边界（$TMPDIR / 无管道测试），包装脚本追加尾等待防止 _P_OVERLAY 丢 stdout
   const meta = buildWindowsSandboxBashToolMetadata(
     { description: "Execute bash.", promptSnippet: "Run bash", promptGuidelines: ["base"] },
