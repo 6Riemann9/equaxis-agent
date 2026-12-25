@@ -28,21 +28,15 @@ const MemoryCommandSchema = Type.Union([
 
 const MEMORY_TOOL_PARAMETERS = Type.Object({
   command: MemoryCommandSchema,
-  path: Type.Optional(Type.String({ description: "Relative path inside project memory (or /memories/...)" })),
-  view_range: Type.Optional(
-    Type.Array(Type.Integer(), {
-      minItems: 2,
-      maxItems: 2,
-      description: "Optional 1-based [start, end] line range for view (end=-1 means EOF)"
-    })
-  ),
-  file_text: Type.Optional(Type.String({ description: "Full file content for create" })),
-  old_str: Type.Optional(Type.String({ description: "Unique target snippet for str_replace" })),
-  new_str: Type.Optional(Type.String({ description: "Replacement text for str_replace" })),
-  insert_line: Type.Optional(Type.Integer({ minimum: 0, description: "0-based insertion offset for insert" })),
-  insert_text: Type.Optional(Type.String({ description: "Text to insert for insert" })),
-  old_path: Type.Optional(Type.String({ description: "Source path for rename" })),
-  new_path: Type.Optional(Type.String({ description: "Destination path for rename" }))
+  path: Type.Optional(Type.String()),
+  view_range: Type.Optional(Type.Array(Type.Integer(), { minItems: 2, maxItems: 2 })),
+  file_text: Type.Optional(Type.String()),
+  old_str: Type.Optional(Type.String()),
+  new_str: Type.Optional(Type.String()),
+  insert_line: Type.Optional(Type.Integer({ minimum: 0 })),
+  insert_text: Type.Optional(Type.String()),
+  old_path: Type.Optional(Type.String()),
+  new_path: Type.Optional(Type.String())
 });
 
 interface MemoryExtensionConfig {
@@ -317,10 +311,10 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     name: "memory",
     label: "Project Memory",
     description:
-      "Read and maintain persistent project memory files under MEMORY.md, notes/, and wiki/. Keep notes focused with brief YAML frontmatter (name, description, type: user|feedback|project|reference) and optional relatedFiles JSON array, anchorCommit hex SHA and rationale to detect drift for durable user preferences, workflow feedback, project architecture/decisions, and external references across sessions, and maintain concise links in MEMORY.md.",
-    promptSnippet: "Inspect or update persistent project memory files (MEMORY.md, notes/, wiki/)",
+      "Read/update persistent project memory (MEMORY.md, notes/, wiki/) using YAML frontmatter (name, description, type: user|feedback|project|reference, optional relatedFiles/anchorCommit).",
+    promptSnippet: "Read or update project memory (MEMORY.md, notes/, wiki/)",
     promptGuidelines: [
-      "Treat memory as a hint about past sessions — verify cited files, symbols, and behavior against live code."
+      "Verify memory hints against live files before relying on them."
     ],
     parameters: MEMORY_TOOL_PARAMETERS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {

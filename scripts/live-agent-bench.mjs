@@ -206,6 +206,8 @@ export function parsePiJsonStream(rawStdout) {
   };
 }
 
+const READ_ONLY_HOST_BINARIES = Object.freeze(["fd", "fd.exe", "rg", "rg.exe"]);
+
 function copyReadOnlyProviderConfig(sourceEnv, isolatedAgentDir) {
   const hostAgentDir = resolveEquaxisAgentDir(undefined, sourceEnv);
   if (!hostAgentDir || !fs.existsSync(hostAgentDir)) return;
@@ -219,6 +221,27 @@ function copyReadOnlyProviderConfig(sourceEnv, isolatedAgentDir) {
       }
     } catch {
       // catch-ok: 可选只读凭据复制失败时不中断隔离环境启动，交由目标进程正常报错
+    }
+  }
+  // 将宿主已缓存的只读搜索二进制（fd/rg）硬链接到隔离 agent/bin，避免隔离沙箱重复触发 find/grep 缺二进制报错或外网下载超时
+  const hostBinDir = path.join(hostAgentDir, "bin");
+  if (fs.existsSync(hostBinDir)) {
+    const isolatedBinDir = path.join(isolatedAgentDir, "bin");
+    fs.mkdirSync(isolatedBinDir, { recursive: true });
+    for (const binName of READ_ONLY_HOST_BINARIES) {
+      const src = path.join(hostBinDir, binName);
+      const dst = path.join(isolatedBinDir, binName);
+      try {
+        if (!fs.existsSync(src) || !fs.statSync(src).isFile()) continue;
+        try {
+          fs.linkSync(src, dst);
+        } catch {
+          // catch-ok: 跨卷硬链接不可用时安全回退只读复制
+          fs.copyFileSync(src, dst);
+        }
+      } catch {
+        // catch-ok: 可选搜索工具二进制同步失败时不阻断基准运行
+      }
     }
   }
 }

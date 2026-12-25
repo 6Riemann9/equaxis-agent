@@ -58,12 +58,10 @@ export function isRepairTask(text) {
 }
 
 export const repairBrief = [
-  "For this fix, infer the full behavior from nearby implementations and tests. Check related paths, edge cases and exact observable output, not just the example.",
-  "Use two independent hypotheses: a local symptom vs an upstream invariant. Pick a distinguishing example. If the example already passes, audit neighboring callers, combinations and ordering rather than inventing a different bug. A proposed solution in a bug report is not the specification.",
-  "Prefer current sources to commit archaeology. Verify externally consumed representations against an independent convention. Inspect the final patch for admitted shortcuts and missing branches before declaring completion.",
-  "Prefer a small failing reproducer over searching git history. Once reproduced, try a minimal change and let tests guide further investigation. Run each focused test suite alone as a single direct command (without chaining extra commands with ;/&& or piping to | head/| tail/| Select-Object) before editing when feasible and rerun it afterwards.",
-  "Compare behavior with and without the fix. Include a negative control that must stay unchanged and a variant that exercises a different branch or caller. Check the exact results, not only absence of errors.",
-  "If a previously passing test fails, fix the regression. Do not adjust expected outputs in a copy to justify it. Never call a failure pre-existing without matching evidence on the original code. Preserve user changes and report any unverified results."
+  "Inspect current source files and existing tests before editing; prefer live code over git history.",
+  "When focused project tests already exist, run them directly rather than writing large standalone repro scripts.",
+  "Apply the smallest correct fix, rerun unmodified project tests alone as a single direct command (avoid chained ;/&& or | head/| tail/| Select-Object), and stop once verified.",
+  "Never edit expected test values to justify a broken patch; preserve user changes and report anything unverified."
 ].join(" ");
 
 function text(message) {
@@ -343,11 +341,9 @@ export function projectRepairContext(messages, protectedIds = new Set()) {
       lookups = 0;
       if (r.changed) { seen.clear(); edited = true; histories = probes = 0; }
     }
-    if (r.test && edited && !checked) {
+    if (r.test && edited && !checked && r.test.failed) {
       checked = true;
-      hint = r.test.failed
-        ? "Failing tests detected. Compare against a clean baseline before calling them unrelated, then rerun the failed suite."
-        : "Passing this suite may miss adjacent behaviors. Check one counterexample that should stay unchanged and one alternate input or caller. Verify exact output, metadata and side effects.";
+      hint = "Failing tests detected. Compare against a clean baseline before calling them unrelated, then rerun the failed suite.";
     } else if (r.probe && !r.changed && !r.isTest && ++probes % 5 === 0) {
       hint = edited
         ? "Several probes since the last change. Consolidate the distinguishing cases into assertions, run the repository tests and review the final diff."

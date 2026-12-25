@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_REVIEW_TIMEOUT_MS, buildPacket, challengePacket, decideReview, completionIssues, parseJudgement, reviewRepair, skipHistory } from "../src/repair-review.mjs";
@@ -185,4 +188,161 @@ test("writing and running a workspace EQX_CHECK_* probe or PowerShell exit-prese
     }
   };
   assert.equal(decideReview(dataOnlyEvent).action, "skip");
+
+  // Shell-based pure data recovery (e.g. ledger.jsonl / snapshot.json with no source code files) skips code review,
+  // while shell edits touching source files still trigger review.
+  const shellDataOnlyEvent = {
+    outcome: "completed",
+    continue: false,
+    context: {
+      contextMessages: [
+        { role: "user", content: "修复 journal/：重写干净 ledger.jsonl 并更新 snapshot.json。" },
+        ...pair("sd1", "node -e \"fs.writeFileSync('journal/ledger.jsonl', '{}\\n'); fs.writeFileSync('journal/snapshot.json', '{}')\"", "ok"),
+        { role: "assistant", stopReason: "stop", content: "Done." }
+      ]
+    }
+  };
+  assert.equal(decideReview(shellDataOnlyEvent).action, "skip");
+
+  const shellCodeEditEvent = {
+    outcome: "completed",
+    continue: false,
+    context: {
+      contextMessages: [
+        { role: "user", content: "修复 src/app.mjs 的 bug。" },
+        ...pair("sc1", "node -e \"fs.writeFileSync('src/app.mjs', 'export const x = 1;\\n')\"", "ok"),
+        { role: "assistant", stopReason: "stop", content: "Done." }
+      ]
+    }
+  };
+  assert.equal(decideReview(shellCodeEditEvent).action, "review");
+});
+
+test("reviewRepair settles cleanly when deterministic checks pass and independent critic returns verdict=pass, but escalates on verdict=revise", async () => {
+  const makeCtx = (criticVerdict) => ({
+    cwd: process.cwd(),
+    model: { provider: "mock", id: "mock-1" },
+    modelRegistry: {
+      streamSimple(_model, context) {
+        const isCritic = String(context?.systemPrompt ?? "").includes("independent critic");
+        const payload = isCritic
+          ? JSON.stringify({
+              verdict: criticVerdict,
+              finding: criticVerdict === "pass" ? "Patch is minimal and sound." : "Missed edge case on empty input."
+            })
+          : JSON.stringify({
+              case: "check boundary input",
+              test: "import assert from 'node:assert/strict'; assert.equal(1, 1);"
+            });
+        return {
+          result: async () => ({
+            provider: "mock",
+            model: "mock-1",
+            stopReason: "stop",
+            usage: { input: 10, output: 10, totalTokens: 20 },
+            content: [{ type: "text", text: payload }]
+          })
+        };
+      }
+    }
+  });
+
+  let passedMeta = null;
+  const passRes = await reviewRepair(event(...edit, ...passed), makeCtx("pass"), undefined, undefined, {
+    onPassed: (reviews, critic) => {
+      passedMeta = { reviews, critic };
+    }
+  });
+  assert.equal(passRes, undefined);
+  assert.equal(passedMeta?.critic?.verdict, "pass");
+  assert.equal(passedMeta?.reviews?.length, 2);
+
+  // Even if critic says pass, open deterministic issues (e.g. missing post-edit test) still trigger review
+  const untestedRes = await reviewRepair(event(...edit), makeCtx("pass"));
+  assert.equal(untestedRes?.customType, "equaxis-independent-review");
+
+  // If critic flags a flaw (verdict=revise), reviewRepair escalates with critic finding + challenge
+  const reviseRes = await reviewRepair(event(...edit, ...passed), makeCtx("revise"));
+  assert.equal(reviseRes?.customType, "equaxis-independent-review");
+  assert.match(reviseRes.content, /Missed edge case on empty input/);
+  assert.match(reviseRes.content, /check boundary input/);
+
+  // Short-circuit: if critic quickly passes while challenge hangs, reviewRepair settles immediately without waiting for timeoutMs
+  let challengeSignal = null;
+  const fastCriticHangingChallengeCtx = {
+    cwd: process.cwd(),
+    model: { provider: "mock", id: "mock-1" },
+    thinkingLevel: "high",
+    modelRegistry: {
+      streamSimple(_model, context, options) {
+        const isCritic = String(context?.systemPrompt ?? "").includes("independent critic");
+        if (isCritic) {
+          assert.equal(options?.reasoning, undefined, "non-blind automatic critic should not inherit heavy reasoning level");
+          return {
+            result: async () => ({
+              provider: "mock",
+              model: "mock-1",
+              stopReason: "stop",
+              usage: { input: 10, output: 10, totalTokens: 20 },
+              content: [{ type: "text", text: JSON.stringify({ verdict: "pass", finding: "Clean." }) }]
+            })
+          };
+        }
+        challengeSignal = options?.signal;
+        return { result: () => new Promise(() => {}) };
+      }
+    }
+  };
+  let shortCircuitMeta = null;
+  const t0 = Date.now();
+  const scRes = await reviewRepair(event(...edit, ...passed), fastCriticHangingChallengeCtx, undefined, undefined, {
+    timeoutMs: 5000,
+    onPassed: (reviews, critic) => {
+      shortCircuitMeta = { reviews, critic };
+    }
+  });
+  assert.equal(scRes, undefined);
+  assert.ok(Date.now() - t0 < 1000, "should settle immediately on critic pass instead of waiting for challenge timeout");
+  assert.equal(challengeSignal?.aborted, true);
+  assert.equal(shortCircuitMeta?.reviews?.[1]?.stop, "skipped_on_pass");
+});
+
+test("completionIssues accepts clean post-edit executable verification on standalone workspaces without a test suite, but requires project tests when a suite exists", (t) => {
+  const standaloneDir = fs.mkdtempSync(path.join(os.tmpdir(), "eqx-no-tests-"));
+  const repoWithTestsDir = fs.mkdtempSync(path.join(os.tmpdir(), "eqx-with-tests-"));
+  t.after(() => {
+    fs.rmSync(standaloneDir, { recursive: true, force: true });
+    fs.rmSync(repoWithTestsDir, { recursive: true, force: true });
+  });
+  fs.writeFileSync(path.join(standaloneDir, "package.json"), JSON.stringify({ name: "solo", type: "module" }));
+  fs.mkdirSync(path.join(standaloneDir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(standaloneDir, "src", "retry.mjs"), "export const x = 1;\n");
+
+  fs.writeFileSync(path.join(repoWithTestsDir, "package.json"), JSON.stringify({ name: "with-tests", type: "module" }));
+  fs.mkdirSync(path.join(repoWithTestsDir, "test"), { recursive: true });
+
+  const soloUser = { role: "user", content: "修复 src/retry.mjs 的重试次数逻辑。" };
+  const soloEdit = pair("e1", { path: "src/retry.mjs", edits: [{ oldText: "x = 1", newText: "x = 2" }] }, "ok");
+  const verifyRun = pair("v1", "node verify-retry.mjs", "all checks passed");
+  const soloEvent = {
+    outcome: "completed",
+    continue: false,
+    context: { contextMessages: [soloUser, ...soloEdit, ...verifyRun, end], canContinue: false }
+  };
+  assert.deepEqual(completionIssues(decideReview(soloEvent, standaloneDir).run, standaloneDir), []);
+  assert.match(
+    completionIssues(decideReview(soloEvent, repoWithTestsDir).run, repoWithTestsDir).join(" "),
+    /No completed project test detected/
+  );
+
+  // Completely unverified edit on standalone workspace still reports missing verification check
+  const unverifiedSoloEvent = {
+    outcome: "completed",
+    continue: false,
+    context: { contextMessages: [soloUser, ...soloEdit, end], canContinue: false }
+  };
+  assert.match(
+    completionIssues(decideReview(unverifiedSoloEvent, standaloneDir).run, standaloneDir).join(" "),
+    /No completed verification check detected/
+  );
 });

@@ -230,12 +230,10 @@ export default function codeIntelligenceExtension(
   pi.registerTool({
     name: "multi_edit",
     label: "Multi Edit",
-    description:
-      "Atomically apply exact non-overlapping search-and-replace edits across one or more workspace files (rolls back on error).",
-    promptSnippet: "Apply multiple atomic search-and-replace edits across one or more files",
+    description: "Atomically apply exact search-and-replace edits across one or more workspace files.",
+    promptSnippet: "Apply atomic edits across files",
     promptGuidelines: [
-      "Use multi_edit for coordinated atomic changes across multiple files; use edit for single-file edits (including multiple disjoint edits in one call).",
-      "Every oldText must match uniquely; include enough context lines when an identifier repeats."
+      "Use multi_edit for coordinated multi-file edits; use edit for single-file changes."
     ],
     parameters: Type.Object({
       files: Type.Optional(Type.Array(FileEditGroupSchema, { minItems: 1 })),

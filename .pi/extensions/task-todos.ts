@@ -79,12 +79,12 @@ const TaskStatusSchema = Type.Union([
 ]);
 
 const AcceptanceFields = {
-  criteria: Type.Optional(Type.String({ maxLength: 320, description: "Observable requirement." })),
-  files: Type.Optional(Type.Array(Type.String({ maxLength: 320 }), { maxItems: 24, description: "Required project-relative files." })),
-  verify: Type.Optional(Type.String({ maxLength: 512, description: "Optional single test command run via bash/powershell after registering (requires files; omit for non-testable tasks)." })),
-  cwd: Type.Optional(Type.String({ maxLength: 240, description: "Relative subdir for verify." })),
-  ruledOut: Type.Optional(Type.Array(Type.String({ maxLength: 160 }), { maxItems: 12, description: "Rejected hypotheses (appended; [] clears)." })),
-  blocker: Type.Optional(Type.String({ maxLength: 240, description: "Obstacle, or empty to clear." }))
+  criteria: Type.Optional(Type.String({ maxLength: 320 })),
+  files: Type.Optional(Type.Array(Type.String({ maxLength: 320 }), { maxItems: 24 })),
+  verify: Type.Optional(Type.String({ maxLength: 512, description: "Optional test command (requires files)." })),
+  cwd: Type.Optional(Type.String({ maxLength: 240 })),
+  ruledOut: Type.Optional(Type.Array(Type.String({ maxLength: 160 }), { maxItems: 12 })),
+  blocker: Type.Optional(Type.String({ maxLength: 240 }))
 };
 
 function sanitizeSessionId(raw: unknown): string {
@@ -426,33 +426,27 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "todo_write",
     label: "Todo Write",
-    description:
-      "Create or merge a 3-12 item task checklist (with optional owner and blockedBy).",
-    promptSnippet: "Create or merge structured task checklist",
+    description: "Create or merge a 3-12 item checklist for multi-stage tasks.",
+    promptSnippet: "Create or merge task checklist",
     promptGuidelines: [
-      "Skip todo_write for trivial 1-2 step work. For complex work split requirements into 3-12 milestones (at most one in_progress per owner). For testable changes give each item criteria, files and verify before running its tests. Use task_list to inspect evidence after edits."
+      "Skip todo_write for direct or single-phase tasks. Use only for complex multi-stage work (3-12 milestones, one in_progress per owner)."
     ],
     executionMode: "sequential",
     annotations: { readOnlyHint: false, idempotentHint: true },
     parameters: Type.Object({
-      objective: Type.Optional(Type.String({ description: "Overall objective." })),
-      focus: Type.Optional(Type.String({ description: "Active step summary." })),
-      mode: Type.Optional(
-        Type.Union([Type.Literal("merge"), Type.Literal("replace")], {
-          description: "merge (default) or replace."
-        })
-      ),
+      objective: Type.Optional(Type.String()),
+      focus: Type.Optional(Type.String()),
+      mode: Type.Optional(Type.Union([Type.Literal("merge"), Type.Literal("replace")])),
       items: Type.Array(
         Type.Object({
           ...AcceptanceFields,
-          id: Type.Optional(Type.String({ description: "Task ID." })),
-          title: Type.String({ description: "Task title." }),
+          id: Type.Optional(Type.String()),
+          title: Type.String(),
           status: Type.Optional(TaskStatusSchema),
-          owner: Type.Optional(Type.String({ description: "Owner." })),
-          blockedBy: Type.Optional(Type.Array(Type.String(), { description: "Prerequisite IDs." })),
-          evidence: Type.Optional(Type.String({ description: "Evidence." }))
-        }),
-        { description: "Checklist items." }
+          owner: Type.Optional(Type.String()),
+          blockedBy: Type.Optional(Type.Array(Type.String())),
+          evidence: Type.Optional(Type.String())
+        })
       )
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<{ graph: TaskGraphRecord; unlockedIds: string[]; warning?: string }>> {
@@ -475,21 +469,20 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "task_update",
     label: "Task Update",
-    description:
-      "Patch a task by ID. Items with a registered verify command require a passing bash/powershell run before completion.",
-    promptSnippet: "Incrementally update task status or evidence",
+    description: "Update a task by ID (items with verify require a passing run before completed).",
+    promptSnippet: "Update task status or evidence",
     executionMode: "sequential",
     annotations: { readOnlyHint: false, idempotentHint: true },
     parameters: Type.Object({
       ...AcceptanceFields,
-      id: Type.String({ description: "Task ID." }),
+      id: Type.String(),
       status: Type.Optional(TaskStatusSchema),
-      title: Type.Optional(Type.String({ description: "Title." })),
-      owner: Type.Optional(Type.String({ description: "Owner." })),
-      blockedBy: Type.Optional(Type.Array(Type.String(), { description: "Prerequisite IDs." })),
-      evidence: Type.Optional(Type.String({ description: "Evidence." })),
-      focus: Type.Optional(Type.String({ description: "Focus." })),
-      objective: Type.Optional(Type.String({ description: "Objective." }))
+      title: Type.Optional(Type.String()),
+      owner: Type.Optional(Type.String()),
+      blockedBy: Type.Optional(Type.Array(Type.String())),
+      evidence: Type.Optional(Type.String()),
+      focus: Type.Optional(Type.String()),
+      objective: Type.Optional(Type.String())
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<{ graph: TaskGraphRecord; task: TaskItemRecord | null; unlockedIds: string[] }>> {
       const result = ensureStore(ctx).updateTask(params as Record<string, unknown>);
@@ -514,14 +507,14 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "task_list",
     label: "Task List",
-    description: "Inspect the session task graph with optional filters.",
-    promptSnippet: "Inspect current task graph and ready tasks",
+    description: "List session tasks with optional filters.",
+    promptSnippet: "List current tasks",
     executionMode: "parallel",
     annotations: { readOnlyHint: true, idempotentHint: true },
     parameters: Type.Object({
       status: Type.Optional(TaskStatusSchema),
-      owner: Type.Optional(Type.String({ description: "Owner filter." })),
-      readyOnly: Type.Optional(Type.Boolean({ description: "Only unblocked pending tasks." }))
+      owner: Type.Optional(Type.String()),
+      readyOnly: Type.Optional(Type.Boolean())
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<{ graph: TaskGraphRecord; items: TaskItemRecord[]; counts: TaskCounts }>> {
       const res = ensureStore(ctx).listTasks(params as Record<string, unknown>);

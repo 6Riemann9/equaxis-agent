@@ -546,7 +546,15 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
       const recordDiscarded = (reviews: unknown) => services.trace.record(ctx, "repair_review_requested", {
         phase: "equaxis-review-incomplete", reviews
       });
-      const reviewPromise = Promise.resolve(runReviewRepair(event, ctx, bounded.signal, recordDiscarded)).catch(() => undefined);
+      const recordPassed = (reviews: unknown, critic?: { verdict?: string; finding?: string }) =>
+        services.trace.record(ctx, "repair_review_passed", {
+          phase: "equaxis-review-passed",
+          verdict: critic?.verdict ?? "pass",
+          reviews
+        });
+      const reviewPromise = Promise.resolve(
+        runReviewRepair(event, ctx, bounded.signal, recordDiscarded, { onPassed: recordPassed })
+      ).catch(() => undefined);
       const review = await Promise.race([reviewPromise, abortRace]);
       if (bounded.isTimedOut()) {
         services.trace.record(ctx, "repair_review_timeout", { level: "warn", timeoutMs: reviewTimeoutMs });
