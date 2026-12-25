@@ -358,4 +358,14 @@ test("Windows Node 24 invalid dir arg clears after passing node --test, and mkdt
   const projected = projectRepairContext([user, ...fileEdit, ...pipedPass]);
   assert.match(projected.messages.at(-1).content[0].text, /piped or chained/i);
   assert.doesNotMatch(projected.messages.at(-1).content[0].text, /Failing tests detected/);
+
+  // POSIX $TMPDIR / ${TMPDIR} 临时验证脚本写入不得被误判为仓库源码编辑
+  const tmpdirVerify = shell(
+    "td1",
+    'cat > "$TMPDIR/t.mjs" <<\'EOF\'\nimport assert from "node:assert/strict";\nassert.equal(1, 1);\nEOF\nnode "$TMPDIR/t.mjs"',
+    "all ok"
+  );
+  const collectedTmp = collect([user, ...fileEdit, ...validPass, ...tmpdirVerify]);
+  assert.equal(collectedTmp.records.find((r) => r.id === "td1").changed, false);
+  assert.equal(reviewAtSettle(boundary([user, ...fileEdit, ...validPass, ...tmpdirVerify])), undefined);
 });

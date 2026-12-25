@@ -217,7 +217,7 @@ function isTemporaryPath(rawPath) {
   const normalized = trimmed.replaceAll("\\", "/");
   if (/^(?:\/tmp\/|\/var\/tmp\/|\/private\/tmp\/)/i.test(normalized)) return true;
   if (/^[a-z]:\/(?:users\/[^/]+\/appdata\/local\/temp|windows\/temp)(?:\/|$)/i.test(normalized)) return true;
-  if (/^(?:%temp%|%tmp%|\$env:temp|\$env:tmp)(?:\/|$)/i.test(normalized)) return true;
+  if (/^(?:%temp%|%tmp%|\$env:temp|\$env:tmp|\$\{?(?:tmpdir|temp|tmp)\}?)(?:\/|$)/i.test(normalized)) return true;
   const sysTmp = path.resolve(os.tmpdir()).replaceAll("\\", "/").replace(/\/+$/, "");
   if (!sysTmp) return false;
   const resolved = path.isAbsolute(trimmed) ? path.resolve(trimmed).replaceAll("\\", "/") : normalized;
@@ -241,7 +241,7 @@ function isSelfContainedTempProbe(cmd) {
 function isTemporaryShellCommand(cmd) {
   if (CHECK_MARKER_RE.test(cmd)) return true;
   if (/(?:\s|['">])\/(?:(?:var|private)\/)?tmp\//.test(cmd)) return true;
-  if (/(?:\s|['">])(?:[a-z]:[\\/](?:users[\\/][^\\/\s'"]+[\\/]appdata[\\/]local[\\/]temp|windows[\\/]temp)[\\/]|(?:%temp%|%tmp%|\$env:temp|\$env:tmp)[\\/])/i.test(cmd)) {
+  if (/(?:\s|['">])(?:[a-z]:[\\/](?:users[\\/][^\\/\s'"]+[\\/]appdata[\\/]local[\\/]temp|windows[\\/]temp)[\\/]|(?:%temp%|%tmp%|\$env:temp|\$env:tmp|\$\{?(?:tmpdir|temp|tmp)\}?)[\\/])/i.test(cmd)) {
     return true;
   }
   const sysTmp = path.resolve(os.tmpdir()).replaceAll("\\", "/").replace(/\/+$/, "");

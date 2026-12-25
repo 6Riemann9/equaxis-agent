@@ -192,7 +192,13 @@ function hasPostEditVerificationRun(run) {
     if (!r.cmd || r.error || r.test?.failed) return false;
     if (VERIFY_FAIL_OUT_RE.test(r.out)) return false;
     const cmd = r.cmd.trim().replace(/^&\s+/, "");
-    return EXEC_VERIFY_CMD_RE.test(cmd);
+    if (EXEC_VERIFY_CMD_RE.test(cmd)) return true;
+    const heredocTemp = /^cat\s*>\s*["']?([^\s"'&|;]+)["']?\s*<<\s*['"]?(\w+)['"]?\s*\r?\n/.exec(cmd);
+    if (!heredocTemp) return false;
+    const parts = cmd.split(new RegExp(`\\r?\\n${heredocTemp[2]}\\r?\\n`));
+    if (parts.length !== 2) return false;
+    const tailLine = parts[1].trim().replace(/^&\s+/, "");
+    return EXEC_VERIFY_CMD_RE.test(tailLine);
   });
 }
 

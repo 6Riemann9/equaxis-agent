@@ -422,6 +422,18 @@ test("completionIssues accepts clean post-edit executable verification on standa
     context: { contextMessages: [soloUser, ...soloEdit, ...verifyRun, end], canContinue: false }
   };
   assert.deepEqual(completionIssues(decideReview(soloEvent, standaloneDir).run, standaloneDir), []);
+  // 无测试套独立仓库使用 cat > "$TMPDIR/..." <<'EOF' + node "$TMPDIR/..." 验证同样视为已完成校验且不污染 fresh
+  const tmpdirHeredocVerify = pair(
+    "v2",
+    'cat > "$TMPDIR/check.mjs" <<\'EOF\'\nimport assert from "node:assert/strict";\nassert.equal(1, 1);\nEOF\nnode "$TMPDIR/check.mjs"',
+    "ok"
+  );
+  const soloTmpEvent = {
+    outcome: "completed",
+    continue: false,
+    context: { contextMessages: [soloUser, ...soloEdit, ...tmpdirHeredocVerify, end], canContinue: false }
+  };
+  assert.deepEqual(completionIssues(decideReview(soloTmpEvent, standaloneDir).run, standaloneDir), []);
   assert.match(
     completionIssues(decideReview(soloEvent, repoWithTestsDir).run, repoWithTestsDir).join(" "),
     /No completed project test detected/
