@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { resolveTelemetryRoot } from "#observability";
 
 const PI_JSON_EVENT_TYPES = new Set([
   "session",
@@ -269,14 +270,22 @@ export function parsePiJsonStream(rawStdout) {
  */
 export function collectPrefixStabilityTelemetry(workDir, isolatedHome) {
   const candidateFiles = new Set();
-  const scanTelemetryDir = (dir) => {
-    if (!dir || !fs.existsSync(dir)) return;
+  const scanTelemetryDir = (dir, depth = 0) => {
+    if (!dir || depth > 5 || !fs.existsSync(dir)) return;
     try {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
-          if (entry.name === "runtime" || entry.name === "telemetry" || entry.name === "traces") {
-            scanTelemetryDir(full);
+          if (entry.name === "sessions" || entry.name === "node_modules" || entry.name === ".git") continue;
+          if (
+            depth === 0 ||
+            entry.name === "runtime" ||
+            entry.name === "telemetry" ||
+            entry.name === "traces" ||
+            entry.name === "projects" ||
+            dir.endsWith(`${path.sep}projects`)
+          ) {
+            scanTelemetryDir(full, depth + 1);
           }
         } else if (entry.isFile() && /\.jsonl$/i.test(entry.name)) {
           candidateFiles.add(full);
@@ -287,12 +296,25 @@ export function collectPrefixStabilityTelemetry(workDir, isolatedHome) {
     }
   };
 
+  if (workDir && isolatedHome) {
+    try {
+      const resolved = resolveTelemetryRoot({
+        cwd: workDir,
+        storage: "project-global",
+        homeDir: isolatedHome,
+        env: { ...process.env, EQUAXIS_HOME: isolatedHome, HOME: isolatedHome, USERPROFILE: isolatedHome }
+      });
+      scanTelemetryDir(resolved, 0);
+    } catch {
+      // catch-ok: resolveTelemetryRoot 失败时回退常规目录扫描
+    }
+  }
   if (workDir) {
-    scanTelemetryDir(path.join(workDir, ".equaxis"));
-    scanTelemetryDir(path.join(workDir, ".pi"));
+    scanTelemetryDir(path.join(workDir, ".equaxis"), 0);
+    scanTelemetryDir(path.join(workDir, ".pi"), 0);
   }
   if (isolatedHome) {
-    scanTelemetryDir(path.join(isolatedHome, ".equaxis"));
+    scanTelemetryDir(path.join(isolatedHome, ".equaxis"), 0);
   }
 
   const events = [];
