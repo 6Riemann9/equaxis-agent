@@ -310,12 +310,9 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "memory",
     label: "Project Memory",
+    defaultActive: false,
     description:
       "Read/update persistent project memory (MEMORY.md, notes/, wiki/) using YAML frontmatter (name, description, type: user|feedback|project|reference, optional relatedFiles/anchorCommit).",
-    promptSnippet: "Read or update project memory (MEMORY.md, notes/, wiki/)",
-    promptGuidelines: [
-      "Verify memory hints against live files before relying on them."
-    ],
     parameters: MEMORY_TOOL_PARAMETERS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       latestCtx = ctx;

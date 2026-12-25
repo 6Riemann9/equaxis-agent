@@ -426,11 +426,8 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "todo_write",
     label: "Todo Write",
+    defaultActive: false,
     description: "Create or merge a 3-12 item checklist for multi-stage tasks.",
-    promptSnippet: "Create or merge task checklist",
-    promptGuidelines: [
-      "Skip todo_write for direct or single-phase tasks. Use only for complex multi-stage work (3-12 milestones, one in_progress per owner)."
-    ],
     executionMode: "sequential",
     annotations: { readOnlyHint: false, idempotentHint: true },
     parameters: Type.Object({
@@ -469,8 +466,8 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "task_update",
     label: "Task Update",
+    defaultActive: false,
     description: "Update a task by ID (items with verify require a passing run before completed).",
-    promptSnippet: "Update task status or evidence",
     executionMode: "sequential",
     annotations: { readOnlyHint: false, idempotentHint: true },
     parameters: Type.Object({
@@ -507,8 +504,8 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "task_list",
     label: "Task List",
+    defaultActive: false,
     description: "List session tasks with optional filters.",
-    promptSnippet: "List current tasks",
     executionMode: "parallel",
     annotations: { readOnlyHint: true, idempotentHint: true },
     parameters: Type.Object({

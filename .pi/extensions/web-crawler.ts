@@ -58,7 +58,7 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
   pi.registerTool({
     name: "web_search",
     label: "Web Search",
-    defaultActive: true,
+    defaultActive: false,
     description: "Search public web pages (optional fetchTop=1..3).",
     parameters: WEB_SEARCH_PARAMS,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -83,7 +83,7 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
   pi.registerTool({
     name: "web_crawl",
     label: "Web Crawl",
-    defaultActive: true,
+    defaultActive: false,
     description: "Fetch 1..5 public HTTP(S) pages as Markdown/text with SSRF checks.",
     parameters: WEB_CRAWL_PARAMS,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {

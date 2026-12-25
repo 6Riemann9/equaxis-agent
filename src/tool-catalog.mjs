@@ -57,6 +57,7 @@ const DEFAULT_TOOLS = [
   { name: "web_search", namespace: "web", connector: "web-crawler", summary: "Search the web via multi-engine zero-config cascade (DuckDuckGo/Bing/Wikipedia/API) with optional top-page extraction.", keywords: ["web", "search", "internet", "query", "research", "google", "bing", "duckduckgo", "联网", "搜索", "查询", "调研"] },
   { name: "web_crawl", namespace: "web", connector: "web-crawler", summary: "Fetch public HTTP/HTTPS pages (single or batch URLs) as structured Markdown with proxy/TUN and SSRF checks.", keywords: ["web", "http", "https", "url", "fetch", "scrape", "read", "markdown", "docs", "网页", "抓取", "正文"] },
   { name: "memory", namespace: "memory", connector: "memory-mcp", summary: "[Project Memory] View, create, replace, insert, delete, or rename durable cross-session project memory files (MEMORY.md, notes/, wiki/).", keywords: ["memory", "view", "create", "notes", "wiki", "search", "记忆", "笔记", "搜索"] },
+  { name: "settings_panel", namespace: "settings", connector: "settings-panel", summary: "Inspect effective Equaxis and Pi settings across 7 sections and 4 configuration layers.", keywords: ["settings", "settings_panel", "config", "panel", "设置", "配置", "面板"] },
   { name: "advisor_consult", namespace: "advisor", connector: "mcp-bridge", summary: "Prepare a redacted recommendation-only advisor request for risky decisions.", keywords: ["advisor", "review", "recommend", "risk", "建议", "审查"] },
   { name: "lsp_probe", namespace: "protocol", connector: "lsp-adapter", summary: "Run an LSP initialize/definition/diagnostics probe using memory or a configured stdio server.", keywords: ["lsp", "language", "definition", "diagnostics", "语言服务器"] },
   { name: "dap_probe", namespace: "protocol", connector: "dap-adapter", summary: "Launch or attach through DAP and inspect breakpoints, threads, stacks, scopes, variables, and session state.", keywords: ["dap", "debug", "breakpoint", "stack", "调试"] }
@@ -105,6 +106,18 @@ export function scoreScenarioBoost(tool, query, tokens) {
   }
   if (/goal|milestone|长期目标|里程碑|阻塞门/.test(query)) {
     if (tool.name === "goal_status" || tool.name === "goal_manage") return 4;
+  }
+  if (/web|internet|online|fetch|url|http|联网|网页|抓取|搜索/.test(query)) {
+    if (tool.name === "web_search" || tool.name === "web_crawl") return 4;
+  }
+  if (/todo|checklist|task|待办|任务清单|任务列表/.test(query)) {
+    if (tool.name === "todo_write" || tool.name === "task_update" || tool.name === "task_list") return 4;
+  }
+  if (/memory|remember|记忆|记住|偏好/.test(query)) {
+    if (tool.name === "memory") return 4;
+  }
+  if (/settings|config|设置|配置/.test(query)) {
+    if (tool.name === "settings_panel") return 4;
   }
   return 0;
 }
