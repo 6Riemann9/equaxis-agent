@@ -60,19 +60,19 @@ test("path-safety: blocks symlink targets escaping via intermediate symlink + ..
   const outLink = path.join(root, "sub", "out");
   fs.symlinkSync(outside, outLink, symlinkType);
 
-  // link -> sub/out/../ok.txt (lexical folding would drop `out/..` and miss `out` escape)
-  const linkFold = path.join(root, "link-fold");
-  fs.symlinkSync("sub/out/../ok.txt", linkFold, process.platform === "win32" ? "file" : undefined);
-
-  // link-bounce -> sub/out/../../sandbox/sub/ok.txt
-  const linkBounce = path.join(root, "link-bounce");
-  fs.symlinkSync("sub/out/../../sandbox/sub/ok.txt", linkBounce, process.platform === "win32" ? "file" : undefined);
+  const tryFileSymlink = (target, linkPath) => {
+    try {
+      fs.symlinkSync(target, linkPath, process.platform === "win32" ? "file" : undefined);
+      return true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err?.code !== "EPERM" && err?.code !== "EACCES")) throw err;
+      return false;
+    }
+  };
 
   // dangling-out -> non-existent directory outside sandbox
   const danglingOut = path.join(root, "sub", "dangling-out");
   fs.symlinkSync(path.join(outside, "missing-dir"), danglingOut, symlinkType);
-  const linkDanglingFold = path.join(root, "link-dangling-fold");
-  fs.symlinkSync("sub/dangling-out/../ok.txt", linkDanglingFold, process.platform === "win32" ? "file" : undefined);
 
   // escape-via-parent -> .. inside sub/ (escapes root when followed by another ..)
   const upToRoot = path.join(root, "sub", "up-to-root");
@@ -81,20 +81,28 @@ test("path-safety: blocks symlink targets escaping via intermediate symlink + ..
   // sibling alias pointing directly to root
   const siblingToRoot = path.join(base, "sandbox-sibling");
   fs.symlinkSync(root, siblingToRoot, symlinkType);
-  const linkViaSibling = path.join(root, "link-via-sibling");
-  fs.symlinkSync(path.join(siblingToRoot, "sub", "..", "sub", "ok.txt"), linkViaSibling, process.platform === "win32" ? "file" : undefined);
 
-  for (const target of [
-    linkFold,
-    "link-fold",
-    linkBounce,
-    "link-bounce",
-    linkDanglingFold,
-    "link-dangling-fold",
-    "sub/out/../ok.txt",
-    "sub/up-to-root/../ok.txt",
-    "link-via-sibling"
-  ]) {
+  const escapeTargets = ["sub/out/../ok.txt", "sub/up-to-root/../ok.txt"];
+
+  // link -> sub/out/../ok.txt (lexical folding would drop `out/..` and miss `out` escape)
+  const linkFold = path.join(root, "link-fold");
+  if (tryFileSymlink("sub/out/../ok.txt", linkFold)) escapeTargets.push(linkFold, "link-fold");
+
+  // link-bounce -> sub/out/../../sandbox/sub/ok.txt
+  const linkBounce = path.join(root, "link-bounce");
+  if (tryFileSymlink("sub/out/../../sandbox/sub/ok.txt", linkBounce)) escapeTargets.push(linkBounce, "link-bounce");
+
+  const linkDanglingFold = path.join(root, "link-dangling-fold");
+  if (tryFileSymlink("sub/dangling-out/../ok.txt", linkDanglingFold)) {
+    escapeTargets.push(linkDanglingFold, "link-dangling-fold");
+  }
+
+  const linkViaSibling = path.join(root, "link-via-sibling");
+  if (tryFileSymlink(path.join(siblingToRoot, "sub", "..", "sub", "ok.txt"), linkViaSibling)) {
+    escapeTargets.push("link-via-sibling");
+  }
+
+  for (const target of escapeTargets) {
     assert.throws(() => resolveSafeRealPath(target, root), /escapes sandbox root/, `resolveSafeRealPath should reject ${target}`);
     assert.throws(() => assertPathInsideBase(target, root), /escapes sandbox root/, `assertPathInsideBase should reject ${target}`);
   }

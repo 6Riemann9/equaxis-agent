@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
 import { executeInSandbox } from "#sandbox/executor";
 import { DEFAULT_EQUAXIS_CONFIG, loadEquaxisConfig } from "../src/equaxis-config.mjs";
@@ -765,6 +766,7 @@ function createExtHarness() {
 }
 
 test("Wave 2 extensions: willRetry guards, task-todos settle pending guard, sandbox session_start reset, web-crawler allowTunFakeIp, code-intelligence dynamic staleGuard, and empty CLI subcommands", async (t) => {
+  withIsolatedHome(t, "eq-w2-isolated-home-");
   const ws1 = fs.mkdtempSync(path.join(os.tmpdir(), "eq-w2-ws1-"));
   const ws2 = fs.mkdtempSync(path.join(os.tmpdir(), "eq-w2-ws2-"));
   t.after(() => {

@@ -812,6 +812,18 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("equaxis-main-chk-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).expect("create temp ws");
+        struct MainChkCleanup(std::path::PathBuf);
+        impl Drop for MainChkCleanup {
+            fn drop(&mut self) {
+                if let Ok(canon) = crate::path_guard::canonical_path(&self.0) {
+                    let project_data_dir =
+                        crate::checkpoint_engine::resolve_equaxis_project_data_dir(&canon);
+                    let _ = std::fs::remove_dir_all(&project_data_dir);
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = MainChkCleanup(tmp.clone());
         std::fs::write(tmp.join("hello.txt"), "v1\n").expect("write sample");
         let cwd = tmp.to_string_lossy().into_owned();
 
@@ -898,8 +910,6 @@ mod tests {
             std::fs::read_to_string(tmp.join("hello.txt")).unwrap(),
             "after\n"
         );
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

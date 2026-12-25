@@ -187,6 +187,8 @@ test("validateDreamCommand rejects invalid commands, forbidden targets, trivial 
     );
     assert.equal(symRel.ok, false);
     assert.equal(symRel.reason, "hallucinated_related_file");
+  } catch (err) {
+    if (process.platform !== "win32" || (err?.code !== "EPERM" && err?.code !== "EACCES")) throw err;
   } finally {
     if (fs.existsSync(escLink) || fs.lstatSync(escLink, { throwIfNoEntry: false })) {
       fs.unlinkSync(escLink);
@@ -462,9 +464,15 @@ test("runDreamCycle integrates guardrails, snapshots, history, full rollback, an
   fs.utimesSync(path.join(memRoot, "notes", "dup-pinned.md"), new Date(nowMs - 86_400_000), new Date(nowMs - 86_400_000));
   fs.utimesSync(path.join(memRoot, "notes", "dup-regular.md"), new Date(nowMs), new Date(nowMs));
 
-  // Add a symlink inside notes/ — snapshot must skip it
+  // Add a symlink inside notes/ — snapshot must skip it (Windows 非提权环境无 file symlink 权限时跳过该软链探测)
   const symlinkPath = path.join(memRoot, "notes", "skip-link.md");
-  fs.symlinkSync(path.join(memRoot, "notes", "pinned.md"), symlinkPath);
+  let skipLinkCreated = false;
+  try {
+    fs.symlinkSync(path.join(memRoot, "notes", "pinned.md"), symlinkPath);
+    skipLinkCreated = true;
+  } catch (err) {
+    if (process.platform !== "win32" || (err?.code !== "EPERM" && err?.code !== "EACCES")) throw err;
+  }
 
   appendTranscriptTurn(memRoot, {
     sessionId: "sess-real-1",
@@ -546,7 +554,9 @@ test("runDreamCycle integrates guardrails, snapshots, history, full rollback, an
   // Verify snapshot skipped the symlink
   const manifestPath = path.join(memRoot, DREAM_SNAPSHOTS_DIR, dreamRes.stats.snapshotId, "manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-  assert.equal(manifest.files.some((f) => f.relPath === "notes/skip-link.md"), false);
+  if (skipLinkCreated) {
+    assert.equal(manifest.files.some((f) => f.relPath === "notes/skip-link.md"), false);
+  }
 
   // Verify provenance tags on created Dream notes
   const verifiedContent = fs.readFileSync(path.join(memRoot, "wiki", "verified-dream.md"), "utf8");
@@ -644,10 +654,21 @@ test("rollbackDreamCycle never follows symlinks on restore or delete and prunes 
   const victimPath = path.join(memRoot, "notes", "victim.md");
   const origPath = path.join(memRoot, "notes", "orig.md");
   const createdPath = path.join(memRoot, "notes", "created.md");
-  fs.unlinkSync(origPath);
-  fs.symlinkSync(victimPath, origPath);
-  fs.unlinkSync(createdPath);
-  fs.symlinkSync(victimPath, createdPath);
+  const probeLink = path.join(memRoot, "notes", ".symlink-probe.md");
+  let fileSymlinksSupported = false;
+  try {
+    fs.symlinkSync(victimPath, probeLink);
+    fs.unlinkSync(probeLink);
+    fileSymlinksSupported = true;
+  } catch (err) {
+    if (process.platform !== "win32" || (err?.code !== "EPERM" && err?.code !== "EACCES")) throw err;
+  }
+  if (fileSymlinksSupported) {
+    fs.unlinkSync(origPath);
+    fs.symlinkSync(victimPath, origPath);
+    fs.unlinkSync(createdPath);
+    fs.symlinkSync(victimPath, createdPath);
+  }
 
   const rb = rollbackDreamCycle(memRoot, { cycleId: 1, now: () => baseMs + 1000 });
   assert.equal(rb.ok, true);
