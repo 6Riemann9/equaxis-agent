@@ -785,7 +785,8 @@ if (!cliArgsWithoutProfile.includes("--pi-help") && !cliArgsWithoutProfile.inclu
   ensureGitInfoExcludeRules(process.cwd(), { ownPackageRoot: packageRoot });
   ensureGitInfoExcludeRules(projectRoot, { ownPackageRoot: packageRoot });
 }
-const piChildArgs = [...titlePreloadArgs, resolvedPiEntry, "--no-extensions", ...extensionArgs, ...externalUiArgs, ...themeArgs, ...defaultToolArgs, ...modelArgs, ...forwardedCliArgs];
+const builtinMcpArgs = hasOption("--no-mcp") ? [] : ["--extension", "builtin:mcp", "--extension", "builtin:codemode"];
+const piChildArgs = [...titlePreloadArgs, resolvedPiEntry, "--no-extensions", ...builtinMcpArgs, ...extensionArgs, ...externalUiArgs, ...themeArgs, ...defaultToolArgs, ...modelArgs, ...forwardedCliArgs];
 const { launchPiChild } = await import("../src/cli-json-exit.mjs");
 process.exit(await launchPiChild(piChildArgs, {
   jsonMode: String(modeValue).toLowerCase() === "json",
