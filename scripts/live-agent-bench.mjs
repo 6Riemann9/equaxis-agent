@@ -206,7 +206,7 @@ export function parsePiJsonStream(rawStdout) {
   };
 }
 
-const READ_ONLY_HOST_BINARIES = Object.freeze(["fd", "fd.exe", "rg", "rg.exe"]);
+const READ_ONLY_HOST_BINARIES = Object.freeze(["fd", "fd.exe", "rg", "rg.exe", "busybox.exe", "busybox64u.exe"]);
 
 function copyReadOnlyProviderConfig(sourceEnv, isolatedAgentDir) {
   const hostAgentDir = resolveEquaxisAgentDir(undefined, sourceEnv);

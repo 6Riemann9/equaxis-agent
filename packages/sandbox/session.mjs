@@ -21,7 +21,9 @@ import {
   isMsysBashShell,
   resolveDefaultBashShell,
   resolveDefaultPowerShell,
+  resolveWindowsNativePosixShell,
   shouldEmitWindowsPowerShellHint,
+  wrapCommandForWindowsBusyBox,
   wrapCommandForWindowsSandboxPowerShell
 } from "./windows-shell-hints.mjs";
 
@@ -31,7 +33,9 @@ export {
   isMsysBashShell,
   resolveDefaultBashShell,
   resolveDefaultPowerShell,
+  resolveWindowsNativePosixShell,
   shouldEmitWindowsPowerShellHint,
+  wrapCommandForWindowsBusyBox,
   wrapCommandForWindowsSandboxPowerShell
 };
 
@@ -801,6 +805,7 @@ export function createSandboxSession(options = {}) {
         let runArgs;
         let rawCommand = false;
         let routedToSandboxPowerShell = false;
+        let routedToSandboxBusyBox = false;
         let routedPowerShellKind = "powershell";
         let isPowerShellCfg = false;
         let configuredPowerShellKind = "powershell";
@@ -832,29 +837,61 @@ export function createSandboxSession(options = {}) {
               winTier?.available &&
               (winTier?.engine === "windows-restricted-token" || winTier?.engine === "windows-appcontainer")
             ) {
-              const psCfg = resolveDefaultPowerShell({ env: mergedEnv, existsSyncImpl: effectiveExistsSync });
-              runCommand = psCfg.shell;
-              runArgs = [
-                ...(psCfg.args ?? ["-NoProfile", "-NonInteractive", "-Command"]),
-                wrapCommandForWindowsSandboxPowerShell(command)
-              ];
-              routedToSandboxPowerShell = true;
-              routedPowerShellKind = psCfg.kind;
+              const bbCfg = resolveWindowsNativePosixShell({
+                platform,
+                env: mergedEnv,
+                repoRoot: options.repoRoot,
+                existsSyncImpl: effectiveExistsSync
+              });
+              if (bbCfg) {
+                runCommand = bbCfg.shell;
+                runArgs = [...bbCfg.args, wrapCommandForWindowsBusyBox(command)];
+                if (!mergedEnv.LANG) mergedEnv.LANG = "C.UTF-8";
+                if (!mergedEnv.LC_ALL) mergedEnv.LC_ALL = "C.UTF-8";
+                if (!mergedEnv.PYTHONUTF8) mergedEnv.PYTHONUTF8 = "1";
+                routedToSandboxBusyBox = true;
+              } else {
+                const psCfg = resolveDefaultPowerShell({ env: mergedEnv, existsSyncImpl: effectiveExistsSync });
+                runCommand = psCfg.shell;
+                runArgs = [
+                  ...(psCfg.args ?? ["-NoProfile", "-NonInteractive", "-Command"]),
+                  wrapCommandForWindowsSandboxPowerShell(command)
+                ];
+                routedToSandboxPowerShell = true;
+                routedPowerShellKind = psCfg.kind;
+              }
             } else {
               runCommand = shellCfg.shell;
               runArgs = [...(shellCfg.args ?? ["-c"]), command];
             }
           } else if (platform === "win32" && isPowerShellCfg) {
             runCommand = shellCfg.shell;
-            // 若默认 bash 查找已回退到 PowerShell 且处于 os-sandbox，走同款包装与诊断通道；否则仅适配引号可执行路径
+            // 若默认 bash 查找已回退到 PowerShell 且处于 os-sandbox，优先尝试纯 Win32 busybox，否则走 PowerShell 包装
             const useSandboxPsWrapper = !hasCustomResolveShell && spec.tier === "os-sandbox";
-            const adaptedCommand = useSandboxPsWrapper
-              ? wrapCommandForWindowsSandboxPowerShell(command)
-              : adaptCommandForWindowsPowerShell(command);
-            runArgs = [...(shellCfg.args ?? ["-NoProfile", "-NonInteractive", "-Command"]), adaptedCommand];
-            if (useSandboxPsWrapper) {
-              routedToSandboxPowerShell = true;
-              routedPowerShellKind = configuredPowerShellKind;
+            const bbFallback = useSandboxPsWrapper
+              ? resolveWindowsNativePosixShell({
+                  platform,
+                  env: mergedEnv,
+                  repoRoot: options.repoRoot,
+                  existsSyncImpl: effectiveExistsSync
+                })
+              : null;
+            if (bbFallback) {
+              runCommand = bbFallback.shell;
+              runArgs = [...bbFallback.args, wrapCommandForWindowsBusyBox(command)];
+              if (!mergedEnv.LANG) mergedEnv.LANG = "C.UTF-8";
+              if (!mergedEnv.LC_ALL) mergedEnv.LC_ALL = "C.UTF-8";
+              if (!mergedEnv.PYTHONUTF8) mergedEnv.PYTHONUTF8 = "1";
+              routedToSandboxBusyBox = true;
+            } else {
+              const adaptedCommand = useSandboxPsWrapper
+                ? wrapCommandForWindowsSandboxPowerShell(command)
+                : adaptCommandForWindowsPowerShell(command);
+              runArgs = [...(shellCfg.args ?? ["-NoProfile", "-NonInteractive", "-Command"]), adaptedCommand];
+              if (useSandboxPsWrapper) {
+                routedToSandboxPowerShell = true;
+                routedPowerShellKind = configuredPowerShellKind;
+              }
             }
           } else {
             runCommand = shellCfg.shell;
@@ -862,11 +899,13 @@ export function createSandboxSession(options = {}) {
           }
         }
 
-        const effectiveShell = routedToSandboxPowerShell
-          ? (routedPowerShellKind || "powershell")
-          : isPowerShellCfg
-            ? (configuredPowerShellKind || "powershell")
-            : "bash";
+        const effectiveShell = routedToSandboxBusyBox
+          ? "busybox"
+          : routedToSandboxPowerShell
+            ? (routedPowerShellKind || "powershell")
+            : isPowerShellCfg
+              ? (configuredPowerShellKind || "powershell")
+              : "bash";
 
         // 准备阶段（resolveSpec / resolveShell / ensureProbe）结束后在真正 spawn 前二次检查取消信号
         if (signal?.aborted) {
@@ -989,8 +1028,17 @@ export function createSandboxSession(options = {}) {
   }
 
   function status() {
-    const defaultPs =
+    const winPosix =
       platform === "win32"
+        ? resolveWindowsNativePosixShell({
+            platform,
+            env: options.baseEnv ?? process.env,
+            repoRoot: options.repoRoot,
+            existsSyncImpl: options.existsSyncImpl
+          })
+        : null;
+    const defaultPs =
+      platform === "win32" && !winPosix
         ? resolveDefaultPowerShell({
             env: options.baseEnv ?? process.env,
             existsSyncImpl: options.existsSyncImpl
@@ -1001,9 +1049,11 @@ export function createSandboxSession(options = {}) {
       probeCached: Boolean(cachedProbe),
       probe: cachedProbe,
       kernelNetworkAllowlist: cachedKernelNetProbe,
-      windowsSandboxShell: defaultPs
-        ? describeWindowsSandboxShell({ platform, shellKind: defaultPs.kind, routedToPowerShell: true })
-        : null,
+      windowsSandboxShell: winPosix
+        ? describeWindowsSandboxShell({ platform, shellKind: "busybox", routedToPowerShell: false })
+        : defaultPs
+          ? describeWindowsSandboxShell({ platform, shellKind: defaultPs.kind, routedToPowerShell: true })
+          : null,
       proxy: proxy
         ? {
             running: proxy.running,

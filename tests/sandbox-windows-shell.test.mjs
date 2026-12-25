@@ -14,8 +14,11 @@ import {
   POWERSHELL_PARSER_ERROR_RE,
   POWERSHELL_SYNTAX_DIAGNOSTIC_HINT,
   WINDOWS_POWERSHELL_SANDBOX_NOTE,
+  buildWindowsSandboxBashToolMetadata,
   describeWindowsSandboxShell,
-  shouldEmitWindowsPowerShellHint
+  resolveWindowsNativePosixShell,
+  shouldEmitWindowsPowerShellHint,
+  wrapCommandForWindowsBusyBox
 } from "#sandbox/windows-shell-hints";
 import {
   adaptCommandForWindowsPowerShell,
@@ -693,4 +696,100 @@ test("P0-9: sandbox.ts sandbox_exec 遥测记录 Windows os-sandbox 路由后的
   assert.ok(routedEv, "expected sandbox_exec trace event");
   assert.equal(routedEv.data.shellUsed, expectedPsKind, "shellUsed must reflect actual routed PowerShell, not hardcoded bash");
   assert.equal(routedEv.data.routedToPowerShell, true);
+});
+
+test("Windows os-sandbox 检测到原生 Win32 busybox.exe 时优先直跑 POSIX sh（保留内核 ACL 隔离，零 PowerShell 提示）", async (t) => {
+  const root = createTempTree(t, "equaxis-win-busybox-");
+  const fakeAgentDir = path.join(root, "agent");
+  const fakeBb = touchFile(path.join(fakeAgentDir, "bin", "busybox.exe"), "stub");
+
+  // 1) 解析严格遵循显式 EQUAXIS_AGENT_DIR / EQUAXIS_HOME 隔离且支持 EQUAXIS_WIN_POSIX_SHELL=off 强制回退
+  const resolved = resolveWindowsNativePosixShell({
+    platform: "win32",
+    env: { EQUAXIS_AGENT_DIR: fakeAgentDir, PATH: "" }
+  });
+  assert.equal(resolved?.kind, "busybox");
+  assert.equal(path.resolve(resolved.shell), path.resolve(fakeBb));
+  assert.deepEqual(resolved.args, ["sh", "-c"]);
+
+  const disabled = resolveWindowsNativePosixShell({
+    platform: "win32",
+    env: { EQUAXIS_AGENT_DIR: fakeAgentDir, EQUAXIS_WIN_POSIX_SHELL: "off", PATH: "" }
+  });
+  assert.equal(disabled, null);
+
+  const isolatedEmpty = resolveWindowsNativePosixShell({
+    platform: "win32",
+    env: { EQUAXIS_HOME: path.join(root, "empty-home"), PATH: "" }
+  });
+  assert.equal(isolatedEmpty, null);
+
+  // 2) 元数据简洁不注入 PowerShell 5.1 禁忌清单，明确 Windows BusyBox 边界（$TMPDIR / 无管道测试），包装脚本追加尾等待防止 _P_OVERLAY 丢 stdout
+  const meta = buildWindowsSandboxBashToolMetadata(
+    { description: "Execute bash.", promptSnippet: "Run bash", promptGuidelines: ["base"] },
+    { platform: "win32", sandboxEnabled: true, defaultTier: "os-sandbox", shellKind: "busybox" }
+  );
+  assert.equal(meta.promptSnippet, "Execute shell commands (Windows BusyBox POSIX sh)");
+  assert.doesNotMatch(meta.description, /PowerShell 5\.1|Avoid POSIX-only/);
+  assert.equal(meta.promptGuidelines.length, 2);
+  assert.equal(meta.promptGuidelines[0], "base");
+  assert.match(meta.promptGuidelines[1], /\$TMPDIR/);
+  assert.equal(wrapCommandForWindowsBusyBox("git --version\r\n"), "git --version\n__eqx_rc=$?\nexit $__eqx_rc");
+
+  // 3) 若当前 Windows 宿主已安装真实 busybox.exe 与 equaxis-native.exe，跑真实内核沙箱集成校验
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const realBb = path.join(os.homedir(), ".equaxis", "agent", "bin", "busybox.exe");
+  if (process.platform !== "win32" || !fs.existsSync(realBb) || !resolveNativeAccelerator({ repoRoot }).available) {
+    return;
+  }
+
+  const ws = path.join(root, "live-ws");
+  const isoHome = path.join(root, "live-home");
+  const isoBin = path.join(isoHome, ".equaxis", "agent", "bin");
+  fs.mkdirSync(path.join(ws, "out"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "out", "stage1.txt"), "keep\n", "utf8");
+  fs.mkdirSync(isoBin, { recursive: true });
+  fs.copyFileSync(realBb, path.join(isoBin, "busybox.exe"));
+  fs.writeFileSync(path.join(ws, ".env"), "SECRET=keep\n", "utf8");
+
+  const session = createSandboxSession({
+    platform: "win32",
+    repoRoot,
+    baseEnv: { ...process.env, EQUAXIS_HOME: isoHome, EQUAXIS_AGENT_DIR: path.join(isoHome, ".equaxis", "agent") }
+  });
+  t.after(() => session.dispose());
+
+  const events = [];
+  const ops = session.createPiBashOperations({
+    resolveSpec: (cwd) =>
+      createSandboxSpec({
+        cwd,
+        projectRoot: ws,
+        tier: "os-sandbox",
+        writablePaths: [ws],
+        readOnlyPaths: [ws],
+        protectedPaths: [".env"],
+        network: "allowlist"
+      }),
+    onExecutionEvent: (ev) => events.push(ev)
+  });
+
+  const chunks = [];
+  const okRes = await ops.exec(
+    "node - <<'EOF'\nconst fs = require('fs');\nfs.writeFileSync('out/stage3.json', '{\"ok\":true}');\nconsole.log('BB_LIVE_OK');\nEOF",
+    ws,
+    { onData: (b) => chunks.push(b.toString("utf8")) }
+  );
+  assert.equal(okRes.exitCode, 0);
+  assert.equal(okRes.effectiveShell, "busybox");
+  assert.equal(okRes.routedToPowerShell, false);
+  assert.match(chunks.join(""), /BB_LIVE_OK/);
+  assert.equal(fs.readFileSync(path.join(ws, "out", "stage3.json"), "utf8"), "{\"ok\":true}");
+  assert.equal(events[0]?.effectiveShell, "busybox");
+  assert.equal(events[0]?.routedToPowerShell, false);
+
+  // 内核 NTFS DENY ACL 对 .env 写入必须继续硬拦截
+  const denyRes = await ops.exec("echo PWNED > .env", ws, {});
+  assert.notEqual(denyRes.exitCode, 0);
+  assert.equal(fs.readFileSync(path.join(ws, ".env"), "utf8"), "SECRET=keep\n");
 });

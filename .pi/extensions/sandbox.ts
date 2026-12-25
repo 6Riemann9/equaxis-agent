@@ -16,6 +16,7 @@ import {
   listSshHosts,
   normalizeTunFakeIpMode,
   resolveDefaultPowerShell,
+  resolveWindowsNativePosixShell,
   sanitizeToolSubprocessEnv
 } from "#sandbox";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
@@ -608,7 +609,11 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       effectiveTier = tierOverride ?? cfg.defaultTier ?? "os-sandbox";
     }
     const sandboxEnabled = effectiveTier !== "host";
-    const shellKind = process.platform === "win32" ? resolveDefaultPowerShell().kind : undefined;
+    const shellKind =
+      process.platform === "win32"
+        ? (resolveWindowsNativePosixShell({ platform: process.platform, env: process.env, repoRoot: REPO_ROOT })?.kind ??
+            resolveDefaultPowerShell().kind)
+        : undefined;
     const statusText =
       isZenMode && !tierOverride && rawExecEnv !== "ssh" && rawExecEnv !== "cloud"
         ? "sbx:off(zen)"
