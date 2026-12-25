@@ -119,7 +119,9 @@ try {
     await byId("composer-send-btn").click();
     await page.getByText("EQ-" + nonce, { exact: true }).first().waitFor({ timeout: 80000 });
     await byId("composer-stop-btn").waitFor({ state: "hidden" });
-    await byId("assistant-msg-usage-pill").first().waitFor();
+    const metaInfo = byId("assistant-msg-meta-info").first();
+    await metaInfo.waitFor();
+    assert.match((await metaInfo.getAttribute("title")) ?? "", /\btok\b/i, "Assistant usage metadata is missing");
     await openSettings("usage");
     await page.locator('[data-testid="usage-chat"]:not([data-tokens="0"])').waitFor();
     const tokens = Number(await byId("usage-chat").getAttribute("data-tokens"));

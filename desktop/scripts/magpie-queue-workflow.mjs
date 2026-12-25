@@ -34,10 +34,19 @@ export async function checkQueue({ page, byId, openSettings, cwd, agent, model }
   await page.keyboard.press("Tab");
   const toggle = byId("queue-recovery-setting").getByRole("switch");
   assert.ok(await toggle.evaluate(el => document.activeElement === el), "Search lost keyboard focus");
-  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  assert.equal(await toggle.getAttribute("aria-checked"), "true");
   await toggle.press("Space");
-  await page.waitForFunction(async () =>
-    (await window.equaxis.settingsGet()).code.recoverTextQueueOnReload === true);
+  await page.waitForFunction(async () => {
+    const sw = document.querySelector('[data-testid="queue-recovery-setting"] [role="switch"]');
+    return sw?.getAttribute("aria-checked") === "false" && !sw?.hasAttribute("disabled") &&
+      (await window.equaxis.settingsGet()).code.recoverTextQueueOnReload === false;
+  });
+  await toggle.press("Space");
+  await page.waitForFunction(async () => {
+    const sw = document.querySelector('[data-testid="queue-recovery-setting"] [role="switch"]');
+    return sw?.getAttribute("aria-checked") === "true" && !sw?.hasAttribute("disabled") &&
+      (await window.equaxis.settingsGet()).code.recoverTextQueueOnReload === true;
+  });
   await page.keyboard.press("Escape");
 
   const file = path.join(cwd, "sample.txt");
@@ -62,13 +71,15 @@ export async function checkQueue({ page, byId, openSettings, cwd, agent, model }
   await editor.fill(prompt(first));
   await editor.press("Enter");
   await hold("editing");
-  assert.equal(await queuedCount(), 2);
+  await page.waitForFunction(async () =>
+    (await window.equaxis.sessionPendingQueuesGet())
+      .reduce((count, row) => count + row.snapshot.items.length, 0) === 2);
   await byId("queue-toggle-pause").click();
   await byId("sidebar-new-session-btn").click();
   await dock.waitFor({ state: "hidden" });
   await controls("sidebar-bg-locate-").first().click();
   await dock.waitFor();
-  await approval.getByRole("button", { name: /拒绝|Deny/ }).first().click();
+  await approval.getByRole("button", { name: /^(?:拒绝|Deny)$/ }).first().click();
   await hold("denied");
   await byId("composer-stop-btn").waitFor({ state: "hidden", timeout: 60000 });
   assert.equal(userMessages().length, 1);
