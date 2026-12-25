@@ -10,7 +10,10 @@ import {
 
 const REVIEW = "equaxis-independent-review";
 const RETRY = "equaxis-verification-retry";
+const CHECK_NOTICE = "equaxis-repair-check";
 const UNVERIFIED = "equaxis-review-incomplete";
+const AUTO_REVIEW_MIN_FILES = 3;
+const AUTO_REVIEW_MIN_LINES = 120;
 const DIFF = /(?:^|\n)diff --git [^\n]+\n/;
 const STUB = /(?:#|\/\/|\/\*|--)\s*(?:TODO|FIXME|XXX|HACK|stub\b|not (?:yet )?(?:implemented|correct))|\b(?:raise\s+NotImplementedError|todo!\s*\(|unimplemented!\s*\(|throw\s+new\s+Error\s*\(\s*["']not implemented)/i;
 const LIMIT = 18000;
@@ -318,7 +321,11 @@ export function decideReview(event, cwd) {
       return {action:"verdict",issues,check,critic,reviews,checks};
   }
   const previous = notes.findLast(m => m.customType === REVIEW);
+  const previousCheck = notes.findLast(m => m.customType === CHECK_NOTICE);
   const issues = completionIssues(run, cwd);
+  if (!blind && previousCheck && !previous) {
+    return issues.length ? { action: "unverified", issues } : { action: "done" };
+  }
   if (!previous) {
     if (/(?:不要|不用|禁止|别).{0,8}(?:子代理|子\s*agent|额外审查|额外调用)|(?:no|without|avoid|don't use|do not use)\s+(?:sub[- ]?agents?|extra (?:models?|review))/i.test(run.prompt)) return skip;
     if (blind) {
@@ -390,6 +397,54 @@ export function reviewRouteSignals(patch) {
     else if (hunk && /^[+-]/.test(line)) lines++;
   }
   return {files:files.size,lines};
+}
+
+/**
+ * 统一量测本次变更的真实影响规模（兼容 git diff 与无 git 仓库下的工具编辑 JSON 证据）。
+ */
+export function measurePatchScope(run) {
+  const { patch } = evidence(run);
+  if (DIFF.test(patch)) return reviewRouteSignals(patch);
+  try {
+    const items = JSON.parse(patch);
+    if (!Array.isArray(items)) return { files: 0, lines: 0 };
+    const files = new Set();
+    let lines = 0;
+    for (const item of items) {
+      if (item?.priorDiff && DIFF.test(item.priorDiff)) {
+        const sub = reviewRouteSignals(item.priorDiff);
+        lines += sub.lines;
+        continue;
+      }
+      if (item?.path) files.add(String(item.path));
+      if (typeof item?.patch === "string") {
+        lines += item.patch.split(/\r?\n/).filter((l) => /^[+-](?![+-]{2})/.test(l)).length;
+        continue;
+      }
+      if (typeof item?.changed === "string" || typeof item?.before === "string") {
+        const beforeLines = new Set(String(item.before ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+        const changedLines = String(item.changed ?? "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        const added = changedLines.filter((l) => !beforeLines.has(l)).length;
+        const removed = [...beforeLines].filter((l) => !changedLines.includes(l)).length;
+        lines += added + removed;
+      }
+      if (item?.astRename?.files) {
+        for (const f of item.astRename.files) files.add(String(f));
+        lines += item.astRename.files.length * 4;
+      }
+    }
+    return { files: files.size, lines };
+  } catch {
+    // catch-ok: 非结构化 patch 退回保守零统计，交由上层策略处理
+    return { files: 0, lines: 0 };
+  }
+}
+
+export function resolveReviewMode(options = {}, env = process.env) {
+  const raw = String(options?.mode ?? env?.EQUAXIS_REPAIR_REVIEW ?? "auto").trim().toLowerCase();
+  if (raw === "0" || raw === "off" || raw === "false") return "off";
+  if (raw === "always" || raw === "strict") return "always";
+  return "auto";
 }
 
 /** Select for this request only. Never change ctx.model, the active provider or credentials. */
@@ -543,8 +598,9 @@ export async function reviewRepair(event, ctx, signal, onDiscarded, options = {}
   }
   const blind = action === "blind";
   const mode = blind ? "double-blind" : "independent";
+  const reviewMode = resolveReviewMode(options, process.env);
   const checks = blind ? {project:issues.length?"pending":"passed",review:"pending",oracle:"pending",execution:"pending"} : undefined;
-  const enabled = ctx.model && ctx.modelRegistry?.streamSimple && process.env.EQUAXIS_REPAIR_REVIEW !== "0";
+  const enabled = ctx.model && ctx.modelRegistry?.streamSimple && reviewMode !== "off";
   if (blind) {
     if (!enabled) issues.push("独立模型调用不可用或已关闭。");
     if (!existsSync(lockedCli())) issues.push("需要在用户技能目录安装完整的 test-catalog。");
@@ -561,6 +617,28 @@ export async function reviewRepair(event, ctx, signal, onDiscarded, options = {}
   ].join(" ");
   if (action === "retry") {
     return note(RETRY,["Completion check still open.",...issues,instruction].join("\n"),{marker});
+  }
+  // 默认自适应（auto）策略：
+  // 1) 客观硬红线未满足（测试失败/新增 TODO/零验证/未查 shell diff）-> 零 LLM 成本直接轻量提醒 1 次；
+  // 2) 客观检查全绿且改动聚焦（<3 文件且 <120 行）-> 直接放行，不强加外部 LLM 审查税；
+  // 3) 跨多文件或大改动（>=3 文件或 >=120 行）-> 自动拉起独立 critic 复核。
+  if (!blind && reviewMode === "auto") {
+    if (issues.length > 0) {
+      return note(
+        CHECK_NOTICE,
+        [
+          "Completion check found open item(s):",
+          ...issues,
+          "Resolve or verify the item(s) directly, or state clearly what remains unverified, then conclude."
+        ].join("\n"),
+        { mode: "deterministic-check", issues }
+      );
+    }
+    const scope = measurePatchScope(decision.run);
+    if (scope.files < AUTO_REVIEW_MIN_FILES && scope.lines < AUTO_REVIEW_MIN_LINES) {
+      options?.onSkipped?.({ reason: "small_verified_patch", scope });
+      return;
+    }
   }
   if (!enabled) {
     return decision.fallback;

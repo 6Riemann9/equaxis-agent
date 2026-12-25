@@ -39,7 +39,7 @@ import {
   extractTurnEndAnchors,
   normalizeCompactionFileOps
 } from "../../src/pi-kernel-adapter.mjs";
-import { isDoubleBlindRequest, isRepairTask, projectRepairContext, repairBrief, testResult } from "../../src/repair-context.mjs";
+import { isDoubleBlindRequest, projectRepairContext, testResult } from "../../src/repair-context.mjs";
 import { BLIND_REVIEW, blindBrief, freezeTools } from "../../src/double-blind.mjs";
 import { reviewRepair, skipHistory } from "../../src/repair-review.mjs";
 import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
@@ -147,22 +147,46 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
     const overflow = totalBytes > effectiveByteLimit || lines.length > effectiveLineLimit;
     const details = (event.details ?? {}) as Record<string, any>;
     const source = /\.[cm]?[jt]sx?$/i;
+    const binaryOfficeDoc = /\.(?:xlsx?|docx?|pptx?|pdf)$/i;
+    const largeTabularDoc = /\.(?:csv|tsv|jsonl|ndjson)$/i;
     let hint = "";
-    if (!event.isError && !details.codeGraphHintAttached && (overflow || details.truncation?.truncated)) {
+    let hintKind: "codeGraph" | "document" | "" = "";
+    if (!details.documentHintAttached && toolName === "read") {
+      const file = String((event.input as { path?: string })?.path ?? "");
+      const isBinaryOffice = binaryOfficeDoc.test(file);
+      const isLargeTable = !event.isError && largeTabularDoc.test(file) && (overflow || details.truncation?.truncated);
+      if (isBinaryOffice || isLargeTable) {
+        const active = pi.getActiveTools?.() ?? [];
+        hint = active.includes("document_inspect") || active.includes("document_query")
+          ? "Use document_inspect / document_query for structured queries on Office/PDF or large tabular files."
+          : 'Use tool_search("document") -> document_inspect / document_query for Office/PDF or large tabular files.';
+        hintKind = "document";
+      }
+    }
+    if (!hint && !event.isError && !details.codeGraphHintAttached && (overflow || details.truncation?.truncated)) {
       const file = String((event.input as { path?: string })?.path ?? "");
       if (toolName === "read" && source.test(file) && !(lines.length < 3 && /^\s*[{[]/.test(extracted.text))) {
         const active = pi.getActiveTools?.() ?? [];
         hint = active.includes("code_graph_query") && active.includes("ast_inspect")
           ? "Use code_graph_query and ast_inspect to locate references."
           : 'Locate references via tool_search("code_graph_query ast_inspect").';
+        hintKind = "codeGraph";
       }
       if ((toolName === "grep" || toolName === "grep_batch") && overflow) {
         const files = new Set(lines.map(line => line.match(/^(.+?\.[cm]?[jt]sx?)(?=[:\-]\d+)/i)?.[1]).filter(Boolean));
-        if (files.size >= 3) hint = 'Try code_graph_query(kind="impact") or preview ast_rename(scope="workspace").';
+        if (files.size >= 3) {
+          hint = 'Try code_graph_query(kind="impact") or preview ast_rename(scope="workspace").';
+          hintKind = "codeGraph";
+        }
       }
     }
     if (!overflow) return hint ? {
-      content: [...event.content, { type: "text" as const, text: hint }], details: { ...details, codeGraphHintAttached: true }
+      content: [...event.content, { type: "text" as const, text: hint }],
+      details: {
+        ...details,
+        ...(hintKind === "codeGraph" ? { codeGraphHintAttached: true } : {}),
+        ...(hintKind === "document" ? { documentHintAttached: true } : {})
+      }
     } : undefined;
 
     const safeId = sanitizeToolCallId(event.toolCallId);
@@ -223,7 +247,8 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
       details: {
         ...(event.details && typeof event.details === "object" ? event.details : {}),
         contextHygieneSpilled: true,
-        ...(hint ? { codeGraphHintAttached: true } : {}),
+        ...(hint && hintKind === "codeGraph" ? { codeGraphHintAttached: true } : {}),
+        ...(hint && hintKind === "document" ? { documentHintAttached: true } : {}),
         ...(equaxisTestVerdict ? { equaxisTestVerdict } : {}),
         spilledOutputPath: absPath,
         spilledRelPath: relPath,
@@ -417,14 +442,14 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
   pi.on("before_agent_start", (event) => {
     cancelReview();
     const prompt = beforeAgentStartUserText(event);
-    const repair = isRepairTask(prompt);
-    const brief = isDoubleBlindRequest(prompt) ? blindBrief : repairBrief;
+    // 普通任务不再按关键字正则盲目注入 repairBrief，把规划与验证节奏还给模型；仅显式双盲与压缩后复诵注入
+    const blind = isDoubleBlindRequest(prompt);
     const reciteText = recite ? buildPostCompactReciteText() : "";
     recite = false;
-    if (!reciteText && !repair) return;
+    if (!reciteText && !blind) return;
     return buildBeforeAgentStartMessageResult(
       reciteText ? COMPACT_DIRECTIVE_CUSTOM_TYPE : "equaxis-repair-brief",
-      [repair ? brief : "", reciteText].filter(Boolean).join("\n\n")
+      [blind ? blindBrief : "", reciteText].filter(Boolean).join("\n\n")
     );
   });
 

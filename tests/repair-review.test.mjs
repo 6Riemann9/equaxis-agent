@@ -129,7 +129,7 @@ test("P0-13: reviewRepair enforces internal LLM timeout without external signal 
     }
   };
   const started = Date.now();
-  const res = await reviewRepair(event(...edit, ...passed), hangingCtx, undefined, undefined, { timeoutMs: 45 });
+  const res = await reviewRepair(event(...edit, ...passed), hangingCtx, undefined, undefined, { timeoutMs: 45, mode: "always" });
   const elapsed = Date.now() - started;
   assert.ok(elapsed < 1000, `reviewRepair should time out promptly, took ${elapsed}ms`);
   assert.equal(res?.customType, "equaxis-independent-review");
@@ -147,7 +147,7 @@ test("P0-13: reviewRepair enforces internal LLM timeout without external signal 
     hangingCtx,
     externalAbort.signal,
     (reviews) => { discarded = reviews; },
-    { timeoutMs: 5000 }
+    { timeoutMs: 5000, mode: "always" }
   );
   assert.equal(abortedRes, undefined);
   assert.ok(Array.isArray(discarded) && discarded.length === 2);
@@ -249,6 +249,7 @@ test("reviewRepair settles cleanly when deterministic checks pass and independen
 
   let passedMeta = null;
   const passRes = await reviewRepair(event(...edit, ...passed), makeCtx("pass"), undefined, undefined, {
+    mode: "always",
     onPassed: (reviews, critic) => {
       passedMeta = { reviews, critic };
     }
@@ -257,12 +258,12 @@ test("reviewRepair settles cleanly when deterministic checks pass and independen
   assert.equal(passedMeta?.critic?.verdict, "pass");
   assert.equal(passedMeta?.reviews?.length, 2);
 
-  // Even if critic says pass, open deterministic issues (e.g. missing post-edit test) still trigger review
-  const untestedRes = await reviewRepair(event(...edit), makeCtx("pass"));
+  // Even if critic says pass, open deterministic issues (e.g. missing post-edit test) still trigger review in always mode
+  const untestedRes = await reviewRepair(event(...edit), makeCtx("pass"), undefined, undefined, { mode: "always" });
   assert.equal(untestedRes?.customType, "equaxis-independent-review");
 
   // If critic flags a flaw (verdict=revise), reviewRepair escalates with critic finding + challenge
-  const reviseRes = await reviewRepair(event(...edit, ...passed), makeCtx("revise"));
+  const reviseRes = await reviewRepair(event(...edit, ...passed), makeCtx("revise"), undefined, undefined, { mode: "always" });
   assert.equal(reviseRes?.customType, "equaxis-independent-review");
   assert.match(reviseRes.content, /Missed edge case on empty input/);
   assert.match(reviseRes.content, /check boundary input/);
@@ -296,6 +297,7 @@ test("reviewRepair settles cleanly when deterministic checks pass and independen
   let shortCircuitMeta = null;
   const t0 = Date.now();
   const scRes = await reviewRepair(event(...edit, ...passed), fastCriticHangingChallengeCtx, undefined, undefined, {
+    mode: "always",
     timeoutMs: 5000,
     onPassed: (reviews, critic) => {
       shortCircuitMeta = { reviews, critic };
@@ -305,6 +307,63 @@ test("reviewRepair settles cleanly when deterministic checks pass and independen
   assert.ok(Date.now() - t0 < 1000, "should settle immediately on critic pass instead of waiting for challenge timeout");
   assert.equal(challengeSignal?.aborted, true);
   assert.equal(shortCircuitMeta?.reviews?.[1]?.stop, "skipped_on_pass");
+});
+
+test("default auto mode skips LLM review for small verified patches, surfaces deterministic issues at 0 LLM cost, and auto-invokes critic on multi-file changes", async () => {
+  let llmCalls = 0;
+  const countingCtx = {
+    cwd: process.cwd(),
+    model: { provider: "mock", id: "mock-1" },
+    modelRegistry: {
+      streamSimple(_model, context) {
+        llmCalls += 1;
+        const isCritic = String(context?.systemPrompt ?? "").includes("independent critic");
+        const payload = isCritic
+          ? JSON.stringify({ verdict: "pass", finding: "Multi-file patch is sound." })
+          : JSON.stringify({ case: "edge", test: "assert(true)" });
+        return {
+          result: async () => ({
+            provider: "mock",
+            model: "mock-1",
+            stopReason: "stop",
+            usage: { input: 10, output: 10, totalTokens: 20 },
+            content: [{ type: "text", text: payload }]
+          })
+        };
+      }
+    }
+  };
+
+  // 1) Small verified single-file edit settles immediately with ZERO LLM review calls
+  let skippedInfo = null;
+  const smallOk = await reviewRepair(event(...edit, ...passed), countingCtx, undefined, undefined, {
+    onSkipped: (info) => { skippedInfo = info; }
+  });
+  assert.equal(smallOk, undefined);
+  assert.equal(llmCalls, 0);
+  assert.equal(skippedInfo?.reason, "small_verified_patch");
+
+  // 2) Small edit with open deterministic issue (no test run) returns lightweight deterministic notice at 0 LLM cost, and resolves cleanly once fixed
+  const openRes = await reviewRepair(event(...edit), countingCtx);
+  assert.equal(openRes?.customType, "equaxis-repair-check");
+  assert.equal(llmCalls, 0);
+  const checkNote = { role: "custom", customType: "equaxis-repair-check", details: { issues: ["x"] } };
+  assert.equal(decideReview(event(...edit, checkNote, ...passed)).action, "done");
+  assert.equal(decideReview(event(...edit, checkNote)).action, "unverified");
+
+  // 3) Multi-file (>=3 files) verified patch automatically escalates to independent critic
+  const multiEdits = [
+    ...pair("e1", { path: "src/a.mjs", edits: [{ oldText: "1", newText: "2" }] }, "ok"),
+    ...pair("e2", { path: "src/b.mjs", edits: [{ oldText: "1", newText: "2" }] }, "ok"),
+    ...pair("e3", { path: "src/c.mjs", edits: [{ oldText: "1", newText: "2" }] }, "ok")
+  ];
+  let multiPassed = null;
+  const multiRes = await reviewRepair(event(...multiEdits, ...passed), countingCtx, undefined, undefined, {
+    onPassed: (reviews, critic) => { multiPassed = { reviews, critic }; }
+  });
+  assert.equal(multiRes, undefined);
+  assert.ok(llmCalls >= 1, "multi-file patch should automatically invoke independent critic");
+  assert.equal(multiPassed?.critic?.verdict, "pass");
 });
 
 test("completionIssues accepts clean post-edit executable verification on standalone workspaces without a test suite, but requires project tests when a suite exists", (t) => {
