@@ -835,3 +835,87 @@ rl.on("line", (line) => {
   assert.ok(hangRes.error, "active prompt must reject when setMode kills runner");
   assert.match(hangRes.error.message, /mode changed/i);
 });
+
+test("createAcpServer drains trailing agent_settled after session/cancel so follow-up prompt is not swallowed", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-cancel-drain-"));
+  const mockPiPath = path.join(tempDir, "mock-pi-cancel-drain.mjs");
+  fs.writeFileSync(
+    mockPiPath,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  if (cmd.type === "abort") {
+    emit({ type: "response", id: cmd.id, command: "abort", success: true, data: {} });
+    // Delay the trailing agent_settled from the cancelled turn to simulate real Pi RPC shutdown
+    setTimeout(() => emit({ type: "agent_settled", aborted: true }), 120);
+    return;
+  }
+  if (cmd.type === "prompt") {
+    emit({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } });
+    if (cmd.message === "slow") {
+      emit({ type: "agent_start" });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "started" } });
+      return;
+    }
+    if (cmd.message === "followup") {
+      setTimeout(() => {
+        emit({ type: "agent_start" });
+        emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "FOLLOWUP_OK" } });
+        emit({ type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+        emit({ type: "agent_settled", aborted: false });
+      }, 40);
+    }
+    return;
+  }
+  emit({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} });
+});
+`,
+    "utf8"
+  );
+
+  let resolveStarted;
+  const slowStarted = new Promise((r) => { resolveStarted = r; });
+  const chunks = [];
+  const server = createAcpServer({
+    cliPath: mockPiPath,
+    onNotification: (note) => {
+      const txt = note?.params?.update?.content?.text;
+      if (txt === "started") resolveStarted();
+      if (txt) chunks.push(txt);
+    }
+  });
+  t.after(async () => {
+    await server.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+  const s = await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: tempDir } });
+  const sid = s.result.sessionId;
+
+  const slowP = server.handleMessage({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "session/prompt",
+    params: { sessionId: sid, prompt: [{ type: "text", text: "slow" }] }
+  });
+  await slowStarted;
+  await server.handleMessage({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: sid } });
+  const cancelRes = await slowP;
+  assert.deepEqual(cancelRes, { jsonrpc: "2.0", id: 3, result: { stopReason: "cancelled" } });
+
+  // Immediately fire follow-up prompt before the delayed agent_settled(aborted:true) arrives
+  const followRes = await server.handleMessage({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "session/prompt",
+    params: { sessionId: sid, prompt: [{ type: "text", text: "followup" }] }
+  });
+  assert.deepEqual(followRes, { jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } });
+  assert.ok(chunks.includes("FOLLOWUP_OK"), `Follow-up response was swallowed: ${JSON.stringify(chunks)}`);
+});
