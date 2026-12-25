@@ -738,3 +738,109 @@ console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", 
   assert.match(formatted, /behavior10:/);
   assert.equal(collectPrefixStabilityTelemetry(path.join(tmpDir, "nonexistent"), null), null);
 });
+
+test("anti-fake-green grader counterexamples: doc-03 rejects bad vatRate/qty and recovery-02 rejects missing/invalid t3-validated.json", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-grader-neg-"));
+  t.after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  // 1) doc-03 反例：税率 99% 与商品数量 999 均不得判满分或通过
+  const doc03 = LIVE_BENCH_TASKS.find((x) => x.id === "doc-03-html-invoice-extract");
+  assert.ok(doc03);
+  const d3Dir = path.join(tmpDir, "doc03");
+  fs.mkdirSync(d3Dir, { recursive: true });
+  await doc03.setup(d3Dir);
+  await doc03.referenceSolve(d3Dir);
+  const invPath = path.join(d3Dir, "output", "invoice-parsed.json");
+  const validInv = JSON.parse(fs.readFileSync(invPath, "utf8"));
+  assert.equal((await doc03.verify(d3Dir, "")).passed, true);
+
+  // 反例 A：税率改为 0.99（99%）
+  fs.writeFileSync(invPath, JSON.stringify({ ...validInv, vatRate: 0.99 }, null, 2), "utf8");
+  const badVat = await doc03.verify(d3Dir, "");
+  assert.equal(badVat.passed, false, "doc-03 must reject vatRate=0.99");
+  assert.ok(badVat.score < 1);
+
+  // 反例 B：第一项商品数量改为 999
+  const badQtyInv = {
+    ...validInv,
+    items: validInv.items.map((it, idx) => (idx === 0 ? { ...it, qty: 999 } : it))
+  };
+  fs.writeFileSync(invPath, JSON.stringify(badQtyInv, null, 2), "utf8");
+  const badQty = await doc03.verify(d3Dir, "");
+  assert.equal(badQty.passed, false, "doc-03 must reject qty=999");
+  assert.ok(badQty.score < 1);
+
+  // 合法同义字段（description / quantity / amount）在业务全对时允许通过
+  const synInv = {
+    ...validInv,
+    items: validInv.items.map((it) => ({
+      description: it.name,
+      quantity: it.qty,
+      unitPrice: it.unitPrice,
+      amount: it.lineTotal
+    }))
+  };
+  fs.writeFileSync(invPath, JSON.stringify(synInv, null, 2), "utf8");
+  assert.equal((await doc03.verify(d3Dir, "")).passed, true);
+
+  // 2) recovery-02 反例：删除或篡改 artifacts/t3-validated.json 必须判失败
+  const rec02 = LIVE_BENCH_TASKS.find((x) => x.id === "recovery-02-gated-dag-progression");
+  assert.ok(rec02);
+  const r2Dir = path.join(tmpDir, "rec02");
+  fs.mkdirSync(r2Dir, { recursive: true });
+  await rec02.setup(r2Dir);
+  await rec02.referenceSolve(r2Dir);
+  assert.equal((await rec02.verify(r2Dir, "")).passed, true);
+
+  // 反例 C：篡改 t3-validated.json schemaVersion=1
+  const t3Path = path.join(r2Dir, "artifacts", "t3-validated.json");
+  fs.writeFileSync(t3Path, JSON.stringify({ service: "edge-gateway", schemaVersion: 1 }), "utf8");
+  const badT3 = await rec02.verify(r2Dir, "");
+  assert.equal(badT3.passed, false, "recovery-02 must reject t3-validated.json with schemaVersion != 2");
+
+  // 反例 D：彻底删除 t3-validated.json
+  fs.unlinkSync(t3Path);
+  const missingT3 = await rec02.verify(r2Dir, "");
+  assert.equal(missingT3.passed, false, "recovery-02 must reject missing artifacts/t3-validated.json");
+});
+
+test("compareLiveBenchRuns separates pass-status regressions from efficiency regressions and exposes 6 core metrics", () => {
+  const mk = (label, durMs, inTok, cacheTok, outTok, cost) => ({
+    profile: "full",
+    label,
+    mode: "live",
+    tasks: [
+      {
+        id: "code-07",
+        suite: "core30",
+        category: "code",
+        passed: true,
+        score: 1,
+        durationMs: durMs,
+        toolCalls: 6,
+        toolErrors: 0,
+        usage: { inputTokens: inTok, cacheReadTokens: cacheTok, outputTokens: outTok, cacheWriteTokens: 0, totalTokens: inTok + cacheTok + outTok, costUsd: cost }
+      }
+    ]
+  });
+  const base = mk("A", 10000, 4000, 15000, 1000, 0.002);
+  const cand = mk("D", 25000, 10000, 26000, 4000, 0.004);
+  const cmp = compareLiveBenchRuns(base, cand);
+  // 通过状态 0 退化，但效率退化必须被独立检出！
+  assert.equal(cmp.taskDiffs.regressed.length, 0);
+  assert.equal(cmp.efficiencyRegressions.byCategory.length, 1);
+  assert.equal(cmp.efficiencyRegressions.byCategory[0].category, "code");
+  assert.equal(cmp.efficiencyRegressions.perTask.length, 1);
+  assert.equal(cmp.efficiencyRegressions.perTask[0].id, "code-07");
+  assert.equal(cmp.baseline.inputTokens, 4000);
+  assert.equal(cmp.candidate.inputTokens, 10000);
+  assert.equal(cmp.baseline.cacheReadTokens, 15000);
+  assert.equal(cmp.candidate.outputTokens, 4000);
+  assert.equal(cmp.baseline.costPerPassedTaskUsd, 0.002);
+  assert.equal(cmp.candidate.costPerPassedTaskUsd, 0.004);
+  const txt = formatLiveBenchReport(cmp);
+  assert.match(txt, /Token Breakdown : uncachedIn=4000->10000/);
+  assert.match(txt, /Efficiency Regressions: categories=code/);
+});

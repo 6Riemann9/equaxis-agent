@@ -702,8 +702,12 @@ function normalizeRunMetrics(run) {
     toolCalls: Number.isFinite(Number(summary.toolCalls)) ? Number(summary.toolCalls) : derived.toolCalls,
     toolErrors: Number.isFinite(Number(summary.toolErrors)) ? Number(summary.toolErrors) : derived.toolErrors,
     usage,
+    inputTokens: usage.inputTokens,
+    cacheReadTokens: usage.cacheReadTokens,
+    outputTokens: usage.outputTokens,
     totalTokens: usage.totalTokens,
     costUsd: usage.costUsd,
+    costPerPassedTaskUsd: passedTasks > 0 ? roundNum(usage.costUsd / passedTasks, 6) : null,
     kvCacheHitRate,
     prefixStability: summary.prefixStability ?? derived.prefixStability,
     byCategory: summary.byCategory ?? derived.byCategory,
@@ -753,18 +757,29 @@ export function compareLiveBenchRuns(
     else if (b.passed && c.passed) unchangedPass.push(id);
     else unchangedFail.push(id);
 
-    const bTok = normalizeUsageObject(b.usage).totalTokens;
-    const cTok = normalizeUsageObject(c.usage).totalTokens;
+    const bUsage = normalizeUsageObject(b.usage);
+    const cUsage = normalizeUsageObject(c.usage);
+    const bTok = bUsage.totalTokens;
+    const cTok = cUsage.totalTokens;
+    const bDur = toFiniteNumber(b.durationMs);
+    const cDur = toFiniteNumber(c.durationMs);
+    const durationDeltaMs = roundNum(cDur - bDur, 2);
+    const durationRatio = bDur > 0 ? roundNum(cDur / bDur, 4) : null;
+    const tokenRatio = bTok > 0 ? roundNum(cTok / bTok, 4) : (cTok > 0 ? null : 1);
     perTask.push({
       id,
       suite: inferTaskSuite(c) ?? inferTaskSuite(b),
       category: c.category ?? b.category ?? "unknown",
       baselinePassed: Boolean(b.passed),
       candidatePassed: Boolean(c.passed),
-      durationDeltaMs: roundNum(toFiniteNumber(c.durationMs) - toFiniteNumber(b.durationMs), 2),
+      durationDeltaMs,
+      durationRatio,
       toolCallsDelta: toFiniteNumber(c.toolCalls) - toFiniteNumber(b.toolCalls),
+      inputTokensDelta: cUsage.inputTokens - bUsage.inputTokens,
+      cacheReadTokensDelta: cUsage.cacheReadTokens - bUsage.cacheReadTokens,
+      outputTokensDelta: cUsage.outputTokens - bUsage.outputTokens,
       tokenDelta: cTok - bTok,
-      tokenRatio: bTok > 0 ? roundNum(cTok / bTok, 4) : (cTok > 0 ? null : 1)
+      tokenRatio
     });
   }
 
@@ -773,6 +788,9 @@ export function compareLiveBenchRuns(
   const avgScoreDelta = roundNum(cand.avgScore - base.avgScore, 4);
   const durationDeltaMs = roundNum(cand.totalDurationMs - base.totalDurationMs, 2);
   const durationRatio = base.totalDurationMs > 0 ? roundNum(cand.totalDurationMs / base.totalDurationMs, 4) : null;
+  const inputTokensDelta = cand.inputTokens - base.inputTokens;
+  const cacheReadTokensDelta = cand.cacheReadTokens - base.cacheReadTokens;
+  const outputTokensDelta = cand.outputTokens - base.outputTokens;
   const tokenDelta = cand.totalTokens - base.totalTokens;
   const tokenRatio =
     base.totalTokens > 0
@@ -782,24 +800,42 @@ export function compareLiveBenchRuns(
     base.totalTokens > 0 ? roundNum(((cand.totalTokens - base.totalTokens) / base.totalTokens) * 100, 2) : null;
   const costDeltaUsd = roundNum(cand.costUsd - base.costUsd, 6);
   const costRatio = base.costUsd > 0 ? roundNum(cand.costUsd / base.costUsd, 4) : null;
+  const costPerPassedTaskDeltaUsd =
+    base.costPerPassedTaskUsd !== null && cand.costPerPassedTaskUsd !== null
+      ? roundNum(cand.costPerPassedTaskUsd - base.costPerPassedTaskUsd, 6)
+      : null;
   const kvCacheHitRateDelta =
     base.kvCacheHitRate !== null && cand.kvCacheHitRate !== null
       ? roundNum(cand.kvCacheHitRate - base.kvCacheHitRate, 4)
       : null;
 
   const byCategory = {};
+  const categoryEfficiencyRegressions = [];
   const cats = new Set([...Object.keys(base.byCategory ?? {}), ...Object.keys(cand.byCategory ?? {})]);
   for (const cat of cats) {
-    const bc = base.byCategory?.[cat] ?? { totalTasks: 0, passedTasks: 0, passRate: 0, totalTokens: 0 };
-    const cc = cand.byCategory?.[cat] ?? { totalTasks: 0, passedTasks: 0, passRate: 0, totalTokens: 0 };
+    const bc = base.byCategory?.[cat] ?? { totalTasks: 0, passedTasks: 0, passRate: 0, totalDurationMs: 0, totalTokens: 0 };
+    const cc = cand.byCategory?.[cat] ?? { totalTasks: 0, passedTasks: 0, passRate: 0, totalDurationMs: 0, totalTokens: 0 };
+    const cDurDelta = roundNum(toFiniteNumber(cc.totalDurationMs) - toFiniteNumber(bc.totalDurationMs), 2);
+    const cDurRatio = toFiniteNumber(bc.totalDurationMs) > 0 ? roundNum(toFiniteNumber(cc.totalDurationMs) / toFiniteNumber(bc.totalDurationMs), 4) : null;
+    const cTokDelta = cc.totalTokens - bc.totalTokens;
+    const cTokRatio = bc.totalTokens > 0 ? roundNum(cc.totalTokens / bc.totalTokens, 4) : null;
     byCategory[cat] = {
       baselinePassRate: bc.passRate,
       candidatePassRate: cc.passRate,
       passRateDelta: roundNum(cc.passRate - bc.passRate, 4),
-      tokenDelta: cc.totalTokens - bc.totalTokens,
-      tokenRatio: bc.totalTokens > 0 ? roundNum(cc.totalTokens / bc.totalTokens, 4) : null
+      durationDeltaMs: cDurDelta,
+      durationRatio: cDurRatio,
+      tokenDelta: cTokDelta,
+      tokenRatio: cTokRatio
     };
+    if ((cTokRatio !== null && cTokRatio >= 1.1) || (cDurRatio !== null && cDurRatio >= 1.1)) {
+      categoryEfficiencyRegressions.push({ category: cat, durationDeltaMs: cDurDelta, durationRatio: cDurRatio, tokenDelta: cTokDelta, tokenRatio: cTokRatio });
+    }
   }
+  const taskEfficiencyRegressions = perTask
+    .filter((t) => (t.tokenRatio !== null && t.tokenRatio >= 1.35 && t.tokenDelta >= 3000) || (t.durationRatio !== null && t.durationRatio >= 1.35 && t.durationDeltaMs >= 3000))
+    .map((t) => ({ id: t.id, category: t.category, durationDeltaMs: t.durationDeltaMs, durationRatio: t.durationRatio, tokenDelta: t.tokenDelta, tokenRatio: t.tokenRatio, toolCallsDelta: t.toolCallsDelta }));
+  const efficiencyRegressions = { byCategory: categoryEfficiencyRegressions, perTask: taskEfficiencyRegressions };
 
   const bySuite = {};
   const suites = new Set([...Object.keys(base.bySuite ?? {}), ...Object.keys(cand.bySuite ?? {})]);
@@ -911,8 +947,12 @@ export function compareLiveBenchRuns(
       totalDurationMs: base.totalDurationMs,
       toolCalls: base.toolCalls,
       toolErrors: base.toolErrors,
+      inputTokens: base.inputTokens,
+      cacheReadTokens: base.cacheReadTokens,
+      outputTokens: base.outputTokens,
       totalTokens: base.totalTokens,
       costUsd: base.costUsd,
+      costPerPassedTaskUsd: base.costPerPassedTaskUsd,
       kvCacheHitRate: base.kvCacheHitRate,
       prefixStability: base.prefixStability
     },
@@ -926,8 +966,12 @@ export function compareLiveBenchRuns(
       totalDurationMs: cand.totalDurationMs,
       toolCalls: cand.toolCalls,
       toolErrors: cand.toolErrors,
+      inputTokens: cand.inputTokens,
+      cacheReadTokens: cand.cacheReadTokens,
+      outputTokens: cand.outputTokens,
       totalTokens: cand.totalTokens,
       costUsd: cand.costUsd,
+      costPerPassedTaskUsd: cand.costPerPassedTaskUsd,
       kvCacheHitRate: cand.kvCacheHitRate,
       prefixStability: cand.prefixStability
     },
@@ -938,13 +982,18 @@ export function compareLiveBenchRuns(
       durationDeltaMs,
       durationRatio,
       toolCallsDelta: cand.toolCalls - base.toolCalls,
+      inputTokensDelta,
+      cacheReadTokensDelta,
+      outputTokensDelta,
       tokenDelta,
       tokenRatio,
       tokenOverheadPct,
       costDeltaUsd,
       costRatio,
+      costPerPassedTaskDeltaUsd,
       kvCacheHitRateDelta
     },
+    efficiencyRegressions,
     taskDiffs: {
       matchedCount: perTask.length,
       improved,
@@ -993,12 +1042,18 @@ export function formatLiveBenchReport(report) {
       `Equaxis Live Agent A/B Comparison (${baseName} -> ${candName}) — Verdict: ${String(report.verdict).toUpperCase()}`,
       `  Pass Rate       : ${b.passedTasks}/${b.totalTasks} (${fmtPct(b.passRate)}) -> ${c.passedTasks}/${c.totalTasks} (${fmtPct(c.passRate)}) [${fmtSignedPct(d.passRateDelta)}]`,
       `  Duration        : ${b.totalDurationMs} ms -> ${c.totalDurationMs} ms (${d.durationDeltaMs >= 0 ? "+" : ""}${d.durationDeltaMs} ms, ${d.durationRatio ?? "n/a"}x)`,
-      `  Tokens          : ${b.totalTokens} -> ${c.totalTokens} (${d.tokenDelta >= 0 ? "+" : ""}${d.tokenDelta}, ${d.tokenRatio ?? "n/a"}x${d.tokenOverheadPct !== null ? ` / ${d.tokenOverheadPct >= 0 ? "+" : ""}${d.tokenOverheadPct}%` : ""})`,
+      `  Tokens (Total)  : ${b.totalTokens} -> ${c.totalTokens} (${d.tokenDelta >= 0 ? "+" : ""}${d.tokenDelta}, ${d.tokenRatio ?? "n/a"}x${d.tokenOverheadPct !== null ? ` / ${d.tokenOverheadPct >= 0 ? "+" : ""}${d.tokenOverheadPct}%` : ""})`,
+      `  Token Breakdown : uncachedIn=${b.inputTokens ?? 0}->${c.inputTokens ?? 0}, cacheRead=${b.cacheReadTokens ?? 0}->${c.cacheReadTokens ?? 0}, out=${b.outputTokens ?? 0}->${c.outputTokens ?? 0}`,
       `  Server KV Cache : ${fmtPct(b.kvCacheHitRate)} -> ${fmtPct(c.kvCacheHitRate)} (${fmtSignedPct(d.kvCacheHitRateDelta)})`,
       `  Prefix Stability: ${fmtPrefix(b.prefixStability)} -> ${fmtPrefix(c.prefixStability)}`,
-      `  Cost USD        : $${b.costUsd.toFixed(4)} -> $${c.costUsd.toFixed(4)} (${d.costDeltaUsd >= 0 ? "+" : ""}$${d.costDeltaUsd.toFixed(4)})`,
-      `  Task Diff       : improved=${report.taskDiffs.improved.length}, regressed=${report.taskDiffs.regressed.length}, samePass=${report.taskDiffs.unchangedPass.length}, sameFail=${report.taskDiffs.unchangedFail.length}`
+      `  Cost USD        : ${b.costUsd.toFixed(4)} -> ${c.costUsd.toFixed(4)} (perPassed: ${b.costPerPassedTaskUsd !== null ? `${b.costPerPassedTaskUsd.toFixed(5)}` : "n/a"} -> ${c.costPerPassedTaskUsd !== null ? `${c.costPerPassedTaskUsd.toFixed(5)}` : "n/a"})`,
+      `  Pass-Status Diff: improved=${report.taskDiffs.improved.length}, regressed=${report.taskDiffs.regressed.length}, samePass=${report.taskDiffs.unchangedPass.length}, sameFail=${report.taskDiffs.unchangedFail.length}`
     ];
+    const effCat = report.efficiencyRegressions?.byCategory ?? [];
+    const effTask = report.efficiencyRegressions?.perTask ?? [];
+    if (effCat.length > 0 || effTask.length > 0) {
+      lines.push(`  Efficiency Regressions: categories=${effCat.map((x) => `${x.category}(tok=${x.tokenRatio ?? "n/a"}x,dur=${x.durationRatio ?? "n/a"}x)`).join(", ") || "none"}; tasks=${effTask.map((x) => x.id).join(", ") || "none"}`);
+    }
     if (report.bySuite && Object.keys(report.bySuite).length > 0) {
       lines.push("  By Suite:");
       for (const [sName, sb] of Object.entries(report.bySuite)) {
