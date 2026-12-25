@@ -1164,7 +1164,8 @@ export function createDefaultPiRpcSessionBackend({
             (settledAtResponse ?? settledCounter) > settledSeqBefore;
           const settledAfterResponse =
             settledAtResponse !== null && settledCounter > settledAtResponse;
-          const priorTurnEndedUnsettled = agentEndCounter > settledSeqBefore;
+          const priorTurnEndedUnsettled =
+            Math.max(startSeqBefore, agentEndCounter) > settledSeqBefore;
           const spuriousPriorSettle =
             disposition === "started" &&
             (Boolean(streamingBehavior) || priorTurnEndedUnsettled) &&
@@ -1217,25 +1218,33 @@ export function createDefaultPiRpcSessionBackend({
         traceCtl.clearQueue();
         const resp = await sendRpc({ type: "abort" }, effectiveAbortTimeoutMs, { refTimer: true }).catch(() => null);
         if (resp && resp.success === false) {
+          const wasRunning = isRunning;
           abortRequested = false;
           isRunning = false;
           activeTools.clear();
           toolMessageByCallId.clear();
-          emit({ sessionId, type: "status", isRunning: false });
+          if (wasRunning) emit({ sessionId, type: "status", isRunning: false });
           throw new Error(resp.error || "Pi RPC abort failed");
         }
+        const wasRunningBeforeKill = isRunning;
         if (resp === null && api.isAlive()) {
           killedOnTimeout = true;
           await api.stop().catch(() => false);
+        }
+        if (killedOnTimeout && wasRunningBeforeKill) {
+          isRunning = true;
         }
       }
       if (!wasAlive || killedOnTimeout) {
         abortRequested = false;
       }
+      const wasRunning = isRunning;
       isRunning = false;
       activeTools.clear();
       toolMessageByCallId.clear();
-      emit({ sessionId, type: "status", isRunning: false });
+      if (wasRunning) {
+        emit({ sessionId, type: "status", isRunning: false });
+      }
       if (killedOnTimeout) {
         emitExit({ code: null, signal: "SIGKILL" });
       }
