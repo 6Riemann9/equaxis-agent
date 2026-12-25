@@ -234,3 +234,74 @@ test("collect prefers structurally valid details.equaxisTestVerdict over spilled
   assert.equal(fallbackRec.test.failed, false);
   assert.equal(fallbackRec.test.summary, true);
 });
+
+test("isRepairTask ignores document extraction nouns like 安全修复 and treats EQX_CHECK_* scaffolds as temporary", () => {
+  assert.equal(
+    isRepairTask(
+      "综合解析 docs/releases/v1.4.md、docs/releases/v1.5.md 与 docs/breaking-matrix.md，提取所有 BRK-* 破坏性变更、SEC-*/CVE-* 安全修复与废弃 CLI 标志替换映射，输出 output/migration-manifest.json。"
+    ),
+    false
+  );
+  assert.equal(isRepairTask("修复安全修复清单脚本中的解析 bug"), true);
+
+  const fileEdit = [
+    { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/app.mjs", oldText: "1", newText: "2" } }] },
+    { role: "toolResult", toolName: "edit", toolCallId: "e1", isError: false, content: [{ type: "text", text: "ok" }] }
+  ];
+  const writeCheckFile = [
+    { role: "assistant", content: [{ type: "toolCall", id: "w1", name: "write", arguments: { path: "probe.EQX_CHECK_a1b2c3.mjs", content: "import assert from 'node:assert/strict'; assert.equal(1,1);" } }] },
+    { role: "toolResult", toolName: "write", toolCallId: "w1", isError: false, content: [{ type: "text", text: "ok" }] }
+  ];
+  const rmCheckFile = shell("rm1", "Remove-Item probe.EQX_CHECK_a1b2c3.mjs", "");
+  const msgs = [
+    user,
+    ...fileEdit,
+    ...shell("t1", "node --test tests", "# pass 2\n# fail 0"),
+    ...writeCheckFile,
+    ...rmCheckFile
+  ];
+  const collected = collect(msgs);
+  assert.equal(collected.records.find((r) => r.id === "w1").changed, false);
+  assert.equal(collected.records.find((r) => r.id === "rm1").changed, false);
+  assert.equal(reviewAtSettle(boundary(msgs)), undefined);
+});
+
+test("PowerShell Select-Object display pipes normalize to direct scope and leading EQX_CHECK cleanup + direct test clears pending", () => {
+  const fileEdit = [
+    { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/app.mjs", oldText: "1", newText: "2" } }] },
+    { role: "toolResult", toolName: "edit", toolCallId: "e1", isError: false, content: [{ type: "text", text: "ok" }] }
+  ];
+  const pipedFail = shell(
+    "pf1",
+    "node --test test/checkout.test.mjs 2>&1 | Select-Object -First 40",
+    "ℹ tests 1\nℹ pass 0\nℹ fail 1",
+    true
+  );
+  const pipedPass = shell(
+    "pp1",
+    "node --test test/checkout.test.mjs 2>&1 | Select-Object -First 20",
+    "ℹ tests 1\nℹ pass 1\nℹ fail 0",
+    false
+  );
+  // Piped Node test alone does not clear pending, keeping the anti-truncation invariant
+  assert.ok(reviewAtSettle(boundary([user, ...fileEdit, ...pipedFail, ...pipedPass])));
+
+  // Leading EQX_CHECK_* temp removal + direct rerun of the same scope clears pending cleanly
+  const cleanupAndDirect = shell(
+    "cd1",
+    "Remove-Item test/EQX_CHECK_ad1d5d9fb4.counterexample.test.mjs; node --test test/checkout.test.mjs",
+    "ℹ tests 1\nℹ pass 1\nℹ fail 0",
+    false
+  );
+  assert.equal(reviewAtSettle(boundary([user, ...fileEdit, ...pipedFail, ...pipedPass, ...cleanupAndDirect])), undefined);
+
+  // Comment word "patch" inside inline node -e probe must never be misclassified as a shell file edit
+  const inlineProbeWithPatchWord = shell(
+    "ip1",
+    'node --input-type=module -e "// EQX_CHECK_486bca699f independent counterexample for final patch\nimport assert from \'node:assert/strict\'; assert.equal(1, 1);"',
+    "EQX_CHECK_486bca699f passed"
+  );
+  const collected = collect([user, ...fileEdit, ...cleanupAndDirect, ...inlineProbeWithPatchWord]);
+  assert.equal(collected.records.find((r) => r.id === "ip1").changed, false);
+  assert.equal(reviewAtSettle(boundary([user, ...fileEdit, ...cleanupAndDirect, ...inlineProbeWithPatchWord])), undefined);
+});

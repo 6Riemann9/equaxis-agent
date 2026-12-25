@@ -13,7 +13,8 @@ const HISTORY = /\bgit\s+(?:log|show|tag|branch|blame|reflog|fsck|rev-list|count
 const HISTORY_REQUEST = /\b(?:bisect|blame|commit history|search history|git (?:log|show|reflog|rev-list|fsck|branch))\b|提交历史|追溯|二分查找|查.{0,5}历史/i;
 const SEARCH = /^(?:cat|sed|rg|grep|ls|head|tail|find|awk|wc|git (?:status|diff|grep)|Get-Content|Select-String)\s|^(?:ls|pwd)$/i;
 const PROBE = /(?:^|&&|;|\|\|)\s*(?:python[\d.]*|node|ruby|perl)\s+(?:-(?:c|e|$|\s)|<<)/i;
-const WRITE = /\b(?:apply_patch|patch|tee|Set-Content|Add-Content|Out-File)\b|(?:^|\s)sed\s+-\w*i\b|\.(?:write_text|write_bytes|writeFileSync|writeFile)\s*\(|\bopen\([^\n]{0,300}?,\s*['"][wax]|\bcat\s*>{1,2}\s*[^&]/i;
+const SHELL_PATCH_CMD = /(?:^|[;&|\n]\s*(?:sudo\s+)?)(?:apply_patch|patch|git\s+apply)\b/i;
+const WRITE = /(?:^|[;&|\n]\s*(?:sudo\s+)?)(?:apply_patch|patch|tee|Set-Content|Add-Content|Out-File)\b|(?:^|[;&|\n]\s*)sed\s+-\w*i\b|\.(?:write_text|write_bytes|writeFileSync|writeFile)\s*\(|\bopen\([^\n]{0,300}?,\s*['"][wax]|\bcat\s*>{1,2}\s*[^&]/i;
 const TEST = /^(?:pytest|py\.test|(?:\S*\/)?(?:runtests\.py|pytest(?:\.exe)?)|(?:\.\/)?bin\/test|unittest|vitest|jest|tsc(?:\s+.*--noEmit)?|(?:python[\d.]*\s+-m\s+)(?:pytest|unittest)|(?:npm|pnpm|yarn|bun)\s+(?:(?:--filter|--prefix|-C)\s+\S+\s+)*(?:run\s+)?(?:test|typecheck|check)|(?:go|cargo|dotnet)\s+(?:nextest\s+run|test|check|clippy)|node\s+--test|mvn\s+test|(?:\.\/)?gradlew?\s+test)\b/i;
 const FAIL = /(?:\b[1-9]\d*\s+(?:failed|failures?|errors?|exceptions?)\b|\b(?:failures|errors)=[1-9]|^[#ℹ] (?:fail|cancelled) [1-9]|^(?:FAIL(?:ED)?|ERROR)(?:\b|:)|^AssertionError\b|^--- FAIL:|^test\s+\S+\s+\.\.\.\s+FAILED\b|^✖\s|\berror\s+TS\d{4}:|\berror\[E\d+\]:|^Command exited with code [1-9])/im;
 const PASS = /\b[1-9]\d*\s+passed\b|^(?:OK(?:\s|\(|$)|PASS\s|ok\s+\S|test result: ok\. [1-9])/im;
@@ -48,14 +49,19 @@ export function isRepairTask(text) {
   ) {
     return false;
   }
-  return isDoubleBlindRequest(prompt) || /(?:修复|修好|解决.{0,14}(?:bug|报错|回归)|修正.{0,12}(?:代码|错误)|改完.{0,12}测试)|\b(?:fix|repair|resolve)\s+(?:(?:this|a|the|these|an|my|our)\s+)?(?:repository|issue|bug|broken|failing|error|code|regression|test|failure)\b/i.test(prompt);
+  // 剔除文档提取/汇总场景中作为名词出现的“安全修复/漏洞修复/修复清单”等词组，避免误触发代码修复审查
+  const repairProbe = prompt.replace(
+    /(?:安全|漏洞|历史|已发布|版本|核心|已知)修复|修复(?:清单|列表|记录|说明|项|条目|映射|汇总|统计)/g,
+    ""
+  );
+  return isDoubleBlindRequest(prompt) || /(?:修复|修好|解决.{0,14}(?:bug|报错|回归)|修正.{0,12}(?:代码|错误)|改完.{0,12}测试)|\b(?:fix|repair|resolve)\s+(?:(?:this|a|the|these|an|my|our)\s+)?(?:repository|issue|bug|broken|failing|error|code|regression|test|failure)\b/i.test(repairProbe);
 }
 
 export const repairBrief = [
   "For this fix, infer the full behavior from nearby implementations and tests. Check related paths, edge cases and exact observable output, not just the example.",
   "Use two independent hypotheses: a local symptom vs an upstream invariant. Pick a distinguishing example. If the example already passes, audit neighboring callers, combinations and ordering rather than inventing a different bug. A proposed solution in a bug report is not the specification.",
   "Prefer current sources to commit archaeology. Verify externally consumed representations against an independent convention. Inspect the final patch for admitted shortcuts and missing branches before declaring completion.",
-  "Prefer a small failing reproducer over searching git history. Once reproduced, try a minimal change and let tests guide further investigation. Run focused existing tests before editing when feasible and rerun them afterwards.",
+  "Prefer a small failing reproducer over searching git history. Once reproduced, try a minimal change and let tests guide further investigation. Run each focused test suite alone as a single direct command (without chaining extra commands with ;/&& or piping to | head/| tail/| Select-Object) before editing when feasible and rerun it afterwards.",
   "Compare behavior with and without the fix. Include a negative control that must stay unchanged and a variant that exercises a different branch or caller. Check the exact results, not only absence of errors.",
   "If a previously passing test fails, fix the regression. Do not adjust expected outputs in a copy to justify it. Never call a failure pre-existing without matching evidence on the original code. Preserve user changes and report any unverified results."
 ].join(" ");
@@ -66,10 +72,16 @@ function text(message) {
 }
 
 // Keep the directory, suite and selectors in the key. Only a terminal
-// display filter and stderr merging are irrelevant to a direct rerun.
-const DISPLAY_PIPE = /\|[ \t]*(?:head|tail)(?:[ \t]+(?:-n[ \t]*)?-?\d+)?[ \t]*$/;
+// display filter, stderr merging, and leading temporary-probe cleanup are irrelevant to a direct rerun.
+const DISPLAY_PIPE = /\|[ \t]*(?:(?:head|tail)(?:[ \t]+(?:-n[ \t]*)?-?\d+)?|(?:Select-Object|select)(?:[ \t]+-(?:First|Last)[ \t]+\d+)?)[ \t]*$/i;
+const LEADING_TEMP_CLEANUP_RE = /^(?:Remove-Item|rm|del)\s+(?:-[A-Za-z]+(?:\s+SilentlyContinue)?\s+)*["']?([^\s;&|"']+)["']?(?:\s+-[A-Za-z]+(?:\s+SilentlyContinue)?)*\s*;\s*/i;
 export function testScope(cmd) {
-  return cmd.replace(DISPLAY_PIPE,"").trimEnd().replace(/[ \t]+2>&1$/, "").trim();
+  let normalized = cmd.replace(DISPLAY_PIPE, "").trimEnd().replace(/[ \t]+2>&1$/, "").trim();
+  const cleanup = LEADING_TEMP_CLEANUP_RE.exec(normalized);
+  if (cleanup && isTemporaryPath(cleanup[1])) {
+    normalized = normalized.slice(cleanup[0].length).trim();
+  }
+  return normalized;
 }
 
 function nodePassed(output, runner) {
@@ -105,8 +117,10 @@ function unittestPassed(output) {
 function runnerOf(key) {
   return key.replace(/^cd [^;&|\r\n]+&&\s*/, "")
     .replace(/^(?:(?:env|\w+=[^\s;&|]+|npx|bunx|uv run|poetry run|pnpm exec|yarn exec)\s+)+/, "")
+    .replace(/^&\s+/, "")
     .replace(/^python[\d.]*\s+(?=(?:\.\/)?(?:bin\/test|[\w./-]*runtests\.py)\b)/, "")
-    .replace(/;\s*(\w+)=\$\?;\s*(?:echo [^\n;]*;\s*)?exit ["']?\$\1["']?$/, "");
+    .replace(/;\s*(\w+)=\$\?;\s*(?:(?:echo|rm)\s+[^\n;]*;\s*)*exit ["']?\$\1["']?$/, "")
+    .replace(/;\s*\$(\w+)\s*=\s*\$(?:\?|LASTEXITCODE)\s*;(?:\s*(?:Remove-Item|rm|del|Write-Output|echo)\b[^\n;]*;)*\s*exit\s+\$\1\s*$/i, "");
 }
 
 // Compound commands share one exit status. Without per-command results we
@@ -178,9 +192,13 @@ function escapeRegex(value) {
   return String(value ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const CHECK_MARKER_RE = /\bEQX_CHECK_[0-9a-f]{4,}\b/i;
+
 function isTemporaryPath(rawPath) {
   if (typeof rawPath !== "string" || !rawPath.trim()) return false;
   const trimmed = rawPath.trim();
+  // 带 EQX_CHECK_<hex> 标记的临时反例校验文件属于验证脚手架，不得污染生产代码 changed/tested 状态
+  if (CHECK_MARKER_RE.test(trimmed)) return true;
   const normalized = trimmed.replaceAll("\\", "/");
   if (/^(?:\/tmp\/|\/var\/tmp\/|\/private\/tmp\/)/i.test(normalized)) return true;
   if (/^[a-z]:\/(?:users\/[^/]+\/appdata\/local\/temp|windows\/temp)(?:\/|$)/i.test(normalized)) return true;
@@ -195,6 +213,7 @@ function isTemporaryPath(rawPath) {
 }
 
 function isTemporaryShellCommand(cmd) {
+  if (CHECK_MARKER_RE.test(cmd)) return true;
   if (/(?:\s|['">])\/(?:(?:var|private)\/)?tmp\//.test(cmd)) return true;
   if (/(?:\s|['">])(?:[a-z]:[\\/](?:users[\\/][^\\/\s'"]+[\\/]appdata[\\/]local[\\/]temp|windows[\\/]temp)[\\/]|(?:%temp%|%tmp%|\$env:temp|\$env:tmp)[\\/])/i.test(cmd)) {
     return true;
@@ -244,7 +263,7 @@ export function collect(messages) {
     const pathTarget = args.path ?? args.file_path;
     const temporary = isTemporaryPath(pathTarget) ||
       (Array.isArray(args.files) && args.files.length > 0 && args.files.every((f) => isTemporaryPath(f?.path ?? f?.file_path))) ||
-      (shell && isTemporaryShellCommand(cmd) && !/\b(?:apply_patch|patch|git\s+apply)\b|\.write_(?:text|bytes)\(|\bopen\(/.test(cmd));
+      (shell && isTemporaryShellCommand(cmd) && !SHELL_PATCH_CMD.test(cmd) && !/\.write_(?:text|bytes)\(|\bopen\(/.test(cmd));
     const isAppliedAst = call.name !== "ast_rename" || args.apply === true;
     const isAppliedUndo = call.name !== "checkpoint_undo" || (args.dryRun !== true && m.details?.dryRun !== true);
     const changed = !temporary && !error && isAppliedAst && isAppliedUndo && (CHANGE.has(call.name) || (shell && WRITE.test(cmd)));

@@ -511,3 +511,57 @@ test("live-agent-bench CLI --dry-run --json executes cleanly as standalone subpr
   assert.equal(parsed.summary.unsolvedPassedCount, 0);
   assert.equal(parsed.summary.solvedPassedCount, 2);
 });
+
+test("live mode isolates HOME, USERPROFILE, APPDATA, LOCALAPPDATA and sets EQUAXIS_NONINTERACTIVE=1 in real child process", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-live-bench-env-"));
+  const fakeEntry = path.join(tmpDir, "fake-equaxis.mjs");
+  const envCapturePath = path.join(tmpDir, "captured-env.json");
+  t.after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  fs.writeFileSync(
+    fakeEntry,
+    `import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(envCapturePath)}, JSON.stringify({
+  HOME: process.env.HOME,
+  USERPROFILE: process.env.USERPROFILE,
+  APPDATA: process.env.APPDATA,
+  LOCALAPPDATA: process.env.LOCALAPPDATA,
+  EQUAXIS_HOME: process.env.EQUAXIS_HOME,
+  EQUAXIS_NONINTERACTIVE: process.env.EQUAXIS_NONINTERACTIVE
+}));
+console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }], usage: { input: 10, output: 5, totalTokens: 15 } } }));
+`,
+    "utf8"
+  );
+
+  const report = await runLiveAgentBench({
+    mode: "live",
+    profile: "full",
+    cwd: tmpDir,
+    equaxisEntry: fakeEntry,
+    tasks: [
+      {
+        id: "env-isolation-probe",
+        category: "code",
+        title: "env probe",
+        prompt: "probe isolated home env",
+        setup() {},
+        referenceSolve() {},
+        verify() {
+          return { passed: true, score: 1, details: "ok", checks: [] };
+        }
+      }
+    ]
+  });
+
+  assert.equal(report.summary.passedTasks, 1);
+  const captured = JSON.parse(fs.readFileSync(envCapturePath, "utf8"));
+  assert.equal(captured.HOME, captured.EQUAXIS_HOME);
+  assert.equal(captured.USERPROFILE, captured.EQUAXIS_HOME);
+  assert.equal(captured.EQUAXIS_NONINTERACTIVE, "1");
+  assert.ok(captured.APPDATA.startsWith(captured.EQUAXIS_HOME));
+  assert.ok(captured.LOCALAPPDATA.startsWith(captured.EQUAXIS_HOME));
+  assert.notEqual(path.resolve(captured.HOME), path.resolve(os.homedir()));
+});

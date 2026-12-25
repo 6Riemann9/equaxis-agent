@@ -236,7 +236,11 @@ async function runLiveEquaxisProcess({
   inheritProviderConfig
 }) {
   const isolatedAgentDir = path.join(isolatedHome, ".equaxis", "agent");
+  const isolatedAppData = path.join(isolatedHome, "AppData", "Roaming");
+  const isolatedLocalAppData = path.join(isolatedHome, "AppData", "Local");
   fs.mkdirSync(isolatedAgentDir, { recursive: true });
+  fs.mkdirSync(isolatedAppData, { recursive: true });
+  fs.mkdirSync(isolatedLocalAppData, { recursive: true });
   if (inheritProviderConfig) {
     copyReadOnlyProviderConfig(baseEnv, isolatedAgentDir);
   }
@@ -255,6 +259,10 @@ async function runLiveEquaxisProcess({
 
   const childEnv = {
     ...baseEnv,
+    HOME: isolatedHome,
+    USERPROFILE: isolatedHome,
+    APPDATA: isolatedAppData,
+    LOCALAPPDATA: isolatedLocalAppData,
     EQUAXIS_HOME: isolatedHome,
     EQUAXIS_E2E_HOME: isolatedHome,
     EQUAXIS_AGENT_DIR: isolatedAgentDir,

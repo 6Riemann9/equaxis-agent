@@ -149,3 +149,40 @@ test("P0-13: reviewRepair enforces internal LLM timeout without external signal 
   assert.equal(abortedRes, undefined);
   assert.ok(Array.isArray(discarded) && discarded.length === 2);
 });
+
+test("writing and running a workspace EQX_CHECK_* probe or PowerShell exit-preserving command clears review without spurious retry", () => {
+  const writeProbe = [
+    { role: "assistant", content: [{ type: "toolCall", id: "wp1", name: "write", arguments: { path: "check.EQX_CHECK_abcd.mjs", content: "import assert from 'node:assert/strict'; assert.ok(true);" } }] },
+    { role: "toolResult", toolCallId: "wp1", toolName: "write", content: [{ type: "text", text: "Successfully wrote" }], isError: false }
+  ];
+  const psRun = pair(
+    "ps1",
+    "node --test check.EQX_CHECK_abcd.mjs; $ec = $LASTEXITCODE; Remove-Item check.EQX_CHECK_abcd.mjs; exit $ec",
+    "# pass 1\n# fail 0"
+  );
+  assert.equal(decideReview(event(...edit, ...passed, marker, ...writeProbe, ...psRun)).action, "done");
+
+  const multiLineEval = pair(
+    "ml1",
+    "node --input-type=module -e \"import assert from 'node:assert/strict';\n// EQX_CHECK_abcd counterexample for final patch\nassert.equal(1 + 1, 2);\"",
+    ""
+  );
+  assert.equal(decideReview(event(...edit, ...passed, marker, ...multiLineEval)).action, "done");
+
+  // Pure data-file recovery (e.g. JSONL ledger repair without source code edits or tests) skips code repair review
+  const dataOnlyEvent = {
+    outcome: "completed",
+    continue: false,
+    context: {
+      contextMessages: [
+        { role: "user", content: "修复 journal/：重写干净 ledger.jsonl 并更新 snapshot.json。" },
+        { role: "assistant", content: [{ type: "toolCall", id: "dw1", name: "write", arguments: { path: "journal/ledger.jsonl", content: "{\"seq\":1}\n" } }] },
+        { role: "toolResult", toolCallId: "dw1", toolName: "write", content: [{ type: "text", text: "ok" }], isError: false },
+        { role: "assistant", content: [{ type: "toolCall", id: "dw2", name: "write", arguments: { path: "journal/snapshot.json", content: "{\"lastSeq\":1}\n" } }] },
+        { role: "toolResult", toolCallId: "dw2", toolName: "write", content: [{ type: "text", text: "ok" }], isError: false },
+        { role: "assistant", stopReason: "stop", content: "Done." }
+      ]
+    }
+  };
+  assert.equal(decideReview(dataOnlyEvent).action, "skip");
+});
