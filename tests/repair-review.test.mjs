@@ -364,6 +364,39 @@ test("default auto mode skips LLM review for small verified patches, surfaces de
   assert.equal(multiRes, undefined);
   assert.ok(llmCalls >= 1, "multi-file patch should automatically invoke independent critic");
   assert.equal(multiPassed?.critic?.verdict, "pass");
+
+  // 4) Single production file + large unit test file stays within production scope threshold (0 LLM review calls)
+  const callsBeforeTestFile = llmCalls;
+  const prodPlusBigTest = [
+    ...pair("p1", { path: "src/bucket.mjs", content: Array.from({ length: 45 }, (_, i) => `export const v${i} = ${i};`).join("\n") }, "ok"),
+    ...pair("t1", { path: "test/bucket.test.mjs", content: Array.from({ length: 140 }, (_, i) => `// test line ${i}`).join("\n") }, "ok")
+  ];
+  let testScopeSkipped = null;
+  const prodPlusTestRes = await reviewRepair(event(...prodPlusBigTest, ...passed), countingCtx, undefined, undefined, {
+    onSkipped: (info) => { testScopeSkipped = info; }
+  });
+  assert.equal(prodPlusTestRes, undefined);
+  assert.equal(llmCalls, callsBeforeTestFile);
+  assert.equal(testScopeSkipped?.reason, "small_verified_patch");
+  assert.equal(testScopeSkipped?.scope?.files, 1);
+
+  // 5) Auto mode settles cleanly when independent critic times out with 0 deterministic issues (no forced EQX_CHECK loop)
+  const timeoutCtx = {
+    cwd: process.cwd(),
+    model: { provider: "mock", id: "mock-1" },
+    modelRegistry: {
+      streamSimple() {
+        return { result: () => new Promise(() => {}) };
+      }
+    }
+  };
+  let unavailableInfo = null;
+  const timeoutRes = await reviewRepair(event(...multiEdits, ...passed), timeoutCtx, undefined, undefined, {
+    timeoutMs: 30,
+    onSkipped: (info) => { unavailableInfo = info; }
+  });
+  assert.equal(timeoutRes, undefined);
+  assert.equal(unavailableInfo?.reason, "reviewer_unavailable");
 });
 
 test("completionIssues accepts clean post-edit executable verification on standalone workspaces without a test suite, but requires project tests when a suite exists", (t) => {

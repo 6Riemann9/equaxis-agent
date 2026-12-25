@@ -183,7 +183,24 @@ export function testResult(cmd, raw, error, dialect) {
   ];
   // The separate blind check still requires an unqualified unittest OK.
   const summary = node || (python && /\nOK\s*$/.test(output)) || pytest || goPassed || (typeOrLint && passed);
-  return { keys: [key], failed: failed || incomplete, incomplete, names, summary };
+  const missingDirMatch = nodeRun && failed && !summary
+    ? /Error: Cannot find module ['"][^'"]+[\\/]([^\\/.'"]+)['"]/.exec(output)
+    : null;
+  const missingDirName = missingDirMatch?.[1] ?? "";
+  const invalidTargetArg = Boolean(
+    missingDirName &&
+    names.length <= 1 &&
+    (!names[0] || names[0].toLowerCase() === missingDirName.toLowerCase()) &&
+    new RegExp(`(?:^|\\s)(?:\\.[\\\\/])?${escapeRegex(missingDirName)}[\\\\/]?(?:\\s|$)`, "i").test(runner)
+  );
+  return {
+    keys: [key],
+    failed: failed || incomplete,
+    incomplete,
+    names,
+    summary,
+    ...(invalidTargetArg ? { invalidTargetArg: true } : {})
+  };
 }
 
 function escapeRegex(value) {
@@ -208,6 +225,17 @@ function isTemporaryPath(rawPath) {
   const cmpPath = foldCase ? resolved.toLowerCase() : resolved;
   const cmpTmp = foldCase ? sysTmp.toLowerCase() : sysTmp;
   return cmpPath === cmpTmp || cmpPath.startsWith(`${cmpTmp}/`);
+}
+
+const INLINE_PROBE_RE = /(?:^|&&|;|\|\|)\s*(?:python[\d.]*|node|ruby|perl)\s+(?:[^;&|\n]*?\s)?(?:-(?:c|e)\b|<<)/i;
+const TEMP_DIR_ALLOC_RE = /\b(?:mkdtempSync|mkdtemp|TemporaryDirectory|tempfile\.mkdtemp)\s*\(/;
+const LITERAL_PROJECT_WRITE_RE = /\.(?:write_text|write_bytes|writeFileSync|writeFile)\s*\(\s*['"`](?:\.{0,2}[\\/])?(?:src|lib|app|packages|scripts|test|tests|spec|package\.json|tsconfig\.json)\b/i;
+
+function isSelfContainedTempProbe(cmd) {
+  return INLINE_PROBE_RE.test(cmd) &&
+    !SHELL_PATCH_CMD.test(cmd) &&
+    TEMP_DIR_ALLOC_RE.test(cmd) &&
+    !LITERAL_PROJECT_WRITE_RE.test(cmd);
 }
 
 function isTemporaryShellCommand(cmd) {
@@ -261,6 +289,7 @@ export function collect(messages) {
     const pathTarget = args.path ?? args.file_path;
     const temporary = isTemporaryPath(pathTarget) ||
       (Array.isArray(args.files) && args.files.length > 0 && args.files.every((f) => isTemporaryPath(f?.path ?? f?.file_path))) ||
+      (shell && isSelfContainedTempProbe(cmd)) ||
       (shell && isTemporaryShellCommand(cmd) && !SHELL_PATCH_CMD.test(cmd) && !/\.write_(?:text|bytes)\(|\bopen\(/.test(cmd));
     const isAppliedAst = call.name !== "ast_rename" || args.apply === true;
     const isAppliedUndo = call.name !== "checkpoint_undo" || (args.dryRun !== true && m.details?.dryRun !== true);
@@ -275,17 +304,28 @@ export function collect(messages) {
 }
 
 export function failureState(records) {
-  const before = new Map(), pending = new Set();
+  const before = new Map(), pending = new Set(), invalidTargetKeys = new Set();
   let changed = false, tested = false;
   for (const r of records) {
     if (r.changed) { changed = true; tested = false; }
     if (!r.test) continue;
-    const {keys, failed, names} = r.test;
-    if (changed && !r.test.incomplete) tested = true;
+    const {keys, failed, names, incomplete, summary, invalidTargetArg} = r.test;
+    if (changed && !incomplete) tested = true;
     for (const key of keys) {
       if (!changed) before.set(key, failed ? names : []);
-      else if (!failed) pending.delete(key);
-      else if (!names.length || !names.every(name => before.get(key)?.includes(name))) pending.add(key);
+      else if (!failed) {
+        pending.delete(key);
+        invalidTargetKeys.delete(key);
+        if (summary && /^node\s+--test(?:\s|$)/i.test(runnerOf(key))) {
+          for (const badKey of [...invalidTargetKeys]) {
+            pending.delete(badKey);
+            invalidTargetKeys.delete(badKey);
+          }
+        }
+      } else if (!names.length || !names.every(name => before.get(key)?.includes(name))) {
+        pending.add(key);
+        if (invalidTargetArg) invalidTargetKeys.add(key);
+      }
     }
   }
   return { changed, tested, pending:pending.size, scopes:[...pending] };
@@ -343,7 +383,9 @@ export function projectRepairContext(messages, protectedIds = new Set()) {
     }
     if (r.test && edited && !checked && r.test.failed) {
       checked = true;
-      hint = "Failing tests detected. Compare against a clean baseline before calling them unrelated, then rerun the failed suite.";
+      hint = r.test.incomplete && r.test.summary
+        ? "Test output was piped or chained; rerun the test command directly without pipes (| head/| tail) or && chains to verify the raw exit code."
+        : "Failing tests detected. Compare against a clean baseline before calling them unrelated, then rerun the failed suite.";
     } else if (r.probe && !r.changed && !r.isTest && ++probes % 5 === 0) {
       hint = edited
         ? "Several probes since the last change. Consolidate the distinguishing cases into assertions, run the repository tests and review the final diff."

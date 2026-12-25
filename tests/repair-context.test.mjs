@@ -305,3 +305,57 @@ test("PowerShell Select-Object display pipes normalize to direct scope and leadi
   assert.equal(collected.records.find((r) => r.id === "ip1").changed, false);
   assert.equal(reviewAtSettle(boundary([user, ...fileEdit, ...cleanupAndDirect, ...inlineProbeWithPatchWord])), undefined);
 });
+
+test("Windows Node 24 invalid dir arg clears after passing node --test, and mkdtempSync inline probes do not count as project edits", () => {
+  const fileEdit = [
+    { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/safe.mjs", oldText: "a", newText: "b" } }] },
+    { role: "toolResult", toolName: "edit", toolCallId: "e1", isError: false, content: [{ type: "text", text: "ok" }] }
+  ];
+  const badDirArg = shell(
+    "d1",
+    "node --test test/",
+    "Error: Cannot find module 'C:\\repo\\test'\n✖ test (12ms)\nℹ tests 1\nℹ pass 0\nℹ fail 1",
+    true
+  );
+  // 仅跑出错的目录参数、未跑通过测试时仍必须保留 pending
+  assert.ok(reviewAtSettle(boundary([user, ...fileEdit, ...badDirArg])));
+
+  // 随后直接运行通过的具体测试文件，应清理先前的无效目录参数报错
+  const validPass = shell(
+    "p1",
+    "node --test test/safe.test.mjs",
+    "✔ safe path (1ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0",
+    false
+  );
+  assert.equal(reviewAtSettle(boundary([user, ...fileEdit, ...badDirArg, ...validPass])), undefined);
+
+  // 真实测试文件导入缺失源码模块时不得被误清
+  const realMissingImport = shell(
+    "m1",
+    "node --test test/other.test.mjs",
+    "Error: Cannot find module 'C:\\repo\\src\\missing.mjs'\n✖ test/other.test.mjs (12ms)\nℹ tests 1\nℹ pass 0\nℹ fail 1",
+    true
+  );
+  assert.ok(reviewAtSettle(boundary([user, ...fileEdit, ...realMissingImport, ...validPass])));
+
+  // 使用 mkdtempSync 自建并清理临时夹具目录的内联 node 探针不算项目源码编辑
+  const mkdtempProbe = shell(
+    "t1",
+    "node --input-type=module <<'EOF'\nimport fs from 'node:fs';\nimport path from 'node:path';\nconst base = fs.mkdtempSync(path.join(process.cwd(), '.probe-'));\nfs.writeFileSync(path.join(base, 'x.txt'), 'hi');\nfs.rmSync(base, { recursive: true, force: true });\nEOF",
+    "PASS"
+  );
+  const collected = collect([user, ...fileEdit, ...validPass, ...mkdtempProbe]);
+  assert.equal(collected.records.find((r) => r.id === "t1").changed, false);
+  assert.equal(reviewAtSettle(boundary([user, ...fileEdit, ...validPass, ...mkdtempProbe])), undefined);
+
+  // 管道化但已通过汇总的 node --test 应提示去管道重跑，而非误报 Failing tests detected
+  const pipedPass = shell(
+    "pp1",
+    "node --test test/safe.test.mjs 2>&1 | tail -20",
+    "✔ safe path (1ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0",
+    false
+  );
+  const projected = projectRepairContext([user, ...fileEdit, ...pipedPass]);
+  assert.match(projected.messages.at(-1).content[0].text, /piped or chained/i);
+  assert.doesNotMatch(projected.messages.at(-1).content[0].text, /Failing tests detected/);
+});
