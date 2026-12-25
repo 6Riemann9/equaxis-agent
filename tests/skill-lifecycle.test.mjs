@@ -475,3 +475,153 @@ test("Wave1 regression: skill-lifecycle blocks symlink escapes via assertPathIns
   );
 });
 
+test("skills.ts runtime integration: unified 5+ dir discovery, oversized budget fallback path, retired exclusion, and skill_list parity", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-skills-unified-it-"));
+  const fakeHome = path.join(root, "home");
+  const ws = path.join(root, "ws");
+  const prevCwd = process.cwd();
+  const prevEnv = {
+    EQUAXIS_HOME: process.env.EQUAXIS_HOME,
+    EQUAXIS_AGENT_DIR: process.env.EQUAXIS_AGENT_DIR,
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE
+  };
+  process.env.EQUAXIS_HOME = fakeHome;
+  delete process.env.EQUAXIS_AGENT_DIR;
+  delete process.env.PI_CODING_AGENT_DIR;
+  process.env.HOME = fakeHome;
+  process.env.USERPROFILE = fakeHome;
+
+  const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+  t.after(async () => {
+    await resetTelemetryHubs();
+    process.chdir(prevCwd);
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+  });
+
+  const writeSk = (baseDir, relPath, content) => {
+    const full = path.join(baseDir, relPath);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content, "utf8");
+    return full;
+  };
+
+  // 五个真实目录 + 超预算大技能 + 高优先级 retired 遮蔽
+  const agentsSkillPath = writeSk(
+    path.join(fakeHome, ".agents", "skills"),
+    path.join("agents-global-skill", "SKILL.md"),
+    "---\nname: agents-global-skill\ndescription: Global ~/.agents workflow\ntriggers: [zeta-agents]\n---\nRun zeta agents steps.\n"
+  );
+  writeSk(
+    path.join(fakeHome, ".equaxis", "agent", "skills"),
+    path.join("agent-dir-skill", "SKILL.md"),
+    "---\nname: agent-dir-skill\ndescription: Agent dir workflow\ntriggers: [theta-agent]\n---\nRun theta agent steps.\n"
+  );
+  writeSk(
+    path.join(fakeHome, ".equaxis", "skills"),
+    path.join("user-eqx-skill", "SKILL.md"),
+    "---\nname: user-eqx-skill\ndescription: User equaxis workflow\ntriggers: [iota-user]\n---\nRun iota user steps.\n"
+  );
+  writeSk(
+    path.join(ws, ".equaxis", "skills"),
+    path.join("ws-eqx-skill", "SKILL.md"),
+    "---\nname: ws-eqx-skill\ndescription: Workspace equaxis workflow\ntriggers: [kappa-ws]\n---\nRun kappa ws steps.\n"
+  );
+  writeSk(
+    path.join(ws, ".pi", "skills"),
+    path.join("ws-pi-skill", "SKILL.md"),
+    "---\nname: ws-pi-skill\ndescription: Workspace pi workflow\ntriggers: [lambda-pi]\n---\nRun lambda pi steps.\n"
+  );
+  // 24KB 超预算技能（在默认 3000 token 预算下被过滤，但必须返回路径、描述与原因）
+  const hugePath = writeSk(
+    path.join(fakeHome, ".agents", "skills"),
+    path.join("giant-audit-skill", "SKILL.md"),
+    `---\nname: giant-audit-skill\ndescription: Giant 24KB audit playbook\ntriggers: [giant-audit]\n---\n${"Audit step detail line.\n".repeat(1100)}`
+  );
+  // 已停用技能遮蔽 ~/.agents/skills 中的同名活跃副本
+  writeSk(
+    path.join(ws, ".equaxis", "skills"),
+    path.join("blocked-skill", "SKILL.md"),
+    "---\nname: blocked-skill\ndescription: Retired version\nretired: true\n---\nDO NOT RUN\n"
+  );
+  writeSk(
+    path.join(fakeHome, ".agents", "skills"),
+    path.join("blocked-skill", "SKILL.md"),
+    "---\nname: blocked-skill\ndescription: Shadowed global copy\n---\nSHOULD NOT SURFACE\n"
+  );
+
+  const { discoverAndLoadExtensions } = await import("@earendil-works/pi-coding-agent");
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  process.chdir(ws);
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "skills.ts")],
+    ws,
+    path.join(fakeHome, ".equaxis", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  const ext = loaded.extensions.find((e) => path.basename(e.path) === "skills.ts");
+  const ctx = {
+    cwd: ws,
+    hasUI: false,
+    sessionManager: { getSessionId: () => "unified-it-sess", getBranch: () => [] },
+    ui: { setStatus() {}, notify() {}, confirm: async () => false }
+  };
+  for (const h of ext.handlers.get("session_start") ?? []) await h({ type: "session_start" }, ctx);
+
+  const searchTool = ext.tools.get("skill_search").definition;
+  const listTool = ext.tools.get("skill_list").definition;
+  const beforeStart = (ext.handlers.get("before_agent_start") ?? [])[0];
+
+  // 1) 5 个目录全部可被 skill_search 命中并返回正文
+  for (const [query, expectedBody] of [
+    ["zeta-agents", "Run zeta agents steps."],
+    ["theta-agent", "Run theta agent steps."],
+    ["iota-user", "Run iota user steps."],
+    ["kappa-ws", "Run kappa ws steps."],
+    ["lambda-pi", "Run lambda pi steps."]
+  ]) {
+    const res = await searchTool.execute(`q-${query}`, { query }, undefined, undefined, ctx);
+    assert.match(res.content[0].text, new RegExp(expectedBody), `skill_search("${query}") must return skill body`);
+  }
+
+  // 2) 显式 /skill:agents-global-skill 也能通过 before_agent_start 从 ~/.agents/skills 注入
+  const explicitRes = await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "/skill:agents-global-skill do the work" },
+    ctx
+  );
+  assert.ok(explicitRes?.message?.details?.names?.includes("agents-global-skill"));
+  assert.match(explicitRes.message.content, /Run zeta agents steps\./);
+
+  // 3) 24KB 超预算技能必须返回路径、描述和预算原因，而不是 "No matching skills found."
+  const hugeRes = await searchTool.execute("q-huge", { query: "giant-audit-skill", maxTokens: 3000 }, undefined, undefined, ctx);
+  assert.doesNotMatch(hugeRes.content[0].text, /No matching skills found/);
+  assert.match(hugeRes.content[0].text, /giant-audit-skill/);
+  assert.match(hugeRes.content[0].text, /Giant 24KB audit playbook/);
+  assert.match(hugeRes.content[0].text, /maxTokens=3000/);
+  assert.ok(hugeRes.content[0].text.includes(hugePath), `expected absolute path ${hugePath} in output`);
+  assert.equal(hugeRes.details.budgetOmitted.length, 1);
+  assert.equal(hugeRes.details.budgetOmitted[0].filePath, hugePath);
+
+  // 4) 高优先级 retired: true 技能必须被排除且给出明确提示
+  const retiredRes = await searchTool.execute("q-retired", { query: "blocked-skill" }, undefined, undefined, ctx);
+  assert.doesNotMatch(retiredRes.content[0].text, /SHOULD NOT SURFACE/);
+  assert.match(retiredRes.content[0].text, /retired/i);
+
+  // 5) skill_list 与统一搜索保持一致（列出 ~/.agents/skills 等全部未停用技能，排除 blocked-skill）
+  const listRes = await listTool.execute("list-all", {}, undefined, undefined, ctx);
+  const listedNames = listRes.details.skills.map((s) => s.name);
+  assert.ok(listedNames.includes("agents-global-skill"));
+  assert.ok(listedNames.includes("agent-dir-skill"));
+  assert.ok(listedNames.includes("giant-audit-skill"));
+  assert.equal(listedNames.includes("blocked-skill"), false);
+  const listedAgents = listRes.details.skills.find((s) => s.name === "agents-global-skill");
+  assert.equal(listedAgents?.filePath, agentsSkillPath);
+
+  for (const h of ext.handlers.get("session_shutdown") ?? []) await h({}, ctx);
+});
+

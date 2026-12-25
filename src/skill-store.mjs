@@ -1,5 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
+import {
+  defaultUserSkillsDir,
+  resolveEquaxisAgentDir,
+  resolveUserHomeDir
+} from "#protocol/equaxis-paths";
 import { selectWithinBudget } from "./context-budget.mjs";
 
 /**
@@ -71,12 +76,16 @@ function readYamlBlockScalar(lines, startIndex, style) {
   return { value: paragraphs.join("\n").trim(), endIndex: cursor - 1 };
 }
 
-/** Parse frontmatter (---\n...\n---) + body from a SKILL.md file. */
+/** Parse frontmatter (---\n...\n---) + body from a SKILL.md or standalone .md file. */
 export function parseSkillFile(content, filePath = "") {
   const text = String(content ?? "");
+  const baseFile = path.basename(filePath);
+  const fallbackName =
+    baseFile && baseFile.toLowerCase() !== "skill.md"
+      ? baseFile.replace(/\.md$/i, "")
+      : (path.basename(path.dirname(filePath)) || "untitled");
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
   if (!match) {
-    const fallbackName = path.basename(path.dirname(filePath)) || "untitled";
     return {
       name: fallbackName,
       description: "",
@@ -123,7 +132,7 @@ export function parseSkillFile(content, filePath = "") {
     } catch { /* catch-ok: 技能前置声明中的非 JSON 数组字段按空 MCP 列表忽略 */ }
   }
   return {
-    name: meta.name || path.basename(path.dirname(filePath)) || "untitled",
+    name: meta.name || fallbackName,
     description: meta.description ?? "",
     triggers: meta.triggers ?? [],
     evidence: meta.evidence ?? [],
@@ -144,26 +153,204 @@ export function parseSkillFile(content, filePath = "") {
   };
 }
 
-/** Recursively load all SKILL.md files under a directory. */
+const IGNORED_STANDALONE_SKILL_FILES = new Set([
+  "readme.md",
+  "changelog.md",
+  "license.md",
+  "contributing.md",
+  "agents.md",
+  "claude.md"
+]);
+
+function normalizePathKey(target, platform = process.platform) {
+  const resolved = path.resolve(String(target ?? ""));
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function realpathSafe(target) {
+  try {
+    return fs.realpathSync(target);
+  } catch {
+    // catch-ok: 目标路径可能尚不存在或无符号链接解析权限，安全回退 path.resolve
+    return path.resolve(target);
+  }
+}
+
+/**
+ * 递归加载目录下所有技能文件：
+ * - 任意层级（默认最大深度 6）中的 `SKILL.md`（大小写不敏感）；
+ * - 根目录下的独立 `*.md` 单文件技能（仅当包含 YAML frontmatter 且非 README 等文档文件时加载，兼容非标准单文件结构）。
+ */
 export function loadSkillsFromDirectory(dir, options = {}) {
   const readFile = options.readFile ?? ((file) => fs.readFileSync(file, "utf-8"));
-  if (!fs.existsSync(dir)) return [];
+  const maxDepth = Number.isInteger(options.maxDepth) && options.maxDepth >= 0 ? options.maxDepth : 6;
+  if (!dir || !fs.existsSync(dir)) return [];
   const skills = [];
-  const walk = (current) => {
-    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+  const visitedDirs = new Set();
+
+  const walk = (current, depth) => {
+    if (depth > maxDepth) return;
+    const realDirKey = normalizePathKey(realpathSafe(current));
+    if (visitedDirs.has(realDirKey)) return;
+    visitedDirs.add(realDirKey);
+
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      // catch-ok: 跳过无权限或已失效的目录，避免影响其他技能加载
+      return;
+    }
+    // 确定性排序，避免不同文件系统枚举顺序导致同名技能结果漂移
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
       const full = path.join(current, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (entry.isFile() && entry.name.toLowerCase() === "skill.md") {
+      let isDir = entry.isDirectory();
+      let isFile = entry.isFile();
+      if (entry.isSymbolicLink()) {
         try {
-          skills.push(parseSkillFile(readFile(full), full));
+          const stat = fs.statSync(full);
+          isDir = stat.isDirectory();
+          isFile = stat.isFile();
         } catch {
-          // catch-ok: 跳过格式损坏或不可读的单个技能文件以免影响全局装载
+          // catch-ok: 悬空符号链接安全跳过
+          continue;
+        }
+      }
+      if (isDir) {
+        walk(full, depth + 1);
+      } else if (isFile) {
+        const lower = entry.name.toLowerCase();
+        if (lower === "skill.md") {
+          try {
+            skills.push(parseSkillFile(readFile(full), full));
+          } catch {
+            // catch-ok: 跳过格式损坏或不可读的单个技能文件以免影响全局装载
+          }
+        } else if (depth === 0 && lower.endsWith(".md") && !IGNORED_STANDALONE_SKILL_FILES.has(lower)) {
+          try {
+            const raw = readFile(full);
+            if (/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.test(String(raw ?? ""))) {
+              skills.push(parseSkillFile(raw, full));
+            }
+          } catch {
+            // catch-ok: 跳过不可读的根目录独立技能文件
+          }
         }
       }
     }
   };
-  walk(dir);
+
+  walk(dir, 0);
   return skills;
+}
+
+/**
+ * 统一解析 Equaxis 与上游 Pi 共享的全部技能搜索目录（按优先级去重）：
+ * 1. `~/.equaxis/skills`（用户级 Equaxis 目录，保持与桌面目录最高优先级一致）
+ * 2. `<workspace>/.equaxis/skills`（或自定义 `workspaceSkillsDir`）
+ * 3. `<workspace>/.pi/skills`
+ * 4. `<workspace>/.agents/skills`
+ * 5. `<agentDir>/skills`（默认 `~/.equaxis/agent/skills`）
+ * 6. `<home>/.agents/skills`
+ */
+export function resolveSkillSearchDirectories({
+  workspaceDir = "",
+  workspaceSkillsDir = "",
+  env = process.env,
+  platform = process.platform
+} = {}) {
+  const candidates = [];
+  const push = (dir, scope) => {
+    if (!dir || typeof dir !== "string" || !dir.trim()) return;
+    candidates.push({ dir: path.resolve(dir), scope });
+  };
+
+  push(defaultUserSkillsDir(undefined, env, platform), "user-equaxis");
+  if (workspaceSkillsDir) {
+    push(workspaceSkillsDir, "project-equaxis");
+  } else if (workspaceDir) {
+    push(path.join(workspaceDir, ".equaxis", "skills"), "project-equaxis");
+  }
+  if (workspaceDir) {
+    push(path.join(workspaceDir, ".pi", "skills"), "project-pi");
+    push(path.join(workspaceDir, ".agents", "skills"), "project-agents");
+  }
+  const agentDir = resolveEquaxisAgentDir(undefined, env, platform);
+  if (agentDir) {
+    push(path.join(agentDir, "skills"), "user-agent");
+  }
+  const homeDir = resolveUserHomeDir(undefined, env, platform);
+  if (homeDir) {
+    push(path.join(homeDir, ".agents", "skills"), "user-agents");
+  }
+
+  const seen = new Set();
+  const unique = [];
+  for (const item of candidates) {
+    const logicalKey = normalizePathKey(item.dir, platform);
+    const physicalKey = fs.existsSync(item.dir) ? normalizePathKey(realpathSafe(item.dir), platform) : logicalKey;
+    if (seen.has(logicalKey) || seen.has(physicalKey)) continue;
+    seen.add(logicalKey);
+    seen.add(physicalKey);
+    unique.push(item);
+  }
+  return unique;
+}
+
+/**
+ * 跨全部统一技能目录扫描并按优先级去重合并。
+ * - 同名冲突：高优先级目录先命中者胜出，并记录 `collisions`。
+ * - 已停用遮蔽（tombstone）：高优先级目录中标记 `retired: true` 的同名技能会阻断低优先级同名副本复活。
+ */
+export function loadUnifiedSearchableSkills(options = {}) {
+  const directories = resolveSkillSearchDirectories(options);
+  const byName = new Map();
+  const seenFiles = new Set();
+  const retiredNames = new Set();
+  const collisions = [];
+
+  for (const { dir, scope } of directories) {
+    const loaded = loadSkillsFromDirectory(dir, options);
+    for (const skill of loaded) {
+      const fileKey = skill.filePath
+        ? normalizePathKey(realpathSafe(skill.filePath), options.platform ?? process.platform)
+        : "";
+      if (fileKey && seenFiles.has(fileKey)) continue;
+      if (fileKey) seenFiles.add(fileKey);
+
+      const nameKey = String(skill.name ?? "").trim();
+      if (!nameKey) continue;
+
+      const existing = byName.get(nameKey);
+      if (existing) {
+        collisions.push({
+          name: nameKey,
+          winnerPath: existing.filePath,
+          winnerScope: existing.sourceScope,
+          winnerRetired: existing.retired === true,
+          loserPath: skill.filePath,
+          loserScope: scope
+        });
+        continue;
+      }
+
+      const enriched = { ...skill, sourceScope: scope, sourceDir: dir };
+      byName.set(nameKey, enriched);
+      if (enriched.retired === true) {
+        retiredNames.add(nameKey);
+      }
+    }
+  }
+
+  return {
+    skills: [...byName.values()],
+    retiredNames,
+    collisions,
+    directories
+  };
 }
 
 /** Only leading /skill: tokens are invocations. Ignore quoted examples and file contents. */
@@ -304,12 +491,53 @@ export function selectRelevantSkills(skills, query, options = {}) {
     items.push(...relatedItems);
   }
   const { selected, omitted: budgetOmitted, usedTokens } = selectWithinBudget(items, { maxTokens, requiredNames: options.requiredNames });
+  const itemByName = new Map(items.map((item) => [item.name, item]));
   return {
     selected: selected.map((item) => ({ ...item.skill, score: item.score, estimatedTokens: item.estimatedTokens, viaRelated: item.viaRelated ?? null })),
-    omitted: [...omitted, ...budgetOmitted.map((item) => ({ name: item.name, reason: item.reason, estimatedTokens: item.estimatedTokens }))],
+    omitted: [
+      ...omitted,
+      ...budgetOmitted.map((item) => {
+        const source = itemByName.get(item.name);
+        return {
+          name: item.name,
+          reason: item.reason,
+          estimatedTokens: item.estimatedTokens,
+          filePath: source?.skill?.filePath ?? "",
+          description: source?.skill?.description ?? "",
+          score: source?.score ?? 0
+        };
+      })
+    ],
     usedTokens,
     maxTokens
   };
+}
+
+/**
+ * 渲染因 Token 预算被省略的匹配技能摘要（含绝对路径与原因），便于模型用 `read` 分段读取或提高 `maxTokens`。
+ */
+export function renderBudgetOmittedSkills(omitted, options = {}) {
+  const budgetItems = (Array.isArray(omitted) ? omitted : []).filter(
+    (entry) => entry && entry.reason === "context_budget"
+  );
+  if (budgetItems.length === 0) return "";
+  const maxTokens = Number.isFinite(Number(options.maxTokens)) ? Number(options.maxTokens) : null;
+  const header = maxTokens
+    ? `Matched skills omitted due to token budget (maxTokens=${maxTokens}); inspect with \`read\` (offset/limit) or call \`skill_search\` with a larger \`maxTokens\`:`
+    : "Matched skills omitted due to token budget; inspect with `read` (offset/limit) or call `skill_search` with a larger `maxTokens`:";
+  const lines = [header];
+  for (const item of budgetItems) {
+    const desc = String(item.description ?? "").replace(/\s+/g, " ").trim();
+    const compactDesc = desc.length > 160 ? `${desc.slice(0, 157)}...` : desc;
+    const tokNote = Number.isFinite(Number(item.estimatedTokens)) && Number(item.estimatedTokens) > 0
+      ? ` (~${item.estimatedTokens} tokens)`
+      : "";
+    lines.push(`- ${item.name}${tokNote}${compactDesc ? ` — ${compactDesc}` : ""}`);
+    if (item.filePath) {
+      lines.push(`  Path: ${item.filePath}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 /** Render a skill as an injected block, matching Pi's <skill> reference format. */
