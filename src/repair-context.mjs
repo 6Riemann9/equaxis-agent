@@ -57,13 +57,6 @@ export function isRepairTask(text) {
   return isDoubleBlindRequest(prompt) || /(?:修复|修好|解决.{0,14}(?:bug|报错|回归)|修正.{0,12}(?:代码|错误)|改完.{0,12}测试)|\b(?:fix|repair|resolve)\s+(?:(?:this|a|the|these|an|my|our)\s+)?(?:repository|issue|bug|broken|failing|error|code|regression|test|failure)\b/i.test(repairProbe);
 }
 
-export const repairBrief = [
-  "Inspect current source files and existing tests before editing; prefer live code over git history.",
-  "When focused project tests already exist, run them directly rather than writing large standalone repro scripts.",
-  "Apply the smallest correct fix, rerun unmodified project tests alone as a single direct command (avoid chained ;/&& or | head/| tail/| Select-Object), and stop once verified.",
-  "Never edit expected test values to justify a broken patch; preserve user changes and report anything unverified."
-].join(" ");
-
 function text(message) {
   if (typeof message.content === "string") return message.content;
   return Array.isArray(message.content) ? message.content.filter(x => x.type === "text").map(x => x.text).join("\n") : "";
