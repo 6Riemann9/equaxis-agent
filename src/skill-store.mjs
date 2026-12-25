@@ -353,6 +353,23 @@ export function loadUnifiedSearchableSkills(options = {}) {
   };
 }
 
+/**
+ * 容错获取当前工作区与全局统一技能目录中被标记为 `retired: true` 的技能名集合。
+ */
+export function resolveRetiredSkillNamesForWorkspace(workspaceDir, rootDir = ".equaxis/skills") {
+  try {
+    const ws = String(workspaceDir ?? "");
+    const rel = String(rootDir || ".equaxis/skills");
+    return loadUnifiedSearchableSkills({
+      workspaceDir: ws,
+      workspaceSkillsDir: ws ? path.join(ws, rel) : ""
+    }).retiredNames;
+  } catch {
+    // catch-ok: 已停用技能缓存刷新失败时保留空集合，避免阻塞会话启动
+    return new Set();
+  }
+}
+
 /** Only leading /skill: tokens are invocations. Ignore quoted examples and file contents. */
 export function requestedSkillNames(prompt) {
   let rest = String(prompt ?? "").trimStart();
@@ -453,7 +470,14 @@ export function selectRelevantSkills(skills, query, options = {}) {
       const negativeTokens = negativeSpaceTokens(skill);
       const negativeHit = queryTokens.some((token) => negativeTokens.has(token));
       if (negativeHit) {
-        omitted.push({ name: skill.name, reason: "negative_space", estimatedTokens: 0 });
+        omitted.push({
+          name: skill.name,
+          reason: "negative_space",
+          estimatedTokens: 0,
+          filePath: skill.filePath ?? "",
+          description: skill.description ?? "",
+          score: 0
+        });
         continue;
       }
     }

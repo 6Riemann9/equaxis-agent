@@ -1,4 +1,3 @@
-import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolResultEvent, ToolResultEventResult } from "@earendil-works/pi-coding-agent";
 import { generateSpanId, resolveGitCommonRoot } from "#observability";
 import { evaluateDesktopPermissionMode, isPermissionModeAllowed, projectReliabilityConfigForMode } from "#protocol/permission";
@@ -16,7 +15,7 @@ import { checkRepeatedCallLimit, createLoopGuardState, evaluateConnectorPolicy, 
 import { buildPlanModeMessage, createPermissionModeController, handlePlanModeAgentEnd, registerPermissionModeCommand, resolveEffectiveShellSandboxed } from "../../src/harness/permission-cli.mjs";
 import { STATE_ENTRY, buildEvalSnapshot, capabilityForTool, classifyTurnErrorClass, compactToolInput, createStatePersistController, currentModelFromContext, initialHarnessState, isHarnessMode, reactivateMissionForRun, registerHarnessCommands, resolveEffectiveSettledAborted, restoreHarnessState, settleMissionOnAgentSettled, snapshotToolCheckpoint, updateMissionFromPrompt } from "../../src/harness/session-state.mjs";
 import { buildEquaxisSystemPrompt, compactColdStartSkillsSection, stripPiBranding } from "../../src/harness/system-prompt.mjs";
-import { loadUnifiedSearchableSkills } from "../../src/skill-store.mjs";
+import { resolveRetiredSkillNamesForWorkspace } from "../../src/skill-store.mjs";
 import { createHarnessHooksRunner } from "../../src/harness/hooks-bridge.mjs";
 import { createTurnTraceRouter } from "../../src/harness/trace-router.mjs";
 
@@ -31,21 +30,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   const pending = new Map<string, { queuedAt: number; execStartedAt: number; execStarted: boolean; approvalWaitMs: number; risk: string; reason: string; capability: string; toolName: string; confirmWrite?: () => void }>();
   const loopGuard = createLoopGuardState({ staleEdit: getSharedStaleEditGuard(services.cwd) });
   const permMode = createPermissionModeController();
-  let activeModel = { provider: "unknown", id: "unknown" }, blockedCallsAtTurnStart = 0, agentRunEnded = false, lastFailedTurnEntryId: string | undefined, compactionFailedSinceLastTurn = false, lastUserPrompt = "", turnHasTodoPlan = false;
-  let cachedRetiredSkillNames = new Set<string>();
-  const refreshRetiredSkillNames = () => {
-    try {
-      const rootDir = String(services.config.skills?.rootDir ?? ".equaxis/skills");
-      const { retiredNames } = loadUnifiedSearchableSkills({
-        workspaceDir: services.paths.workspace,
-        workspaceSkillsDir: path.join(services.paths.workspace, rootDir)
-      });
-      cachedRetiredSkillNames = retiredNames;
-    } catch {
-      // catch-ok: 已停用技能缓存刷新失败时保留空集合，避免阻塞会话启动
-      cachedRetiredSkillNames = new Set<string>();
-    }
-  };
+  let activeModel = { provider: "unknown", id: "unknown" }, blockedCallsAtTurnStart = 0, agentRunEnded = false, lastFailedTurnEntryId: string | undefined, compactionFailedSinceLastTurn = false, lastUserPrompt = "", turnHasTodoPlan = false, cachedRetiredSkillNames = new Set<string>();
   const runCtl = createHarnessRunController({ services, getState: () => state }), traceRouter = createTurnTraceRouter();
   const { trace, attachSignalWatcher, detachSignalWatcher, resetRun, recordAbortOnce } = runCtl;
 
@@ -93,7 +78,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (event, ctx) => {
     config = services.configure(ctx.cwd).reliability; traceFile = services.paths.telemetryFile;
-    refreshRetiredSkillNames();
+    cachedRetiredSkillNames = resolveRetiredSkillNamesForWorkspace(services.paths.workspace, services.config.skills?.rootDir);
     try { cleanupApprovals(services.paths.workspace, config.traceDir); } catch { /* catch-ok: best effort stale approval cleanup */ }
     state = restoreHarnessState(ctx, config.mode); statePersist.reset(state);
     const cliMode = pi.getFlag("equaxis-mode");

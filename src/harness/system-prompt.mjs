@@ -215,6 +215,7 @@ function resolveGlobalSkillsPolicy(options = {}) {
  *   maxGlobalSkillsChars?: number;
  *   maxGlobalSkillDescChars?: number;
  *   maxContextTokens?: number;
+ *   excludeSkillNames?: Iterable<string>;
  * }} [options]
  * @returns {string}
  */
