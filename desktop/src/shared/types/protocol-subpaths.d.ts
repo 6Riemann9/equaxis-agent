@@ -563,8 +563,9 @@ declare module "#protocol/schedule-spec" {
   export function computeNextRunAt(schedule: string, now?: Date, lastRunAt?: string): string | null;
 }
 declare module "#protocol/file-lease" {
-  export function acquireFileLease(file:string): (()=>void) | null;
-  export function withFileLease<T>(file:string, fn:()=>Promise<T>): Promise<T>;
+  export function acquireFileLease(file:string, options?:{ staleTtlMs?: number }): (()=>void) | null;
+  export function withFileLease<T>(file:string, fn:()=>Promise<T>, timeoutMs?:number, options?:{ staleTtlMs?: number }): Promise<T>;
+  export function withFileLeaseSync<T>(file:string, fn:()=>T, options?:{ timeoutMs?: number; staleTtlMs?: number }): T;
 }
 declare module "#protocol/equaxis-paths" {
   export function expandLeadingTilde(rawPath: string | undefined | null, homeDir: string): string;
