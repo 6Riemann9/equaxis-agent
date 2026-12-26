@@ -491,3 +491,64 @@ test("CompanionTeamCard SSR 与轮询助手函数渲染所有 Worker 与任务�
   assert.ok(externalHtml.includes("PID 9988"));
   assert.equal(externalHtml.includes("停止 Worker"), false);
 });
+
+test("CompanionWorkerManager 在停止超时强制升级清理并在并发 ensureStarted + dispose 竞态下零泄漏", async () => {
+  const { workerMgrMod } = await loadModules();
+  const { CompanionWorkerManager } = workerMgrMod;
+
+  const workspaceDir = makeTempWorkspace("equaxis-cwm-race-");
+  const companionDir = path.join(workspaceDir, ".pi", "companion");
+  const cStore = CompanionStore.open(companionDir);
+  cStore.createTeammate({ name: "doc-writer", persona: "Docs", workspace: "." });
+
+  // 1) Graceful killTreeImpl does not terminate child -> manager must escalate to force-kill child
+  let forceKillSignal = null;
+  let gracefulCalls = 0;
+  const stubbornChild = new EventEmitter();
+  stubbornChild.pid = 61001;
+  stubbornChild.exitCode = null;
+  stubbornChild.killed = false;
+  stubbornChild.stdout = new PassThrough();
+  stubbornChild.stderr = new PassThrough();
+  stubbornChild.kill = (sig) => {
+    forceKillSignal = sig ?? "SIGTERM";
+    stubbornChild.killed = true;
+    stubbornChild.exitCode = 1;
+    queueMicrotask(() => stubbornChild.emit("exit", 1, forceKillSignal));
+    return true;
+  };
+
+  const mgr1 = new CompanionWorkerManager({
+    repoRoot,
+    stopTimeoutMs: 60,
+    spawnImpl: () => stubbornChild,
+    killTreeImpl: async () => {
+      gracefulCalls += 1;
+      // Intentionally simulate a process ignoring SIGTERM
+    }
+  });
+  await mgr1.ensureStarted(workspaceDir);
+  const afterStop = await mgr1.stop(workspaceDir);
+  assert.equal(gracefulCalls, 1);
+  assert.equal(forceKillSignal, "SIGKILL", "must escalate to SIGKILL when worker ignores graceful stop");
+  assert.equal(afterStop.running, false);
+
+  // 2) Concurrent ensureStarted() + dispose() must still stop and reap the spawned worker
+  const killed = [];
+  const mgr2 = new CompanionWorkerManager({
+    repoRoot,
+    spawnImpl: () => createFakeChild(61002),
+    killTreeImpl: async (child) => {
+      killed.push(child.pid);
+      child.exitCode = 0;
+      child.emit("exit", 0, "SIGTERM");
+    }
+  });
+  const startPromise = mgr2.ensureStarted(workspaceDir);
+  // Trigger dispose while ensureStarted is still inside STARTUP_SETTLE_MS
+  await new Promise((r) => setTimeout(r, 10));
+  await mgr2.dispose();
+  await Promise.allSettled([startPromise]);
+  assert.deepEqual(killed, [61002], "dispose() racing with in-flight ensureStarted() must stop the spawned worker");
+  assert.equal(mgr2.getStatus(workspaceDir).running, false);
+});

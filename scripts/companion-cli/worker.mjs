@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { renameSyncWithRetry } from "#sandbox/workspace-guard";
 import { createNotifier } from "../../src/companion-notify.mjs";
 import { createDefaultContextEnricher, parsePiJsonReply, parsePiUsage, runCompanionWorker } from "../../src/companion-runtime.mjs";
 import { loadEquaxisConfigLayers } from "../../src/equaxis-config.mjs";
@@ -10,6 +11,28 @@ import { teammateModelArgs } from "../../src/model-slots.mjs";
 import { ownPackageRoot } from "../../src/runtime-root.mjs";
 import { createPiJsonExecutor } from "../../src/subagent-executor.mjs";
 import { BACKEND_ORDER, createBackendSpawnWrapper, formatBackendChoice, resolveBackend } from "./backends.mjs";
+
+function isRawPiNdjsonStream(text) {
+  const trimmed = String(text ?? "").trimStart();
+  if (!trimmed.startsWith("{")) return false;
+  const firstLine = trimmed.split("\n", 1)[0].trim();
+  try {
+    const parsed = JSON.parse(firstLine);
+    return Boolean(parsed && typeof parsed === "object" && typeof parsed.type === "string");
+  } catch {
+    return false;
+  }
+}
+
+function readUsageFromTaskLog(store, taskId) {
+  try {
+    const logFile = store.taskLogFile(taskId);
+    if (!fs.existsSync(logFile)) return null;
+    return parsePiUsage(fs.readFileSync(logFile, "utf8"));
+  } catch {
+    return null;
+  }
+}
 
 function defaultPiEntry(runtimeRoot) {
   const resolved = resolvePiEntry({ runtimeRoot, packageRoot: ownPackageRoot(import.meta.url) });
@@ -42,12 +65,17 @@ function readWebhookCredential(store) {
 
 /** 原子写入 Companion Worker 运行状态锁文件，供桌面端与外部 CLI 协同检测。 */
 function writeWorkerPidFile(workerFile, info) {
+  const tmpFile = `${workerFile}.tmp-${process.pid}-${Date.now()}`;
   try {
     fs.mkdirSync(path.dirname(workerFile), { recursive: true });
-    const tmpFile = `${workerFile}.tmp-${process.pid}-${Date.now()}`;
     fs.writeFileSync(tmpFile, `${JSON.stringify(info, null, 2)}\n`, "utf8");
-    fs.renameSync(tmpFile, workerFile);
+    renameSyncWithRetry(tmpFile, workerFile, { maxAttempts: 8, baseDelayMs: 10 });
   } catch {
+    try {
+      fs.rmSync(tmpFile, { force: true });
+    } catch {
+      // catch-ok: 清理临时 worker.json 失败时忽略
+    }
     // catch-ok: worker.json 状态写入失败不应阻断 Worker 核心队列执行
   }
 }
@@ -110,102 +138,117 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
     return fail("--home isolated requires a sandbox backend (bwrap or container)");
   }
   if (sandboxed) console.error(`companion: HOME model: ${homeModel}`);
-  // One executor per teammate: createPiJsonExecutor pins its cwd at
-  // construction, and each teammate works in its own workspace.
+  // One executor per teammate config tuple (workspace, model, sessionId):
+  // cache is invalidated automatically whenever session is reset or model/workspace changes.
   const executors = new Map();
   // A teammate runs one task at a time (its workspace and HOME are shared
   // state), so the current task id is keyed by teammate, not by slot.
   const currentTaskByTeammate = new Map();
   function executorFor(teammate, workspacePath) {
-    let executor = executors.get(teammate.id);
-    if (!executor) {
-      const homePath = homeModel === "isolated" ? store.teammateHome(teammate, projectRoot) : null;
-      // Create <HOME>/.equaxis/agent/sessions before the first isolated run.
-      if (homePath) fs.mkdirSync(path.join(homePath, ".equaxis", "agent", "sessions"), { recursive: true });
-      const modelArgs = teammateModelArgs(teammate.model).args;
-      const sessionArgs = contextMode === "per-teammate"
-        ? ["--session-id", store.ensureTeammateSession(teammate.name)]
-        : [];
-      const onOutput = (chunk) => {
-        const logTaskId = currentTaskByTeammate.get(teammate.id);
-        if (!logTaskId) return;
-        try {
-          const file = store.taskLogFile(logTaskId);
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          fs.appendFileSync(file, chunk);
-        } catch {
-          // catch-ok: 流式任务日志写入失败属于 best-effort 旁路记录，不应中断子进程执行
-        }
-      };
-      let effectiveConfig = {};
-      try {
-        effectiveConfig = loadEquaxisConfigLayers(projectRoot).effective ?? {};
-      } catch {
-        // catch-ok: 读取配置异常时安全回退为空对象
-        effectiveConfig = {};
-      }
-      const sandboxCfg = effectiveConfig.sandbox ?? {};
-      const protectedPaths = Array.isArray(effectiveConfig.reliability?.protectPaths)
-        ? effectiveConfig.reliability.protectPaths
-        : [];
-      const networkPolicy = sandboxCfg.network?.policy ?? "allowlist";
-      const allowedHosts = Array.isArray(sandboxCfg.network?.allowedHosts)
-        ? sandboxCfg.network.allowedHosts
-        : [];
-      const piAgentDir =
-        String(process.env.EQUAXIS_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR ?? "").trim() ||
-        path.join(os.homedir(), ".equaxis", "agent");
-      const extraEnvAllowlist = [
-        "ELECTRON_RUN_AS_NODE",
-        "PI_CODING_AGENT_DIR",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "no_proxy",
-        ...(homePath ? ["HOME"] : [])
-      ];
-      const executorEnv = {
-        ...(homePath ? { HOME: homePath, PI_CODING_AGENT_DIR: path.join(homePath, ".equaxis", "agent") } : {}),
-        ...(homeModel !== "isolated" ? { PI_CODING_AGENT_DIR: piAgentDir } : {}),
-        ...(process.env.ELECTRON_RUN_AS_NODE === "1" ? { ELECTRON_RUN_AS_NODE: "1" } : {})
-      };
-      executor = createPiJsonExecutor({
-        piEntry,
-        projectRoot,
-        cwd: workspacePath,
-        args: [...modelArgs, ...sessionArgs],
-        noExtensions: true,
-        onOutput,
-        isolation: {
-          enabled: true,
-          scrubEnv: true,
-          extraEnvAllowlist,
-          protectedPaths,
-          network: networkPolicy,
-          allowedHosts
-        },
-        ...(Object.keys(executorEnv).length > 0 ? { env: executorEnv } : {}),
-        ...(sandboxed
-          ? {
-              spawnImpl: createBackendSpawnWrapper({
-                backend: backendId,
-                workspace: workspacePath,
-                projectRoot,
-                homeDir: homePath,
-                image: String(flags.image ?? sandboxCfg.container?.image ?? "docker.io/library/node:22-slim"),
-                ssh: sshConfig,
-                protectedPaths,
-                network: networkPolicy,
-                allowedHosts,
-                spawnImpl: spawn
-              })
-            }
-          : {})
-      });
-      executors.set(teammate.id, executor);
+    const sessionId = contextMode === "per-teammate"
+      ? store.ensureTeammateSession(teammate.name)
+      : null;
+    const cacheKey = `${workspacePath}|${teammate.model ?? ""}|${sessionId ?? "per-task"}`;
+    const cached = executors.get(teammate.id);
+    if (cached && cached.key === cacheKey) {
+      return cached.executor;
     }
+    const homePath = homeModel === "isolated" ? store.teammateHome(teammate, projectRoot) : null;
+    // Create <HOME>/.equaxis/agent/sessions before the first isolated run.
+    if (homePath) fs.mkdirSync(path.join(homePath, ".equaxis", "agent", "sessions"), { recursive: true });
+    const modelArgs = teammateModelArgs(teammate.model).args;
+    const sessionArgs = sessionId ? ["--session-id", sessionId] : [];
+    const onOutput = (chunk) => {
+      const logTaskId = currentTaskByTeammate.get(teammate.id);
+      if (!logTaskId) return;
+      try {
+        const file = store.taskLogFile(logTaskId);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.appendFileSync(file, chunk);
+      } catch {
+        // catch-ok: 流式任务日志写入失败属于 best-effort 旁路记录，不应中断子进程执行
+      }
+    };
+    let effectiveConfig = {};
+    try {
+      effectiveConfig = loadEquaxisConfigLayers(projectRoot).effective ?? {};
+    } catch {
+      // catch-ok: 读取配置异常时安全回退为空对象
+      effectiveConfig = {};
+    }
+    const sandboxCfg = effectiveConfig.sandbox ?? {};
+    const protectedPaths = Array.isArray(effectiveConfig.reliability?.protectPaths)
+      ? effectiveConfig.reliability.protectPaths
+      : [];
+    const networkPolicy = sandboxCfg.network?.policy ?? "allowlist";
+    const allowedHosts = Array.isArray(sandboxCfg.network?.allowedHosts)
+      ? sandboxCfg.network.allowedHosts
+      : [];
+    const piAgentDir =
+      String(process.env.EQUAXIS_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR ?? "").trim() ||
+      path.join(os.homedir(), ".equaxis", "agent");
+    const extraEnvAllowlist = [
+      "ELECTRON_RUN_AS_NODE",
+      "PI_CODING_AGENT_DIR",
+      "EQUAXIS_AGENT_DIR",
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "NO_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "no_proxy",
+      ...(homePath ? ["HOME", "USERPROFILE", "EQUAXIS_HOME"] : [])
+    ];
+    const isolatedAgentDir = homePath ? path.join(homePath, ".equaxis", "agent") : null;
+    const executorEnv = {
+      ...(homePath
+        ? {
+            HOME: homePath,
+            USERPROFILE: homePath,
+            EQUAXIS_HOME: homePath,
+            EQUAXIS_AGENT_DIR: isolatedAgentDir,
+            PI_CODING_AGENT_DIR: isolatedAgentDir
+          }
+        : {
+            PI_CODING_AGENT_DIR: piAgentDir,
+            EQUAXIS_AGENT_DIR: piAgentDir
+          }),
+      ...(process.env.ELECTRON_RUN_AS_NODE === "1" ? { ELECTRON_RUN_AS_NODE: "1" } : {})
+    };
+    const executor = createPiJsonExecutor({
+      piEntry,
+      projectRoot,
+      cwd: workspacePath,
+      args: [...modelArgs, ...sessionArgs],
+      noExtensions: true,
+      onOutput,
+      isolation: {
+        enabled: true,
+        scrubEnv: true,
+        extraEnvAllowlist,
+        protectedPaths,
+        network: networkPolicy,
+        allowedHosts
+      },
+      ...(Object.keys(executorEnv).length > 0 ? { env: executorEnv } : {}),
+      ...(sandboxed
+        ? {
+            spawnImpl: createBackendSpawnWrapper({
+              backend: backendId,
+              workspace: workspacePath,
+              projectRoot,
+              homeDir: homePath,
+              image: String(flags.image ?? sandboxCfg.container?.image ?? "docker.io/library/node:22-slim"),
+              ssh: sshConfig,
+              protectedPaths,
+              network: networkPolicy,
+              allowedHosts,
+              spawnImpl: spawn
+            })
+          }
+        : {})
+    });
+    executors.set(teammate.id, { key: cacheKey, executor });
     return executor;
   }
   const notify = createNotifier({ store, fetchImpl: fetch, env: process.env, logger: (...args) => console.error(...args) });
@@ -285,10 +328,16 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
         if (currentTaskByTeammate.get(task.teammateId) === task.id) currentTaskByTeammate.delete(task.teammateId);
       },
       executor: async (task, ctx) => {
-        const wrapper = await executorFor(ctx.teammate, ctx.workspacePath)({ id: task.id, prompt: ctx.prompt, attempt: task.attempts });
-        const stream = wrapper?.output ?? "";
-        store.recordUsage(task.id, parsePiUsage(stream));
-        return parsePiJsonReply(stream);
+        const wrapper = await executorFor(ctx.teammate, ctx.workspacePath)(
+          { id: task.id, prompt: ctx.prompt, attempt: task.attempts },
+          { signal: ctx.signal }
+        );
+        const rawOutput = typeof wrapper?.output === "string" ? wrapper.output : "";
+        const usage = wrapper?.usage
+          ?? (isRawPiNdjsonStream(rawOutput) ? parsePiUsage(rawOutput) : null)
+          ?? readUsageFromTaskLog(store, task.id);
+        if (usage) store.recordUsage(task.id, usage);
+        return isRawPiNdjsonStream(rawOutput) ? (parsePiJsonReply(rawOutput) || rawOutput) : rawOutput;
       },
       notify,
       once: !isServe && flags.once === true,

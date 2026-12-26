@@ -113,8 +113,11 @@ export function routeTeammate(instruction, teammates, { exclude = null } = {}) {
 
 /** Depth of the hop a delegated task sits at (0 for human-initiated work). */
 export function delegationDepth(task) {
-  const depth = Number(task?.handoff?.depth);
-  return Number.isFinite(depth) && depth > 0 ? depth : 0;
+  const handoffDepth = Number(task?.handoff?.depth);
+  const taskDepth = Number(task?.delegationDepth);
+  const a = Number.isFinite(handoffDepth) && handoffDepth > 0 ? handoffDepth : 0;
+  const b = Number.isFinite(taskDepth) && taskDepth > 0 ? taskDepth : 0;
+  return Math.max(a, b);
 }
 
 /**

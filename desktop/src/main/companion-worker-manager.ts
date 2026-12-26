@@ -43,6 +43,7 @@ export interface CompanionWorkerManagerOptions {
   repoRoot: string;
   piAgentHomeDir?: string;
   pollMs?: number;
+  stopTimeoutMs?: number;
   spawnImpl?: typeof spawn;
   scriptPath?: string;
   isPidAlive?: (pid: number) => boolean;
@@ -136,6 +137,32 @@ async function terminateWorkerTree(child: ChildProcess): Promise<void> {
   }
 }
 
+/** 强制终止超时未响应优雅退出的托管 Worker 进程树。 */
+async function forceTerminateWorkerTree(child: ChildProcess): Promise<void> {
+  const pid = child.pid;
+  if (child.exitCode !== null) return;
+  if (process.platform === "win32" && pid) {
+    await new Promise<void>((resolve) => {
+      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {
+        resolve();
+      });
+    });
+  } else if (pid) {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // catch-ok: 进程组已退出或不可达时回退单进程 SIGKILL
+    }
+  }
+  if (child.exitCode === null) {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // catch-ok: 子进程在 SIGKILL 前已退出时安全忽略
+    }
+  }
+}
+
 /**
  * 桌面端 Companion Worker 生命周期管理器。
  * 负责在派发任务时按需自动拉起、暴露一键启停接口、感知外部 CLI Worker 防重入，并在应用退出时回收子进程树。
@@ -144,6 +171,7 @@ export class CompanionWorkerManager {
   private readonly repoRoot: string;
   private readonly piAgentHomeDir?: string;
   private readonly pollMs: number;
+  private readonly stopTimeoutMs: number;
   private readonly spawnImpl: typeof spawn;
   private readonly customScriptPath?: string;
   private readonly isPidAlive: (pid: number) => boolean;
@@ -162,6 +190,10 @@ export class CompanionWorkerManager {
       typeof options.pollMs === "number" && Number.isFinite(options.pollMs) && options.pollMs >= 200
         ? Math.floor(options.pollMs)
         : DEFAULT_POLL_MS;
+    this.stopTimeoutMs =
+      typeof options.stopTimeoutMs === "number" && Number.isFinite(options.stopTimeoutMs) && options.stopTimeoutMs >= 20
+        ? Math.floor(options.stopTimeoutMs)
+        : STOP_TIMEOUT_MS;
     this.spawnImpl = options.spawnImpl ?? spawn;
     this.customScriptPath = options.scriptPath;
     this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
@@ -173,11 +205,19 @@ export class CompanionWorkerManager {
     return path.join(this.repoRoot, "scripts", "companion.mjs");
   }
 
-  private getWorkerPidFilePath(cwd: string): string {
-    const candidates = listDesktopProjectCompanionCandidateDirs(cwd).map((dir) =>
-      path.join(dir, "worker.json")
-    );
-    return candidates.find((p) => fs.existsSync(p)) ?? path.join(resolveDesktopProjectCompanionDir(cwd), "worker.json");
+  private getWorkerPidFileCandidates(cwd: string): string[] {
+    const dirs = listDesktopProjectCompanionCandidateDirs(cwd);
+    const primary = resolveDesktopProjectCompanionDir(cwd);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const dir of [...dirs, primary]) {
+      const file = path.join(dir, "worker.json");
+      const key = normalizeWorkspaceKey(file);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(file);
+    }
+    return out;
   }
 
   /** 查询指定工作区 Companion Worker 的当前实时状态。 */
@@ -198,9 +238,9 @@ export class CompanionWorkerManager {
       };
     }
 
-    const workerFile = this.getWorkerPidFilePath(resolvedCwd);
-    const record = readWorkerPidFile(workerFile);
-    if (record) {
+    for (const workerFile of this.getWorkerPidFileCandidates(resolvedCwd)) {
+      const record = readWorkerPidFile(workerFile);
+      if (!record) continue;
       if (this.isPidAlive(record.pid)) {
         return {
           running: true,
@@ -349,6 +389,9 @@ export class CompanionWorkerManager {
 
     await raceWithTimeout(exitPromise, STARTUP_SETTLE_MS);
 
+    if (this.disposed && !resolvedEarlyExit) {
+      return await this.stop(resolvedCwd);
+    }
     if (resolvedEarlyExit) {
       return this.getStatus(resolvedCwd);
     }
@@ -367,19 +410,25 @@ export class CompanionWorkerManager {
     entry.stopping = true;
     const pid = entry.pid;
     await this.killTreeImpl(entry.child);
-    await raceWithTimeout(entry.exitPromise, STOP_TIMEOUT_MS);
+    await raceWithTimeout(entry.exitPromise, this.stopTimeoutMs);
+
+    if (entry.child.exitCode === null && !entry.child.killed) {
+      await forceTerminateWorkerTree(entry.child);
+      await raceWithTimeout(entry.exitPromise, Math.min(1000, this.stopTimeoutMs));
+    }
 
     if (this.workers.get(key) === entry) {
       this.workers.delete(key);
     }
     if (pid) {
-      const workerFile = this.getWorkerPidFilePath(resolvedCwd);
-      const record = readWorkerPidFile(workerFile);
-      if (record && record.pid === pid) {
-        try {
-          fs.rmSync(workerFile, { force: true });
-        } catch {
-          // catch-ok: 停止托管进程后删除锁文件失败时忽略
+      for (const workerFile of this.getWorkerPidFileCandidates(resolvedCwd)) {
+        const record = readWorkerPidFile(workerFile);
+        if (record && record.pid === pid) {
+          try {
+            fs.rmSync(workerFile, { force: true });
+          } catch {
+            // catch-ok: 停止托管进程后删除锁文件失败时忽略
+          }
         }
       }
     }
@@ -435,6 +484,14 @@ export class CompanionWorkerManager {
   async dispose(): Promise<void> {
     this.disposed = true;
     const activeEntries = [...this.workers.values()];
-    await Promise.allSettled(activeEntries.map((entry) => this.stop(entry.cwd)));
+    await Promise.allSettled([
+      ...activeEntries.map((entry) => this.stop(entry.cwd)),
+      ...this.inFlightStarts.values()
+    ]);
+    // 二次收口：捕获并发 ensureStarted 在 dispose 期间刚写入的 Worker
+    const remaining = [...this.workers.values()];
+    if (remaining.length > 0) {
+      await Promise.allSettled(remaining.map((entry) => this.stop(entry.cwd)));
+    }
   }
 }

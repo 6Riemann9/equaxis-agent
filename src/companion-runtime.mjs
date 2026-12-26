@@ -1,6 +1,7 @@
 import { createFileMemoryPort } from "#memory";
 import { MAX_DELEGATION_DEPTH, buildHandoff, buildIntegrationRequest, delegationDepth, formatHandoff, formatRoster, routeTeammate, tokenizeForRouting, validateHire } from "./companion-team.mjs";
 import { captureBaseline, captureResult, formatArtifactSummary } from "./companion-artifacts.mjs";
+import { registerActiveCompanionWorker } from "./companion-store/records.mjs";
 import { codeIndexPath, loadCodeIndex } from "./code-index.mjs";
 /**
  * Companion runtime: the worker loop that drains the task queue.
@@ -355,16 +356,19 @@ export async function runCompanionWorker(options) {
     onTaskStart = null,
     onTaskEnd = null,
     contextEnricher = null,
-    enrichContext = false
+    enrichContext = false,
+    shutdownTimeoutMs = 5000
   } = options ?? {};
   if (!store) throw new Error("runCompanionWorker: store is required");
   if (typeof executor !== "function") throw new Error("runCompanionWorker: executor is required");
   const log = (...args) => logger?.(...args);
   const slots = Math.max(1, Math.floor(Number(concurrency) || 1));
+  const drainTimeoutMs = Math.max(100, Math.floor(Number(shutdownTimeoutMs) || 5000));
   const projectRoot = options.projectRoot ?? process.cwd();
   const enricher = typeof contextEnricher === "function"
     ? contextEnricher
     : (enrichContext ? createDefaultContextEnricher({ projectRoot }) : null);
+  const unregisterActiveWorker = store.rootDir ? registerActiveCompanionWorker(store.rootDir) : () => {};
 
   const summary = {
     processed: 0,
@@ -382,10 +386,27 @@ export async function runCompanionWorker(options) {
     messagesRefused: 0,
     stoppedBy: "drained"
   };
-  /** taskId -> AbortController for the in-flight run. */
+  /** taskId -> { controller: AbortController, promise: Promise<void> } for in-flight runs. */
   const running = new Map();
 
   const finish = (taskId) => running.delete(taskId);
+
+  async function abortAndDrainRunning() {
+    if (running.size === 0) return;
+    for (const entry of running.values()) entry.controller.abort();
+    const pending = [...running.values()].map((entry) => entry.promise);
+    let timer;
+    try {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, drainTimeoutMs);
+        })
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
 
   async function runOne(task, controller) {
     const teammate = store.teammates.find((t) => t.id === task.teammateId) ?? null;
@@ -459,6 +480,15 @@ export async function runCompanionWorker(options) {
       } catch (enrichError) {
         log(`companion: context enricher failed (fail-open): ${enrichError?.message ?? enrichError}`);
       }
+    }
+
+    if (controller.signal.aborted) {
+      store.finishCancellation(task.id, "cancelled before start");
+      summary.processed += 1;
+      summary.cancelled += 1;
+      log(`companion: task ${task.id} cancelled before start`);
+      finish(task.id);
+      return;
     }
 
     const prompt = buildTeammatePrompt(teammate, task, {
@@ -554,73 +584,84 @@ export async function runCompanionWorker(options) {
 
   /** Honour cancel requests that arrived while a task was running. */
   function sweepCancellations() {
-    for (const [taskId, controller] of running) {
-      if (controller.signal.aborted) continue;
+    for (const [taskId, entry] of running) {
+      if (entry.controller.signal.aborted) continue;
       const task = store.getTask(taskId);
       if (task && task.status === "cancelling") {
         log(`companion: cancelling task ${taskId} on request`);
-        controller.abort();
+        entry.controller.abort();
       }
     }
   }
 
-  while (!signal?.aborted) {
-    if (routines) {
-      const fired = enqueueDueRoutines(store);
-      if (fired.length) log(`companion: ${fired.length} routine(s) due, enqueued`);
-    }
-    sweepCancellations();
+  try {
+    while (!signal?.aborted) {
+      if (routines) {
+        const fired = enqueueDueRoutines(store);
+        if (fired.length) log(`companion: ${fired.length} routine(s) due, enqueued`);
+      }
+      sweepCancellations();
 
-    // Replenish the pool. store.next() is synchronous and single-process, so
-    // two slots can never claim the same task.
-    //
-    // Quotas are counted over claimed work, not finished work: `once` means
-    // exactly one task total, and maxTasks caps the batch.
-    const budget = once ? Math.min(1, maxTasks) : maxTasks;
-    while (running.size < slots && summary.processed + running.size < budget) {
-      const task = store.next();
-      if (!task) break;
-      const controller = new AbortController();
-      running.set(task.id, controller);
-      // Deliberately not awaited: slots run concurrently.
-      void runOne(task, controller);
-      if (once) break;
-    }
+      // Replenish the pool. store.next() is synchronous and lease-protected, so
+      // two slots can never claim the same task.
+      //
+      // Quotas are counted over claimed work, not finished work: `once` means
+      // exactly one task total, and maxTasks caps the batch.
+      const budget = once ? Math.min(1, maxTasks) : maxTasks;
+      while (running.size < slots && summary.processed + running.size < budget) {
+        const task = store.next();
+        if (!task) break;
+        const controller = new AbortController();
+        const entry = { controller, promise: null };
+        running.set(task.id, entry);
+        // Deliberately not awaited immediately: slots run concurrently, and
+        // abortAndDrainRunning() awaits every tracked promise on shutdown.
+        entry.promise = runOne(task, controller);
+        if (once) break;
+      }
 
-    if (running.size === 0) {
-      if (once || summary.processed >= maxTasks) {
-        summary.stoppedBy = signal?.aborted ? "aborted" : once ? "once" : "maxTasks";
+      if (running.size === 0) {
+        if (once || summary.processed >= maxTasks) {
+          summary.stoppedBy = signal?.aborted ? "aborted" : once ? "once" : "maxTasks";
+          return summary;
+        }
+        log(`companion: queue empty, sleeping ${pollMs}ms`);
+        await sleep(pollMs, signal);
+        if (signal?.aborted) {
+          summary.stoppedBy = "aborted";
+          return summary;
+        }
+        continue;
+      }
+
+      if (once || summary.processed + running.size >= maxTasks) {
+        // Nothing more will be claimed: wait for the in-flight work to settle.
+        while (running.size > 0 && !signal?.aborted) {
+          sweepCancellations();
+          await sleep(50, signal);
+        }
+        if (signal?.aborted) {
+          await abortAndDrainRunning();
+          summary.stoppedBy = "aborted";
+          return summary;
+        }
+        summary.stoppedBy = once ? "once" : "maxTasks";
         return summary;
       }
-      log(`companion: queue empty, sleeping ${pollMs}ms`);
-      await sleep(pollMs, signal);
-      if (signal?.aborted) {
-        summary.stoppedBy = "aborted";
-        return summary;
-      }
-      continue;
+
+      // Keep the loop responsive: re-check cancellations often, not only after
+      // a task finishes.
+      await sleep(Math.min(pollMs, 1000), signal);
     }
 
-    if (once || summary.processed + running.size >= maxTasks) {
-      // Nothing more will be claimed: wait for the in-flight work to settle.
-      while (running.size > 0 && !signal?.aborted) {
-        sweepCancellations();
-        await sleep(50, null);
-      }
-      summary.stoppedBy = signal?.aborted ? "aborted" : once ? "once" : "maxTasks";
-      return summary;
-    }
-
-    // Keep the loop responsive: re-check cancellations often, not only after
-    // a task finishes.
-    await sleep(Math.min(pollMs, 1000), signal);
+    // Shutting down: abort in-flight work and wait for cleanup so children do
+    // not outlive the worker.
+    await abortAndDrainRunning();
+    summary.stoppedBy = "aborted";
+    return summary;
+  } finally {
+    unregisterActiveWorker();
   }
-
-  // Shutting down: abort in-flight work so children do not outlive the worker.
-  for (const controller of running.values()) controller.abort();
-  await sleep(50, null);
-  summary.stoppedBy = "aborted";
-  return summary;
 }
 
 /**
@@ -661,7 +702,8 @@ function deliverDelegationReport(store, finishedTask, { log, summary } = {}) {
   try {
     const followUp = store.enqueue(delegator.name, request.instruction, {
       runSource: request.runSource,
-      parentTaskId: finishedTask.id
+      parentTaskId: finishedTask.id,
+      delegationDepth: Math.max(1, Number(handoff.depth) || 1)
     });
     summary.reported = (summary.reported ?? 0) + 1;
     log(`companion: queued integration task ${followUp.id.slice(0, 8)} for @${delegator.name}`);
@@ -725,6 +767,14 @@ function applyDirectives(store, reply, fromTeammate, { log, summary, sourceTask 
     if (!target) {
       const route = routeTeammate(delegation.instruction, store.listTeammates(), { exclude: fromTeammate.name });
       if (!route) {
+        // Do not loop routing:retry endlessly if the delegator still fails to
+        // name someone after being asked once.
+        if (sourceTask?.runSource === "routing:retry") {
+          log(`companion: repeated unmatched delegation by @${fromTeammate.name} stopped to prevent routing loop`);
+          summary.routingMissed = (summary.routingMissed ?? 0) + 1;
+          summary.loopsStopped = (summary.loopsStopped ?? 0) + 1;
+          continue;
+        }
         // Do not drop the work: give the delegator (which can read the roster
         // in its prompt) a turn to name someone. Language-agnostic, and the
         // decision stays with the model instead of a keyword table.
@@ -737,7 +787,11 @@ function applyDirectives(store, reply, fromTeammate, { log, summary, sourceTask 
             "Look at your team roster and name the teammate explicitly: re-issue it as",
             `  DELEGATE @name: ${delegation.instruction}`,
             "If nobody fits, say so and do it yourself."
-          ].join("\n"), { runSource: "routing:retry", parentTaskId: sourceTask?.id ?? null });
+          ].join("\n"), {
+            runSource: "routing:retry",
+            parentTaskId: sourceTask?.id ?? null,
+            delegationDepth: depth
+          });
           summary.routingDeferred = (summary.routingDeferred ?? 0) + 1;
         } catch (error) {
           log(`companion: could not ask @${fromTeammate.name} to name a teammate: ${error?.message ?? error}`);
@@ -746,6 +800,11 @@ function applyDirectives(store, reply, fromTeammate, { log, summary, sourceTask 
       }
       target = route.teammate.name;
       log(`companion: auto-routed to @${target} — ${route.reason}`);
+    }
+    if (target === fromTeammate.name) {
+      log(`companion: self-delegation by @${fromTeammate.name} rejected`);
+      summary.loopsStopped = (summary.loopsStopped ?? 0) + 1;
+      continue;
     }
     try {
       const handoff = buildHandoff({ from: fromTeammate, task: sourceTask, result, artifacts, depth });
@@ -777,6 +836,7 @@ function applyDirectives(store, reply, fromTeammate, { log, summary, sourceTask 
 }
 
 function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.resolve();
   return new Promise((resolve) => {
     const timer = setTimeout(done, ms);
     function done() {

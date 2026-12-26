@@ -88,6 +88,9 @@ export function createBackendSpawnWrapper({
           stripPiEnv: false,
           allowlist: [
             "HOME",
+            "USERPROFILE",
+            "EQUAXIS_HOME",
+            "EQUAXIS_AGENT_DIR",
             "ELECTRON_RUN_AS_NODE",
             "PI_CODING_AGENT_DIR",
             "HTTP_PROXY",

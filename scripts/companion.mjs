@@ -161,7 +161,19 @@ State lives in ${path.relative(process.cwd(), storeRoot) || storeRoot}`);
     return;
   }
 
-  const store = CompanionStore.open(storeRoot);
+function resolveTaskByIdOrPrefix(store, rawId) {
+  const needle = String(rawId ?? "").trim();
+  if (!needle) return { task: null, error: "task id or prefix is required" };
+  const exact = store.getTask(needle);
+  if (exact) return { task: exact };
+  const matches = store.listTasks({}).filter((t) => t.id.startsWith(needle));
+  if (matches.length === 0) return { task: null, error: `no task matches "${needle}"` };
+  if (matches.length > 1) return { task: null, error: `ambiguous task prefix "${needle}" (${matches.length} matches)` };
+  return { task: matches[0] };
+}
+
+  const isWorkerCommand = command === "worker" || command === "serve";
+  const store = CompanionStore.open(storeRoot, { recoverRunning: isWorkerCommand });
   if (store.recoveredOnOpen.length) {
     console.error(`companion: recovered ${store.recoveredOnOpen.length} task(s) left running by a crashed worker`);
   }
@@ -362,8 +374,8 @@ State lives in ${path.relative(process.cwd(), storeRoot) || storeRoot}`);
     case "patch": {
       const taskId = positional[0];
       if (!taskId) return fail("patch requires <task-id>");
-      const task = store.getTask(taskId) ?? store.listTasks({}).find((t) => t.id.startsWith(taskId));
-      if (!task) return fail(`no task matches "${taskId}"`);
+      const { task, error } = resolveTaskByIdOrPrefix(store, taskId);
+      if (!task) return fail(error);
       const teammate = store.teammates.find((t) => t.id === task.teammateId);
       const workspace = teammate ? store.teammateDirectory(teammate, projectRoot) : projectRoot;
       const result = buildTaskPatch({ rootDir: store.rootDir, taskId: task.id, workspace });
@@ -383,8 +395,8 @@ State lives in ${path.relative(process.cwd(), storeRoot) || storeRoot}`);
     case "revert": {
       const taskId = positional[0];
       if (!taskId) return fail("revert requires <task-id>");
-      const task = store.getTask(taskId) ?? store.listTasks({}).find((t) => t.id.startsWith(taskId));
-      if (!task) return fail(`no task matches "${taskId}"`);
+      const { task, error } = resolveTaskByIdOrPrefix(store, taskId);
+      if (!task) return fail(error);
       const teammate = store.teammates.find((t) => t.id === task.teammateId);
       const workspace = teammate ? store.teammateDirectory(teammate, projectRoot) : projectRoot;
       const result = revertTask({
@@ -450,8 +462,8 @@ State lives in ${path.relative(process.cwd(), storeRoot) || storeRoot}`);
     case "logs": {
       const taskId = positional[0];
       if (!taskId) return fail("logs requires <task-id>");
-      const task = store.getTask(taskId) ?? store.listTasks({}).find((t) => t.id.startsWith(taskId));
-      if (!task) return fail(`no task matches "${taskId}"`);
+      const { task, error } = resolveTaskByIdOrPrefix(store, taskId);
+      if (!task) return fail(error);
       const tail = store.readTaskLog(task.id, { lines: Number(flags.lines ?? 100) });
       if (!tail.exists) return console.log(`no log for ${task.id.slice(0, 8)} (${task.status})`);
       if (tail.truncated) console.log(`… (showing the last ${tail.lines.length} lines)`);
