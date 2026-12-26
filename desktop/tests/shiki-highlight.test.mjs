@@ -5,13 +5,20 @@ import test from "node:test";
 import { desktopRoot, loadRendererLibModule } from "./load-main.mjs";
 
 const {
+  MAX_HIGHLIGHT_CACHE_ENTRY_CHARS,
+  MAX_HIGHLIGHT_CACHE_TOTAL_CHARS,
+  MAX_SHIKI_HIGHLIGHT_CHARS,
+  MAX_SHIKI_HIGHLIGHT_LINE_LENGTH,
   SUPPORTED_SHIKI_LANGS,
   SUPPORTED_SHIKI_THEMES,
+  clearHighlightCache,
   ensureHighlighterReady,
   getFileTypeColorClass,
+  getHighlightCacheStats,
   highlightCodeToHtml,
   highlightCodeToHtmlSync,
-  inferLanguageFromPath
+  inferLanguageFromPath,
+  shouldFallbackToPlainHighlight
 } = await loadRendererLibModule("shiki");
 
 test("shiki 模块切换为纯 JS 正则引擎且不含 bundle/web 与 wasm 依赖", () => {
@@ -109,4 +116,81 @@ test("shiki 扩展名/别名映射与 20 种高频语言纯 JS 高亮工作正�
   assert.equal(getFileTypeColorClass("styles.css"), "text-sky-400");
   assert.equal(getFileTypeColorClass("README.md"), "text-emerald-400");
   assert.equal(getFileTypeColorClass("unknown.bin"), "text-[var(--text-muted)]");
+});
+
+test("shiki 超长单行压缩代码与超大文本走快速纯文本安全降级且不阻塞主线程 (#127.2)", async () => {
+  clearHighlightCache();
+  const ready = await ensureHighlighterReady("js", "dark", "github-dark-default");
+  assert.equal(ready, true);
+
+  // 正常代码仍走完整语法着色
+  const normal = highlightCodeToHtmlSync(
+    "export function add(a, b) {\n  return a + b;\n}",
+    "js",
+    "dark",
+    "github-dark-default"
+  );
+  assert.ok(normal);
+  assert.match(normal, /style="color:/);
+  assert.equal(shouldFallbackToPlainHighlight("const x = 1;\nconst y = 2;"), false);
+
+  // 20 KB 压缩单行 JS（含 HTML 特殊字符）触发单行长度阈值快速纯文本回退（防止 500ms 正则卡死）
+  const minified20k = `const x = '<script>&"';${"a=1;".repeat(5_100)}`;
+  assert.ok(minified20k.length > MAX_SHIKI_HIGHLIGHT_LINE_LENGTH);
+  assert.equal(shouldFallbackToPlainHighlight(minified20k), true);
+
+  const t0 = performance.now();
+  const html20k = await highlightCodeToHtml(minified20k, "js", "dark", "github-dark-default");
+  const elapsed20k = performance.now() - t0;
+  assert.match(html20k, /^<pre class="shiki"><code><span class="line">/);
+  assert.ok(html20k.includes("&lt;script&gt;&amp;&quot;"), "纯文本回退必须严格转义 HTML 特殊字符");
+  assert.equal(html20k.includes("<script>"), false);
+  assert.ok(elapsed20k < 100, `20KB 压缩单行降级应远快于正则超时，实际 ${elapsed20k.toFixed(1)}ms`);
+
+  // >120 KB 大代码块（即使每行很短）同样触发总字符上限回退
+  const hugeMultiline = Array.from({ length: 6_000 }, (_, i) => `const line_${i} = ${i};`).join("\n");
+  assert.ok(hugeMultiline.length > MAX_SHIKI_HIGHLIGHT_CHARS);
+  assert.equal(shouldFallbackToPlainHighlight(hugeMultiline), true);
+
+  const t1 = performance.now();
+  const htmlHuge = highlightCodeToHtmlSync(hugeMultiline, "js", "dark", "github-dark-default");
+  const elapsedHuge = performance.now() - t1;
+  assert.ok(htmlHuge);
+  assert.match(htmlHuge, /^<pre class="shiki"><code>/);
+  assert.ok(elapsedHuge < 150, `超大代码块纯文本回退耗时异常：${elapsedHuge.toFixed(1)}ms`);
+});
+
+test("shiki 高亮缓存严格执行单条体积上限与总字符预算上限 (#127.2)", async () => {
+  clearHighlightCache();
+  await ensureHighlighterReady("js", "dark", "github-dark-default");
+
+  // 1. 单条 > MAX_HIGHLIGHT_CACHE_ENTRY_CHARS（但 <= MAX_SHIKI_HIGHLIGHT_CHARS 且每行短）可正常高亮但不写入常驻缓存
+  const bigNormalCode = Array.from({ length: 1_600 }, (_, i) => `const value_${i} = ${i};`).join("\n");
+  assert.ok(bigNormalCode.length > MAX_HIGHLIGHT_CACHE_ENTRY_CHARS);
+  assert.ok(bigNormalCode.length <= MAX_SHIKI_HIGHLIGHT_CHARS);
+  assert.equal(shouldFallbackToPlainHighlight(bigNormalCode), false);
+
+  const bigRendered = highlightCodeToHtmlSync(bigNormalCode, "js", "dark", "github-dark-default");
+  assert.ok(bigRendered);
+  assert.match(bigRendered, /style="color:/, "超过缓存阈值但未超安全上限的正常多行代码仍应着色");
+  assert.equal(getHighlightCacheStats().entries, 0, "超过单条缓存上限的源码不得进入常驻缓存");
+
+  // 2. 连续缓存多段 10 KB 唯一代码：缓存总字符预算必须始终被严格钳制在 MAX_HIGHLIGHT_CACHE_TOTAL_CHARS 以内
+  for (let i = 0; i < 40; i += 1) {
+    const uniqueBlock = Array.from(
+      { length: 260 },
+      (_, line) => `const item_${i}_${line} = ${i + line};`
+    ).join("\n");
+    const rendered = highlightCodeToHtmlSync(uniqueBlock, "js", "dark", "github-dark-default");
+    assert.ok(rendered);
+    const stats = getHighlightCacheStats();
+    assert.ok(
+      stats.totalChars <= MAX_HIGHLIGHT_CACHE_TOTAL_CHARS,
+      `第 ${i} 次写入后缓存总字符 ${stats.totalChars} 超过上限 ${MAX_HIGHLIGHT_CACHE_TOTAL_CHARS}`
+    );
+  }
+  const finalStats = getHighlightCacheStats();
+  assert.ok(finalStats.entries > 0 && finalStats.entries < 40, `应触发按字节/字符预算 LRU 淘汰，当前 entries=${finalStats.entries}`);
+  clearHighlightCache();
+  assert.deepEqual(getHighlightCacheStats(), { entries: 0, totalChars: 0 });
 });

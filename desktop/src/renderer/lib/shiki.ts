@@ -290,7 +290,51 @@ export async function ensureHighlighterReady(
 }
 
 const MAX_HIGHLIGHT_CACHE = 256;
-const highlightHtmlCache = new Map<string, string>();
+/** 单条可缓存源码最大字符数，避免大文件/长代码段长期占用渲染进程堆内存 */
+export const MAX_HIGHLIGHT_CACHE_ENTRY_CHARS = 24_000;
+/** 高亮缓存总字符预算（约 3 MB UTF-16），防止 256 条大块同时驻留导致堆膨胀 */
+export const MAX_HIGHLIGHT_CACHE_TOTAL_CHARS = 1_500_000;
+/** 触发纯文本回退的单代码块总字符上限 */
+export const MAX_SHIKI_HIGHLIGHT_CHARS = 120_000;
+/** 触发纯文本回退的单行字符上限（压缩/混淆单行代码会触发 Shiki 正则 500ms 超时卡死主线程） */
+export const MAX_SHIKI_HIGHLIGHT_LINE_LENGTH = 2_000;
+
+interface HighlightCacheEntry {
+  html: string;
+  chars: number;
+}
+
+const highlightHtmlCache = new Map<string, HighlightCacheEntry>();
+let highlightHtmlCacheChars = 0;
+
+/** 判断代码文本是否超过安全高亮预算（总长或单行超长时跳过正则分词，直接走纯文本安全渲染） */
+export function shouldFallbackToPlainHighlight(code: string): boolean {
+  if (code.length > MAX_SHIKI_HIGHLIGHT_CHARS) return true;
+  if (code.length <= MAX_SHIKI_HIGHLIGHT_LINE_LENGTH) return false;
+  let lineStart = 0;
+  while (lineStart < code.length) {
+    const nl = code.indexOf("\n", lineStart);
+    const lineEnd = nl === -1 ? code.length : nl;
+    if (lineEnd - lineStart > MAX_SHIKI_HIGHLIGHT_LINE_LENGTH) {
+      return true;
+    }
+    if (nl === -1) break;
+    lineStart = nl + 1;
+  }
+  return false;
+}
+
+export function getHighlightCacheStats(): { entries: number; totalChars: number } {
+  return {
+    entries: highlightHtmlCache.size,
+    totalChars: highlightHtmlCacheChars
+  };
+}
+
+export function clearHighlightCache(): void {
+  highlightHtmlCache.clear();
+  highlightHtmlCacheChars = 0;
+}
 
 function buildHighlightCacheKey(
   code: string,
@@ -306,16 +350,32 @@ function getCachedHighlightHtml(key: string): string | null {
   if (cached === undefined) return null;
   highlightHtmlCache.delete(key);
   highlightHtmlCache.set(key, cached);
-  return cached;
+  return cached.html;
 }
 
-function setCachedHighlightHtml(key: string, html: string): void {
-  if (highlightHtmlCache.has(key)) highlightHtmlCache.delete(key);
-  else if (highlightHtmlCache.size >= MAX_HIGHLIGHT_CACHE) {
-    const oldest = highlightHtmlCache.keys().next().value;
-    if (oldest !== undefined) highlightHtmlCache.delete(oldest);
+function setCachedHighlightHtml(key: string, codeLength: number, html: string): void {
+  if (codeLength > MAX_HIGHLIGHT_CACHE_ENTRY_CHARS) return;
+  const entryChars = key.length + html.length;
+  if (entryChars > MAX_HIGHLIGHT_CACHE_TOTAL_CHARS) return;
+
+  const existing = highlightHtmlCache.get(key);
+  if (existing !== undefined) {
+    highlightHtmlCacheChars -= existing.chars;
+    highlightHtmlCache.delete(key);
   }
-  highlightHtmlCache.set(key, html);
+  while (
+    highlightHtmlCache.size >= MAX_HIGHLIGHT_CACHE ||
+    (highlightHtmlCache.size > 0 &&
+      highlightHtmlCacheChars + entryChars > MAX_HIGHLIGHT_CACHE_TOTAL_CHARS)
+  ) {
+    const oldestKey = highlightHtmlCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = highlightHtmlCache.get(oldestKey);
+    if (oldest) highlightHtmlCacheChars -= oldest.chars;
+    highlightHtmlCache.delete(oldestKey);
+  }
+  highlightHtmlCache.set(key, { html, chars: entryChars });
+  highlightHtmlCacheChars += entryChars;
 }
 
 function renderPlainShikiHtml(code: string): string {
@@ -332,6 +392,10 @@ export function highlightCodeToHtmlSync(
   themeMode: "dark" | "light",
   themeOverride?: string
 ): string | null {
+  if (shouldFallbackToPlainHighlight(code)) {
+    return renderPlainShikiHtml(code);
+  }
+
   const key = buildHighlightCacheKey(code, lang, themeMode, themeOverride);
   const cached = getCachedHighlightHtml(key);
   if (cached !== null) return cached;
@@ -339,7 +403,7 @@ export function highlightCodeToHtmlSync(
   const resolved = resolveBundledLang(lang);
   if (!resolved) {
     const plain = renderPlainShikiHtml(code);
-    setCachedHighlightHtml(key, plain);
+    setCachedHighlightHtml(key, code.length, plain);
     return plain;
   }
 
@@ -353,7 +417,7 @@ export function highlightCodeToHtmlSync(
 
   try {
     const rendered = hl.codeToHtml(code, { lang: resolved, theme: targetTheme });
-    setCachedHighlightHtml(key, rendered);
+    setCachedHighlightHtml(key, code.length, rendered);
     return rendered;
   } catch (err) {
     console.warn("[shiki] sync highlight failed:", err instanceof Error ? err.message : String(err));
@@ -438,7 +502,7 @@ export async function highlightCodeToHtml(
   const resolved = resolveBundledLang(lang);
   if (!resolved) {
     const plain = renderPlainShikiHtml(code);
-    setCachedHighlightHtml(key, plain);
+    setCachedHighlightHtml(key, code.length, plain);
     return plain;
   }
 
@@ -449,18 +513,18 @@ export async function highlightCodeToHtml(
     } catch {
       // catch-ok: 语言语法包加载失败时回退纯文本高亮 HTML
       const plain = renderPlainShikiHtml(code);
-      setCachedHighlightHtml(key, plain);
+      setCachedHighlightHtml(key, code.length, plain);
       return plain;
     }
     const themeReady = await ensureThemeLoaded(hl, targetTheme);
     const activeTheme: SupportedShikiTheme = themeReady ? targetTheme : defaultTheme;
     const rendered = hl.codeToHtml(code, { lang: resolved, theme: activeTheme });
-    setCachedHighlightHtml(key, rendered);
+    setCachedHighlightHtml(key, code.length, rendered);
     return rendered;
   } catch {
     // catch-ok: 高亮器异常时降级返回安全转义的纯文本 HTML
     const plain = renderPlainShikiHtml(code);
-    setCachedHighlightHtml(key, plain);
+    setCachedHighlightHtml(key, code.length, plain);
     return plain;
   }
 }
