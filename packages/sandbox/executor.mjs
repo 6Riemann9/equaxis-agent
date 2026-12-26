@@ -684,6 +684,14 @@ export async function executeInSandbox(
       runOutcome.networkEnforcedByKernel ?? Boolean(resolved.networkEnforcedByKernel);
     const effectiveNetworkIsolationMode =
       runOutcome.networkIsolationMode ?? resolved.networkIsolationMode;
+    const effectiveFallbackReason =
+      (typeof fallbackReason === "string" && fallbackReason.trim() ? fallbackReason.trim() : null) ??
+      (typeof runOutcome.fallbackReason === "string" && runOutcome.fallbackReason.trim()
+        ? runOutcome.fallbackReason.trim()
+        : null);
+    const effectiveFallbackUsed = Boolean(
+      fallbackUsed || runOutcome.fallbackUsed || effectiveFallbackReason
+    );
 
     return {
       ok: runOutcome.exitCode === 0 && !runOutcome.timedOut && !runOutcome.aborted,
@@ -697,8 +705,8 @@ export async function executeInSandbox(
       stderr: runOutcome.stderr,
       requestedTier: spec.tier,
       effectiveTier,
-      fallbackUsed: Boolean(fallbackUsed),
-      ...(fallbackReason ? { fallbackReason } : {}),
+      fallbackUsed: effectiveFallbackUsed,
+      ...(effectiveFallbackReason ? { fallbackReason: effectiveFallbackReason } : {}),
       ...(effectiveKernelIsolated !== undefined ? { kernelIsolated: effectiveKernelIsolated } : {}),
       networkEnforcedByKernel: Boolean(effectiveNetworkEnforcedByKernel),
       networkIsolationMode: effectiveNetworkIsolationMode,

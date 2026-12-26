@@ -1567,6 +1567,65 @@ test("Windows AppContainer protocol, metadata, RPC marshaling, fallback honesty,
   assert.equal(abortedNativeRes.aborted, true);
   assert.equal(abortedNativeRes.fallbackReason, null);
 
+  // 3b. executeInSandbox 透传 runOutcome.fallbackReason 并同步置位 fallbackUsed=true（无回退时保持 false）
+  const ctrMockProbe = {
+    platform: "linux",
+    currentlySandboxed: false,
+    tiers: [],
+    byTier: {
+      host: { tier: "host", engine: "host", available: true, kernelIsolated: false },
+      container: { tier: "container", engine: "docker", binary: "/usr/bin/docker", available: true, kernelIsolated: true }
+    }
+  };
+  const ctrSpec = createSandboxSpec({ cwd: root, projectRoot: root, tier: "container", network: "none" });
+  const forwardedFallbackRes = await executeInSandbox(ctrSpec, {
+    platform: "linux",
+    probe: ctrMockProbe,
+    command: "echo",
+    args: ["ok"],
+    containerSession: {
+      exec: async () => ({
+        exitCode: 0,
+        stdout: "ok\n",
+        stderr: "",
+        timedOut: false,
+        aborted: false,
+        durationMs: 3,
+        engine: "windows-restricted-token",
+        kernelIsolated: true,
+        networkEnforcedByKernel: false,
+        networkIsolationMode: "unrestricted",
+        fallbackReason: "  AppContainer fallback: win32=5  "
+      })
+    }
+  });
+  assert.equal(forwardedFallbackRes.fallbackUsed, true);
+  assert.equal(forwardedFallbackRes.fallbackReason, "AppContainer fallback: win32=5");
+
+  const forwardedNoFallbackRes = await executeInSandbox(ctrSpec, {
+    platform: "linux",
+    probe: ctrMockProbe,
+    command: "echo",
+    args: ["ok"],
+    containerSession: {
+      exec: async () => ({
+        exitCode: 0,
+        stdout: "ok\n",
+        stderr: "",
+        timedOut: false,
+        aborted: false,
+        durationMs: 2,
+        engine: "windows-appcontainer",
+        kernelIsolated: true,
+        networkEnforcedByKernel: true,
+        networkIsolationMode: "kernel-none",
+        fallbackReason: null
+      })
+    }
+  });
+  assert.equal(forwardedNoFallbackRes.fallbackUsed, false);
+  assert.equal(forwardedNoFallbackRes.fallbackReason, undefined);
+
   // 4. executeInSandbox 使用自定义 spawnImpl 时未走原生内核隔离，不得虚标 networkEnforcedByKernel
   const customSpawn = () => {
     const child = new EventEmitter();
@@ -1784,13 +1843,15 @@ test(
     assert.equal(fullRes.networkIsolationMode, "unrestricted");
     assert.ok(acceptedCount >= 1);
 
-    // 5. AUTH-06: execInWindowsNativeSandbox 实机透传 fallbackReason（直连 AppContainer 为 null；回退 restricted-token 时保留非空原因）
+    // 5. AUTH-06: execInWindowsNativeSandbox 与 executeInSandbox 实机透传 fallbackReason/fallbackUsed
     const directAcNative = await execInWindowsNativeSandbox(noneSpec, "cmd.exe", ["/C", "echo ac-direct"], {
       binaryPath: osTier.binary
     });
     assert.equal(directAcNative.exitCode, 0);
     assert.equal(directAcNative.engine, "windows-appcontainer");
     assert.equal(directAcNative.fallbackReason, null);
+    assert.equal(writeRes.fallbackUsed, false);
+    assert.equal(writeRes.fallbackReason, undefined);
 
     const nodeAcNative = await execInWindowsNativeSandbox(noneSpec, process.execPath, ["-v"], {
       binaryPath: osTier.binary
@@ -1804,6 +1865,24 @@ test(
       );
     } else {
       assert.equal(nodeAcNative.fallbackReason, null);
+    }
+
+    const nodeExecInSbx = await executeInSandbox(noneSpec, {
+      repoRoot,
+      command: process.execPath,
+      args: ["-v"]
+    });
+    assert.equal(nodeExecInSbx.exitCode, 0);
+    if (nodeExecInSbx.engine === "windows-restricted-token") {
+      assert.equal(nodeExecInSbx.fallbackUsed, true);
+      assert.equal(
+        typeof nodeExecInSbx.fallbackReason === "string" && nodeExecInSbx.fallbackReason.length > 0,
+        true,
+        `executeInSandbox must forward non-empty fallbackReason, got: ${JSON.stringify(nodeExecInSbx.fallbackReason)}`
+      );
+    } else {
+      assert.equal(nodeExecInSbx.fallbackUsed, false);
+      assert.equal(nodeExecInSbx.fallbackReason, undefined);
     }
   }
 );
