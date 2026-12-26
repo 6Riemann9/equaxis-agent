@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
 import { pathToFileURL } from "node:url";
+import zlib from "node:zlib";
 import { build } from "esbuild";
 import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
@@ -73,7 +74,8 @@ async function loadCampaignBundles() {
           'export { WorkspaceAuthManager } from "./src/main/desktop-runtime/workspace-auth.ts";',
           'export { readWorkspaceOrExternalFile, readWorkspaceOrExternalTree } from "./src/main/desktop-runtime/fs-read-ops.ts";',
           'export { exportDiagnosticBundle } from "./src/main/diagnostics-bundle.ts";',
-          'export { isPrivateOrReservedIp } from "./src/main/updater/net-guard.ts";'
+          'export { isPrivateOrReservedIp } from "./src/main/updater/net-guard.ts";',
+          'export { runPiCliCompareTarget } from "./src/main/model-eval-service.ts";'
         ].join("\n"),
         resolveDir: desktopRoot,
         loader: "ts"
@@ -879,7 +881,51 @@ test("C5 (P0 Security): Read-only preview blocks ~/.equaxis/.pi credentials and 
     false,
     "Read-only external fsTree must NOT traverse escaping directory symlink/junction"
   );
+
+  // 4) 外部只读预览树直接指定敏感 relPath（无论目录是否存在）均须 Fail-Closed 抛出 EXTERNAL_PATH_UNAUTHORIZED（消除存在性侧信道）
+  fs.mkdirSync(path.join(extPreviewDir, ".equaxis"), { recursive: true });
+  await assert.rejects(
+    () =>
+      mainMod.readWorkspaceOrExternalTree(auth, stubNative, {
+        root: extPreviewDir,
+        relPath: ".equaxis"
+      }),
+    /EXTERNAL_PATH_UNAUTHORIZED/
+  );
+  await assert.rejects(
+    () =>
+      mainMod.readWorkspaceOrExternalTree(auth, stubNative, {
+        root: extPreviewDir,
+        relPath: ".ssh"
+      }),
+    /EXTERNAL_PATH_UNAUTHORIZED/
+  );
+  // 大写敏感目录段（兼容 macOS 大小写不敏感 APFS）也必须命中敏感判定
+  assert.equal(auth.isSensitivePath(path.join(fakeHome, ".EQUAXIS", "magpie.json")), true);
+  assert.equal(auth.isSensitivePath(path.join(fakeHome, ".SSH", "id_rsa")), true);
 });
+
+function readZipEntryUtf8(zipBuf, targetName) {
+  let offset = 0;
+  while (offset + 30 <= zipBuf.length) {
+    const sig = zipBuf.readUInt32LE(offset);
+    if (sig !== 0x04034b50) break;
+    const method = zipBuf.readUInt16LE(offset + 8);
+    const compSize = zipBuf.readUInt32LE(offset + 18);
+    const nameLen = zipBuf.readUInt16LE(offset + 26);
+    const extraLen = zipBuf.readUInt16LE(offset + 28);
+    const name = zipBuf.subarray(offset + 30, offset + 30 + nameLen).toString("utf8");
+    const dataStart = offset + 30 + nameLen + extraLen;
+    const dataEnd = dataStart + compSize;
+    if (name === targetName) {
+      const slice = zipBuf.subarray(dataStart, dataEnd);
+      const raw = method === 8 ? zlib.inflateRawSync(slice) : slice;
+      return raw.toString("utf8");
+    }
+    offset = dataEnd;
+  }
+  return null;
+}
 
 test("C6 (P1): exportDiagnosticBundle handles circular objects, deep nesting, and BigInt without RangeError crash", async (t) => {
   const tmpDir = makeTempDir(t, "equaxis-c6-diag-");
@@ -907,9 +953,23 @@ test("C6 (P1): exportDiagnosticBundle handles circular objects, deep nesting, an
   assert.equal(res.ok, true);
   assert.ok(fs.existsSync(res.filePath));
   assert.ok(res.redactedCount >= 1);
-  // 解压校验 doctor.json 存在 [TRUNCATED] 且不含明文 secret
+  // 真实解压 doctor-report.json 校验脱敏与环/深度截断
   const zipBuf = fs.readFileSync(res.filePath);
-  assert.equal(zipBuf.includes(Buffer.from("sk-secret-value-1234567890")), false);
+  const rawDoctorJson = readZipEntryUtf8(zipBuf, "doctor-report.json");
+  assert.ok(rawDoctorJson, "ZIP must contain doctor-report.json");
+  assert.equal(rawDoctorJson.includes("sk-secret-value-1234567890"), false);
+  const doctor = JSON.parse(rawDoctorJson);
+  assert.equal(doctor.apiKey, "[REDACTED]");
+  assert.equal(doctor.count, "42");
+  assert.equal(doctor.self, "[TRUNCATED]");
+  assert.equal(doctor.loopArr?.[0], "[TRUNCATED]");
+  let cursor = doctor.deep;
+  let steps = 0;
+  while (cursor && typeof cursor === "object" && "child" in cursor && steps < 50) {
+    cursor = cursor.child;
+    steps += 1;
+  }
+  assert.equal(cursor, "[TRUNCATED]", "Deeply nested object must truncate at MAX_REDACT_DEPTH");
 });
 
 test("C7 (P1 SSRF): updater isPrivateOrReservedIp blocks ::ffff:0:a.b.c.d, ::a.b.c.d, and 64:ff9b:1::/48", () => {
@@ -919,7 +979,9 @@ test("C7 (P1 SSRF): updater isPrivateOrReservedIp blocks ::ffff:0:a.b.c.d, ::a.b
     "::127.0.0.1",
     "::169.254.169.254",
     "64:ff9b:1::127.0.0.1",
-    "64:ff9b:1::8.8.8.8"
+    "64:ff9b:1::8.8.8.8",
+    "fec0::1",
+    "100::1"
   ]) {
     assert.equal(mainMod.isPrivateOrReservedIp(ip), true, `Must block reserved/transition IPv6: ${ip}`);
   }
@@ -1041,4 +1103,83 @@ test("C9 (P1 Renderer Store Race): stale failed setThinkingLevel does not overwr
   );
   assert.equal(store.getState().thinkingLevelBySession["s-race"], "low");
   assert.equal(store.getState().permissionNotice, null);
+});
+
+test("C10 (P1 Timeout/Abort Close Race): runPiCliCompareTarget timeout and askSideChat pre-aborted/timeout never race close(1) before tree kill", async (t) => {
+  const tmpDir = makeTempDir(t, "equaxis-c10-timeout-");
+  const fakeRepo = path.join(tmpDir, "fake-repo");
+  const fakePiCli = path.join(fakeRepo, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
+  const homeDir = path.join(tmpDir, "home");
+  const settingsFile = path.join(homeDir, ".equaxis", "desktop-settings.json");
+  fs.mkdirSync(path.dirname(fakePiCli), { recursive: true });
+  fs.mkdirSync(path.join(homeDir, ".equaxis", "agent"), { recursive: true });
+  fs.writeFileSync(
+    path.join(homeDir, ".equaxis", "agent", "auth.json"),
+    JSON.stringify({ openai: { type: "api_key", key: "sk-test-timeout" } }),
+    "utf8"
+  );
+
+  const trackedPids = [];
+  try {
+    // 连续 3 轮验证：Windows taskkill 先杀直接子进程（close code=1）绝不得抢跑于 Timed out after 180ms 与孙进程树清理
+    for (let round = 0; round < 3; round += 1) {
+      const gcPidFile = path.join(tmpDir, `eval-gc-${round}.pid`);
+      fs.writeFileSync(
+        fakePiCli,
+        `
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+  detached: true,
+  stdio: "ignore",
+  windowsHide: true
+});
+gc.unref();
+fs.writeFileSync(${JSON.stringify(gcPidFile)}, String(gc.pid), "utf8");
+setInterval(() => {}, 1000);
+        `.trim(),
+        "utf8"
+      );
+
+      const res = await mainMod.runPiCliCompareTarget({
+        cwd: tmpDir,
+        target: { provider: "openai", model: "gpt-4.1-mini" },
+        prompt: "hang forever",
+        timeoutMs: 250,
+        repoRoot: fakeRepo,
+        piAgentHomeDir: homeDir
+      });
+      const gcPid = fs.existsSync(gcPidFile) ? Number(fs.readFileSync(gcPidFile, "utf8").trim()) : 0;
+      if (gcPid > 0) trackedPids.push(gcPid);
+      assert.equal(res.ok, false);
+      assert.match(res.error ?? "", /Timed out after 250ms/, `Round ${round} must report timeout, not close exit code 1`);
+      if (gcPid > 0) {
+        assert.equal(isPidAlive(gcPid), false, `Round ${round} detached grandchild must be dead before timeout resolves`);
+      }
+    }
+
+    // 验证 askSideChat 在 signal 已提前 aborted 时不会触发 TDZ ReferenceError
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      () =>
+        mainMod.askSideChat(
+          { cwd: tmpDir, question: "already cancelled", mainContextSummary: "", signal: preAborted.signal },
+          {
+            repoRoot: fakeRepo,
+            piAgentHomeDir: homeDir,
+            settingsFile,
+            nativeClient: createStubNativeClient(),
+            services: new mainMod.EquaxisServices({ repoRoot })
+          }
+        ),
+      (err) => err?.name === "AbortError"
+    );
+  } finally {
+    for (const pid of trackedPids) {
+      if (isPidAlive(pid)) {
+        await mainMod.killProcessTreeSafe(pid, { repoRoot }).catch(() => {});
+      }
+    }
+  }
 });

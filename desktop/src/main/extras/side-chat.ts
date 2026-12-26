@@ -460,6 +460,8 @@ async function runPiEphemeralCli(
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let terminating = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
     const killChildAndWait = async (): Promise<void> => {
       const pid = child.pid;
@@ -477,7 +479,10 @@ async function runPiEphemeralCli(
     };
 
     const cleanup = () => {
-      clearTimeout(timer);
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
       if (options.signal) {
         options.signal.removeEventListener("abort", onAbort);
       }
@@ -498,6 +503,9 @@ async function runPiEphemeralCli(
     };
 
     const onAbort = () => {
+      if (settled || terminating) return;
+      terminating = true;
+      cleanup();
       void killChildAndWait().finally(() => {
         fail(createAbortError());
       });
@@ -511,7 +519,10 @@ async function runPiEphemeralCli(
       options.signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
+      if (settled || terminating) return;
+      terminating = true;
+      cleanup();
       void killChildAndWait().finally(() => {
         finish(null);
       });
@@ -536,10 +547,11 @@ async function runPiEphemeralCli(
     });
 
     child.once("error", (err) => {
+      if (settled || terminating) return;
       fail(err);
     });
     child.once("close", (code) => {
-      if (settled) return;
+      if (settled || terminating) return;
       if (code === 0 && stdout.trim()) {
         finish(stdout.trim());
       } else if (code !== 0) {

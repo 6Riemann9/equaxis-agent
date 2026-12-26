@@ -1184,6 +1184,7 @@ export class PiRpcAdapter implements AgentBackend {
         this.resetTransientRunState(true);
         return;
       }
+      const settledBeforeAbort = this.streamState.settledCounter;
       clearPendingApprovalDialogs(this.createDialogHost(), "agent aborted");
       this.stagedStructuredEvents.length = 0;
       if (typeof rpc.clearQueue === "function") {
@@ -1191,7 +1192,6 @@ export class PiRpcAdapter implements AgentBackend {
           // catch-ok: 清空 Pi 排队消息失败不阻断手动中止流程
         });
       }
-      const settledBeforeAbort = this.streamState.settledCounter;
       try {
         await rpc.abort();
       } catch (err) {

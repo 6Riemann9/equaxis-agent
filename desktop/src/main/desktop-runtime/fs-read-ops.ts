@@ -657,6 +657,9 @@ export async function readWorkspaceOrExternalTree(
   if (cleanRel && !isPathWithinCanonical(rootCanon, baseCanon)) {
     throw new Error(`EXTERNAL_PATH_UNAUTHORIZED: ${relArgRaw}`);
   }
+  if (!isZen && !isAuthWs && workspaceAuth.isSensitivePath(baseCanon)) {
+    throw new Error(`EXTERNAL_PATH_UNAUTHORIZED: ${relArgRaw || rootRaw}`);
+  }
   let baseStat: fs.Stats;
   try {
     baseStat = fs.statSync(baseCanon);

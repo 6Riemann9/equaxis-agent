@@ -375,7 +375,7 @@ export class WorkspaceAuthManager {
       ".equaxis",
       ".pi"
     ]);
-    if (segments.some((seg) => sensitiveDirs.has(seg))) {
+    if (segments.some((seg) => sensitiveDirs.has(seg.toLowerCase()))) {
       return true;
     }
     const base = path.basename(norm).toLowerCase();

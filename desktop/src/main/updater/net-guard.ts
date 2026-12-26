@@ -116,6 +116,8 @@ export function isPrivateOrReservedIp(rawAddress: string): boolean {
   if (words.slice(0, 7).every((w) => w === 0) && words[7] === 1) return true; // ::1
   if ((words[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA (incl. fd00:ec2::254)
   if ((words[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((words[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
+  if (words[0] === 0x0100 && words[1] === 0 && words[2] === 0 && words[3] === 0) return true; // 100::/64 discard-only (RFC 6666)
   if ((words[0] & 0xff00) === 0xff00) return true; // multicast
 
   // IPv4-mapped ::ffff:a.b.c.d、IPv4-translated ::ffff:0:a.b.c.d 及已废弃 IPv4-compatible ::/96

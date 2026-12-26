@@ -133,11 +133,8 @@ export function computeStructuredOutputDiff(entries: ModelCompareEntryResult[]):
 }
 
 async function killTimedOutChild(child: ChildProcess): Promise<void> {
-  if (child.pid && child.exitCode === null && child.signalCode === null) {
-    await killProcessTreeSafe(child.pid, { signal: "SIGKILL", timeoutMs: 5000 }).catch(() => false);
-  } else {
-    try { child.kill("SIGKILL"); } catch { /* catch-ok: 超时终止时进程可能已退出 */ }
-  }
+  if (child.pid && child.exitCode === null && child.signalCode === null) await killProcessTreeSafe(child.pid, { signal: "SIGKILL", timeoutMs: 5000 }).catch(() => false);
+  else try { child.kill("SIGKILL"); } catch { /* catch-ok: 超时终止时进程可能已退出 */ }
 }
 
 export async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Promise<ModelCompareRunnerOutput> {
@@ -172,6 +169,7 @@ export async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Pro
     let usageCostUsd: number | undefined;
     let assistantErr: string | undefined;
     let settled = false;
+    let terminating = false;
 
     const markFirstChunk = (snippet?: string) => {
       if (ttftMs === null) ttftMs = Math.max(1, Math.round(performance.now() - startedAt));
@@ -212,6 +210,8 @@ export async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Pro
     const fail = (error: string) =>
       resolve({ ok: false, output: "", ttftMs, totalMs: Math.max(1, Math.round(performance.now() - startedAt)), error: stripAnsiEscapes(error) });
     const timer = setTimeout(() => {
+      if (settled || terminating) return;
+      terminating = true;
       void killTimedOutChild(child).finally(() => {
         if (settled) return;
         settled = true;
@@ -228,9 +228,9 @@ export async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Pro
     });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => { if (stderr.length < 16_000) stderr += chunk; });
-    child.once("error", (err) => { if (!settled) { settled = true; clearTimeout(timer); fail(err instanceof Error ? err.message : String(err)); } });
+    child.once("error", (err) => { if (!settled && !terminating) { settled = true; clearTimeout(timer); fail(err instanceof Error ? err.message : String(err)); } });
     child.once("close", (code) => {
-      if (settled) return;
+      if (settled || terminating) return;
       settled = true;
       clearTimeout(timer);
       lineBuf += decoder.end();
