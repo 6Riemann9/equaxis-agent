@@ -45,6 +45,7 @@ COPY --chown=root:root src/goal-state.mjs ./src/goal-state.mjs
 COPY --chown=root:root src/user-notifier.mjs ./src/user-notifier.mjs
 COPY --chown=root:root src/companion-notify.mjs ./src/companion-notify.mjs
 COPY --chown=root:root src/companion-notify ./src/companion-notify
+COPY --chown=root:root src/companion-store/records.mjs ./src/companion-store/records.mjs
 COPY --chown=root:root src/sync-vault.mjs ./src/sync-vault.mjs
 COPY --chown=root:root src/workspace-trust.mjs ./src/workspace-trust.mjs
 COPY --chown=root:root src/web-crawler/ssrf.mjs ./src/web-crawler/ssrf.mjs
