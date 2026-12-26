@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { killProcessTree } from "#sandbox/process-tree";
 import { resolveProtocolCommand } from "./protocol-transport.mjs";
 import { toolDescriptor, wrapToolExecution } from "./tool-contract.mjs";
 
@@ -57,7 +58,12 @@ function prepareAdapterProbe(kind, adapter = {}, options = {}, useResolver = tru
 }
 
 function formatAdapterProbeResult(kind, label, probe) {
-  const output = String(probe.stdout ?? probe.stderr ?? probe.error?.message ?? "").trim();
+  const output =
+    probe.status === null && probe.error?.message
+      ? String(probe.error.message).trim()
+      : String(probe.stdout ?? "").trim() ||
+        String(probe.stderr ?? "").trim() ||
+        String(probe.error?.message ?? "").trim();
   return {
     kind,
     available: probe.status === 0,
@@ -85,8 +91,9 @@ function detectAdapterSync(kind, adapter = {}, options = {}) {
 function runProbeProcessAsync(command, args, { cwd, env, windowsVerbatimArguments, timeoutMs = PROBE_TIMEOUT_MS }) {
   return new Promise((resolve) => {
     let settled = false;
-    let stdout = "";
-    let stderr = "";
+    let terminating = false;
+    const stdoutChunks = [];
+    const stderrChunks = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let timer = null;
@@ -108,6 +115,7 @@ function runProbeProcessAsync(command, args, { cwd, env, windowsVerbatimArgument
         env,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
+        detached: process.platform !== "win32",
         ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {})
       });
     } catch (error) {
@@ -116,12 +124,27 @@ function runProbeProcessAsync(command, args, { cwd, env, windowsVerbatimArgument
     }
 
     timer = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-        // catch-ok: 超时终止探测子进程时忽略已退出的句柄异常
-      }
-      finish({ status: null, stdout, stderr, error: new Error("ETIMEDOUT") });
+      if (settled || terminating) return;
+      terminating = true;
+      timer = null;
+      const pid = child.pid;
+      const killPromise = pid
+        ? killProcessTree(pid, { signal: "SIGKILL", timeoutMs: 3000 })
+        : Promise.resolve();
+      void killPromise
+        .catch(() => {
+          // catch-ok: 超时终止探测进程树异常时仍按 ETIMEDOUT 收尾，避免 Promise 悬挂
+        })
+        .finally(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // catch-ok: 兜底清理已退出子进程句柄时忽略异常
+          }
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish({ status: null, stdout: null, stderr: null, error: new Error("ETIMEDOUT") });
+        });
     }, timeoutMs);
     timer.unref?.();
 
@@ -130,7 +153,7 @@ function runProbeProcessAsync(command, args, { cwd, env, windowsVerbatimArgument
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
       const take = buf.subarray(0, PROBE_MAX_OUTPUT_BYTES - stdoutBytes);
       stdoutBytes += take.length;
-      stdout += take.toString("utf8");
+      stdoutChunks.push(take);
     });
 
     child.stderr?.on("data", (chunk) => {
@@ -138,14 +161,18 @@ function runProbeProcessAsync(command, args, { cwd, env, windowsVerbatimArgument
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
       const take = buf.subarray(0, PROBE_MAX_OUTPUT_BYTES - stderrBytes);
       stderrBytes += take.length;
-      stderr += take.toString("utf8");
+      stderrChunks.push(take);
     });
 
     child.once("error", (error) => {
+      if (settled || terminating) return;
       finish({ status: null, stdout: null, stderr: null, error });
     });
 
     child.once("close", (code) => {
+      if (settled || terminating) return;
+      const stdout = stdoutChunks.length > 0 ? Buffer.concat(stdoutChunks).toString("utf8") : "";
+      const stderr = stderrChunks.length > 0 ? Buffer.concat(stderrChunks).toString("utf8") : "";
       finish({ status: code, stdout, stderr, error: null });
     });
   });

@@ -141,8 +141,121 @@ test("discoverProtocolAdaptersAsync runs LSP and DAP probes concurrently with sy
   );
   assert.equal(timedOut.lsp.available, false);
   assert.equal(timedOut.lsp.status, "unavailable");
-  assert.match(timedOut.lsp.reason, /ETIMEDOUT|exit/i);
+  assert.match(timedOut.lsp.reason, /ETIMEDOUT/i);
   assert.equal(timedOut.dap.available, false);
   assert.equal(timedOut.dap.status, "unavailable");
+});
+
+test("discoverProtocolAdaptersAsync kills Windows .cmd shim grandchild tree on timeout, surfaces stderr, and decodes split UTF-8 chunks (#147/#148)", async (t) => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-proto-chall-"));
+  const binDir = path.join(tmpDir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const leakedPids = [];
+
+  const isPidAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  t.after(() => {
+    for (const pid of leakedPids) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // catch-ok: 测试兜底清理残余孙进程
+      }
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 40 });
+  });
+
+  // 1. Redline #16: .cmd/sh wrapper 启动常驻 node 孙进程，超时后整棵进程树必须在 resolve 时已彻底终止且 reason 为 ETIMEDOUT
+  const pidFile = path.join(tmpDir, "gc.pid");
+  const grandchildScript = path.join(tmpDir, "grandchild.mjs");
+  fs.writeFileSync(
+    grandchildScript,
+    `import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), "utf8");
+process.stdout.write("starting-hang\\n");
+setInterval(() => {}, 1000);
+`,
+    "utf8"
+  );
+  const hangShimName = process.platform === "win32" ? "hang-dap-shim.cmd" : "hang-dap-shim";
+  const hangShimPath = path.join(binDir, hangShimName);
+  if (process.platform === "win32") {
+    fs.writeFileSync(hangShimPath, `@echo off\r\n"${process.execPath}" "${grandchildScript}"\r\n`, "utf8");
+  } else {
+    fs.writeFileSync(hangShimPath, `#!/bin/sh\n"${process.execPath}" "${grandchildScript}"\n`, { mode: 0o755 });
+  }
+
+  // 2. stderr-only 失败（stdout 为空字符串，非零退出）：sync 与 async 均不得吞掉 stderr 诊断信息
+  const stderrScript = path.join(tmpDir, "stderr-fail.mjs");
+  fs.writeFileSync(
+    stderrScript,
+    `process.stderr.write("ModuleNotFoundError: No module named 'debugpy'\\n"); process.exit(1);\n`,
+    "utf8"
+  );
+  const stderrShimName = process.platform === "win32" ? "fail-dap-stderr.cmd" : "fail-dap-stderr";
+  const stderrShimPath = path.join(binDir, stderrShimName);
+  if (process.platform === "win32") {
+    fs.writeFileSync(stderrShimPath, `@echo off\r\n"${process.execPath}" "${stderrScript}"\r\n`, "utf8");
+  } else {
+    fs.writeFileSync(stderrShimPath, `#!/bin/sh\n"${process.execPath}" "${stderrScript}"\n`, { mode: 0o755 });
+  }
+
+  // 3. 多字节 UTF-8 分块写入（在 3 字节中文字符第 2 字节处拆成两个 chunk）：不得产生 \uFFFD 乱码
+  const utf8Script = path.join(tmpDir, "split-utf8.mjs");
+  fs.writeFileSync(
+    utf8Script,
+    `const buf = Buffer.from("版本1.0.0\\n", "utf8");
+process.stdout.write(buf.subarray(0, 2));
+setTimeout(() => { process.stdout.write(buf.subarray(2)); }, 30);
+`,
+    "utf8"
+  );
+
+  const env = {
+    ...process.env,
+    PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+    ...(process.platform === "win32" ? { PATHEXT: ".EXE;.CMD;.BAT;.COM" } : {})
+  };
+
+  // 执行 (1) 超时进程树终止校验（给足够时间让孙进程落盘 PID，再由 500ms 超时触发树杀）
+  const hangRes = await discoverProtocolAdaptersAsync(
+    { protocols: { lsp: {}, dap: { command: "hang-dap-shim", args: [] } } },
+    { env, timeoutMs: 500 }
+  );
+  assert.equal(hangRes.dap.available, false);
+  assert.equal(hangRes.dap.status, "unavailable");
+  assert.match(hangRes.dap.reason, /ETIMEDOUT/i, `超时必须返回 ETIMEDOUT，实际: ${hangRes.dap.reason}`);
+  assert.equal(fs.existsSync(pidFile), true, "孙进程应已启动并写入 PID 文件");
+  const gcPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+  assert.ok(Number.isInteger(gcPid) && gcPid > 1);
+  leakedPids.push(gcPid);
+  assert.equal(isPidAlive(gcPid), false, `超时 resolve 后孙进程 PID ${gcPid} 必须已终止`);
+
+  // 执行 (2) stderr-only 失败诊断（sync + async 双路径一致）
+  const stderrCfg = { protocols: { lsp: {}, dap: { command: "fail-dap-stderr", args: [] } } };
+  const stderrSync = discoverProtocolAdapters(stderrCfg, { env });
+  const stderrAsync = await discoverProtocolAdaptersAsync(stderrCfg, { env });
+  assert.equal(stderrSync.dap.available, false);
+  assert.equal(stderrSync.dap.reason, "ModuleNotFoundError: No module named 'debugpy'");
+  assert.deepEqual(stderrAsync, stderrSync);
+
+  // 执行 (3) 跨 chunk 多字节 UTF-8 完整性
+  const utf8Res = await discoverProtocolAdaptersAsync(
+    { protocols: { lsp: { command: "node", args: [utf8Script] }, dap: {} } },
+    { env }
+  );
+  assert.equal(utf8Res.lsp.available, true);
+  assert.equal(utf8Res.lsp.reason, "版本1.0.0");
+  assert.equal(utf8Res.lsp.reason.includes("\uFFFD"), false);
 });
 

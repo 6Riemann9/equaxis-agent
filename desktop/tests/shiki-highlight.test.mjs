@@ -165,7 +165,7 @@ test("shiki 高亮缓存严格执行单条体积上限与总字符预算上限 (
   await ensureHighlighterReady("js", "dark", "github-dark-default");
 
   // 1. 单条 > MAX_HIGHLIGHT_CACHE_ENTRY_CHARS（但 <= MAX_SHIKI_HIGHLIGHT_CHARS 且每行短）可正常高亮但不写入常驻缓存
-  const bigNormalCode = Array.from({ length: 1_600 }, (_, i) => `const value_${i} = ${i};`).join("\n");
+  const bigNormalCode = Array.from({ length: 1_000 }, (_, i) => `const value_${i} = ${i};`).join("\n");
   assert.ok(bigNormalCode.length > MAX_HIGHLIGHT_CACHE_ENTRY_CHARS);
   assert.ok(bigNormalCode.length <= MAX_SHIKI_HIGHLIGHT_CHARS);
   assert.equal(shouldFallbackToPlainHighlight(bigNormalCode), false);
@@ -193,4 +193,47 @@ test("shiki 高亮缓存严格执行单条体积上限与总字符预算上限 (
   assert.ok(finalStats.entries > 0 && finalStats.entries < 40, `应触发按字节/字符预算 LRU 淘汰，当前 entries=${finalStats.entries}`);
   clearHighlightCache();
   assert.deepEqual(getHighlightCacheStats(), { entries: 0, totalChars: 0 });
+});
+
+test("shiki 对抗多行稠密近阈值 JS（60×1990 / 64×499 / 160×199）杜绝多秒主线程卡死 (#147.4)", async () => {
+  clearHighlightCache();
+  await ensureHighlighterReady("js", "dark", "github-dark-default");
+
+  const unit = "const x=1,y=2;function f(a,b){return a+b;}";
+  // 反例 A：60 行 × 1,990 字符稠密 JS（旧 120KB/2000 阈值下曾阻塞主线程 7,363 ms）
+  const denseLine1990 = unit.repeat(48).slice(0, 1990);
+  const attack118k = Array(60).fill(denseLine1990).join("\n");
+  assert.equal(shouldFallbackToPlainHighlight(attack118k), true);
+  const t0 = performance.now();
+  const htmlA = await highlightCodeToHtml(attack118k, "js", "dark", "github-dark-default");
+  const msA = performance.now() - t0;
+  assert.match(htmlA, /^<pre class="shiki"><code>/);
+  assert.ok(msA < 100, `60×1990 稠密代码应快速纯文本降级，实测 ${msA.toFixed(1)}ms`);
+
+  // 反例 B：64 行 × 499 字符折叠压缩代码（累计超长行预算触发快速降级）
+  const denseLine499 = unit.repeat(13).slice(0, 499);
+  const attack32kWrapped = Array(64).fill(denseLine499).join("\n");
+  assert.equal(shouldFallbackToPlainHighlight(attack32kWrapped), true);
+  const t1 = performance.now();
+  await highlightCodeToHtml(attack32kWrapped, "js", "dark", "github-dark-default");
+  const msB = performance.now() - t1;
+  assert.ok(msB < 100, `64×499 折叠压缩代码应快速降级，实测 ${msB.toFixed(1)}ms`);
+
+  // 反例 C：贴近单行常规阈值（199 字符）的最坏稠密 JS 仍须在 <500ms 内完成，不得卡死数秒
+  const denseLine199 = unit.repeat(6).slice(0, 199);
+  const nearBoundary = Array(155).fill(denseLine199).join("\n");
+  const t2 = performance.now();
+  const htmlC = await highlightCodeToHtml(nearBoundary, "js", "dark", "github-dark-default");
+  const msC = performance.now() - t2;
+  assert.match(htmlC, /^<pre[^>]*class="shiki/);
+  assert.ok(msC < 500, `最坏贴边稠密代码主线程耗时不得超 500ms，实测 ${msC.toFixed(1)}ms`);
+
+  // 正常多行代码（含偶发 1 条 320 字符长注释/URL）仍应正常着色
+  const normalWithOneLongLine = [
+    `// reference: https://example.com/${"segment/".repeat(35)}`,
+    ...Array.from({ length: 200 }, (_, i) => `export const item_${i} = ${i} * 2;`)
+  ].join("\n");
+  assert.equal(shouldFallbackToPlainHighlight(normalWithOneLongLine), false);
+  const htmlNorm = await highlightCodeToHtml(normalWithOneLongLine, "js", "dark", "github-dark-default");
+  assert.match(htmlNorm, /style="color:/);
 });

@@ -291,13 +291,16 @@ export async function ensureHighlighterReady(
 
 const MAX_HIGHLIGHT_CACHE = 256;
 /** 单条可缓存源码最大字符数，避免大文件/长代码段长期占用渲染进程堆内存 */
-export const MAX_HIGHLIGHT_CACHE_ENTRY_CHARS = 24_000;
+export const MAX_HIGHLIGHT_CACHE_ENTRY_CHARS = 16_000;
 /** 高亮缓存总字符预算（约 3 MB UTF-16），防止 256 条大块同时驻留导致堆膨胀 */
 export const MAX_HIGHLIGHT_CACHE_TOTAL_CHARS = 1_500_000;
-/** 触发纯文本回退的单代码块总字符上限 */
-export const MAX_SHIKI_HIGHLIGHT_CHARS = 120_000;
-/** 触发纯文本回退的单行字符上限（压缩/混淆单行代码会触发 Shiki 正则 500ms 超时卡死主线程） */
-export const MAX_SHIKI_HIGHLIGHT_LINE_LENGTH = 2_000;
+/** 触发纯文本回退的单代码块总字符上限（保障 ~800 行正常源码着色，同时将最坏稠密 JS 耗时限制在 <400ms） */
+export const MAX_SHIKI_HIGHLIGHT_CHARS = 32_000;
+/** 触发纯文本回退的单行字符上限（压缩/混淆单行代码会触发 Shiki 正则超时卡死主线程） */
+export const MAX_SHIKI_HIGHLIGHT_LINE_LENGTH = 500;
+/** 超过该长度的稠密长行计入累计字符预算，防止多行折叠压缩代码绕过单行阈值引发多秒主线程阻塞 */
+const LONG_LINE_BUDGET_THRESHOLD = 200;
+const MAX_SHIKI_LONG_LINE_TOTAL_CHARS = 4_000;
 
 interface HighlightCacheEntry {
   html: string;
@@ -307,16 +310,27 @@ interface HighlightCacheEntry {
 const highlightHtmlCache = new Map<string, HighlightCacheEntry>();
 let highlightHtmlCacheChars = 0;
 
-/** 判断代码文本是否超过安全高亮预算（总长或单行超长时跳过正则分词，直接走纯文本安全渲染） */
+/** 判断代码文本是否超过安全高亮预算（总长、单行超长或累计超长行预算超限时跳过正则分词，直接走纯文本安全渲染） */
 export function shouldFallbackToPlainHighlight(code: string): boolean {
   if (code.length > MAX_SHIKI_HIGHLIGHT_CHARS) return true;
-  if (code.length <= MAX_SHIKI_HIGHLIGHT_LINE_LENGTH) return false;
+  if (code.length <= LONG_LINE_BUDGET_THRESHOLD) return false;
   let lineStart = 0;
+  let longLineTotalChars = 0;
   while (lineStart < code.length) {
     const nl = code.indexOf("\n", lineStart);
-    const lineEnd = nl === -1 ? code.length : nl;
-    if (lineEnd - lineStart > MAX_SHIKI_HIGHLIGHT_LINE_LENGTH) {
+    let lineEnd = nl === -1 ? code.length : nl;
+    if (lineEnd > lineStart && code.charCodeAt(lineEnd - 1) === 13) {
+      lineEnd -= 1;
+    }
+    const lineLen = lineEnd - lineStart;
+    if (lineLen > MAX_SHIKI_HIGHLIGHT_LINE_LENGTH) {
       return true;
+    }
+    if (lineLen > LONG_LINE_BUDGET_THRESHOLD) {
+      longLineTotalChars += lineLen;
+      if (longLineTotalChars > MAX_SHIKI_LONG_LINE_TOTAL_CHARS) {
+        return true;
+      }
     }
     if (nl === -1) break;
     lineStart = nl + 1;
