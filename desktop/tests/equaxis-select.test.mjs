@@ -152,6 +152,35 @@ test("select-utils 支持平铺/分组归一化、关键字过滤、禁用项跳
   assert.equal(tightDown.placement, "bottom");
   assert.ok(tightDown.top + tightDown.maxHeight <= 220 - 10, `向下展开底部越界: top=${tightDown.top}, maxHeight=${tightDown.maxHeight}`);
 
+  // 极端视口边界：可用空间为 0、触发器滚出视口下方/上方时，top 与 [top, top±maxHeight] 均严格留在 [edgePadding, viewport.height - edgePadding]
+  const zeroSpace = utilsMod.computeDropdownPlacement(
+    { top: 10, bottom: 40, left: 20, right: 220, width: 200, height: 30 },
+    { width: 800, height: 48 }
+  );
+  assert.ok(zeroSpace.top >= 10 && zeroSpace.top <= 38, `zeroSpace top 越界: ${JSON.stringify(zeroSpace)}`);
+  assert.ok(
+    zeroSpace.placement === "top"
+      ? zeroSpace.top - zeroSpace.maxHeight >= 10
+      : zeroSpace.top + zeroSpace.maxHeight <= 38,
+    `zeroSpace 面板超出视口: ${JSON.stringify(zeroSpace)}`
+  );
+
+  const scrolledBelow = utilsMod.computeDropdownPlacement(
+    { top: 620, bottom: 650, left: 20, right: 220, width: 200, height: 30 },
+    { width: 800, height: 600 }
+  );
+  assert.equal(scrolledBelow.placement, "top");
+  assert.ok(scrolledBelow.top >= 10 && scrolledBelow.top <= 590, `scrolledBelow top 越界: ${JSON.stringify(scrolledBelow)}`);
+  assert.ok(scrolledBelow.top - scrolledBelow.maxHeight >= 10, `scrolledBelow 面板顶越界: ${JSON.stringify(scrolledBelow)}`);
+
+  const scrolledAbove = utilsMod.computeDropdownPlacement(
+    { top: -50, bottom: -20, left: 20, right: 220, width: 200, height: 30 },
+    { width: 800, height: 600 }
+  );
+  assert.equal(scrolledAbove.placement, "bottom");
+  assert.ok(scrolledAbove.top >= 10 && scrolledAbove.top <= 590, `scrolledAbove top 越界: ${JSON.stringify(scrolledAbove)}`);
+  assert.ok(scrolledAbove.top + scrolledAbove.maxHeight <= 590, `scrolledAbove 面板底越界: ${JSON.stringify(scrolledAbove)}`);
+
   // Portal 外层容器必须始终受 placement.maxHeight 约束，内部选项区用 flex-1 min-h-0 滚动，避免搜索栏额外撑破视口
   const selectSrc = fs.readFileSync(
     path.join(desktopRoot, "src", "renderer", "components", "ui", "EquaxisSelect.tsx"),

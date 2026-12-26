@@ -267,7 +267,7 @@ test("resolveChatFileTarget with options supports cross-workspace absolute paths
     resolveChatFileTarget("C:/Users/EDY/other/.env", cwd, { allowExternalAbs: true }),
     null
   );
-  // 凭证保险库与敏感配置路径绝不可解析为可点击外部链接
+  // 凭证保险库与敏感配置路径绝不可解析为可点击外部链接（含双斜杠、扩展前缀、MSYS、嵌套密钥目录）
   for (const unsafeAbs of [
     "C:/Users/alice/.equaxis/vault.json",
     "C:\\Users\\alice\\.equaxis\\agent\\auth.json",
@@ -276,7 +276,29 @@ test("resolveChatFileTarget with options supports cross-workspace absolute paths
     "/home/alice/.equaxis/vault.json",
     "/home/alice/.pi/agent/auth.json",
     "/home/alice/.netrc",
-    "C:/Users/alice/.azure/accessTokens.json"
+    "C:/Users/alice/.azure/accessTokens.json",
+    // 双/多斜杠绕过
+    "C://Windows/System32/win.ini",
+    "C:\\\\Windows\\System32\\win.ini",
+    "D://Windows/System32/drivers/etc/hosts.txt",
+    "//etc/ssl/openssl.conf",
+    "///etc/hosts.txt",
+    "file:///%2Fetc/ssl/openssl.conf",
+    "/private/etc/hosts.txt",
+    // Windows 扩展长度/设备命名空间前缀与 MSYS/WSL 盘符路径
+    "\\\\?\\C:\\Windows\\System32\\win.ini",
+    "//?/C:/Windows/System32/win.ini",
+    "//./C:/Windows/System32/win.ini",
+    "file://localhost//?/C:/Windows/System32/win.ini",
+    "/c/Windows/System32/win.ini",
+    "/d/Windows/System32/win.ini",
+    "/mnt/c/Windows/System32/win.ini",
+    // .equaxis / .pi 嵌套敏感子目录
+    "C:/Users/alice/.equaxis/secrets/openai.json",
+    "C:/Users/alice/.equaxis/vault/master.json",
+    "C:/Users/alice/.equaxis/tokens/github.txt",
+    "C:/Users/alice/.equaxis/credentials/prod.json",
+    "C:/Users/alice/.pi/secrets/keys.json"
   ]) {
     assert.equal(
       resolveChatFileTarget(unsafeAbs, cwd, { allowExternalAbs: true }),
@@ -289,14 +311,21 @@ test("resolveChatFileTarget with options supports cross-workspace absolute paths
       {
         id: "m-sec",
         role: "assistant",
-        text: "Read C:/Users/alice/.equaxis/vault.json and D:/Windows/System32/config.ini",
+        text: [
+          "Read C:/Users/alice/.equaxis/vault.json",
+          "D:/Windows/System32/config.ini",
+          "C:/Users/alice/.equaxis/secrets/openai.json",
+          "C:/Users/alice/.equaxis/vault/master.json",
+          "//?/C:/Windows/System32/win.ini",
+          "/c/Windows/System32/win.ini"
+        ].join(" and "),
         timestamp: 1500
       }
     ],
     cwd
   );
   assert.equal(
-    secretToolPaths.some((p) => /vault\.json|windows\/system32/i.test(p)),
+    secretToolPaths.some((p) => /vault\.json|windows\/system32|secrets\/openai|vault\/master/i.test(p)),
     false,
     `collectSessionToolFilePaths 不得收录敏感外部路径: ${JSON.stringify(secretToolPaths)}`
   );

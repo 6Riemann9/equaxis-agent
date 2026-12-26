@@ -213,18 +213,37 @@ export function joinWorkspaceAbsPath(cwd: string, relPath: string): string {
 }
 
 function isUnsafeExternalAbs(slashAbsPath: string): boolean {
-  const lower = slashAbsPath.toLowerCase();
+  let norm = String(slashAbsPath ?? "")
+    .trim()
+    .replace(/\\/g, "/");
+  // 拦截 Windows 设备/全局命名空间（\\?\GlobalRoot\..., \\.\Pipe\... 等）
+  if (/^\/+(?:\?|\.)\/+(?:globalroot|device|pipe|harddisk|volume)/i.test(norm)) {
+    return true;
+  }
+  // 剥离 Windows 扩展长度/设备前缀（\\?\C:\..., //?/C:/..., //./C:/..., ///?/C:/...）
+  norm = norm.replace(/^\/+(?:\?|\.)\/+/, "/");
+  // 折叠连续斜杠（如 C://Windows, //etc/ssl, ///etc/hosts）
+  norm = norm.replace(/\/{2,}/g, "/");
+  // 剥离盘符前的多余前导斜杠（如 /C:/Windows -> C:/Windows）
+  norm = norm.replace(/^\/([a-zA-Z]:\/)/, "$1");
+  // 归一化 MSYS / Git Bash (/c/...) 与 WSL (/mnt/c/...) 盘符路径
+  norm = norm.replace(/^\/mnt\/([a-zA-Z])\/(.*)$/i, "$1:/$2");
+  norm = norm.replace(/^\/([a-zA-Z])\/(.*)$/, "$1:/$2");
+
+  const lower = norm.toLowerCase();
   if (
     /^[a-z]:\/windows(?:\/|$)/.test(lower) ||
     /^[a-z]:\/programdata\/microsoft\/crypto(?:\/|$)/.test(lower) ||
-    lower.startsWith("/etc/") ||
-    lower.startsWith("/proc/") ||
-    lower.startsWith("/sys/") ||
-    lower.startsWith("/dev/")
+    /^\/(?:unc\/)?[^/]+\/[a-z]\$\/(?:windows|programdata\/microsoft\/crypto)(?:\/|$)/.test(lower) ||
+    /^\/(?:private\/)?etc(?:\/|$)/.test(lower) ||
+    /^\/(?:proc|sys|dev)(?:\/|$)/.test(lower)
   ) {
     return true;
   }
   const segs = lower.split("/").filter(Boolean);
+  if (segs.includes("..")) {
+    return true;
+  }
   if (
     segs.some(
       (s) =>
@@ -263,9 +282,12 @@ function isUnsafeExternalAbs(slashAbsPath: string): boolean {
   ) {
     return true;
   }
+  const configDirIdx = segs.findIndex((s) => s === ".equaxis" || s === ".pi");
   if (
-    segs.some((s) => s === ".equaxis" || s === ".pi") &&
-    /(?:vault|secret|token|credential|auth)/i.test(base)
+    configDirIdx >= 0 &&
+    segs
+      .slice(configDirIdx + 1)
+      .some((seg) => /(?:vault|secret|token|credential|auth)/i.test(seg))
   ) {
     return true;
   }
@@ -612,6 +634,9 @@ export function resolveChatFileTarget(
       const cmpTool = caseInsensitive ? toolAbs.toLowerCase() : toolAbs;
       const cmpPrefix = normCwd ? `${caseInsensitive ? normCwd.toLowerCase() : normCwd}/` : "";
       const inside = Boolean(cmpPrefix && cmpTool.startsWith(cmpPrefix));
+      if (!inside && isUnsafeExternalAbs(toolAbs)) {
+        return null;
+      }
       const resolvedRel = inside ? toolAbs.slice(normCwd.length + 1).replace(/^\/+/, "") : relPath;
       return {
         relPath: resolvedRel,
@@ -634,12 +659,16 @@ export function resolveChatFileTarget(
     const extRoots = inferExternalSessionRoots(options.sessionToolPaths, normCwd);
     if (extRoots.length > 0) {
       if (relPath.includes("/")) {
+        const inferredAbs = `${extRoots[0]}/${relPath}`;
+        if (isUnsafeExternalAbs(inferredAbs)) {
+          return null;
+        }
         return {
           relPath,
           displayText: original,
           isHtml: isHtmlFilePath(relPath),
           ...(typeof line === "number" && Number.isFinite(line) ? { line } : {}),
-          absPath: toPlatformAbsPath(`${extRoots[0]}/${relPath}`, cwd || extRoots[0]),
+          absPath: toPlatformAbsPath(inferredAbs, cwd || extRoots[0]),
           isExternal: true
         };
       }

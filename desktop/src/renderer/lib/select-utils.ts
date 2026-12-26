@@ -164,15 +164,37 @@ export function computeDropdownPlacement(
   edgePadding = 10,
   preferredWidth?: number
 ): DropdownPlacementResult {
-  const spaceBelow = Math.max(0, viewport.height - triggerRect.bottom - gap - edgePadding);
-  const spaceAbove = Math.max(0, triggerRect.top - gap - edgePadding);
+  const safeViewportH = Math.max(0, viewport.height);
+  const effectiveEdgeY = Math.min(edgePadding, Math.floor(safeViewportH / 2));
+  const minY = effectiveEdgeY;
+  const maxY = Math.max(minY, safeViewportH - effectiveEdgeY);
+  const maxViewportBudget = Math.max(0, maxY - minY);
+
+  const clampedDownAnchor = Math.max(minY, Math.min(maxY, triggerRect.bottom + gap));
+  const clampedUpAnchor = Math.max(minY, Math.min(maxY, triggerRect.top - gap));
+  const spaceBelow = Math.max(0, maxY - (triggerRect.bottom + gap));
+  const spaceAbove = Math.max(0, triggerRect.top - gap - minY);
   const openUp = spaceBelow < (preferredWidth ? preferredMaxHeight : 180) && spaceAbove > spaceBelow;
   const availableSpace = openUp ? spaceAbove : spaceBelow;
-  const maxViewportBudget = Math.max(0, viewport.height - edgePadding * 2);
-  const maxHeight =
-    availableSpace > 0
-      ? Math.min(preferredMaxHeight, availableSpace)
-      : Math.min(preferredMaxHeight, maxViewportBudget);
+
+  let top: number;
+  let maxHeight: number;
+  if (openUp) {
+    if (availableSpace > 0) {
+      top = clampedUpAnchor;
+      maxHeight = Math.min(preferredMaxHeight, Math.max(0, top - minY));
+    } else {
+      maxHeight = Math.min(preferredMaxHeight, maxViewportBudget);
+      top = Math.min(maxY, Math.max(minY + maxHeight, clampedUpAnchor));
+    }
+  } else if (availableSpace > 0) {
+    top = clampedDownAnchor;
+    maxHeight = Math.min(preferredMaxHeight, Math.max(0, maxY - top));
+  } else {
+    maxHeight = Math.min(preferredMaxHeight, maxViewportBudget);
+    top = Math.max(minY, Math.min(maxY - maxHeight, clampedDownAnchor));
+  }
+
   const minWidth = preferredWidth
     ? Math.min(preferredWidth, viewport.width - 2 * edgePadding)
     : Math.max(140, Math.round(triggerRect.width));
@@ -182,9 +204,6 @@ export function computeDropdownPlacement(
     Math.min(preferredWidth ? triggerRect.right - minWidth : triggerRect.left,
       Math.max(edgePadding, viewport.width - minWidth - edgePadding))
   );
-  const top = openUp
-    ? Math.max(edgePadding, triggerRect.top - gap)
-    : Math.min(viewport.height - edgePadding, triggerRect.bottom + gap);
 
   return {
     top,
