@@ -369,32 +369,36 @@ export async function executeSwarmWorkflowDag(workflowInput, { runNode, now = ()
         ...(diagnostics !== undefined ? { diagnostics } : {}), ...(repairCtx ? { repairContext: repairCtx } : {}), ...(errorMsg ? { error: errorMsg } : {})
       };
       trace.push(traceEntry);
-      st.result = {
-        nodeId: node.id, kind: node.kind, status, attempt, costUsd, durationMs, output: rawResult?.output ?? null,
-        ...(diagnostics !== undefined ? { diagnostics } : {}), ...(errorMsg ? { error: errorMsg } : {})
-      };
+      const isSuperseded = st.generation !== runGeneration;
+      if (!isSuperseded) {
+        st.result = {
+          nodeId: node.id, kind: node.kind, status, attempt, costUsd, durationMs, output: rawResult?.output ?? null,
+          ...(diagnostics !== undefined ? { diagnostics } : {}), ...(errorMsg ? { error: errorMsg } : {})
+        };
+      }
       emit({ type: "node.complete", ...traceEntry });
 
-      if (timedOut) {
-        st.status = "fail";
-        halt("timeout", errorMsg || `Node "${node.id}" timed out after ${node.timeoutMs}ms`);
-        return;
-      }
       if (node.maxBudgetUsd !== null && costUsd > node.maxBudgetUsd + 1e-9) {
-        st.status = "fail";
+        if (!isSuperseded) st.status = "fail";
         emit({ type: "budget.brake", scope: "node", nodeId: node.id, costUsd, maxBudgetUsd: node.maxBudgetUsd, totalCostUsd });
         halt("budget_exceeded", `Node "${node.id}" exceeded maxBudgetUsd (${costUsd} > ${node.maxBudgetUsd})`);
         return;
       }
       if (overTotalBudget()) {
-        st.status = status === "pass" ? "pass" : "fail";
+        if (!isSuperseded) st.status = status === "pass" ? "pass" : "fail";
         emit({ type: "budget.brake", scope: "workflow", nodeId: node.id, costUsd, totalCostUsd, maxTotalBudgetUsd: workflow.maxTotalBudgetUsd });
         halt("budget_exceeded", `Workflow total cost (${totalCostUsd}) exceeded maxTotalBudgetUsd (${workflow.maxTotalBudgetUsd})`);
         return;
       }
 
-      if (st.generation !== runGeneration) {
-        // 本轮执行已因上游回流修复作废，保留成本/轨迹但不得以旧结果覆盖新代待检状态
+      if (isSuperseded) {
+        // 本轮执行已因上游回流修复作废，保留成本/轨迹但不覆盖新代状态或以过时超时中止流水线
+        return;
+      }
+
+      if (timedOut) {
+        st.status = "fail";
+        halt("timeout", errorMsg || `Node "${node.id}" timed out after ${node.timeoutMs}ms`);
         return;
       }
 

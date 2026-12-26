@@ -120,12 +120,18 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     }
   }
 
+  function sameFsPath(a: string, b: string): boolean {
+    const normA = path.resolve(a);
+    const normB = path.resolve(b);
+    return process.platform === "win32" ? normA.toLowerCase() === normB.toLowerCase() : normA === normB;
+  }
+
   function ensureClient(ctx?: Pick<ExtensionContext, "cwd">) {
     const cwd = ctx?.cwd ? path.resolve(ctx.cwd) : services.paths.workspace;
-    if (cwd !== services.cwd) services.configure(cwd);
+    if (!sameFsPath(cwd, services.cwd)) services.configure(cwd);
     const envProjectRoot = process.env.EQUAXIS_SWARM_PROJECT_ROOT?.trim();
     const swarmRoot = envProjectRoot ? path.resolve(envProjectRoot) : cwd;
-    if (client && clientRoot !== swarmRoot) {
+    if (client && !sameFsPath(clientRoot, swarmRoot)) {
       void client.dispose().catch(() => null);
       client = null;
     }

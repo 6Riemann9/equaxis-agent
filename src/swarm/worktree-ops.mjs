@@ -161,25 +161,26 @@ export async function guardWorktreeBeforeKill({
       if (branchSha) {
         const countRes = await execGitCountStrict(
           execImpl,
-          ["rev-list", "--count", `${baseBranch}..${branch}`],
+          ["rev-list", "--count", `${baseBranch}..${branchRef}`],
           resolvedRoot
         );
         if (!countRes.ok) {
           revListError = countRes.error;
         } else {
-          aheadCommits = countRes.count;
+          aheadCommits = Math.max(aheadCommits, countRes.count);
         }
       }
-    } else if (currentHeadSha) {
+    }
+    if (currentHeadSha && currentHeadSha !== branchSha) {
       const countRes = await execGitCountStrict(
         execImpl,
         ["rev-list", "--count", `${baseBranch}..${currentHeadSha}`],
         resolvedRoot
       );
       if (!countRes.ok) {
-        revListError = countRes.error;
+        revListError = revListError || countRes.error;
       } else {
-        aheadCommits = countRes.count;
+        aheadCommits = Math.max(aheadCommits, countRes.count);
       }
     }
   }
@@ -196,6 +197,7 @@ export async function guardWorktreeBeforeKill({
   const hasUnmergedCommits = Boolean(revListError) || (aheadCommits > 0 && !mergedShaMatches);
 
   if (dirtyInfo.dirty || hasUnmergedCommits) {
+    const refLabel = branch || currentHeadSha || "HEAD";
     const reasons = [];
     if (dirtyInfo.dirty) {
       reasons.push(
@@ -203,9 +205,9 @@ export async function guardWorktreeBeforeKill({
       );
     }
     if (revListError) {
-      reasons.push(`failed to verify unmerged commits for "${branch}" (${revListError})`);
+      reasons.push(`failed to verify unmerged commits for "${refLabel}" (${revListError})`);
     } else if (aheadCommits > 0 && !mergedShaMatches) {
-      reasons.push(`${aheadCommits} unmerged commit(s) on branch "${branch}"`);
+      reasons.push(`${aheadCommits} unmerged commit(s) on branch "${refLabel}"`);
     }
     return {
       allowed: false,

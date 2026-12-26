@@ -359,12 +359,18 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     }
   }
 
+  function sameFsPath(a: string, b: string): boolean {
+    const normA = path.resolve(a);
+    const normB = path.resolve(b);
+    return process.platform === "win32" ? normA.toLowerCase() === normB.toLowerCase() : normA === normB;
+  }
+
   function syncWorkspaceFromContext(ctx: ExtensionContext | null | undefined, { forceReconfigure = false } = {}): void {
     const rawCwd = ctx?.cwd;
     if (!rawCwd && !forceReconfigure) return;
     const previousWorkspace = workspaceRoot;
     const targetCwd = rawCwd ? path.resolve(rawCwd) : services.paths.workspace;
-    const workspaceChanged = path.resolve(previousWorkspace) !== path.resolve(targetCwd);
+    const workspaceChanged = !sameFsPath(previousWorkspace, targetCwd);
     if (!workspaceChanged && !forceReconfigure) return;
     services.configure(targetCwd);
     config = services.config.subagents as SubagentEngineConfig | undefined;

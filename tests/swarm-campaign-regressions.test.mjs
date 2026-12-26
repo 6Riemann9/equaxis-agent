@@ -662,3 +662,187 @@ test("Defect 6: task-store cascades stale revision across multi-hop DAG & workfl
   assert.equal(implVersion, 2);
   assert.equal(evalTestedVersion, 2, `eval must re-run on impl@v2 before merge (runLog: ${runLog.join(" -> ")})`);
 });
+
+test("Review #49-1: guardWorktreeBeforeKill blocks unmerged commits on detached HEAD and deleted branch ref without 'undefined' label", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "eqx-r49-1-"));
+  const repo = initTempGitRepo(path.join(base, "repo"), { "init.txt": "v1\n" });
+  const isoHome = path.join(base, "home");
+  const prevHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = isoHome;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const sessions = createFakeManagedSessions();
+  const mgr = createSwarmManager({ projectRoot: repo, sessions });
+  t.after(async () => mgr.dispose());
+
+  const addRes = await mgr.add({ swarmId: "det", name: "wdet", brief: "detached work", workspace: "worktree" });
+  const wtPath = addRes.added[0].worktreePath;
+  const branch = addRes.added[0].worktreeBranch;
+
+  // Worker detaches HEAD and creates an unmerged commit while original branch ref stays at main
+  runGit(wtPath, ["checkout", "--detach", "HEAD"]);
+  fs.writeFileSync(path.join(wtPath, "detached.txt"), "unmerged detached work\n", "utf8");
+  runGit(wtPath, ["add", "detached.txt"]);
+  runGit(wtPath, ["commit", "-m", "feat: detached commit"]);
+
+  const detachedGuard = await guardWorktreeBeforeKill({
+    projectRoot: repo,
+    worktreePath: wtPath,
+    branch,
+    baseBranch: "main",
+    force: false
+  });
+  assert.equal(detachedGuard.allowed, false, "detached HEAD unmerged commit must block kill even when branch ref has 0 ahead commits");
+  assert.equal(detachedGuard.hasUnmergedCommits, true);
+  assert.ok(detachedGuard.aheadCommits >= 1);
+
+  // Deleting original branch ref externally while detached HEAD still has unmerged commit must STILL block kill
+  runGit(repo, ["branch", "-D", branch]);
+  const deletedBranchGuard = await guardWorktreeBeforeKill({
+    projectRoot: repo,
+    worktreePath: wtPath,
+    branch,
+    baseBranch: "main",
+    force: false
+  });
+  assert.equal(deletedBranchGuard.allowed, false, "deleted branch ref with detached HEAD commits must still block kill");
+  assert.equal(deletedBranchGuard.hasUnmergedCommits, true);
+
+  // Omitted branch with failing rev-list must not label error with "undefined"
+  const noBranchBadBase = await guardWorktreeBeforeKill({
+    projectRoot: repo,
+    worktreePath: wtPath,
+    baseBranch: "refs/heads/nonexistent-base-49",
+    force: false
+  });
+  assert.equal(noBranchBadBase.allowed, false);
+  assert.equal(noBranchBadBase.reason.includes('"undefined"'), false, `reason must not contain "undefined": ${noBranchBadBase.reason}`);
+
+  await mgr.killWorker({ swarmId: "det", name: "wdet", force: true });
+});
+
+test("Review #49-2: Windows drive-letter case variant in ctx.cwd does not abort running subagents", async (t) => {
+  if (process.platform !== "win32") return;
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "eqx-r49-2-"));
+  const ws = path.join(base, "repo");
+  const isoHome = path.join(base, "home");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(isoHome, { recursive: true });
+
+  const prevCwd = process.cwd();
+  const prevHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = isoHome;
+  t.after(async () => {
+    process.chdir(prevCwd);
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+    await resetTelemetryHubs();
+    fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const { trustWorkspace } = await import("../src/workspace-trust.mjs");
+  trustWorkspace(ws, { homeDir: isoHome, source: "test" });
+  const slowScript = path.join(ws, "slow-ok.mjs");
+  fs.writeFileSync(slowScript, "setTimeout(() => console.log(JSON.stringify({ done: true })), 250);\n", "utf8");
+  fs.mkdirSync(path.join(ws, ".equaxis"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".equaxis", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, subagents: { piEntry: slowScript, isolation: { enabled: true } } }),
+    "utf8"
+  );
+
+  const upperWs = ws.replace(/^[a-z]:/, (m) => m.toUpperCase());
+  const lowerWs = ws.replace(/^[A-Z]:/, (m) => m.toLowerCase());
+  assert.notEqual(upperWs, lowerWs);
+
+  const { default: subagentEngine } = await import("../.pi/extensions/subagent-engine.ts");
+  const tools = new Map();
+  const handlers = new Map();
+  const mockPi = {
+    registerTool(def) { tools.set(def.name, def); },
+    on(ev, fn) {
+      if (!handlers.has(ev)) handlers.set(ev, []);
+      handlers.get(ev).push(fn);
+    },
+    events: { emit() {} },
+    sendMessage() {}
+  };
+  subagentEngine(mockPi);
+  for (const h of handlers.get("session_start") ?? []) {
+    await h({ reason: "startup" }, { cwd: upperWs, sessionManager: { getSessionId: () => "s-win-case" } });
+  }
+
+  const first = await tools.get("subagent_spawn").execute(
+    "tc-1",
+    { prompt: "first task" },
+    undefined,
+    undefined,
+    { cwd: upperWs, sessionManager: { getSessionId: () => "s-win-case" } }
+  );
+  // Second spawn uses lowercase drive letter for the EXACT same workspace -> must NOT abort first!
+  const second = await tools.get("subagent_spawn").execute(
+    "tc-2",
+    { prompt: "second task" },
+    undefined,
+    undefined,
+    { cwd: lowerWs, sessionManager: { getSessionId: () => "s-win-case" } }
+  );
+  const waited = await tools.get("subagent_wait").execute("tc-w", { ids: [first.details.id, second.details.id], timeoutMs: 10_000 });
+  assert.equal(waited.details.length, 2, "both subagents must remain tracked in the same workspace");
+  assert.equal(waited.details[0].status, "completed", `first subagent must not be aborted by drive-letter casing (got ${waited.details[0].status}: ${waited.details[0].error})`);
+  assert.equal(waited.details[1].status, "completed");
+});
+
+test("Review #49-3: workflow-dag superseded in-flight sibling timeout during repair does not halt workflow or overwrite result", async () => {
+  const dag = parseAndValidateWorkflowDag({
+    version: 1,
+    name: "superseded-sibling-timeout",
+    maxRepairLoops: 2,
+    nodes: [
+      { id: "impl", kind: "implement" },
+      { id: "review", kind: "review", dependsOn: ["impl"], onFail: { routeTo: "impl", maxRetries: 2 } },
+      { id: "eval", kind: "eval", dependsOn: ["impl"], timeoutMs: 70 },
+      { id: "merge", kind: "merge", dependsOn: ["review", "eval"] }
+    ]
+  });
+
+  let implVersion = 0;
+  let evalAttempt = 0;
+  const wfRes = await executeSwarmWorkflowDag(dag, {
+    runNode: async ({ node }) => {
+      if (node.id === "impl") {
+        implVersion += 1;
+        await new Promise((r) => setTimeout(r, 10));
+        return { status: "pass", output: { version: implVersion } };
+      }
+      if (node.id === "review") {
+        await new Promise((r) => setTimeout(r, 15));
+        return implVersion === 1 ? { status: "fail", error: "needs fix" } : { status: "pass", output: { ok: true } };
+      }
+      if (node.id === "eval") {
+        evalAttempt += 1;
+        if (evalAttempt === 1) {
+          // Hang past timeoutMs (70ms) AFTER review#1 already failed at 15ms and superseded eval#1
+          await new Promise((r) => setTimeout(r, 160));
+          return { status: "pass", output: { version: 1, stale: true } };
+        }
+        return { status: "pass", output: { version: implVersion, fresh: true } };
+      }
+      if (node.id === "merge") {
+        return { status: "pass", output: { mergedVersion: implVersion } };
+      }
+      return { status: "pass" };
+    }
+  });
+
+  assert.equal(wfRes.ok, true, `superseded eval#1 timeout must not halt workflow (haltedReason=${wfRes.haltedReason})`);
+  assert.equal(wfRes.status, "completed");
+  assert.equal(wfRes.mergeExecuted, true);
+  assert.equal(wfRes.results.eval?.output?.fresh, true, "st.result for eval must reflect fresh v2 result");
+  assert.equal(wfRes.results.eval?.output?.version, 2);
+});

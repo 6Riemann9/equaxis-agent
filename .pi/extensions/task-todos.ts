@@ -172,9 +172,11 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
 
   function ensureStore(ctx?: Pick<ExtensionContext, "cwd" | "sessionManager">): TaskStoreInstance {
     const cwd = ctx?.cwd ? path.resolve(ctx.cwd) : services.paths.workspace;
-    if (cwd !== services.cwd) services.configure(cwd);
+    const normCwd = process.platform === "win32" ? cwd.toLowerCase() : cwd;
+    const normSvcCwd = process.platform === "win32" ? path.resolve(services.cwd).toLowerCase() : path.resolve(services.cwd);
+    if (normCwd !== normSvcCwd) services.configure(cwd);
     const sessionId = sanitizeSessionId(ctx?.sessionManager?.getSessionId?.() ?? "default");
-    const nextKey = `${cwd}::${sessionId}`;
+    const nextKey = `${normCwd}::${sessionId}`;
     if (!store || activeStoreKey !== nextKey) {
       tests.clear();
       store = createTaskStore({ projectRoot: cwd, sessionId }) as unknown as TaskStoreInstance;
