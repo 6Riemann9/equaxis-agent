@@ -262,8 +262,40 @@ fn respond_with_result(writer: &RpcWriter, id: Value, res: Result<Value, String>
     }
 }
 
+fn dispatch_safely(
+    method: &str,
+    params: Value,
+    pty: &PtyManager,
+    sandbox: &SandboxManager,
+    cancel_registry: &CancelRegistry,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> Result<Value, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch_request_with_cancel(method, params, pty, sandbox, cancel_registry, cancel_flag)
+    })) {
+        Ok(res) => res,
+        Err(payload) => {
+            let detail = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unexpected panic".to_string()
+            };
+            eprintln!("[equaxis-native] panic in RPC '{}': {}", method, detail);
+            Err(format!(
+                "Internal native RPC panic in '{}': {}",
+                method, detail
+            ))
+        }
+    }
+}
+
 const MAX_RPC_WORKERS: usize = 24;
 const MAX_RPC_QUEUE: usize = 256;
+const MAX_RPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const OVERSIZED_PREFIX_CAPTURE_BYTES: usize = 4096;
+const RAW_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
 const MALFORMED_LINE_PREVIEW_CHARS: usize = 160;
 
 fn is_fast_path_method(method: &str) -> bool {
@@ -355,7 +387,7 @@ impl RpcJobSink for &mut InlineOneshotSink {
             });
             return (&mut *pool).submit(job);
         }
-        let res = dispatch_request_with_cancel(
+        let res = dispatch_safely(
             &job.method,
             job.params,
             &self.pty,
@@ -368,22 +400,252 @@ impl RpcJobSink for &mut InlineOneshotSink {
     }
 }
 
+enum BoundedLineRead {
+    Eof,
+    Line,
+    Oversized { total_bytes: usize },
+}
+
+fn read_bounded_ndjson_line<R: BufRead>(
+    reader: &mut R,
+    raw_buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<BoundedLineRead> {
+    raw_buf.clear();
+    let mut total_bytes: usize = 0;
+    let mut oversized = false;
+    let prefix_cap = max_bytes.min(OVERSIZED_PREFIX_CAPTURE_BYTES);
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if total_bytes == 0 {
+                return Ok(BoundedLineRead::Eof);
+            }
+            return Ok(if oversized {
+                BoundedLineRead::Oversized { total_bytes }
+            } else {
+                BoundedLineRead::Line
+            });
+        }
+
+        let (take, found_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        let next_total = total_bytes.saturating_add(take);
+
+        if !oversized && next_total <= max_bytes {
+            raw_buf.extend_from_slice(&available[..take]);
+        } else {
+            if !oversized {
+                oversized = true;
+                if raw_buf.len() < prefix_cap {
+                    let room = prefix_cap - raw_buf.len();
+                    let copy_len = take.min(room);
+                    raw_buf.extend_from_slice(&available[..copy_len]);
+                } else {
+                    raw_buf.truncate(prefix_cap);
+                }
+                if raw_buf.capacity() > RAW_BUF_SHRINK_THRESHOLD {
+                    raw_buf.shrink_to(prefix_cap);
+                }
+            } else if raw_buf.len() < prefix_cap {
+                let room = prefix_cap - raw_buf.len();
+                let copy_len = take.min(room);
+                raw_buf.extend_from_slice(&available[..copy_len]);
+            }
+        }
+
+        total_bytes = next_total;
+        reader.consume(take);
+        if found_nl {
+            return Ok(if oversized {
+                BoundedLineRead::Oversized { total_bytes }
+            } else {
+                BoundedLineRead::Line
+            });
+        }
+    }
+}
+
+/// 从被截断的超大 JSON 对象前缀中提取顶层 `"id"`（仅匹配深度为 1 的字符串/数值 id，绝不误取嵌套字段）。
+fn extract_top_level_id_from_prefix(prefix: &str) -> Option<Value> {
+    let bytes = prefix
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .as_bytes();
+    if bytes.first().copied() != Some(b'{') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut depth = 1usize;
+    let mut expecting_key = true;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+
+    let parse_json_string = |idx: &mut usize| -> Option<String> {
+        if *idx >= bytes.len() || bytes[*idx] != b'"' {
+            return None;
+        }
+        let start = *idx;
+        *idx += 1;
+        let mut escaped = false;
+        while *idx < bytes.len() {
+            let b = bytes[*idx];
+            *idx += 1;
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                return serde_json::from_slice::<String>(&bytes[start..*idx]).ok();
+            }
+        }
+        None
+    };
+
+    while i < bytes.len() {
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        if depth == 1 && expecting_key {
+            if bytes[i] == b'}' {
+                break;
+            }
+            let key = parse_json_string(&mut i)?;
+            skip_ws(&mut i);
+            if i >= bytes.len() || bytes[i] != b':' {
+                return None;
+            }
+            i += 1;
+            skip_ws(&mut i);
+            if i >= bytes.len() {
+                return None;
+            }
+            if key == "id" {
+                if bytes[i] == b'"' {
+                    let s = parse_json_string(&mut i)?;
+                    return Some(Value::String(s));
+                }
+                let val_start = i;
+                while i < bytes.len()
+                    && !matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    i += 1;
+                }
+                if i < bytes.len() && matches!(bytes[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes[val_start..i]) {
+                        if val.is_number() {
+                            return Some(val);
+                        }
+                    }
+                }
+                return None;
+            }
+            expecting_key = false;
+            continue;
+        }
+
+        match bytes[i] {
+            b'"' => {
+                parse_json_string(&mut i)?;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                if depth <= 1 {
+                    break;
+                }
+                depth -= 1;
+                i += 1;
+            }
+            b',' if depth == 1 => {
+                expecting_key = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
 fn run_ndjson_loop<R: BufRead, S: RpcJobSink>(
+    reader: R,
+    writer: &RpcWriter,
+    job_sink: S,
+    pty: &PtyManager,
+    sandbox: &SandboxManager,
+    cancel_registry: &CancelRegistry,
+) {
+    run_ndjson_loop_with_max_frame_bytes(
+        reader,
+        writer,
+        job_sink,
+        pty,
+        sandbox,
+        cancel_registry,
+        MAX_RPC_FRAME_BYTES,
+    );
+}
+
+fn run_ndjson_loop_with_max_frame_bytes<R: BufRead, S: RpcJobSink>(
     mut reader: R,
     writer: &RpcWriter,
     mut job_sink: S,
     pty: &PtyManager,
     sandbox: &SandboxManager,
     cancel_registry: &CancelRegistry,
+    max_frame_bytes: usize,
 ) {
     let mut raw_buf = Vec::<u8>::with_capacity(1024);
 
     loop {
-        raw_buf.clear();
-        match reader.read_until(b'\n', &mut raw_buf) {
-            Ok(0) => break, // 父进程关闭 stdin，正常退出清理
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+        if raw_buf.capacity() > RAW_BUF_SHRINK_THRESHOLD {
+            raw_buf = Vec::with_capacity(1024);
+        }
+        match read_bounded_ndjson_line(&mut reader, &mut raw_buf, max_frame_bytes) {
+            Ok(BoundedLineRead::Eof) => break, // 父进程关闭 stdin，正常退出清理
+            Ok(BoundedLineRead::Line) => {}
+            Ok(BoundedLineRead::Oversized { total_bytes }) => {
+                let prefix = String::from_utf8_lossy(&raw_buf);
+                let err_msg = format!(
+                    "Native RPC frame exceeded {} bytes limit (received {} bytes)",
+                    max_frame_bytes, total_bytes
+                );
+                if let Some(id) = extract_top_level_id_from_prefix(&prefix) {
+                    writer.send_response(RpcResponse {
+                        id,
+                        ok: false,
+                        result: None,
+                        error: Some(err_msg),
+                    });
+                } else {
+                    eprintln!(
+                        "[equaxis-native] ignoring oversized NDJSON line ({} > {} bytes): {}",
+                        total_bytes,
+                        max_frame_bytes,
+                        truncate_log_preview(&prefix, MALFORMED_LINE_PREVIEW_CHARS)
+                    );
+                }
+                continue;
+            }
             Err(err) => {
                 eprintln!("[equaxis-native] stdin read error: {}", err);
                 break;
@@ -437,14 +699,7 @@ fn run_ndjson_loop<R: BufRead, S: RpcJobSink>(
         // health.ping、rpc.cancel、无阻塞有界入队的 pty.write、连续 pty.resize（避免线程池乱序）、以及立即杀作业的 sandbox.kill；
         // 其余阻塞/重负载 RPC 全部进入有界线程池，既防止死锁也避免无上限创建线程。
         if is_fast_path_method(req.method.as_str()) {
-            let res = dispatch_request_with_cancel(
-                &req.method,
-                req.params,
-                pty,
-                sandbox,
-                cancel_registry,
-                None,
-            );
+            let res = dispatch_safely(&req.method, req.params, pty, sandbox, cancel_registry, None);
             respond_with_result(writer, req.id, res);
             continue;
         }
@@ -563,7 +818,7 @@ impl LazyRpcPool {
                     drop(job);
                     break;
                 }
-                let res = dispatch_request_with_cancel(
+                let res = dispatch_safely(
                     &job.method,
                     job.params,
                     &pty_clone,
@@ -1378,5 +1633,70 @@ mod tests {
         let sbx = test_sandbox();
         let err = dispatch_request("git.stageHunk", serde_json::json!({}), &pty, &sbx).unwrap_err();
         assert!(err.contains("Invalid params"));
+    }
+
+    #[test]
+    fn oversized_ndjson_frame_is_rejected_without_corrupting_subsequent_frames() {
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let out_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = RpcWriter::from_writer(SharedBuf(Arc::clone(&out_bytes)));
+        let pty = test_pty();
+        let sbx = test_sandbox();
+        let reg = CancelRegistry::default();
+        let (job_tx, _rx) = mpsc::sync_channel::<RpcJob>(8);
+
+        let oversized_with_id = format!(
+            "{{\"id\":\"big-1\",\"method\":\"fs.write\",\"params\":{{\"content\":\"{}\"}}}}\n",
+            "x".repeat(512)
+        );
+        let oversized_nested_id = format!(
+            "{{\"params\":{{\"id\":999,\"blob\":\"{}\"}}}}\n",
+            "y".repeat(512)
+        );
+        let oversized_garbage = format!("{}\n", "Z".repeat(512));
+        let valid_after = "{\"id\":42,\"method\":\"health.ping\"}\n";
+        let stream = format!(
+            "{}{}{}{}",
+            oversized_with_id, oversized_nested_id, oversized_garbage, valid_after
+        );
+
+        run_ndjson_loop_with_max_frame_bytes(
+            BufReader::new(std::io::Cursor::new(stream.into_bytes())),
+            &writer,
+            &job_tx,
+            &pty,
+            &sbx,
+            &reg,
+            128,
+        );
+
+        let output = String::from_utf8(out_bytes.lock().unwrap().clone()).unwrap();
+        let responses: Vec<Value> = output
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid JSON response"))
+            .collect();
+        assert_eq!(responses.len(), 2, "got responses: {:?}", responses);
+        assert_eq!(responses[0]["id"], Value::String("big-1".to_string()));
+        assert_eq!(responses[0]["ok"], Value::Bool(false));
+        assert!(
+            responses[0]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("exceeded 128 bytes limit"),
+            "got error: {:?}",
+            responses[0]["error"]
+        );
+        assert_eq!(responses[1]["id"], Value::from(42));
+        assert_eq!(responses[1]["ok"], Value::Bool(true));
     }
 }

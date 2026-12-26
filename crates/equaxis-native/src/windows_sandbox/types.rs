@@ -126,13 +126,55 @@ pub struct SandboxExecParams {
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(super) fn normalize_win_path_key(path: &Path) -> String {
     let mut text = path.to_string_lossy().replace('/', "\\");
-    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+    if let Some(stripped) = text.strip_prefix(r"\\?\UNC\") {
+        text = format!(r"\\{}", stripped);
+    } else if let Some(stripped) = text.strip_prefix(r"\\?\unc\") {
+        text = format!(r"\\{}", stripped);
+    } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
         text = stripped.to_string();
     }
-    while text.len() > 3 && text.ends_with('\\') {
-        text.pop();
+    let bytes = text.as_bytes();
+    let (prefix, rest) = if let Some(stripped) = text.strip_prefix(r"\\") {
+        (r"\\".to_string(), stripped)
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        (
+            format!("{}:", (bytes[0] as char).to_ascii_lowercase()),
+            &text[2..],
+        )
+    } else {
+        (String::new(), text.as_str())
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = parts.last() {
+                if last != ".." {
+                    parts.pop();
+                    continue;
+                }
+            }
+            if prefix.is_empty() {
+                parts.push("..");
+            }
+            continue;
+        }
+        parts.push(seg);
     }
-    text.to_ascii_lowercase()
+    let joined = if !prefix.is_empty() && prefix != r"\\" {
+        if parts.is_empty() {
+            format!(r"{}\", prefix)
+        } else {
+            format!(r"{}\{}", prefix, parts.join(r"\"))
+        }
+    } else if prefix == r"\\" {
+        format!(r"\\{}", parts.join(r"\"))
+    } else {
+        parts.join(r"\")
+    };
+    joined.to_ascii_lowercase()
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]

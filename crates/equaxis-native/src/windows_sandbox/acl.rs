@@ -30,10 +30,55 @@ const ACL_NAMED_MUTEX_TIMEOUT_MS: u32 = 30_000;
 static DACL_STRIPES: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
 static LOW_IL_REFCOUNTS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 
-fn dacl_stripe_lock(path: &Path) -> &'static Mutex<()> {
+/// 解析非重解析点（非符号链接/非 NTFS Junction）的 Windows 规范路径：
+/// 展开 8.3 短路径（如 `RUNNER~1`）并消除 `.`/`..`，同时绝不穿透叶节点符号链接或 Junction。
+/// 若叶路径已不存在（如退出清理时已被沙箱删除），仍对最深存在的非重解析点祖先进行规范化，保证加锁与清理键严格一致。
+pub(super) fn canonicalize_non_reparse_path(path: &Path) -> PathBuf {
+    let clean_in = crate::path_guard::strip_windows_verbatim(path);
+    if let Ok(meta) = fs::symlink_metadata(&clean_in) {
+        let is_reparse = meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if !is_reparse {
+            if let Ok(canon) = crate::path_guard::canonical_path(&clean_in) {
+                return canon;
+            }
+        } else if let (Some(parent), Some(name)) = (clean_in.parent(), clean_in.file_name()) {
+            let canon_parent = canonicalize_non_reparse_path(parent);
+            return canon_parent.join(name);
+        }
+        return clean_in;
+    }
+
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = clean_in.as_path();
+    while let (Some(name), Some(parent)) = (cursor.file_name(), cursor.parent()) {
+        missing_tail.push(name.to_os_string());
+        if let Ok(meta) = fs::symlink_metadata(parent) {
+            let is_reparse = meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if !is_reparse {
+                if let Ok(mut canon) = crate::path_guard::canonical_path(parent) {
+                    for part in missing_tail.into_iter().rev() {
+                        canon.push(part);
+                    }
+                    return canon;
+                }
+            }
+            break;
+        }
+        cursor = parent;
+    }
+    clean_in
+}
+
+pub(super) fn canonical_win_path_key(path: &Path) -> String {
+    let canon = canonicalize_non_reparse_path(path);
+    normalize_win_path_key(&canon)
+}
+
+fn dacl_stripe_lock_for_key(key: &str) -> &'static Mutex<()> {
     let stripes =
         DACL_STRIPES.get_or_init(|| (0..DACL_LOCK_STRIPES).map(|_| Mutex::new(())).collect());
-    let key = normalize_win_path_key(path);
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in key.as_bytes() {
         hash ^= u64::from(*b);
@@ -361,9 +406,9 @@ pub(super) fn apply_low_mandatory_label(path: &Path) -> Result<bool, String> {
     if !meta.is_dir() && is_executable_path(path) {
         return Ok(false);
     }
-    let key = normalize_win_path_key(path);
+    let key = canonical_win_path_key(path);
     let path_hash = path_hash_hex(&key);
-    let _dacl_guard = dacl_stripe_lock(path)
+    let _dacl_guard = dacl_stripe_lock_for_key(&key)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _named_guard = NamedMutexGuard::lock(&path_hash)?;
@@ -400,9 +445,9 @@ pub(super) fn apply_low_mandatory_label(path: &Path) -> Result<bool, String> {
 }
 
 pub(super) fn release_low_mandatory_label(path: &Path, clear_on_zero: bool) -> bool {
-    let key = normalize_win_path_key(path);
+    let key = canonical_win_path_key(path);
     let path_hash = path_hash_hex(&key);
-    let _dacl_guard = dacl_stripe_lock(path)
+    let _dacl_guard = dacl_stripe_lock_for_key(&key)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Ok(_named_guard) = NamedMutexGuard::lock(&path_hash) else {
@@ -474,9 +519,9 @@ pub(super) fn apply_ace_for_cap_sid(
 ) -> Result<(), String> {
     use super::ffi::SUB_CONTAINERS_AND_OBJECTS_INHERIT;
 
-    let key = normalize_win_path_key(path);
+    let key = canonical_win_path_key(path);
     let path_hash = path_hash_hex(&key);
-    let _dacl_guard = dacl_stripe_lock(path)
+    let _dacl_guard = dacl_stripe_lock_for_key(&key)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _named_guard = NamedMutexGuard::lock(&path_hash)?;
@@ -645,9 +690,9 @@ pub(super) fn dacl_contains_sid(path: &Path, target_sid: *mut c_void) -> bool {
 }
 
 fn revoke_cap_sid_from_path(path: &Path, cap_sid: *mut c_void) -> bool {
-    let key = normalize_win_path_key(path);
+    let key = canonical_win_path_key(path);
     let path_hash = path_hash_hex(&key);
-    let _dacl_guard = dacl_stripe_lock(path)
+    let _dacl_guard = dacl_stripe_lock_for_key(&key)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let Ok(_named_guard) = NamedMutexGuard::lock(&path_hash) else {
