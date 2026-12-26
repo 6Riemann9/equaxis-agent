@@ -663,6 +663,24 @@ test("TUI 2.0 Batch 2: OKLCH 3-brand theme parity, narrow terminal (28-40 cols) 
     });
     const paletteItems = buildCommandPaletteItems([]);
 
+    for (const w of [28, 34, 40, 76]) {
+      const ansiTheme = {
+        fg: (_token, text) => `\x1b[36m${text}\x1b[0m`,
+        bold: (text) => `\x1b[1m${text}\x1b[22m`
+      };
+      for (const [variant, lines] of [
+        ["plain", renderThemePickerOverlayLines({ width: w })],
+        ["ansi", renderThemePickerOverlayLines({ width: w, theme: ansiTheme })]
+      ]) {
+        const top = stripAnsi(lines[0]);
+        const bottom = stripAnsi(lines[lines.length - 1]);
+        assert.equal(visibleTuiWidth(top), w, `theme-picker(${variant}) top width mismatch at ${w}: ${JSON.stringify(top)}`);
+        assert.ok(top.endsWith("╮") && !top.endsWith("╮ "), `theme-picker(${variant}) top border misaligned at ${w}: ${JSON.stringify(top)}`);
+        assert.equal(visibleTuiWidth(bottom), w, `theme-picker(${variant}) bottom width mismatch at ${w}`);
+        assert.ok(bottom.endsWith("╯"), `theme-picker(${variant}) bottom border misaligned at ${w}: ${JSON.stringify(bottom)}`);
+      }
+    }
+
     for (const w of [28, 34, 40]) {
       const checks = [
         ["help", renderEquaxisHelpOverlayLines({ width: w })],

@@ -256,8 +256,8 @@ export function renderThemePickerOverlayLines({
   const titleHead = visibleLen(titleRaw) > safeWidth - 2
     ? clipPad(titleRaw, Math.max(4, safeWidth - 2)).trimEnd()
     : titleRaw;
-  const fill = Math.max(1, safeWidth - visibleLen(titleHead) - 2);
-  const out = [clipPad(`${titleHead}${b(`${"─".repeat(fill)}╮`)}`, safeWidth)];
+  const fill = Math.max(0, safeWidth - visibleLen(titleHead) - 2);
+  const out = [clipPad(`${titleHead}${b(`${"─".repeat(fill)}─╮`)}`, safeWidth)];
 
   items.forEach((item, idx) => {
     const isSel = idx === selectedIndex;
