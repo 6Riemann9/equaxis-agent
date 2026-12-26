@@ -168,7 +168,11 @@ export function computeDropdownPlacement(
   const spaceAbove = Math.max(0, triggerRect.top - gap - edgePadding);
   const openUp = spaceBelow < (preferredWidth ? preferredMaxHeight : 180) && spaceAbove > spaceBelow;
   const availableSpace = openUp ? spaceAbove : spaceBelow;
-  const maxHeight = Math.max(120, Math.min(preferredMaxHeight, availableSpace));
+  const maxViewportBudget = Math.max(0, viewport.height - edgePadding * 2);
+  const maxHeight =
+    availableSpace > 0
+      ? Math.min(preferredMaxHeight, availableSpace)
+      : Math.min(preferredMaxHeight, maxViewportBudget);
   const minWidth = preferredWidth
     ? Math.min(preferredWidth, viewport.width - 2 * edgePadding)
     : Math.max(140, Math.round(triggerRect.width));

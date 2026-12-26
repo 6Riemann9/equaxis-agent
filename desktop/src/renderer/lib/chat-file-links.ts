@@ -215,8 +215,8 @@ export function joinWorkspaceAbsPath(cwd: string, relPath: string): string {
 function isUnsafeExternalAbs(slashAbsPath: string): boolean {
   const lower = slashAbsPath.toLowerCase();
   if (
-    lower.startsWith("c:/windows/") ||
-    lower === "c:/windows" ||
+    /^[a-z]:\/windows(?:\/|$)/.test(lower) ||
+    /^[a-z]:\/programdata\/microsoft\/crypto(?:\/|$)/.test(lower) ||
     lower.startsWith("/etc/") ||
     lower.startsWith("/proc/") ||
     lower.startsWith("/sys/") ||
@@ -225,23 +225,51 @@ function isUnsafeExternalAbs(slashAbsPath: string): boolean {
     return true;
   }
   const segs = lower.split("/").filter(Boolean);
-  if (segs.some((s) => s === ".ssh" || s === ".gnupg" || s === ".aws" || s === ".kube" || s === ".docker")) {
+  if (
+    segs.some(
+      (s) =>
+        s === ".ssh" ||
+        s === ".gnupg" ||
+        s === ".aws" ||
+        s === ".kube" ||
+        s === ".docker" ||
+        s === ".azure" ||
+        s === ".gcloud"
+    )
+  ) {
     return true;
   }
   const base = segs[segs.length - 1] ?? "";
-  return (
+  if (
     base === ".env" ||
     base.startsWith(".env.") ||
+    base === ".netrc" ||
+    base === ".npmrc" ||
+    base === ".pypirc" ||
     base.endsWith(".pem") ||
     base.endsWith(".key") ||
     base.endsWith(".p12") ||
     base.endsWith(".pfx") ||
+    base.endsWith(".kdbx") ||
     base.startsWith("id_rsa") ||
     base.startsWith("id_ed25519") ||
     base === "auth.json" ||
+    base === "vault.json" ||
     base === "hub.token" ||
-    base === "credentials.json"
-  );
+    base === "credentials.json" ||
+    base === "credentials.enc" ||
+    base === "pa-config.json" ||
+    base === "token.json"
+  ) {
+    return true;
+  }
+  if (
+    segs.some((s) => s === ".equaxis" || s === ".pi") &&
+    /(?:vault|secret|token|credential|auth)/i.test(base)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /** 展平工作区文件树中的所有文件相对路径 */

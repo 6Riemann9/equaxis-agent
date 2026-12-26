@@ -15,17 +15,68 @@ export interface TextHighlightSegment {
   match: boolean;
 }
 
+const ASCII_ONLY_RE = /^[\x00-\x7F]*$/;
+
+interface LowercaseIndexMap {
+  lower: string;
+  origStarts: number[];
+  origEnds: number[];
+}
+
+/**
+ * 构建非 ASCII 文本到 `toLowerCase()` 的 UTF-16 索引映射，
+ * 消除 `İ` -> `i\u0307` 等大小写折叠展开引发的下游切片错位，并避免撕裂代理对。
+ */
+function buildLowercaseIndexMap(text: string): LowercaseIndexMap {
+  let lower = "";
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i);
+    const unitLen = cp !== undefined && cp > 0xffff ? 2 : 1;
+    const lowered = text.slice(i, i + unitLen).toLowerCase();
+    lower += lowered;
+    for (let k = 0; k < lowered.length; k += 1) {
+      origStarts.push(i);
+      origEnds.push(i + unitLen);
+    }
+    i += unitLen;
+  }
+  return { lower, origStarts, origEnds };
+}
+
 /** 统计文本中不区分大小写的非重叠匹配次数 */
 export function countCaseInsensitiveMatches(haystack: string, needleLower: string): number {
   if (!haystack || !needleLower) return 0;
-  const hayLower = haystack.toLowerCase();
+  if (ASCII_ONLY_RE.test(haystack)) {
+    const hayLower = haystack.toLowerCase();
+    let count = 0;
+    let pos = 0;
+    while (true) {
+      const idx = hayLower.indexOf(needleLower, pos);
+      if (idx === -1) break;
+      count += 1;
+      pos = idx + needleLower.length;
+    }
+    return count;
+  }
+
+  const { lower, origStarts, origEnds } = buildLowercaseIndexMap(haystack);
   let count = 0;
-  let pos = 0;
-  while (true) {
-    const idx = hayLower.indexOf(needleLower, pos);
+  let lowerPos = 0;
+  let origCursor = 0;
+  while (lowerPos < lower.length) {
+    const idx = lower.indexOf(needleLower, lowerPos);
     if (idx === -1) break;
+    const matchOrigStart = origStarts[idx];
+    const matchOrigEnd = origEnds[idx + needleLower.length - 1];
+    if (matchOrigStart < origCursor) {
+      lowerPos = idx + 1;
+      continue;
+    }
     count += 1;
-    pos = idx + needleLower.length;
+    origCursor = matchOrigEnd;
+    lowerPos = idx + needleLower.length;
   }
   return count;
 }
@@ -76,18 +127,45 @@ export function splitTextByFindQuery(text: string, query: string): TextHighlight
   if (!trimmed) return [{ text, match: false }];
 
   const needleLower = trimmed.toLowerCase();
-  const hayLower = text.toLowerCase();
-  const segments: TextHighlightSegment[] = [];
-  let cursor = 0;
-  while (cursor < text.length) {
-    const idx = hayLower.indexOf(needleLower, cursor);
-    if (idx === -1) {
-      segments.push({ text: text.slice(cursor), match: false });
-      break;
+  if (ASCII_ONLY_RE.test(text) && ASCII_ONLY_RE.test(trimmed)) {
+    const hayLower = text.toLowerCase();
+    const segments: TextHighlightSegment[] = [];
+    let cursor = 0;
+    while (cursor < text.length) {
+      const idx = hayLower.indexOf(needleLower, cursor);
+      if (idx === -1) {
+        segments.push({ text: text.slice(cursor), match: false });
+        break;
+      }
+      if (idx > cursor) segments.push({ text: text.slice(cursor, idx), match: false });
+      segments.push({ text: text.slice(idx, idx + trimmed.length), match: true });
+      cursor = idx + trimmed.length;
     }
-    if (idx > cursor) segments.push({ text: text.slice(cursor, idx), match: false });
-    segments.push({ text: text.slice(idx, idx + trimmed.length), match: true });
-    cursor = idx + trimmed.length;
+    return segments;
+  }
+
+  const { lower, origStarts, origEnds } = buildLowercaseIndexMap(text);
+  const segments: TextHighlightSegment[] = [];
+  let lowerPos = 0;
+  let origCursor = 0;
+  while (lowerPos < lower.length && origCursor < text.length) {
+    const idx = lower.indexOf(needleLower, lowerPos);
+    if (idx === -1) break;
+    const matchOrigStart = origStarts[idx];
+    const matchOrigEnd = origEnds[idx + needleLower.length - 1];
+    if (matchOrigStart < origCursor) {
+      lowerPos = idx + 1;
+      continue;
+    }
+    if (matchOrigStart > origCursor) {
+      segments.push({ text: text.slice(origCursor, matchOrigStart), match: false });
+    }
+    segments.push({ text: text.slice(matchOrigStart, matchOrigEnd), match: true });
+    origCursor = matchOrigEnd;
+    lowerPos = idx + needleLower.length;
+  }
+  if (origCursor < text.length) {
+    segments.push({ text: text.slice(origCursor), match: false });
   }
   return segments;
 }

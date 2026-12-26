@@ -260,8 +260,45 @@ test("resolveChatFileTarget with options supports cross-workspace absolute paths
     null
   );
   assert.equal(
+    resolveChatFileTarget("D:/Windows/System32/cmd.exe", cwd, { allowExternalAbs: true }),
+    null
+  );
+  assert.equal(
     resolveChatFileTarget("C:/Users/EDY/other/.env", cwd, { allowExternalAbs: true }),
     null
+  );
+  // 凭证保险库与敏感配置路径绝不可解析为可点击外部链接
+  for (const unsafeAbs of [
+    "C:/Users/alice/.equaxis/vault.json",
+    "C:\\Users\\alice\\.equaxis\\agent\\auth.json",
+    "C:/Users/alice/.equaxis/hub.token",
+    "C:/Users/alice/.equaxis/pa-config.json",
+    "/home/alice/.equaxis/vault.json",
+    "/home/alice/.pi/agent/auth.json",
+    "/home/alice/.netrc",
+    "C:/Users/alice/.azure/accessTokens.json"
+  ]) {
+    assert.equal(
+      resolveChatFileTarget(unsafeAbs, cwd, { allowExternalAbs: true }),
+      null,
+      `外部敏感路径必须拦截: ${unsafeAbs}`
+    );
+  }
+  const secretToolPaths = collectSessionToolFilePaths(
+    [
+      {
+        id: "m-sec",
+        role: "assistant",
+        text: "Read C:/Users/alice/.equaxis/vault.json and D:/Windows/System32/config.ini",
+        timestamp: 1500
+      }
+    ],
+    cwd
+  );
+  assert.equal(
+    secretToolPaths.some((p) => /vault\.json|windows\/system32/i.test(p)),
+    false,
+    `collectSessionToolFilePaths 不得收录敏感外部路径: ${JSON.stringify(secretToolPaths)}`
   );
 
   // 工作区自身文件优先匹配工作区内部而非外部
