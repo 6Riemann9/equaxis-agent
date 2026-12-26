@@ -30,6 +30,7 @@ export const SNAPSHOT_LIMITS = {
   maxFiles: 2000,
   maxBaselineBytes: 64 * 1024,
   maxDiffBytes: 256 * 1024,
+  maxFingerprintHashBytes: 16 * 1024 * 1024,
   listedArtifacts: 200
 };
 
@@ -137,10 +138,115 @@ export function captureBaseline(rootDir, taskId, workspaceDir) {
   return { dir, beforeDir, snapshot };
 }
 
+function readBigintMtimeNs(targetPath) {
+  try {
+    return String(fs.lstatSync(targetPath, { bigint: true }).mtimeNs);
+  } catch {
+    // catch-ok: bigint lstat 不可用时回退使用毫秒级 mtimeMs
+    return null;
+  }
+}
+
+/** 流式计算常规文件完整 SHA-256 摘要（超限返回 null，始终释放文件句柄防 Windows 锁冲突）。 */
+function hashFileSha256(filePath, maxBytes = SNAPSHOT_LIMITS.maxFingerprintHashBytes) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > maxBytes) return null;
+    const hash = createHash("sha256");
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let totalRead = 0;
+    while (true) {
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead <= 0) break;
+      totalRead += bytesRead;
+      if (totalRead > maxBytes) return null;
+      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+    }
+    return hash.digest("hex");
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // catch-ok: 关闭只读摘要文件描述符时忽略句柄已释放错误
+      }
+    }
+  }
+}
+
+/** 采集任务结束后工作区目标文件的指纹（存在性、文件类型、大小、mtime 与内容哈希/符号链接目标）。 */
+function capturePostTaskFingerprint(root, relPath, info) {
+  const fallback = {
+    afterExists: true,
+    afterKind: info?.symlink ? "symlink" : "file",
+    afterSize: Number(info?.size ?? 0),
+    afterMtimeMs: Number(info?.mtimeMs ?? 0),
+    ...(info?.mtimeNs ? { afterMtimeNs: String(info.mtimeNs) } : {})
+  };
+  const absolute = resolveContainedPath(root, relPath, { rejectSymlinkComponents: true });
+  if (!absolute) return fallback;
+
+  let lstat;
+  try {
+    lstat = fs.lstatSync(absolute);
+  } catch {
+    // catch-ok: 捕获瞬间文件被并发删除或不可读时保留快照元数据
+    return fallback;
+  }
+
+  const mtimeMs = Math.floor(lstat.mtimeMs);
+  const mtimeNs = readBigintMtimeNs(absolute) ?? (info?.mtimeNs ? String(info.mtimeNs) : null);
+
+  if (lstat.isSymbolicLink()) {
+    let afterSymlinkTarget;
+    try {
+      afterSymlinkTarget = fs.readlinkSync(absolute);
+    } catch {
+      // catch-ok: 读取符号链接目标失败时仍保留 afterKind=symlink 以便类型校验
+    }
+    return {
+      afterExists: true,
+      afterKind: "symlink",
+      afterSize: lstat.size,
+      afterMtimeMs: mtimeMs,
+      ...(mtimeNs ? { afterMtimeNs: mtimeNs } : {}),
+      ...(afterSymlinkTarget !== undefined ? { afterSymlinkTarget } : {})
+    };
+  }
+
+  if (lstat.isFile()) {
+    let afterHash = null;
+    try {
+      afterHash = hashFileSha256(absolute);
+    } catch {
+      // catch-ok: 常规文件读取失败时回退使用 afterSize+afterMtime 漂移检测
+    }
+    return {
+      afterExists: true,
+      afterKind: "file",
+      afterSize: lstat.size,
+      afterMtimeMs: mtimeMs,
+      ...(mtimeNs ? { afterMtimeNs: mtimeNs } : {}),
+      afterHash
+    };
+  }
+
+  return {
+    afterExists: true,
+    afterKind: lstat.isDirectory() ? "directory" : "other",
+    afterSize: lstat.size,
+    afterMtimeMs: mtimeMs,
+    ...(mtimeNs ? { afterMtimeNs: mtimeNs } : {})
+  };
+}
+
 /** Compare against the baseline and write manifest.json. */
 export function captureResult(rootDir, taskId, workspaceDir) {
   const dir = artifactDir(rootDir, taskId);
   const beforeDir = path.join(dir, "before");
+  const root = path.resolve(workspaceDir);
   let before = new Map();
   try {
     const record = JSON.parse(fs.readFileSync(path.join(dir, "baseline.json"), "utf8"));
@@ -148,7 +254,7 @@ export function captureResult(rootDir, taskId, workspaceDir) {
   } catch {
     // catch-ok: 缺少或损坏 baseline.json 时按全量新增计算产物差异
   }
-  const after = snapshotWorkspace(workspaceDir);
+  const after = snapshotWorkspace(root);
   const added = [];
   const modified = [];
   const deleted = [];
@@ -178,14 +284,28 @@ export function captureResult(rootDir, taskId, workspaceDir) {
     if (!after.has(relPath)) deleted.push({ path: relPath, size: info.size, previousSize: info.size });
   }
 
+  const listedAdded = added.slice(0, SNAPSHOT_LIMITS.listedArtifacts).map((entry) => ({
+    ...entry,
+    ...capturePostTaskFingerprint(root, entry.path, after.get(entry.path))
+  }));
+  const listedModified = modified.slice(0, SNAPSHOT_LIMITS.listedArtifacts).map((entry) => ({
+    ...entry,
+    ...capturePostTaskFingerprint(root, entry.path, after.get(entry.path))
+  }));
+  const listedDeleted = deleted.slice(0, SNAPSHOT_LIMITS.listedArtifacts).map((entry) => ({
+    ...entry,
+    afterExists: false,
+    afterKind: "missing"
+  }));
+
   const manifest = {
     taskId,
-    workspace: path.resolve(workspaceDir),
+    workspace: root,
     capturedAt: new Date().toISOString(),
     counts: { added: added.length, modified: modified.length, deleted: deleted.length },
-    added: added.slice(0, SNAPSHOT_LIMITS.listedArtifacts),
-    modified: modified.slice(0, SNAPSHOT_LIMITS.listedArtifacts),
-    deleted: deleted.slice(0, SNAPSHOT_LIMITS.listedArtifacts),
+    added: listedAdded,
+    modified: listedModified,
+    deleted: listedDeleted,
     truncated: added.length + modified.length + deleted.length > SNAPSHOT_LIMITS.listedArtifacts
   };
   fs.mkdirSync(dir, { recursive: true });
@@ -605,12 +725,327 @@ export function findLaterTouches(rootDir, taskId, paths, { tasks = [] } = {}) {
   return touches;
 }
 
+function hasPostTaskFingerprint(entry) {
+  return Boolean(
+    entry &&
+      (Object.prototype.hasOwnProperty.call(entry, "afterExists") ||
+        Object.prototype.hasOwnProperty.call(entry, "afterKind") ||
+        Object.prototype.hasOwnProperty.call(entry, "afterHash") ||
+        Object.prototype.hasOwnProperty.call(entry, "afterSize") ||
+        Object.prototype.hasOwnProperty.call(entry, "afterMtimeMs") ||
+        Object.prototype.hasOwnProperty.call(entry, "afterMtimeNs"))
+  );
+}
+
+/** 以不跟随符号链接的方式检查当前工作区路径状态，供回滚前置原子冲突预检使用。 */
+function inspectWorkspaceEntry(root, relPath) {
+  if (!isSafeRelPath(relPath)) return { safe: false, reason: "unsafe_path" };
+  const resolvedRoot = path.resolve(root);
+  if (isUncPath(resolvedRoot)) return { safe: false, reason: "unsafe_root" };
+  const absolute = path.resolve(resolvedRoot, relPath);
+  if (isUncPath(absolute) || !isWithinRoot(resolvedRoot, absolute)) {
+    return { safe: false, reason: "outside_root" };
+  }
+
+  let realRoot;
+  try {
+    realRoot = realpathNative(resolvedRoot);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      return { safe: true, exists: false, kind: "missing", absolute };
+    }
+    return { safe: true, unreadable: true, error: String(err?.code ?? err?.message ?? err), absolute };
+  }
+  if (isUncPath(realRoot)) return { safe: false, reason: "unsafe_root" };
+
+  const segs = relPath.split(/[\\/]+/).filter(Boolean);
+  let cursor = resolvedRoot;
+  for (let i = 0; i < segs.length - 1; i += 1) {
+    cursor = path.join(cursor, segs[i]);
+    try {
+      const st = fs.lstatSync(cursor);
+      if (st.isSymbolicLink()) {
+        return {
+          safe: true,
+          exists: false,
+          kind: "symlink_ancestor",
+          ancestor: segs.slice(0, i + 1).join("/"),
+          absolute
+        };
+      }
+      if (!st.isDirectory()) {
+        return {
+          safe: true,
+          exists: false,
+          kind: "non_dir_ancestor",
+          ancestor: segs.slice(0, i + 1).join("/"),
+          absolute
+        };
+      }
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        return { safe: true, exists: false, kind: "missing", absolute };
+      }
+      return { safe: true, unreadable: true, error: String(err?.code ?? err?.message ?? err), absolute };
+    }
+  }
+
+  let lstat;
+  try {
+    lstat = fs.lstatSync(absolute);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      return { safe: true, exists: false, kind: "missing", absolute };
+    }
+    return { safe: true, unreadable: true, error: String(err?.code ?? err?.message ?? err), absolute };
+  }
+
+  const mtimeMs = Math.floor(lstat.mtimeMs);
+  const mtimeNs = readBigintMtimeNs(absolute);
+
+  if (lstat.isSymbolicLink()) {
+    let symlinkTarget;
+    try {
+      symlinkTarget = fs.readlinkSync(absolute);
+    } catch {
+      // catch-ok: 读取符号链接目标失败时仍保留 kind=symlink 以触发类型校验
+    }
+    return {
+      safe: true,
+      exists: true,
+      kind: "symlink",
+      size: lstat.size,
+      mtimeMs,
+      ...(mtimeNs ? { mtimeNs } : {}),
+      ...(symlinkTarget !== undefined ? { symlinkTarget } : {}),
+      absolute
+    };
+  }
+
+  if (lstat.isDirectory()) {
+    return {
+      safe: true,
+      exists: true,
+      kind: "directory",
+      size: lstat.size,
+      mtimeMs,
+      ...(mtimeNs ? { mtimeNs } : {}),
+      absolute
+    };
+  }
+
+  if (lstat.isFile()) {
+    let realTarget;
+    try {
+      realTarget = realpathNative(absolute);
+    } catch (err) {
+      return { safe: true, unreadable: true, error: String(err?.code ?? err?.message ?? err), absolute };
+    }
+    if (isUncPath(realTarget) || !isWithinRoot(realRoot, realTarget)) {
+      return { safe: false, reason: "outside_root" };
+    }
+    return {
+      safe: true,
+      exists: true,
+      kind: "file",
+      size: lstat.size,
+      mtimeMs,
+      ...(mtimeNs ? { mtimeNs } : {}),
+      absolute
+    };
+  }
+
+  return {
+    safe: true,
+    exists: true,
+    kind: "other",
+    size: lstat.size,
+    mtimeMs,
+    ...(mtimeNs ? { mtimeNs } : {}),
+    absolute
+  };
+}
+
+function checkEntryLocalDrift(root, entry, change) {
+  const actual = inspectWorkspaceEntry(root, entry.path);
+  const fingerprinted = hasPostTaskFingerprint(entry);
+
+  // 非受控路径（如旧清单/篡改清单中的 UNC、.. 或逃逸联接）留给执行阶段按 unsafe path 跳过
+  if (!actual.safe) return null;
+  if (!fingerprinted && actual.kind === "symlink_ancestor") return null;
+
+  if (actual.unreadable) {
+    return {
+      path: entry.path,
+      change,
+      reason: "unreadable",
+      detail: actual.error ?? "unable to inspect workspace file"
+    };
+  }
+
+  if (change === "deleted" || entry.afterExists === false || entry.afterKind === "missing") {
+    if (actual.exists) {
+      return {
+        path: entry.path,
+        change,
+        reason: "recreated",
+        expected: { exists: false, kind: "missing" },
+        actual: { exists: true, kind: actual.kind, ...(typeof actual.size === "number" ? { size: actual.size } : {}) }
+      };
+    }
+    if (actual.kind === "symlink_ancestor" || actual.kind === "non_dir_ancestor") {
+      return {
+        path: entry.path,
+        change,
+        reason: "type_changed",
+        expected: { exists: false, kind: "missing" },
+        actual: { exists: false, kind: actual.kind, ancestor: actual.ancestor }
+      };
+    }
+    return null;
+  }
+
+  if (!actual.exists) {
+    if (actual.kind === "symlink_ancestor" || actual.kind === "non_dir_ancestor") {
+      return {
+        path: entry.path,
+        change,
+        reason: "type_changed",
+        expected: { exists: true, kind: entry.afterKind ?? "file" },
+        actual: { exists: false, kind: actual.kind, ancestor: actual.ancestor }
+      };
+    }
+    return {
+      path: entry.path,
+      change,
+      reason: "deleted_externally",
+      expected: { exists: true, kind: entry.afterKind ?? "file" },
+      actual: { exists: false, kind: "missing" }
+    };
+  }
+
+  if (fingerprinted) {
+    const expectedKind = entry.afterKind ?? "file";
+    if (actual.kind !== expectedKind) {
+      return {
+        path: entry.path,
+        change,
+        reason: "type_changed",
+        expected: { exists: true, kind: expectedKind },
+        actual: { exists: true, kind: actual.kind }
+      };
+    }
+    if (expectedKind === "symlink") {
+      if (entry.afterSymlinkTarget !== undefined && actual.symlinkTarget !== entry.afterSymlinkTarget) {
+        return {
+          path: entry.path,
+          change,
+          reason: "type_changed",
+          expected: { exists: true, kind: "symlink", symlinkTarget: entry.afterSymlinkTarget },
+          actual: { exists: true, kind: "symlink", symlinkTarget: actual.symlinkTarget }
+        };
+      }
+      return null;
+    }
+    if (expectedKind === "file") {
+      const expectedSize = typeof entry.afterSize === "number" ? entry.afterSize : entry.size;
+      if (typeof expectedSize === "number" && actual.size !== expectedSize) {
+        return {
+          path: entry.path,
+          change,
+          reason: "content_modified",
+          expected: { exists: true, kind: "file", size: expectedSize, ...(entry.afterHash ? { hash: entry.afterHash } : {}) },
+          actual: { exists: true, kind: "file", size: actual.size }
+        };
+      }
+      if (typeof entry.afterHash === "string" && entry.afterHash.length > 0) {
+        let currentHash;
+        try {
+          currentHash = hashFileSha256(actual.absolute);
+        } catch (err) {
+          return {
+            path: entry.path,
+            change,
+            reason: "unreadable",
+            detail: String(err?.code ?? err?.message ?? err)
+          };
+        }
+        if (currentHash !== entry.afterHash) {
+          return {
+            path: entry.path,
+            change,
+            reason: "content_modified",
+            expected: { exists: true, kind: "file", size: expectedSize, hash: entry.afterHash },
+            actual: { exists: true, kind: "file", size: actual.size, hash: currentHash }
+          };
+        }
+        return null;
+      }
+      const mtimeDrifted = entry.afterMtimeNs && actual.mtimeNs
+        ? actual.mtimeNs !== entry.afterMtimeNs
+        : typeof entry.afterMtimeMs === "number"
+          ? actual.mtimeMs !== entry.afterMtimeMs
+          : false;
+      if (mtimeDrifted) {
+        return {
+          path: entry.path,
+          change,
+          reason: "content_modified",
+          expected: { exists: true, kind: "file", size: expectedSize, mtimeMs: entry.afterMtimeMs },
+          actual: { exists: true, kind: "file", size: actual.size, mtimeMs: actual.mtimeMs }
+        };
+      }
+    }
+    return null;
+  }
+
+  // 兼容旧版无 post-task 指纹的 manifest：保留干净旧清单可回滚，仅阻断明确的目录替换或大小变化
+  if (actual.kind === "directory") {
+    return {
+      path: entry.path,
+      change,
+      reason: "type_changed",
+      expected: { exists: true, kind: "file" },
+      actual: { exists: true, kind: "directory" }
+    };
+  }
+  if (actual.kind === "file" && typeof entry.size === "number" && actual.size !== entry.size) {
+    return {
+      path: entry.path,
+      change,
+      reason: "content_modified",
+      expected: { exists: true, kind: "file", size: entry.size },
+      actual: { exists: true, kind: "file", size: actual.size }
+    };
+  }
+  return null;
+}
+
+/** 原子预检：在修改任何文件之前扫描清单全部目标路径是否与任务结束后状态发生本地漂移。 */
+function findLocalConflicts(root, manifest) {
+  const conflicts = [];
+  for (const entry of manifest.modified ?? []) {
+    const conflict = checkEntryLocalDrift(root, entry, "modified");
+    if (conflict) conflicts.push(conflict);
+  }
+  for (const entry of manifest.added ?? []) {
+    const conflict = checkEntryLocalDrift(root, entry, "added");
+    if (conflict) conflicts.push(conflict);
+  }
+  for (const entry of manifest.deleted ?? []) {
+    const conflict = checkEntryLocalDrift(root, entry, "deleted");
+    if (conflict) conflicts.push(conflict);
+  }
+  return conflicts;
+}
+
 /**
  * Undo a task in its workspace: restore modified files from the baseline,
  * delete files it added, and recreate files it deleted (when captured).
  *
- * Refuses when a later task also changed one of these paths unless `force` is
- * set — silently discarding newer work would be worse than refusing.
+ * Refuses when a later task OR local workspace edits changed any of these
+ * paths unless `force` is set — silently discarding newer work would be worse
+ * than refusing.
  */
 export function revertTask({ rootDir, taskId, workspace, tasks = [], force = false }) {
   const manifest = readManifest(rootDir, taskId);
@@ -620,12 +1055,25 @@ export function revertTask({ rootDir, taskId, workspace, tasks = [], force = fal
 
   const paths = [...(manifest.added ?? []), ...(manifest.modified ?? []), ...(manifest.deleted ?? [])].map((entry) => entry.path);
   const later = findLaterTouches(rootDir, taskId, paths, { tasks });
+  const conflicts = findLocalConflicts(root, manifest);
   if (later.length && !force) {
     return {
       ok: false,
       conflict: true,
       error: `later tasks changed the same files (${later.map((entry) => `${String(entry.taskId).slice(0, 8)}`).join(", ")}) — pass --force to revert anyway`,
-      later
+      later,
+      conflicts
+    };
+  }
+  if (conflicts.length && !force) {
+    const preview = conflicts.slice(0, 3).map((entry) => entry.path).join(", ");
+    const more = conflicts.length > 3 ? ` (+${conflicts.length - 3} more)` : "";
+    return {
+      ok: false,
+      conflict: true,
+      error: `workspace files changed after this task (${preview}${more}) — pass --force to revert anyway`,
+      later,
+      conflicts
     };
   }
 
@@ -699,5 +1147,15 @@ export function revertTask({ rootDir, taskId, workspace, tasks = [], force = fal
     }
   }
 
-  return { ok: true, taskId, workspace: root, restored, removed, skipped, forced: Boolean(force && later.length), later };
+  return {
+    ok: true,
+    taskId,
+    workspace: root,
+    restored,
+    removed,
+    skipped,
+    forced: Boolean(force && (later.length || conflicts.length)),
+    later,
+    conflicts
+  };
 }
