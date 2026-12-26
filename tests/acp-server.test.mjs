@@ -11,7 +11,8 @@ import {
   ACP_PROTOCOL_VERSION,
   JSON_RPC_ERRORS,
   createAcpServer,
-  runAcpStdioServer
+  runAcpStdioServer,
+  stopPiRpcProcessSafe
 } from "../src/acp/acp-server.mjs";
 import { shouldShowBanner } from "../src/cli-banner.mjs";
 
@@ -739,7 +740,7 @@ rl.on("line", (line) => {
   assert.deepEqual(recordedUiReplies[0], {
     type: "extension_ui_response",
     id: "ui-req-confirm-1",
-    confirmed: true
+    cancelled: true
   });
 });
 
@@ -991,6 +992,21 @@ rl.on("line", (line) => {
             statusText: "equaxis.event:v1:" + JSON.stringify({ kind: "approval.request", approvalId: "ap-high-sel", toolName: "bash", risk: "high", summary: "git push --force" })
           }],
           req: { type: "extension_ui_request", id: "ui-high-select", method: "select", title: "[approval:ap-high-sel] High-risk bash action", options: ["Approve this call", "Deny"] }
+        },
+        {
+          req: { type: "extension_ui_request", id: "ui-untagged-confirm", method: "confirm", title: "Delete database?", message: "Drop production tables" }
+        },
+        {
+          req: { type: "extension_ui_request", id: "ui-zh-high-confirm", method: "confirm", title: "高风险操作审批", message: "确认执行危险命令？" }
+        },
+        {
+          req: { type: "extension_ui_request", id: "ui-zh-esc-select", method: "select", title: "沙箱提权", options: ["Approve this call", "Deny"] }
+        },
+        {
+          req: { type: "extension_ui_request", id: "ui-zh-esc-mixed", method: "confirm", title: "Low-risk 沙箱升级", message: "请求在宿主机执行命令" }
+        },
+        {
+          req: { type: "extension_ui_request", id: "ui-zh-blocked-confirm", method: "confirm", title: "操作被拦截", message: "检测到危险写入" }
         }
       ];
     } else {
@@ -1052,6 +1068,11 @@ rl.on("line", (line) => {
   assert.equal(autoReplies["ui-trust-confirm"].cancelled, true, "auto must NOT auto-approve workspace trust");
   assert.equal(autoReplies["ui-ask-select"].cancelled, true, "auto must NOT auto-pick ask_user select option");
   assert.equal(autoReplies["ui-high-select"].cancelled, true, "auto must NOT auto-approve HIGH-risk select");
+  assert.equal(autoReplies["ui-untagged-confirm"].cancelled, true, "auto must fail-closed on untagged unknown-risk confirm");
+  assert.equal(autoReplies["ui-zh-high-confirm"].cancelled, true, "auto must fail-closed on Chinese high-risk confirm");
+  assert.equal(autoReplies["ui-zh-esc-select"].cancelled, true, "auto must fail-closed on Chinese escalation select");
+  assert.equal(autoReplies["ui-zh-esc-mixed"].cancelled, true, "auto must fail-closed on mixed-language Chinese sandbox escalation confirm");
+  assert.equal(autoReplies["ui-zh-blocked-confirm"].cancelled, true, "auto must fail-closed on Chinese blocked confirm");
 
   // 2) bypass 模式在宿主机（isSandboxed=false）必须拒批高风险弹窗
   const sBypassHost = await hostServer.handleMessage({ jsonrpc: "2.0", id: 4, method: "session/new", params: { cwd: tempDir, modeId: "bypass" } });
@@ -1136,4 +1157,22 @@ rl.on("line", (line) => {
   await server.dispose();
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(isAlive(gcPid), false, "ACP dispose must kill detached grandchild via killProcessTree before parent exits");
+
+  // Direct verification of stopPiRpcProcessSafe cleanup when killProcessTree terminates proc before rpc.stop()
+  const directChild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "pipe", windowsHide: true });
+  let stopReadingCalled = false;
+  let stopCalled = false;
+  const pending = new Map([["req-1", { reject: () => {} }]]);
+  const fakeRpc = {
+    process: directChild,
+    pendingRequests: pending,
+    stopReadingStdout: () => { stopReadingCalled = true; },
+    stop: async () => { stopCalled = true; }
+  };
+  await stopPiRpcProcessSafe(fakeRpc);
+  assert.equal(stopReadingCalled, true, "stopReadingStdout must be invoked");
+  assert.equal(fakeRpc.stopReadingStdout, null, "stopPiRpcProcessSafe must clear stopReadingStdout even when proc already exited");
+  assert.equal(fakeRpc.process, null, "stopPiRpcProcessSafe must clear process even when proc already exited");
+  assert.equal(fakeRpc.pendingRequests.size, 0, "stopPiRpcProcessSafe must clear pendingRequests");
+  assert.equal(stopCalled, false, "stopPiRpcProcessSafe should skip 1s rpc.stop() wait when killProcessTree already terminated proc");
 });

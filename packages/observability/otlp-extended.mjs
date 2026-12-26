@@ -72,9 +72,14 @@ function redactMetricTextField(value, mode, statsOut) {
   return String(cleaned ?? "");
 }
 
-function buildResourceBlock(serviceName, serviceVersion, mode = "full", statsOut = null) {
-  const safeServiceName = redactMetricTextField(serviceName, mode, statsOut) || "equaxis-agent";
-  const safeServiceVersion = redactMetricTextField(serviceVersion, mode, statsOut) || "0.4.10";
+function redactServiceMetadata(serviceName, serviceVersion, mode = "full", statsOut = null) {
+  return {
+    serviceName: redactMetricTextField(serviceName, mode, statsOut).trim() || "equaxis-agent",
+    serviceVersion: redactMetricTextField(serviceVersion, mode, statsOut).trim() || "0.4.10"
+  };
+}
+
+function buildResourceBlock(safeServiceName, safeServiceVersion) {
   return {
     attributes: toOtlpAttributes({
       "service.name": safeServiceName,
@@ -196,10 +201,11 @@ export function buildOtlpMetricsPayload(
           sum: { aggregationTemporality: e.aggregationTemporality, isMonotonic: e.isMonotonic, dataPoints: e.dataPoints }
         }
   );
+  const safeSvc = redactServiceMetadata(serviceName, serviceVersion, mode, _statsOut);
   return {
     resourceMetrics: [{
-      resource: buildResourceBlock(serviceName, serviceVersion, mode, _statsOut),
-      scopeMetrics: [{ scope: { name: "equaxis.observability", version: serviceVersion }, metrics }]
+      resource: buildResourceBlock(safeSvc.serviceName, safeSvc.serviceVersion),
+      scopeMetrics: [{ scope: { name: "equaxis.observability", version: safeSvc.serviceVersion }, metrics }]
     }]
   };
 }
@@ -255,10 +261,11 @@ export function buildOtlpAuditLogsPayload(
       ...(spanId ? { spanId } : {})
     });
   }
+  const safeSvc = redactServiceMetadata(serviceName, serviceVersion, effectiveMode, _statsOut);
   return {
     resourceLogs: [{
-      resource: buildResourceBlock(serviceName, serviceVersion, effectiveMode, _statsOut),
-      scopeLogs: [{ scope: { name: "equaxis.observability", version: serviceVersion }, logRecords }]
+      resource: buildResourceBlock(safeSvc.serviceName, safeSvc.serviceVersion),
+      scopeLogs: [{ scope: { name: "equaxis.observability", version: safeSvc.serviceVersion }, logRecords }]
     }]
   };
 }

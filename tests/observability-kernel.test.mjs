@@ -11,6 +11,7 @@ import {
   STRUCTURAL_METADATA_KEYS,
   buildOtlpAuditLogsPayload,
   buildOtlpMetricsPayload,
+  buildOtlpTracesPayload,
   computeMetricsSnapshot,
   createDiagnosticBundle,
   createDoctorRegistry,
@@ -1168,11 +1169,28 @@ test("observability regression: redact offset/fullText, otlp flush race & DAG pr
   }
 });
 
-test("Campaign P1: buildOtlpMetricsPayload and buildOtlpAuditLogsPayload redact secrets in name/description/unit/serviceName even when redactionMode=disabled/DISABLED", () => {
+test("Campaign P1: buildOtlpTraces/Metrics/AuditLogs payloads redact secrets in name/description/unit/serviceName/serviceVersion/scope.version even when redactionMode=disabled/DISABLED", () => {
   const secret = ["sk", "proj", "otlp_ext_secret_leak_77777"].join("-");
+  const versionSecret = ["sk", "ant", "api03", "1234567890abcdefghijklmnop1234567890abcdef"].join("-");
   const bearer = "Bearer super_secret_otlp_bearer_9999";
 
   for (const mode of ["disabled", "DISABLED", "none", "full"]) {
+    const tracesPayload = buildOtlpTracesPayload(
+      [
+        {
+          traceId: "a".repeat(32),
+          spanId: "b".repeat(16),
+          name: `span ${secret}`,
+          attributes: { detail: secret }
+        }
+      ],
+      { serviceName: `svc-${secret}`, serviceVersion: `1.0.0 ${versionSecret}`, redactionMode: mode }
+    );
+    const tracesJson = JSON.stringify(tracesPayload);
+    assert.doesNotMatch(tracesJson, /otlp_ext_secret_leak_77777/, `traces leaked secret under mode=${mode}`);
+    assert.doesNotMatch(tracesJson, /1234567890abcdefghijklmnop/, `traces leaked serviceVersion/scope.version under mode=${mode}`);
+    assert.doesNotMatch(tracesPayload.resourceSpans[0].scopeSpans[0].scope.version, /1234567890abcdefghijklmnop/);
+
     const metricsPayload = buildOtlpMetricsPayload(
       [
         {
@@ -1183,10 +1201,12 @@ test("Campaign P1: buildOtlpMetricsPayload and buildOtlpAuditLogsPayload redact 
           attributes: { detail: secret }
         }
       ],
-      { serviceName: `svc-${secret}`, redactionMode: mode }
+      { serviceName: `svc-${secret}`, serviceVersion: `1.0.0 ${versionSecret}`, redactionMode: mode }
     );
     const metricsJson = JSON.stringify(metricsPayload);
     assert.doesNotMatch(metricsJson, /otlp_ext_secret_leak_77777/, `metrics leaked secret under mode=${mode}`);
+    assert.doesNotMatch(metricsJson, /1234567890abcdefghijklmnop/, `metrics leaked serviceVersion/scope.version under mode=${mode}`);
+    assert.doesNotMatch(metricsPayload.resourceMetrics[0].scopeMetrics[0].scope.version, /1234567890abcdefghijklmnop/);
     assert.doesNotMatch(metricsJson, /super_secret_otlp_bearer_9999/, `metrics leaked bearer under mode=${mode}`);
 
     const logsPayload = buildOtlpAuditLogsPayload(
@@ -1198,10 +1218,12 @@ test("Campaign P1: buildOtlpMetricsPayload and buildOtlpAuditLogsPayload redact 
           attributes: { token: secret }
         }
       ],
-      { serviceName: `svc-${secret}`, redactionMode: mode }
+      { serviceName: `svc-${secret}`, serviceVersion: `1.0.0 ${versionSecret}`, redactionMode: mode }
     );
     const logsJson = JSON.stringify(logsPayload);
     assert.doesNotMatch(logsJson, /otlp_ext_secret_leak_77777/, `logs leaked secret under mode=${mode}`);
+    assert.doesNotMatch(logsJson, /1234567890abcdefghijklmnop/, `logs leaked serviceVersion/scope.version under mode=${mode}`);
+    assert.doesNotMatch(logsPayload.resourceLogs[0].scopeLogs[0].scope.version, /1234567890abcdefghijklmnop/);
     assert.doesNotMatch(logsJson, /super_secret_otlp_bearer_9999/, `logs leaked bearer under mode=${mode}`);
   }
 });

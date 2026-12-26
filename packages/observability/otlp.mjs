@@ -503,13 +503,19 @@ export function buildOtlpTracesPayload(
 ) {
   const effectiveRedactionMode = enforceOtlpRedactionMode(redactionMode);
   const normalizedCapture = normalizeOtlpContentCapture(contentCapture);
+  const safeServiceName =
+    String(stripSourceBodyAndRedact(String(serviceName ?? ""), { mode: effectiveRedactionMode }).value ?? "").trim() ||
+    "equaxis-agent";
+  const safeServiceVersion =
+    String(stripSourceBodyAndRedact(String(serviceVersion ?? ""), { mode: effectiveRedactionMode }).value ?? "").trim() ||
+    "0.4.10";
   return {
     resourceSpans: [
       {
         resource: {
           attributes: toOtlpAttributes({
-            "service.name": serviceName,
-            "service.version": serviceVersion,
+            "service.name": safeServiceName,
+            "service.version": safeServiceVersion,
             "telemetry.sdk.name": "equaxis-observability",
             "telemetry.sdk.language": "nodejs"
           })
@@ -518,7 +524,7 @@ export function buildOtlpTracesPayload(
           {
             scope: {
               name: "equaxis.observability",
-              version: serviceVersion
+              version: safeServiceVersion
             },
             spans: spans.map((span) =>
               spanToOtlpJson(span, {

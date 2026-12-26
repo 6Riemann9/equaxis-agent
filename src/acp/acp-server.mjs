@@ -15,8 +15,6 @@ import {
   resolveExtensionApprovalMeta
 } from "../hub-daemon/pi-rpc-backend-helpers.mjs";
 import {
-  hasApprovalSelectOptions,
-  isApprovalDialogRequest,
   isAskUserDialogRequest,
   parseEquaxisStatusPayload
 } from "../hub-daemon/rpc-helpers.mjs";
@@ -187,7 +185,7 @@ function extractPiToolText(result) {
   }
 }
 
-async function stopPiRpcProcessSafe(rpc) {
+export async function stopPiRpcProcessSafe(rpc) {
   if (!rpc) return;
   if (rpc.pendingRequests instanceof Map) {
     const entries = [...rpc.pendingRequests.values()];
@@ -204,6 +202,21 @@ async function stopPiRpcProcessSafe(rpc) {
 
   const proc = rpc.process;
   const pid = proc?.pid;
+  let exitTimer = null;
+  let onProcExit = null;
+  const exitObserved =
+    proc && typeof proc.once === "function" && proc.exitCode === null && proc.signalCode === null
+      ? new Promise((resolve) => {
+          onProcExit = () => {
+            if (exitTimer) {
+              clearTimeout(exitTimer);
+              exitTimer = null;
+            }
+            resolve(true);
+          };
+          proc.once("exit", onProcExit);
+        })
+      : Promise.resolve(Boolean(proc));
   try {
     rpc.stopReadingStdout?.();
   } catch {
@@ -212,15 +225,36 @@ async function stopPiRpcProcessSafe(rpc) {
   if (pid) {
     // Redline #16: 先按 PID 终止整棵进程树，避免父进程先退出导致 Windows taskkill /T 漏杀孙进程
     await killProcessTree(pid, { signal: "SIGKILL" }).catch(() => {});
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      // taskkill 退出后 libuv 派发 ChildProcess 'exit' 存在短窗口竞态，等待确认退出避免误入 1s rpc.stop()
+      await Promise.race([
+        exitObserved,
+        new Promise((resolve) => {
+          exitTimer = setTimeout(() => {
+            exitTimer = null;
+            resolve(false);
+          }, 250);
+          exitTimer.unref?.();
+        })
+      ]);
+    }
+  }
+  if (exitTimer) {
+    clearTimeout(exitTimer);
+    exitTimer = null;
+  }
+  if (onProcExit && typeof proc?.off === "function") {
+    proc.off("exit", onProcExit);
   }
   if (!proc || (proc.exitCode === null && proc.signalCode === null)) {
     await rpc.stop?.().catch(() => {});
-  } else {
-    try {
-      rpc.process = null;
-    } catch {
-      // catch-ok: custom rpc wrappers may expose read-only process getter
-    }
+  }
+  try {
+    rpc.stopReadingStdout = null;
+    rpc.process = null;
+    rpc.pendingRequests?.clear?.();
+  } catch {
+    // catch-ok: custom rpc wrappers may expose read-only fields
   }
   try {
     proc?.stdin?.destroy?.();
@@ -447,7 +481,6 @@ function createDefaultPiRunner(options = {}) {
                 rawTitle,
                 rawMessage
               );
-              const isStructuredOrTaggedApproval = isApprovalDialogRequest(raw, staged);
               const isWorkspaceTrustDialog =
                 /(?:workspace\s+trust|工作区信任|untrusted\s+workspace|未受信工作区)/i.test(
                   `${rawTitle}\n${rawMessage}`
@@ -458,17 +491,10 @@ function createDefaultPiRunner(options = {}) {
                 allowAuto = false;
               } else if (isWorkspaceTrustDialog) {
                 allowAuto = mode === "zen" || (mode === "bypass" && isSandboxed());
-              } else if (isStructuredOrTaggedApproval) {
+              } else {
+                // Redline #3: 与 Hub Daemon 保持一致的 fail-closed 审批判定，未知/无标签/中文弹窗默认按 high-risk 归类
                 const meta = resolveExtensionApprovalMeta(staged, rawTitle, rawMessage, reqId);
                 allowAuto = isAutoApproveAllowed(meta, mode, isSandboxed);
-              } else if (mode === "zen") {
-                allowAuto = true;
-              } else if (mode === "bypass") {
-                allowAuto = isSandboxed();
-              } else if (mode === "auto") {
-                const looksHighOrEscalation =
-                  /\b(?:high[- ]risk|blocked|sandbox\s+escalation|escalat)/i.test(`${rawTitle}\n${rawMessage}`);
-                allowAuto = !looksHighOrEscalation && (method === "confirm" || hasApprovalSelectOptions(raw.options));
               }
 
               if (method === "confirm") {

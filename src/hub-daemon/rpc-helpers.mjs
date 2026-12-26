@@ -138,7 +138,7 @@ export function formatToolOutput(result) {
 
 export function parseApprovalMetaFallback(titleRaw, messageRaw, fallbackId) {
   const combined = `${titleRaw}\n${messageRaw}`;
-  const isEscalation = /\[sandbox-escalation\]|sandbox escalation/i.test(combined);
+  const isEscalation = /\[sandbox-escalation\]|sandbox\s+escalation|沙箱(?:升级|提权)/i.test(combined);
   const tagMatch =
     /\[approval:([^\]]+)\]/.exec(titleRaw) ?? /\[approval:([^\]]+)\]/.exec(messageRaw);
   const approvalId = tagMatch?.[1]?.trim() || fallbackId;
@@ -151,7 +151,8 @@ export function parseApprovalMetaFallback(titleRaw, messageRaw, fallbackId) {
     .replace(/\[sandbox-escalation\]/gi, "")
     .trim();
   const riskMatch = /\b(High|Medium|Low)-risk\b/i.exec(cleanedTitle);
-  const risk = riskMatch ? riskMatch[1].toLowerCase() : "high";
+  const hasZhHigh = /高风险|已拦截|拦截/.test(cleanedTitle);
+  const risk = isEscalation || hasZhHigh ? "high" : riskMatch ? riskMatch[1].toLowerCase() : "high";
   const toolMatch = /(?:High|Medium|Low)-risk\s+([A-Za-z0-9_:-]+)\s+action/i.exec(cleanedTitle);
   const toolName = isEscalation
     ? "sandbox_escalation"
