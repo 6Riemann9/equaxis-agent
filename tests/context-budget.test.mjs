@@ -37,3 +37,38 @@ test("estimateTokens preserves ASCII ceil(len/4) and weights CJK characters", ()
   assert.equal(estimateTokens("你好世界"), 6);
 });
 
+test("estimateTokens handles nullish, non-JSON, circular values, and supplementary CJK surrogate pairs safely", () => {
+  assert.equal(estimateTokens(undefined), 0);
+  assert.equal(estimateTokens(null), 0);
+  assert.doesNotThrow(() => estimateTokens(() => {}));
+  assert.doesNotThrow(() => estimateTokens(Symbol("sym")));
+  const cyclic = { label: "loop" };
+  cyclic.self = cyclic;
+  assert.ok(estimateTokens(cyclic) > 0);
+  // 4 个 CJK Extension B 汉字（代理对，length=8），应按 CJK 加权而非普通 ASCII
+  const extB = "𠮷𠀀𠀁𠀂";
+  assert.equal(estimateTokens(extB), 6);
+});
+
+test("selectWithinBudget falls back safely on NaN maxTokens/relevance and buildSkillManifest avoids lone UTF-16 surrogates", () => {
+  const res = selectWithinBudget(
+    [
+      { name: "b", content: "hello", relevance: Number.NaN },
+      { name: "a", content: "world", relevance: 1 }
+    ],
+    { maxTokens: Number.NaN }
+  );
+  assert.equal(res.maxTokens, 2000);
+  assert.equal(res.selected.length, 2);
+  assert.equal(res.selected[0].name, "a");
+
+  const manifest = buildSkillManifest([{ name: "emoji-skill", summary: "a".repeat(239) + "🚀tail" }]);
+  assert.equal(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(manifest[0].summary),
+    false,
+    "buildSkillManifest must not split UTF-16 surrogate pairs"
+  );
+  assert.equal(manifest[0].summary, "a".repeat(239));
+});
+
+

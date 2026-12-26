@@ -49,10 +49,32 @@ function safeJsonStringify(value) {
   }
 }
 
+export function safeSliceHead(text, maxChars) {
+  if (typeof text !== "string" || maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  if (end > 0 && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+export function safeSliceTail(text, maxChars) {
+  if (typeof text !== "string" || maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  let start = text.length - maxChars;
+  if (start < text.length && text.charCodeAt(start) >= 0xdc00 && text.charCodeAt(start) <= 0xdfff) {
+    start += 1;
+  }
+  return text.slice(start);
+}
+
 function truncateHeadTailText(text, headChars, tailChars) {
   if (typeof text !== "string" || text.length <= headChars + tailChars + 64) return text;
-  const omitted = text.length - headChars - tailChars;
-  return `${text.slice(0, headChars)}\n...[context-hygiene: truncated ${omitted} of ${text.length} chars]...\n${text.slice(-tailChars)}`;
+  const head = safeSliceHead(text, headChars);
+  const tail = safeSliceTail(text, tailChars);
+  const omitted = Math.max(0, text.length - head.length - tail.length);
+  return `${head}\n...[context-hygiene: truncated ${omitted} of ${text.length} chars]...\n${tail}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -105,7 +127,7 @@ export function resolveSpillRelPath(cwd, absPath, fileName) {
 export function clipLongLines(lines, maxLineChars = MAX_PREVIEW_LINE_CHARS) {
   return lines.map((line) =>
     line.length > maxLineChars
-      ? `${line.slice(0, maxLineChars)} ...[单行共 ${line.length} 字符，已截取]`
+      ? `${safeSliceHead(line, maxLineChars)} ...[单行共 ${line.length} 字符，已截取]`
       : line
   );
 }
@@ -161,7 +183,7 @@ export function extractShellErrorHighlights(lines, originalLines, startIdx, endI
 function clipIndexSnippet(line, maxChars = 110) {
   const clean = stripAnsiAndProgress(line).replace(/\s+/g, " ").trim();
   if (clean.length <= maxChars) return clean;
-  return `${clean.slice(0, maxChars - 3)}...`;
+  return `${safeSliceHead(clean, Math.max(1, maxChars - 3))}...`;
 }
 
 function capIndexEntries(entries, maxItems = MAX_SECTION_INDEX_ITEMS) {
@@ -390,9 +412,11 @@ export function inspectImageBlock(block) {
     const url =
       typeof block.url === "string"
         ? block.url
-        : typeof block.image_url?.url === "string"
-          ? block.image_url.url
-          : "";
+        : typeof block.image_url === "string"
+          ? block.image_url
+          : typeof block.image_url?.url === "string"
+            ? block.image_url.url
+            : "";
     const match = url.match(/^data:([^;,]+)?;base64,(.*)$/is);
     if (match) {
       mimeType = match[1] || "";
@@ -447,6 +471,7 @@ export function resolveToolResultFilePath(msg, toolCallMeta) {
 }
 
 export function formatEvictedImagePlaceholder({
+  role = "toolResult",
   toolName = "unknown",
   filePath = "",
   mimeType = "image/unknown",
@@ -456,6 +481,18 @@ export function formatEvictedImagePlaceholder({
 } = {}) {
   const normPath = typeof filePath === "string" && filePath.trim() ? filePath.trim().replaceAll("\\", "/") : "";
   const approxKiB = (base64Bytes / 1024).toFixed(1);
+  if (role !== "toolResult") {
+    const parts = [
+      `role=${role}`,
+      `mime=${mimeType || "image/unknown"}`,
+      `bytes=${base64Bytes} (~${approxKiB} KiB)`,
+      ...(reason ? [`reason=${reason}`] : [])
+    ];
+    const prefix = forCompaction
+      ? `${HYGIENE_MARKER} 已裁剪压缩摘要中的历史消息图片占位`
+      : `${HYGIENE_MARKER} 已淘汰历史消息图片占位`;
+    return `${prefix} (${parts.join(", ")})。`;
+  }
   const parts = [
     `tool=${toolName || "unknown"}`,
     ...(normPath ? [`path=${normPath}`] : []),
@@ -527,6 +564,17 @@ export function projectMultimodalContext(
   const effectiveKeepTurns = Math.max(1, Number(keepRecentTurns) || DEFAULT_IMAGE_KEEP_RECENT_TURNS);
   const effectiveBudgetBytes = Math.max(0, Number.isFinite(maxImageBase64Bytes) ? maxImageBase64Bytes : DEFAULT_IMAGE_TOTAL_BASE64_BYTES);
 
+  // 统计非 toolResult（如用户上传）保留图片占用的字节数，纳入剩余工具图片预算，防止 user+tool 叠加冲穿 4 MB 网关上限
+  let preservedNonToolImageBytes = 0;
+  for (const msg of messages) {
+    if (!msg || msg.role === "toolResult" || !Array.isArray(msg.content)) continue;
+    for (const block of msg.content) {
+      const info = inspectImageBlock(block);
+      if (info) preservedNonToolImageBytes += info.base64Bytes;
+    }
+  }
+  const toolImageBudgetBytes = Math.max(0, effectiveBudgetBytes - preservedNonToolImageBytes);
+
   // 划分用户/工具回合：每次 user 发言开启新回合；同一 user 轮内已出现 toolResult 后，下一条发起 toolCall 的 assistant 开启新工具回合
   const rounds = new Array(messages.length);
   let round = -1;
@@ -573,7 +621,7 @@ export function projectMultimodalContext(
       let evictReason = "";
       if (rounds[i] < minKeepRound) {
         evictReason = "stale_turn";
-      } else if (keptImageBytes + info.base64Bytes > effectiveBudgetBytes) {
+      } else if (keptImageBytes + info.base64Bytes > toolImageBudgetBytes) {
         evictReason = "budget_exceeded";
       }
 
@@ -611,40 +659,81 @@ export function projectMultimodalContext(
   return { messages: nextMessages, evictedCount, evictedBytes, keptImageCount, keptImageBytes };
 }
 
+const MAX_PATH_ITEM_CHARS = 256;
+
+function capPathString(value, maxChars = MAX_PATH_ITEM_CHARS) {
+  if (typeof value !== "string" || value.length <= maxChars) return value;
+  const keep = Math.max(16, maxChars - 16);
+  return `${safeSliceHead(value, keep)}...[truncated]`;
+}
+
+function capStringArray(arr, maxItems, maxItemChars = MAX_PATH_ITEM_CHARS) {
+  const capped = arr.slice(0, maxItems).map((item) =>
+    typeof item === "string" ? capPathString(item, maxItemChars) : shrinkArgValue(item, 120, 80, 2)
+  );
+  if (arr.length > maxItems) {
+    capped.push(`...[context-hygiene: ${arr.length - maxItems} more items omitted]`);
+  }
+  return capped;
+}
+
+function capExpectedHashes(obj, maxEntries) {
+  const entries = Object.entries(obj);
+  const out = {};
+  for (const [k, v] of entries.slice(0, maxEntries)) {
+    out[capPathString(k, MAX_PATH_ITEM_CHARS)] = typeof v === "string" ? safeSliceHead(v, 128) : v;
+  }
+  if (entries.length > maxEntries) {
+    out._omittedEntries = entries.length - maxEntries;
+  }
+  return out;
+}
+
 function shrinkArgValue(value, headChars, tailChars, depth = 0) {
   if (typeof value === "string") {
     return truncateHeadTailText(value, headChars, tailChars);
   }
-  if (value === null || typeof value !== "object" || depth >= 4) {
+  if (value === null || typeof value !== "object") {
     return value;
+  }
+  if (depth >= 4) {
+    return "[context-hygiene: nested value omitted]";
   }
   if (Array.isArray(value)) {
     const maxItems = depth === 0 ? 8 : 4;
-    const shrunk = value.slice(0, maxItems).map((item) => shrinkArgValue(item, Math.max(120, Math.floor(headChars / 2)), Math.max(80, Math.floor(tailChars / 2)), depth + 1));
+    const shrunk = value
+      .slice(0, maxItems)
+      .map((item) => shrinkArgValue(item, Math.max(120, Math.floor(headChars / 2)), Math.max(80, Math.floor(tailChars / 2)), depth + 1));
     if (value.length > maxItems) {
       shrunk.push(`...[context-hygiene: ${value.length - maxItems} more items omitted]`);
     }
     return shrunk;
   }
   const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    if (PRESERVED_ARG_KEYS.has(k) && (typeof v === "string" ? v.length <= 512 : typeof v !== "object")) {
-      out[k] = v;
+  const entries = Object.entries(value);
+  const maxKeys = depth === 0 ? 32 : 16;
+  for (const [k, v] of entries.slice(0, maxKeys)) {
+    const safeKey = capPathString(k, 128);
+    if (PRESERVED_ARG_KEYS.has(k) && (typeof v === "string" ? v.length <= MAX_PATH_ITEM_CHARS : typeof v !== "object")) {
+      out[safeKey] = v;
     } else if (k === "paths" && Array.isArray(v)) {
-      out[k] = v.slice(0, 40);
+      out[safeKey] = capStringArray(v, 24);
     } else if (k === "expectedHashes" && v && typeof v === "object" && !Array.isArray(v)) {
-      out[k] = Object.fromEntries(Object.entries(v).slice(0, 40));
+      out[safeKey] = capExpectedHashes(v, 24);
     } else {
-      out[k] = shrinkArgValue(v, headChars, tailChars, depth + 1);
+      out[safeKey] = shrinkArgValue(v, headChars, tailChars, depth + 1);
     }
+  }
+  if (entries.length > maxKeys) {
+    out._omittedKeys = entries.length - maxKeys;
   }
   return out;
 }
 
-function shrinkMultiEditFiles(files, editHead, editTail, maxDetailedFiles = 12) {
-  return files.map((entry, idx) => {
+function shrinkMultiEditFiles(files, editHead, editTail, maxDetailedFiles = 12, maxTotalFiles = 24) {
+  const capped = files.slice(0, maxTotalFiles).map((entry, idx) => {
     if (!entry || typeof entry !== "object") return entry;
-    const filePath = typeof entry.path === "string" ? entry.path : undefined;
+    const filePath = typeof entry.path === "string" ? capPathString(entry.path) : undefined;
     const edits = Array.isArray(entry.edits) ? entry.edits : [];
     if (idx >= maxDetailedFiles) {
       return {
@@ -670,69 +759,132 @@ function shrinkMultiEditFiles(files, editHead, editTail, maxDetailedFiles = 12) 
       ...(edits.length > 3 ? { totalEdits: edits.length } : {})
     };
   });
+  if (files.length > maxTotalFiles) {
+    capped.push({ _omittedFiles: files.length - maxTotalFiles });
+  }
+  return capped;
+}
+
+function fitPreviewWithinBudget(baseObj, serialized, maxChars) {
+  const baseLen = safeJsonStringify(baseObj).length;
+  const remaining = maxChars - baseLen - 24;
+  if (remaining < 48) return baseObj;
+  const markerReserve = 76;
+  const headChars = Math.max(16, Math.floor((remaining - markerReserve) * 0.55));
+  const tailChars = Math.max(8, Math.floor((remaining - markerReserve) * 0.3));
+  let preview =
+    remaining > markerReserve + 32
+      ? truncateHeadTailText(serialized, headChars, tailChars)
+      : safeSliceHead(serialized, Math.max(16, remaining - 16));
+  let candidate = { ...baseObj, _preview: preview };
+  while (safeJsonStringify(candidate).length > maxChars && preview.length > 16) {
+    preview = safeSliceHead(preview, Math.floor(preview.length * 0.65));
+    candidate = { ...baseObj, _preview: preview };
+  }
+  return safeJsonStringify(candidate).length <= maxChars ? candidate : baseObj;
 }
 
 /**
- * 对压缩摘要源中巨型 assistant toolCall.arguments 在副本上做头尾截断，保留 path 等关键元信息。
+ * 对压缩摘要源中巨型 assistant toolCall.arguments 在副本上做头尾截断，保留 path 等关键元信息，并严格受 maxChars 封顶。
  * 绝不修改原 args 对象。
  */
 export function truncateToolCallArguments(toolName, args, maxChars = DEFAULT_TOOL_CALL_ARGS_MAX_CHARS) {
   if (args === null || args === undefined) return null;
+  const effectiveMax = Math.max(64, Math.floor(Number(maxChars) || DEFAULT_TOOL_CALL_ARGS_MAX_CHARS));
   const serialized = safeJsonStringify(args);
-  if (serialized.length <= maxChars) return null;
+  if (serialized.length <= effectiveMax) return null;
 
   if (typeof args === "string") {
-    const next = truncateHeadTailText(args, Math.floor(maxChars * 0.55), Math.floor(maxChars * 0.3));
-    return { truncated: true, arguments: next, originalChars: serialized.length, finalChars: next.length };
+    const markerReserve = 80;
+    const avail = Math.max(16, effectiveMax - markerReserve);
+    let next =
+      effectiveMax > markerReserve + 32
+        ? truncateHeadTailText(args, Math.floor(avail * 0.6), Math.floor(avail * 0.35))
+        : safeSliceHead(args, effectiveMax);
+    while (safeJsonStringify(next).length > effectiveMax && next.length > 0) {
+      const nextLen = Math.max(0, Math.floor(next.length * 0.65));
+      next = nextLen === next.length ? safeSliceHead(next, next.length - 1) : safeSliceHead(args, nextLen);
+    }
+    return { truncated: true, arguments: next, originalChars: serialized.length, finalChars: safeJsonStringify(next).length };
   }
   if (typeof args !== "object" || Array.isArray(args)) {
-    const shrunk = shrinkArgValue(args, 500, 300, 0);
-    return { truncated: true, arguments: shrunk, originalChars: serialized.length, finalChars: safeJsonStringify(shrunk).length };
+    let shrunk = shrinkArgValue(args, 400, 240, 0);
+    let len = safeJsonStringify(shrunk).length;
+    if (len > effectiveMax) {
+      shrunk = fitPreviewWithinBudget({ _truncated: true, _originalChars: serialized.length }, serialized, effectiveMax);
+      len = safeJsonStringify(shrunk).length;
+    }
+    return { truncated: true, arguments: shrunk, originalChars: serialized.length, finalChars: len };
   }
 
-  const buildPass = (headChars, tailChars, maxFiles) => {
+  const buildPass = (headChars, tailChars, maxFiles, maxTotalFiles) => {
     const out = {};
-    for (const [k, v] of Object.entries(args)) {
-      if (PRESERVED_ARG_KEYS.has(k) && (typeof v === "string" ? v.length <= 512 : typeof v !== "object")) {
-        out[k] = v;
+    const entries = Object.entries(args);
+    const maxKeys = 32;
+    for (const [k, v] of entries.slice(0, maxKeys)) {
+      const safeKey = capPathString(k, 128);
+      if (PRESERVED_ARG_KEYS.has(k) && (typeof v === "string" ? v.length <= MAX_PATH_ITEM_CHARS : typeof v !== "object")) {
+        out[safeKey] = v;
       } else if (k === "files" && Array.isArray(v)) {
-        out[k] = shrinkMultiEditFiles(v, Math.max(100, Math.floor(headChars / 2)), Math.max(80, Math.floor(tailChars / 2)), maxFiles);
+        out[safeKey] = shrinkMultiEditFiles(
+          v,
+          Math.max(80, Math.floor(headChars / 2)),
+          Math.max(60, Math.floor(tailChars / 2)),
+          maxFiles,
+          maxTotalFiles
+        );
       } else if (k === "paths" && Array.isArray(v)) {
-        out[k] = v.slice(0, 40);
+        out[safeKey] = capStringArray(v, maxTotalFiles);
       } else if (k === "expectedHashes" && v && typeof v === "object" && !Array.isArray(v)) {
-        out[k] = Object.fromEntries(Object.entries(v).slice(0, 40));
+        out[safeKey] = capExpectedHashes(v, maxTotalFiles);
       } else {
-        out[k] = shrinkArgValue(v, headChars, tailChars, 1);
+        out[safeKey] = shrinkArgValue(v, headChars, tailChars, 1);
       }
+    }
+    if (entries.length > maxKeys) {
+      out._omittedKeys = entries.length - maxKeys;
     }
     return out;
   };
 
-  let candidate = buildPass(600, 400, 12);
+  let candidate = buildPass(600, 400, 12, 24);
   let candidateLen = safeJsonStringify(candidate).length;
-  if (candidateLen > maxChars) {
-    candidate = buildPass(200, 120, 6);
+  if (candidateLen > effectiveMax) {
+    candidate = buildPass(200, 120, 6, 12);
     candidateLen = safeJsonStringify(candidate).length;
   }
-  if (candidateLen > maxChars) {
-    const fallback = {};
+  if (candidateLen > effectiveMax) {
+    const fallback = { _truncated: true, _originalChars: serialized.length };
     for (const key of ["path", "filePath", "cwd", "mode", "action", "apply"]) {
-      if (args[key] !== undefined && (typeof args[key] !== "string" || args[key].length <= 512)) {
-        fallback[key] = args[key];
+      if (args[key] !== undefined && typeof args[key] !== "object") {
+        const val = typeof args[key] === "string" ? capPathString(args[key]) : args[key];
+        const next = { ...fallback, [key]: val };
+        if (safeJsonStringify(next).length <= effectiveMax - 48) {
+          fallback[key] = val;
+        }
       }
     }
-    if (Array.isArray(args.paths)) fallback.paths = args.paths.slice(0, 30);
-    if (Array.isArray(args.files)) {
-      fallback.files = args.files
-        .slice(0, 30)
-        .map((f) => (f && typeof f === "object" && typeof f.path === "string" ? { path: f.path } : null))
-        .filter(Boolean);
+    if (Array.isArray(args.paths)) {
+      const cappedPaths = capStringArray(args.paths, 12, 160);
+      if (safeJsonStringify({ ...fallback, paths: cappedPaths }).length <= effectiveMax - 48) {
+        fallback.paths = cappedPaths;
+      }
     }
-    fallback._truncated = true;
-    fallback._originalChars = serialized.length;
-    fallback._preview = truncateHeadTailText(serialized, 500, 300);
-    candidate = fallback;
+    if (Array.isArray(args.files)) {
+      const cappedFiles = args.files
+        .slice(0, 12)
+        .map((f) => (f && typeof f === "object" && typeof f.path === "string" ? { path: capPathString(f.path, 160) } : null))
+        .filter(Boolean);
+      if (cappedFiles.length > 0 && safeJsonStringify({ ...fallback, files: cappedFiles }).length <= effectiveMax - 48) {
+        fallback.files = cappedFiles;
+      }
+    }
+    candidate = fitPreviewWithinBudget(fallback, serialized, effectiveMax);
     candidateLen = safeJsonStringify(candidate).length;
+    if (candidateLen > effectiveMax) {
+      candidate = { _truncated: true, _originalChars: serialized.length };
+      candidateLen = safeJsonStringify(candidate).length;
+    }
   }
 
   return {
@@ -745,7 +897,7 @@ export function truncateToolCallArguments(toolName, args, maxChars = DEFAULT_TOO
 
 /**
  * 清理压缩准备数组（messagesToSummarize / turnPrefixMessages）中的：
- * 1) 所有 toolResult 图片块 -> 替换为轻量文本占位；
+ * 1) 所有 toolResult / user / custom / assistant 图片块 -> 替换为轻量文本占位（防 4 MB 网关爆包）；
  * 2) 所有超过 maxToolCallArgChars 的 assistant toolCall 参数 -> 副本头尾截断（保留 path 等元信息）。
  * 绝不原地修改原消息对象。
  */
@@ -773,8 +925,33 @@ export function sanitizeCompactionArray(
         return {
           type: "text",
           text: formatEvictedImagePlaceholder({
+            role: "toolResult",
             toolName,
             filePath,
+            mimeType: info.mimeType,
+            base64Bytes: info.base64Bytes,
+            reason: "compaction",
+            forCompaction: true
+          })
+        };
+      });
+      if (replacedHere > 0) {
+        arr[i] = { ...msg, content: nextContent };
+        prunedImages += replacedHere;
+      }
+      continue;
+    }
+
+    if ((msg.role === "user" || msg.role === "custom") && msg.content.some(isImageBlock)) {
+      let replacedHere = 0;
+      const nextContent = msg.content.map((block) => {
+        const info = inspectImageBlock(block);
+        if (!info) return block;
+        replacedHere += 1;
+        return {
+          type: "text",
+          text: formatEvictedImagePlaceholder({
+            role: msg.role,
             mimeType: info.mimeType,
             base64Bytes: info.base64Bytes,
             reason: "compaction",
@@ -792,7 +969,23 @@ export function sanitizeCompactionArray(
     if (msg.role === "assistant") {
       let msgMutated = false;
       const nextContent = msg.content.map((block) => {
-        if (!block || (block.type !== "toolCall" && block.type !== "tool_use")) return block;
+        if (!block) return block;
+        const imgInfo = inspectImageBlock(block);
+        if (imgInfo) {
+          msgMutated = true;
+          prunedImages += 1;
+          return {
+            type: "text",
+            text: formatEvictedImagePlaceholder({
+              role: "assistant",
+              mimeType: imgInfo.mimeType,
+              base64Bytes: imgInfo.base64Bytes,
+              reason: "compaction",
+              forCompaction: true
+            })
+          };
+        }
+        if (block.type !== "toolCall" && block.type !== "tool_use") return block;
         const field = block.type === "toolCall" ? "arguments" : "input";
         const shrunk = truncateToolCallArguments(String(block.name ?? "unknown"), block[field], maxToolCallArgChars);
         if (!shrunk) return block;

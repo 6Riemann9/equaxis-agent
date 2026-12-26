@@ -1,26 +1,53 @@
-const CJK_CHAR_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF\u3000-\u303F\uFF00-\uFFEF]/g;
+const CJK_CHAR_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF\u3000-\u303F\uFF00-\uFFEF\u{20000}-\u{3FFFF}]/gu;
+
+function safeSliceHead(text, maxChars) {
+  if (typeof text !== "string" || maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  if (end > 0 && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function stringifyForEstimate(value) {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string") return value;
+  try {
+    const serialized = JSON.stringify(value);
+    if (typeof serialized === "string") return serialized;
+  } catch {
+    // catch-ok: 循环引用或 BigInt 回退为 String(value) 估算，绝不抛错阻断预算计算
+  }
+  return String(value);
+}
 
 /**
  * 估算文本或对象的 Token 数量：纯 ASCII 保持 ceil(len / 4) 兼容，CJK 字符按 ~1.5 tokens/字加权。
  */
 export function estimateTokens(value) {
-  const text = typeof value === "string" ? value : JSON.stringify(value ?? "");
+  const text = stringifyForEstimate(value);
   if (text.length === 0) return 0;
   const cjkMatches = text.match(CJK_CHAR_RE);
   const cjkCount = cjkMatches ? cjkMatches.length : 0;
   if (cjkCount === 0) {
     return Math.ceil(text.length / 4);
   }
-  return Math.ceil((text.length - cjkCount) / 4 + cjkCount * 1.5);
+  let cjkCodeUnits = 0;
+  for (const ch of cjkMatches) cjkCodeUnits += ch.length;
+  return Math.ceil(Math.max(0, text.length - cjkCodeUnits) / 4 + cjkCount * 1.5);
 }
 
 function relevance(item) {
-  return Number(item.relevance ?? item.score ?? 0) + Number(item.priority ?? 0) * 0.1;
+  const rel = Number(item.relevance ?? item.score ?? 0);
+  const prio = Number(item.priority ?? 0);
+  return (Number.isFinite(rel) ? rel : 0) + (Number.isFinite(prio) ? prio : 0) * 0.1;
 }
 
 /** Select context items under a hard token budget while preserving required items. */
 export function selectWithinBudget(items, options = {}) {
-  const maxTokens = Math.max(1, Math.floor(Number(options.maxTokens ?? 2000)));
+  const rawMax = Number(options.maxTokens);
+  const maxTokens = Number.isFinite(rawMax) ? Math.max(1, Math.floor(rawMax)) : 2000;
   const required = new Set(options.requiredNames ?? []);
   const ordered = [...items].sort((left, right) => {
     const requiredDelta = Number(required.has(right.name)) - Number(required.has(left.name));
@@ -40,10 +67,13 @@ export function selectWithinBudget(items, options = {}) {
 }
 
 export function buildSkillManifest(skills) {
-  return skills.map((skill) => ({
-    name: skill.name,
-    summary: String(skill.summary ?? "").slice(0, 240),
-    triggers: [...(skill.triggers ?? [])],
-    estimatedTokens: estimateTokens(String(skill.summary ?? "").slice(0, 240) || skill.name)
-  }));
+  return skills.map((skill) => {
+    const summary = safeSliceHead(String(skill.summary ?? ""), 240);
+    return {
+      name: skill.name,
+      summary,
+      triggers: [...(skill.triggers ?? [])],
+      estimatedTokens: estimateTokens(summary || skill.name)
+    };
+  });
 }

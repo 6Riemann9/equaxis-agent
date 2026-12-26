@@ -106,24 +106,116 @@ export function protectedCalls(state) {
   return new Set(state.pins.flatMap((pin) => strings(pin.toolCallIds)));
 }
 
+const COMPACTION_SAFE_THINKING_ORDER = ["medium", "low", "high", "minimal", "off"];
+
 /**
- * 依据整条会话分支计算待压缩片段之前的用户轮次偏移，避免第 2..N 次压缩时 turnRange 发生相对错位。
+ * 计算压缩摘要阶段的安全思考等级：
+ * 当会话处于 `max` / `xhigh` 等极重推理档位时，自动钳制到模型支持的较低档位（优先 `medium` -> `low` -> `high`），
+ * 避免 Pi 默认摘要请求继承 `thinkingLevel: max` 导致耗时卡死或触发 `stopReason: "length"`。
  */
-export function computeBranchTurnOffset(branchEntries, messagesToSummarize) {
-  if (!Array.isArray(branchEntries) || branchEntries.length === 0 || !Array.isArray(messagesToSummarize) || messagesToSummarize.length === 0) {
+export function resolveSafeCompactionThinkingLevel(currentLevel, model) {
+  if (currentLevel !== "max" && currentLevel !== "xhigh") return null;
+  const candidates =
+    currentLevel === "max"
+      ? [...COMPACTION_SAFE_THINKING_ORDER, "xhigh"]
+      : COMPACTION_SAFE_THINKING_ORDER;
+  if (!model || typeof model !== "object") {
+    return "medium";
+  }
+  if (model.reasoning === false) return null;
+  const map = model.thinkingLevelMap && typeof model.thinkingLevelMap === "object" ? model.thinkingLevelMap : null;
+  const isSupported = (level) => {
+    if (map && map[level] === null) return false;
+    if (level === "xhigh" || level === "max") {
+      return Boolean(map && map[level] !== undefined);
+    }
+    return true;
+  };
+  for (const level of candidates) {
+    if (level !== currentLevel && isSupported(level)) {
+      return level;
+    }
+  }
+  return null;
+}
+
+/**
+ * 判断恢复/切换分支后是否存在尚未复诵的压缩边界（分支含 compaction 且其后无 equaxis-compaction-directives），
+ * 防止压缩后紧接重连、重启或 session_tree 恢复时丢失钉选上下文与已证伪分支结论。
+ */
+export function hasPendingPostCompactRecite(branchEntries, state, directiveCustomType = "equaxis-compaction-directives") {
+  if (!Array.isArray(branchEntries) || branchEntries.length === 0) return false;
+  if (!state || (!state.pins?.length && !state.discardedBranches?.length)) return false;
+  let lastCompactionIdx = -1;
+  for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
+    if (branchEntries[i]?.type === "compaction") {
+      lastCompactionIdx = i;
+      break;
+    }
+  }
+  if (lastCompactionIdx === -1) return false;
+  for (let i = lastCompactionIdx + 1; i < branchEntries.length; i += 1) {
+    const entry = branchEntries[i];
+    if (entry?.type === "custom_message" && entry?.customType === directiveCustomType) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function findEntryIndexForMessage(branchEntries, msg) {
+  if (!msg) return -1;
+  let idx = branchEntries.findIndex((entry) => entry?.message === msg);
+  if (idx !== -1) return idx;
+  if (msg.timestamp !== undefined) {
+    idx = branchEntries.findIndex(
+      (entry) => entry?.message?.timestamp === msg.timestamp && entry?.message?.role === msg.role
+    );
+    if (idx !== -1) return idx;
+    if (msg.role === "custom" && msg.customType) {
+      idx = branchEntries.findIndex(
+        (entry) =>
+          entry?.type === "custom_message" &&
+          entry?.customType === msg.customType &&
+          Date.parse(String(entry.timestamp ?? "")) === msg.timestamp
+      );
+      if (idx !== -1) return idx;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 依据整条会话分支计算待压缩片段之前的用户轮次偏移，避免第 2..N 次压缩及 split-turn 压缩时 turnRange 发生相对错位。
+ */
+export function computeBranchTurnOffset(branchEntries, messagesToSummarize, turnPrefixMessages = []) {
+  if (!Array.isArray(branchEntries) || branchEntries.length === 0) {
     return 0;
   }
-  const firstMsg = messagesToSummarize[0];
-  let idx = branchEntries.findIndex((entry) => entry?.message === firstMsg);
-  if (idx === -1 && firstMsg?.timestamp) {
-    idx = branchEntries.findIndex((entry) => entry?.message?.timestamp === firstMsg.timestamp && entry?.message?.role === firstMsg.role);
+  const targetMsgs =
+    Array.isArray(messagesToSummarize) && messagesToSummarize.length > 0
+      ? messagesToSummarize
+      : Array.isArray(turnPrefixMessages) && turnPrefixMessages.length > 0
+        ? turnPrefixMessages
+        : [];
+  if (targetMsgs.length === 0) return 0;
+
+  let matchedIdx = -1;
+  let userMsgsBeforeMatchInTarget = 0;
+  for (let k = 0; k < targetMsgs.length; k += 1) {
+    const idx = findEntryIndexForMessage(branchEntries, targetMsgs[k]);
+    if (idx !== -1) {
+      matchedIdx = idx;
+      break;
+    }
+    if (targetMsgs[k]?.role === "user") userMsgsBeforeMatchInTarget += 1;
   }
-  if (idx <= 0) return 0;
+  if (matchedIdx <= 0) return 0;
   let priorUserTurns = 0;
-  for (let i = 0; i < idx; i += 1) {
+  for (let i = 0; i < matchedIdx; i += 1) {
     if (branchEntries[i]?.message?.role === "user") priorUserTurns += 1;
   }
-  return priorUserTurns;
+  return Math.max(0, priorUserTurns - userMsgsBeforeMatchInTarget);
 }
 
 /**
