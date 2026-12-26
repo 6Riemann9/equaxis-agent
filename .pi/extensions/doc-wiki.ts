@@ -3,6 +3,7 @@ import path from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
+import { assertPathInsideBase } from "#protocol/path-safety";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { createLazyService } from "../../src/lazy-lifecycle.mjs";
 
@@ -20,6 +21,7 @@ interface DocIndex {
   pages: Array<{ id: string; title: string; level: number; body: string; path: string; source: string; type: string }>;
   linkEdges: Array<{ from: string; to: string }>;
   danglingCount: number;
+  fileFingerprints?: Record<string, { size: number; mtimeMs: number }>;
   stats: { pages: number; docs: number; linkEdges: number; dangling: number };
 }
 
@@ -34,11 +36,13 @@ function isMarkdown(filePath: string, extensions: string[]): boolean {
   return extensions.some((ext) => filePath.toLowerCase().endsWith(ext.toLowerCase()));
 }
 
-function assertInside(projectRoot: string, target: string, label: string): void {
-  const relative = path.relative(projectRoot, target);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
-    throw new Error(`${label} must stay inside the workspace: ${target}`);
+function resolveWorkspaceDocPath(projectRoot: string, relativePath: string, label: string): string {
+  const checked = assertPathInsideBase(relativePath, projectRoot);
+  const leafStat = fs.lstatSync(checked.absPath, { throwIfNoEntry: false });
+  if (leafStat?.isSymbolicLink()) {
+    throw new Error(`${label} cannot follow symlink outside or inside workspace: ${relativePath}`);
   }
+  return checked.realPath;
 }
 
 /**
@@ -87,11 +91,28 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
       fallbackToWorkspaceRoot: true
     });
     if (files.length !== (index.stats?.docs ?? 0)) return true;
+    const fingerprints =
+      index.fileFingerprints && typeof index.fileFingerprints === "object" && !Array.isArray(index.fileFingerprints)
+        ? index.fileFingerprints
+        : null;
+    const indexedPaths = new Set(
+      (index.pages ?? []).map((page) => String(page.path ?? "").replaceAll("\\", "/").toLowerCase())
+    );
     for (const file of files) {
+      const relKey = path.relative(services.paths.workspace, file).replaceAll("\\", "/").toLowerCase();
+      if (!indexedPaths.has(relKey) && !(fingerprints && Object.prototype.hasOwnProperty.call(fingerprints, relKey))) {
+        return true;
+      }
       try {
-        if (fs.statSync(file).mtimeMs > builtMs + 1000) return true;
+        const st = fs.statSync(file);
+        if (st.mtimeMs > builtMs) return true;
+        const fp = fingerprints?.[relKey];
+        if (fp && (st.size !== fp.size || Math.abs(st.mtimeMs - fp.mtimeMs) >= 1)) {
+          return true;
+        }
       } catch {
-        // catch-ok: 跳过瞬时不可读文件以防误中断检索
+        // catch-ok: 文件 stat 失败视为索引过期以触发安全重建
+        return true;
       }
     }
     return false;
@@ -115,13 +136,13 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
   }
 
   function buildFromPaths(mod: DocIndexModule, paths: string[]): DocIndex {
-    const docs: Array<{ text: string; path: string }> = [];
+    const docs: Array<{ text: string; path: string; size?: number; mtimeMs?: number }> = [];
     for (const relativePath of paths) {
-      const absolute = path.resolve(services.paths.workspace, relativePath);
-      assertInside(services.paths.workspace, absolute, "wiki ingest path");
+      const absolute = resolveWorkspaceDocPath(services.paths.workspace, relativePath, "wiki ingest path");
       if (!isMarkdown(absolute, config.extensions)) throw new Error(`not a markdown file: ${relativePath}`);
+      const st = fs.statSync(absolute);
       const text = fs.readFileSync(absolute, "utf8");
-      docs.push({ text, path: relativePath.replaceAll("\\", "/") });
+      docs.push({ text, path: relativePath.replaceAll("\\", "/"), size: st.size, mtimeMs: st.mtimeMs });
     }
     const index = mod.buildDocIndex(docs) as DocIndex;
     mod.saveDocIndex(index, mod.docIndexPath(services.paths.workspace, config.rootDir));
@@ -135,7 +156,15 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
       maxFiles: config.maxFiles,
       fallbackToWorkspaceRoot: true
     });
-    const docs = files.map((file) => ({ text: fs.readFileSync(file, "utf8"), path: path.relative(services.paths.workspace, file).replaceAll("\\", "/") }));
+    const docs = files.map((file) => {
+      const st = fs.statSync(file);
+      return {
+        text: fs.readFileSync(file, "utf8"),
+        path: path.relative(services.paths.workspace, file).replaceAll("\\", "/"),
+        size: st.size,
+        mtimeMs: st.mtimeMs
+      };
+    });
     const index = mod.buildDocIndex(docs) as DocIndex;
     mod.saveDocIndex(index, mod.docIndexPath(services.paths.workspace, config.rootDir));
     return index;
