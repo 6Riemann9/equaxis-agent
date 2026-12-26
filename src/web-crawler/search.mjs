@@ -1,7 +1,7 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { resolveEquaxisAgentDir, resolveLegacyPiAgentDir } from "#protocol/equaxis-paths";
 import { compactWhitespace, decodeHtmlEntities } from "./html.mjs";
 import { createPinnedFetch } from "./pinned-fetch.mjs";
 
@@ -16,8 +16,8 @@ const CHALLENGE_PATTERNS =
 function readEnvOrDotEnv(name, options = {}) {
   const env = options.env ?? process.env;
   if (env?.[name]) return String(env[name]).trim();
-  const equaxisEnvPath = path.join(os.homedir(), ".equaxis", "agent", ".env");
-  const legacyEnvPath = path.join(os.homedir(), ".pi", "agent", ".env");
+  const equaxisEnvPath = path.join(resolveEquaxisAgentDir(undefined, env), ".env");
+  const legacyEnvPath = path.join(resolveLegacyPiAgentDir(undefined, env), ".env");
   const envPath = options.envFilePath ?? (fs.existsSync(equaxisEnvPath) ? equaxisEnvPath : legacyEnvPath);
   let raw = "";
   try {

@@ -8,6 +8,7 @@ import {
   createPinnedLookup,
   getHeader,
   mergeSignals,
+  readResponseBytes,
   readResponseText
 } from "./web-crawler/pinned-fetch.mjs";
 import { assertSafeProxyTargetUrl, resolveProxyUrlForTarget } from "./web-crawler/proxy.mjs";
@@ -138,10 +139,9 @@ async function fetchPage(url, options, dependencies) {
       }
 
       const contentType = getHeader(response.headers, "content-type");
-      if (/\bapplication\/pdf\b/i.test(contentType) && typeof response.arrayBuffer === "function") {
-        const rawBuf = Buffer.from(await response.arrayBuffer());
-        const clipped = rawBuf.length > DEFAULT_MAX_RESPONSE_BYTES;
-        const pdfResult = extractPdfTextFromBuffer(rawBuf.subarray(0, DEFAULT_MAX_RESPONSE_BYTES));
+      if (/\bapplication\/pdf\b/i.test(contentType) && (response.body?.getReader || typeof response.arrayBuffer === "function")) {
+        const { bytes: rawBuf, truncated: clipped } = await readResponseBytes(response, DEFAULT_MAX_RESPONSE_BYTES);
+        const pdfResult = extractPdfTextFromBuffer(rawBuf);
         const pdfText = pdfResult.text || pdfResult.note || "PDF response detected (no extractable embedded text).";
         return {
           finalUrl: currentUrl,

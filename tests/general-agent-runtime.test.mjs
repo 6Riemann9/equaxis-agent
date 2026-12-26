@@ -6,6 +6,7 @@ import test from "node:test";
 import zlib from "node:zlib";
 import {
   extractPdfTextFromBuffer,
+  extractZipTextEntries,
   inspectDocument,
   queryStructuredDocument
 } from "../src/document-parser.mjs";
@@ -290,3 +291,104 @@ test("通用 Agent 路由与能力：中文工具发现、非代码防误触发 
   assert.match(buildClickExpression("@e5"), /data-equaxis-ref=\\"e5\\"/);
   assert.match(buildSelectOptionExpression("@e7", "pro"), /data-equaxis-ref=\\"e7\\"/);
 });
+
+test("document-parser 边界加固：空单元格不误转为 0、Stored ZIP 伪造 uncompSize 拦截、OOXML 大小写路径兼容", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-doc-edge-"));
+  try {
+    // 1) 空单元格在 where / groupBy / sortBy 中不得按 Number('') === 0 污染统计与过滤
+    fs.writeFileSync(
+      path.join(dir, "sales.csv"),
+      "region,amount\nnorth,100\nnorth,\nnorth,200\nsouth,50\nsouth,   \n",
+      "utf8"
+    );
+    const lt10 = queryStructuredDocument({
+      projectRoot: dir,
+      filePath: "sales.csv",
+      where: { column: "amount", op: "lt", value: 10 }
+    });
+    assert.equal(lt10.matchedRows, 0, "empty cells must not match numeric lt filter as 0");
+
+    const grouped = queryStructuredDocument({
+      projectRoot: dir,
+      filePath: "sales.csv",
+      groupBy: "region",
+      aggregateColumn: "amount",
+      sortBy: "sum",
+      sortOrder: "desc"
+    });
+    const north = grouped.groups.find((g) => g.group === "north");
+    assert.ok(north);
+    assert.equal(north.count, 3);
+    assert.equal(north.sum, 300);
+    assert.equal(north.avg, 150, "avg must divide by valid numeric cells (2), not treat empty as 0");
+    assert.equal(north.min, 100, "min must ignore empty cells instead of reporting 0");
+    assert.equal(north.max, 200);
+
+    const sortedAsc = queryStructuredDocument({
+      projectRoot: dir,
+      filePath: "sales.csv",
+      sortBy: "amount",
+      sortOrder: "asc"
+    });
+    assert.deepEqual(
+      sortedAsc.rows.map((r) => r.amount),
+      ["50", "100", "200", "", "   "],
+      "empty cells must sort after valid numbers rather than as 0"
+    );
+
+    // 2) Stored (compression=0) ZIP 伪造 uncompSize=1 但实际 compSize=2000 必须命中上限拦截
+    const nameBuf = Buffer.from("word/document.xml", "utf8");
+    const payload = Buffer.alloc(2000, "A".charCodeAt(0));
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 8); // Store
+    local.writeUInt32LE(payload.length, 18);
+    local.writeUInt32LE(1, 22); // spoofed uncompSize
+    local.writeUInt16LE(nameBuf.length, 26);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0, 10); // Store
+    cd.writeUInt32LE(payload.length, 20);
+    cd.writeUInt32LE(1, 24); // spoofed uncompSize
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(0, 42);
+
+    const cdOffset = local.length + nameBuf.length + payload.length;
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cd.length + nameBuf.length, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+
+    const spoofedZip = Buffer.concat([local, nameBuf, payload, cd, nameBuf, eocd]);
+    assert.throws(
+      () => extractZipTextEntries(spoofedZip, null, { maxTotalBytes: 500 }),
+      /exceeds safe uncompressed size limit/i
+    );
+
+    // 3) OOXML 大小写差异条目路径（Word/Document.xml、XL/SharedStrings.xml、XL/Workbook.xml）正确解析
+    const casedDocx = buildRealZip([
+      { name: "Word/Document.xml", content: '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>CaseInsensitiveDocx</w:t></w:r></w:p></w:body></w:document>' }
+    ]);
+    fs.writeFileSync(path.join(dir, "cased.docx"), casedDocx);
+    assert.match(inspectDocument({ projectRoot: dir, filePath: "cased.docx" }).text, /CaseInsensitiveDocx/);
+
+    const casedXlsx = buildRealZip([
+      { name: "XL/Workbook.xml", content: '<?xml version="1.0"?><workbook><sheets><sheet name="MainSheet" sheetId="1"/></sheets></workbook>' },
+      { name: "XL/SharedStrings.xml", content: '<?xml version="1.0"?><sst><si><t>HeaderA</t></si><si><t>ValueA</t></si></sst>' },
+      { name: "XL/Worksheets/Sheet1.xml", content: '<?xml version="1.0"?><worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c></row><row><c r="A2" t="s"><v>1</v></c></row></sheetData></worksheet>' }
+    ]);
+    fs.writeFileSync(path.join(dir, "cased.xlsx"), casedXlsx);
+    const xlsxRes = inspectDocument({ projectRoot: dir, filePath: "cased.xlsx" });
+    assert.equal(xlsxRes.sheetName, "MainSheet");
+    assert.equal(xlsxRes.preview[0].HeaderA, "ValueA");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+

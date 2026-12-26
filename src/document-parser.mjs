@@ -101,7 +101,8 @@ export function extractZipTextEntries(buffer, entryMatcher, options = {}) {
     cursor += 46 + nameLen + extraLen + commentLen;
 
     if (entryMatcher && !entryMatcher(name)) continue;
-    if (uncompSize > maxTotalBytes || extractedTotal + uncompSize > maxTotalBytes) {
+    const declaredSize = compression === 0 ? Math.max(uncompSize, compSize) : uncompSize;
+    if (declaredSize > maxTotalBytes || extractedTotal + declaredSize > maxTotalBytes) {
       throw new Error("Archive exceeds safe uncompressed size limit");
     }
     if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
@@ -121,6 +122,9 @@ export function extractZipTextEntries(buffer, entryMatcher, options = {}) {
       outBuf = zlib.inflateRawSync(rawSlice, { maxOutputLength: maxTotalBytes - extractedTotal });
     } else {
       continue;
+    }
+    if (outBuf.length > maxTotalBytes - extractedTotal) {
+      throw new Error("Archive exceeds safe uncompressed size limit");
     }
     extractedTotal += outBuf.length;
     entries.set(name, outBuf.toString("utf8"));
@@ -215,9 +219,27 @@ function inferColumnStats(headers, records) {
   });
 }
 
+function parseFiniteNumber(raw) {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed.replace(/,/g, ""));
+  return Number.isFinite(num) ? num : null;
+}
+
+function getEntryCaseInsensitive(entries, targetName) {
+  const exact = entries.get(targetName);
+  if (exact !== undefined) return exact;
+  const lower = targetName.toLowerCase();
+  for (const [k, v] of entries.entries()) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return undefined;
+}
+
 function parseDocxBuffer(buf) {
   const entries = extractZipTextEntries(buf, (name) => /^word\/(?:document|header\d*|footer\d*)\.xml$/i.test(name));
-  const mainXml = entries.get("word/document.xml") ?? "";
+  const mainXml = getEntryCaseInsensitive(entries, "word/document.xml") ?? "";
   if (!mainXml) throw new Error("DOCX archive missing word/document.xml");
   const paragraphs = [];
   for (const match of mainXml.matchAll(/<w:p\b[^>]*>([\s\S]*?)<\/w:p>/gi)) {
@@ -274,7 +296,7 @@ function parseXlsxBuffer(buf) {
     (name) => /^xl\/(?:workbook\.xml|sharedStrings\.xml|worksheets\/sheet\d+\.xml)$/i.test(name)
   );
   const sharedStrings = [];
-  const ssXml = entries.get("xl/sharedStrings.xml") ?? "";
+  const ssXml = getEntryCaseInsensitive(entries, "xl/sharedStrings.xml") ?? "";
   for (const si of ssXml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/gi)) {
     const pieces = [];
     for (const t of si[1].matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/gi)) {
@@ -284,7 +306,7 @@ function parseXlsxBuffer(buf) {
   }
 
   const sheetNames = [];
-  const wbXml = entries.get("xl/workbook.xml") ?? "";
+  const wbXml = getEntryCaseInsensitive(entries, "xl/workbook.xml") ?? "";
   for (const sm of wbXml.matchAll(/<sheet\b[^>]*\bname="([^"]+)"/gi)) {
     sheetNames.push(decodeXmlEntities(sm[1]));
   }
@@ -664,8 +686,8 @@ function matchesWhereFilter(record, where) {
   const actual = record[field];
   const actualStr = actual === null || actual === undefined ? "" : String(actual);
   const targetStr = where.value === null || where.value === undefined ? "" : String(where.value);
-  const actualNum = Number(actualStr.replace(/,/g, ""));
-  const targetNum = Number(targetStr.replace(/,/g, ""));
+  const actualNum = parseFiniteNumber(actual);
+  const targetNum = parseFiniteNumber(where.value);
 
   switch (op) {
     case "eq":
@@ -675,13 +697,13 @@ function matchesWhereFilter(record, where) {
     case "contains":
       return actualStr.toLowerCase().includes(targetStr.toLowerCase());
     case "gt":
-      return Number.isFinite(actualNum) && Number.isFinite(targetNum) && actualNum > targetNum;
+      return actualNum !== null && targetNum !== null && actualNum > targetNum;
     case "gte":
-      return Number.isFinite(actualNum) && Number.isFinite(targetNum) && actualNum >= targetNum;
+      return actualNum !== null && targetNum !== null && actualNum >= targetNum;
     case "lt":
-      return Number.isFinite(actualNum) && Number.isFinite(targetNum) && actualNum < targetNum;
+      return actualNum !== null && targetNum !== null && actualNum < targetNum;
     case "lte":
-      return Number.isFinite(actualNum) && Number.isFinite(targetNum) && actualNum <= targetNum;
+      return actualNum !== null && targetNum !== null && actualNum <= targetNum;
     default:
       return true;
   }
@@ -722,8 +744,8 @@ export function queryStructuredDocument({
       }
       bucket.count += 1;
       if (aggCol) {
-        const val = Number(String(rec[aggCol] ?? "").replace(/,/g, ""));
-        if (Number.isFinite(val)) {
+        const val = parseFiniteNumber(rec[aggCol]);
+        if (val !== null) {
           bucket.sum += val;
           bucket.numericCount += 1;
           if (val < bucket.min) bucket.min = val;
@@ -763,9 +785,13 @@ export function queryStructuredDocument({
     const col = sortBy.trim();
     const dir = sortOrder === "asc" ? 1 : -1;
     rows = [...matched].sort((a, b) => {
-      const na = Number(String(a[col] ?? "").replace(/,/g, ""));
-      const nb = Number(String(b[col] ?? "").replace(/,/g, ""));
-      if (Number.isFinite(na) && Number.isFinite(nb)) return (na - nb) * dir;
+      const na = parseFiniteNumber(a[col]);
+      const nb = parseFiniteNumber(b[col]);
+      if (na !== null && nb !== null) return (na - nb) * dir;
+      const aEmpty = a[col] === null || a[col] === undefined || String(a[col]).trim() === "";
+      const bEmpty = b[col] === null || b[col] === undefined || String(b[col]).trim() === "";
+      if (na !== null && bEmpty) return -1;
+      if (nb !== null && aEmpty) return 1;
       return String(a[col] ?? "").localeCompare(String(b[col] ?? "")) * dir;
     });
   }

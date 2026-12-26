@@ -617,6 +617,52 @@ export function createPinnedFetch(options = {}) {
   };
 }
 
+export async function readResponseBytes(response, maxBytes) {
+  if (!response.body?.getReader) {
+    const raw = Buffer.from(await response.arrayBuffer());
+    const clipped = raw.length > maxBytes;
+    return {
+      bytes: clipped ? raw.subarray(0, maxBytes) : raw,
+      truncated: clipped || Boolean(response.truncated)
+    };
+  }
+
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  let truncated = false;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    const remaining = maxBytes - total;
+    if (remaining <= 0) {
+      truncated = true;
+      await reader.cancel();
+      break;
+    }
+    const chunk = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+    chunks.push(chunk);
+    total += chunk.byteLength;
+    if (value.byteLength > remaining) {
+      truncated = true;
+      await reader.cancel();
+      break;
+    }
+  }
+
+  const bytes = Buffer.allocUnsafe(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return {
+    bytes,
+    truncated: truncated || Boolean(response.truncated)
+  };
+}
+
 export async function readResponseText(response, maxBytes) {
   if (!response.body?.getReader) {
     const text = await response.text();
