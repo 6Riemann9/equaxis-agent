@@ -92,7 +92,31 @@ export async function stopRpcClientSafe(rpc: PiRpcClientInstance, repoRoot: stri
         })
       : Promise.resolve();
 
-  await rpc.stop().catch(() => {});
+  // 红线 #16：必须先按进程树终止，严禁先调用 legacy rpc.stop() 杀父进程导致 Windows taskkill /T 找不到父 PID 而遗留孙进程；
+  // ManagedPiRpcClient.stop() 内部已按此顺序先杀进程树，直接委托以保留可注入 killProcessTreeImpl 且避免重复 taskkill
+  if (
+    !(rpc instanceof ManagedPiRpcClient) &&
+    pid &&
+    (!proc || (proc.exitCode == null && proc.signalCode == null))
+  ) {
+    await killProcessTreeSafe(pid, { signal: "SIGKILL", timeoutMs: 5000, repoRoot }).catch(() => {
+      // catch-ok: 进程树可能已先自然退出
+    });
+  }
+
+  let stopTimer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      Promise.resolve(rpc.stop()).catch(() => {
+        // catch-ok: 已先行终止进程树时忽略底层 rpc.stop() 的收尾异常
+      }),
+      new Promise<void>((resolve) => {
+        stopTimer = setTimeout(resolve, 1500);
+      })
+    ]);
+  } finally {
+    if (stopTimer) clearTimeout(stopTimer);
+  }
   try {
     proc?.stdin?.destroy?.();
     proc?.stdout?.destroy?.();
@@ -101,9 +125,6 @@ export async function stopRpcClientSafe(rpc: PiRpcClientInstance, repoRoot: stri
     // catch-ok: ignore stream destroy race while stopping RPC client
   }
   await closePromise;
-  if (pid) {
-    await killProcessTreeSafe(pid, { repoRoot }).catch(() => {});
-  }
 }
 
 function isRecoverableAbortFailure(err: unknown): boolean {
@@ -1090,14 +1111,16 @@ export class PiRpcAdapter implements AgentBackend {
           (settledAtResponse ?? this.streamState.settledCounter) > settledSeqBefore;
         const settledAfterResponse =
           settledAtResponse !== null && this.streamState.settledCounter > settledAtResponse;
-        // 仅在 response(prompt) 之前已存在未结算的 agent_end 才判定为前序遗留回合；
-        // 本次 steer 响应后同步跟出的 agent_end 不得误触发 awaitingNextTurnStart 吞掉后续 agent_settled
+        // 仅在 response(prompt) 之前已存在未结算的前序回合时才判定为遗留回合：
+        // - 普通新回合（!effectiveBehavior）：前序回合即使在 agent_end 前被 abort（startSeqBefore > settledSeqBefore），其延迟到达的 agent_settled 也属遗留；
+        // - 进行中回合的 steer/followUp（Boolean(effectiveBehavior)）：当前回合尚未 agent_end 时不会再发新 agent_start，绝不可因 startSeqBefore > settledSeqBefore 误设 awaitingNextTurnStart 吞掉本轮 agent_settled
         const endedAfterResponse =
           endAtResponse !== null
             ? (this.streamState.agentEndCounter ?? 0) > endAtResponse
             : alreadyEnded && endSeqBefore <= settledSeqBefore;
-        const priorTurnEndedUnsettled =
-          (endAtResponse ?? endSeqBefore) > settledSeqBefore;
+        const priorTurnEndedUnsettled = effectiveBehavior
+          ? (endAtResponse ?? endSeqBefore) > settledSeqBefore
+          : Math.max(startSeqBefore, endAtResponse ?? endSeqBefore) > settledSeqBefore;
         const spuriousPriorSettle =
           disposition === "started" &&
           (Boolean(effectiveBehavior) || priorTurnEndedUnsettled) &&
@@ -1168,6 +1191,7 @@ export class PiRpcAdapter implements AgentBackend {
           // catch-ok: 清空 Pi 排队消息失败不阻断手动中止流程
         });
       }
+      const settledBeforeAbort = this.streamState.settledCounter;
       try {
         await rpc.abort();
       } catch (err) {
@@ -1181,7 +1205,9 @@ export class PiRpcAdapter implements AgentBackend {
             level: "warn",
             message: "中止超时或后台响应中断，已自动重置会话进程，您可以继续发送消息。"
           });
-          this.resetTransientRunState(true);
+          const alreadyEmittedIdle =
+            this.streamState.settledCounter > settledBeforeAbort && !this.streamState.isRunning;
+          this.resetTransientRunState(!alreadyEmittedIdle);
           this.emitExit({ code: null, signal: "SIGKILL" });
           return;
         }
@@ -1189,7 +1215,9 @@ export class PiRpcAdapter implements AgentBackend {
         this.streamState.interruptingForSteer = false;
         throw err;
       }
-      this.resetTransientRunState(true);
+      const alreadyEmittedIdle =
+        this.streamState.settledCounter > settledBeforeAbort && !this.streamState.isRunning;
+      this.resetTransientRunState(!alreadyEmittedIdle);
     })();
 
     this.abortPromise = runAbort;

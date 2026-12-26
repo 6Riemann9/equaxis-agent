@@ -31,6 +31,7 @@ import { killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_PROMPT_TIMEOUT_MS = 0;
 const MAX_STDERR_BYTES = 16 * 1024;
+const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
 const VALID_MODES = new Set<PermissionMode>([
   "default",
   "acceptEdits",
@@ -136,12 +137,26 @@ function buildCleanEnv(
   ...overrides: Array<Record<string, string | undefined> | undefined>
 ): NodeJS.ProcessEnv {
   const merged: Record<string, string | undefined> = { ...base };
+  const caseInsensitive = process.platform === "win32";
+  const deleteKey = (targetKey: string) => {
+    if (!caseInsensitive) {
+      delete merged[targetKey];
+      return;
+    }
+    const lower = targetKey.toLowerCase();
+    for (const existingKey of Object.keys(merged)) {
+      if (existingKey.toLowerCase() === lower) {
+        delete merged[existingKey];
+      }
+    }
+  };
   for (const patch of overrides) {
     if (!patch) continue;
     for (const [key, val] of Object.entries(patch)) {
       if (val === undefined) {
-        delete merged[key];
+        deleteKey(key);
       } else {
+        if (caseInsensitive) deleteKey(key);
         merged[key] = val;
       }
     }
@@ -173,6 +188,7 @@ export class AcpAdapter implements AgentBackend {
   private lastChildPid?: number;
   private stopping = false;
   private stdoutBuffer = "";
+  private discardingOversizedStdoutLine = false;
   private stderrBuffer = "";
   private nextRequestId = 0;
   private readonly pending = new Map<string, PendingJsonRpc>();
@@ -351,6 +367,7 @@ export class AcpAdapter implements AgentBackend {
     this.activeTools.clear();
     this.toolMessageByCallId.clear();
     this.stdoutBuffer = "";
+    this.discardingOversizedStdoutLine = false;
     this.stderrBuffer = "";
 
     const resolvedCwd = path.resolve(options.cwd || this.defaultCwd || this.repoRoot);
@@ -542,7 +559,20 @@ export class AcpAdapter implements AgentBackend {
     this.currentUserPrompt = "";
     this.currentAssistantText = "";
     this.turnHasTodoPlan = false;
+    this.stdoutBuffer = "";
+    this.discardingOversizedStdoutLine = false;
     this.rejectAllPending(new Error("ACP client stopped"));
+
+    let treeKilled = false;
+    // 红线 #16：先整树强杀（Windows taskkill /T /F、POSIX 进程组 -pid），再关闭 stdin，防止父进程先 EOF 退出导致孙进程孤儿泄漏
+    if (pid && (!child || (child.exitCode === null && child.signalCode === null))) {
+      const killResult = await killProcessTreeSafe(pid, {
+        signal: "SIGKILL",
+        timeoutMs: 5000,
+        repoRoot: this.repoRoot
+      }).catch(() => ({ pid, killed: false, reason: "kill-failed" }));
+      treeKilled = Boolean(killResult?.killed);
+    }
 
     if (child) {
       try {
@@ -553,14 +583,30 @@ export class AcpAdapter implements AgentBackend {
         // catch-ok: 停止后端时 stdin 可能已提前关闭
       }
 
-      if (child.exitCode === null && child.signalCode === null) {
+      if (!treeKilled && child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // catch-ok: 进程可能已在发送 SIGTERM 前退出
+        }
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 400);
-          child.once("exit", () => {
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
             clearTimeout(timer);
             resolve();
-          });
+          };
+          const timer = setTimeout(done, 400);
+          child.once("exit", done);
         });
+        if (child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // catch-ok: 兜底强杀已退出进程时安全忽略
+          }
+        }
       }
 
       try {
@@ -570,12 +616,6 @@ export class AcpAdapter implements AgentBackend {
       } catch {
         // catch-ok: 销毁子进程 stdio 流句柄时可能已被回收
       }
-    }
-
-    if (pid) {
-      await killProcessTreeSafe(pid, { repoRoot: this.repoRoot }).catch(() => {
-        // catch-ok: 子进程树可能已自然退出，忽略树清理异常
-      });
     }
     this.stopping = false;
   }
@@ -862,13 +902,35 @@ export class AcpAdapter implements AgentBackend {
   }
 
   private handleStdoutChunk(chunk: string): void {
-    this.stdoutBuffer += chunk;
+    let remaining = chunk;
+    if (this.discardingOversizedStdoutLine) {
+      const nlIndex = remaining.indexOf("\n");
+      if (nlIndex === -1) return;
+      this.discardingOversizedStdoutLine = false;
+      remaining = remaining.slice(nlIndex + 1);
+      if (!remaining) return;
+    }
+
+    this.stdoutBuffer += remaining;
     while (true) {
       const nlIndex = this.stdoutBuffer.indexOf("\n");
-      if (nlIndex === -1) break;
+      if (nlIndex === -1) {
+        if (Buffer.byteLength(this.stdoutBuffer, "utf8") > MAX_STDOUT_BUFFER_BYTES) {
+          this.stdoutBuffer = "";
+          this.discardingOversizedStdoutLine = true;
+          console.warn(
+            "[acp-adapter] discarded oversized newline-free stdout frame exceeding byte cap"
+          );
+        }
+        break;
+      }
       const line = this.stdoutBuffer.slice(0, nlIndex).replace(/\r$/, "").trim();
       this.stdoutBuffer = this.stdoutBuffer.slice(nlIndex + 1);
       if (!line) continue;
+      if (Buffer.byteLength(line, "utf8") > MAX_STDOUT_BUFFER_BYTES) {
+        console.warn("[acp-adapter] skipped oversized stdout JSON-RPC line exceeding byte cap");
+        continue;
+      }
       this.handleStdoutLine(line);
     }
   }
