@@ -1005,10 +1005,13 @@ test("M3 PWA 版本化静态资源与 Service Worker：三主题、#pair= 自动
 
   assert.equal(cssRes.status, 200);
   assert.match(cssRes.headers.get("cache-control") || "", /immutable/);
+  assert.ok(css.includes('[data-theme="obsidian"]'));
+  assert.ok(css.includes("#7BD1BE"));
+  assert.ok(css.includes('[data-theme="celadon"]'));
+  assert.ok(css.includes("#286383"));
   assert.ok(css.includes('[data-theme="atelier"]'));
   assert.ok(css.includes("#F7F5EF"));
-  assert.ok(css.includes("#A8411D"));
-  assert.ok(css.includes('[data-theme="celadon"]'));
+  assert.ok(css.includes("#9D4219"));
 
   assert.equal(jsRes.status, 200);
   assert.match(jsRes.headers.get("cache-control") || "", /immutable/);

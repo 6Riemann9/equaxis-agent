@@ -41,13 +41,13 @@ if(location.hash){
 }
 
 const TH_ORDER=["obsidian","celadon","atelier"];
-const TH_META={obsidian:"#15181D",celadon:"#F5F6F8",atelier:"#EFECE4"};
+const TH_META={obsidian:"#151818",celadon:"#EBF1F4",atelier:"#F0EEE6"};
 const normTheme=t=>t==="dark"?"obsidian":t==="light"?"celadon":TH_ORDER.includes(t)?t:"obsidian";
 let theme=normTheme(lsG("eq.pa.theme","obsidian"));
 function applyTheme(t){
   theme=normTheme(t);
   document.documentElement.dataset.theme=theme;lsS("eq.pa.theme",theme);
-  const mc=document.querySelector('meta[name="theme-color"]');if(mc)mc.content=TH_META[theme]||"#15181D";
+  const mc=document.querySelector('meta[name="theme-color"]');if(mc)mc.content=TH_META[theme]||"#151818";
   const ic=$("themeIcon");
   if(ic)ic.innerHTML=theme==="obsidian"
     ?'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/>'
