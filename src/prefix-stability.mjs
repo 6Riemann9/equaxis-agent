@@ -18,6 +18,9 @@ export function longestCommonPrefixLength(a, b) {
   const max = Math.min(a.length, b.length);
   let i = 0;
   while (i < max && a.charCodeAt(i) === b.charCodeAt(i)) i += 1;
+  if (i > 0 && a.charCodeAt(i - 1) >= 0xd800 && a.charCodeAt(i - 1) <= 0xdbff) {
+    i -= 1;
+  }
   return i;
 }
 
@@ -58,12 +61,14 @@ export function createPrefixTracker({ windowSize = 10 } = {}) {
   const size = Math.max(1, Math.floor(windowSize));
   const ring = [];
   let lastPrompt = "";
+  let hasWarmBaseline = false;
 
   function snapshot(prompt) {
     const current = String(prompt ?? "");
     const stats = stablePrefixStats(lastPrompt, current);
-    const isBaseline = stats.prevLength === 0;
+    const isBaseline = !hasWarmBaseline;
     lastPrompt = current;
+    if (current.length > 0) hasWarmBaseline = true;
 
     if (!isBaseline) {
       ring.push({

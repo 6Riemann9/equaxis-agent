@@ -94,16 +94,26 @@ function isProjectLocalSkill(location, normalizedCwd) {
   return !GLOBAL_SKILL_PATH_RE.test(normLoc);
 }
 
+function safeSliceHead(text, maxChars) {
+  if (typeof text !== "string" || maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  if (end > 0 && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
 /**
- * 在不超过字符上限的前提下优先按单词与标点边界截断摘要文本，避免切出半截英文单词。
+ * 在不超过字符上限的前提下优先按单词与标点边界截断摘要文本，避免切出半截英文单词或孤立 UTF-16 代理项。
  */
 export function truncateAtWordBoundary(text, maxChars) {
   const raw = String(text ?? "");
   const cap = Number.isFinite(Number(maxChars)) ? Math.max(1, Number(maxChars)) : 100;
   if (raw.length <= cap) return raw;
   const limit = Math.max(1, cap - 3);
-  const slice = raw.slice(0, limit);
-  if (/[A-Za-z0-9_]$/.test(slice) && /^[A-Za-z0-9_]/.test(raw.slice(limit))) {
+  const slice = safeSliceHead(raw, limit);
+  if (/[A-Za-z0-9_]$/.test(slice) && /^[A-Za-z0-9_]/.test(raw.slice(slice.length))) {
     const boundary = slice
       .replace(/[A-Za-z0-9_]+$/, "")
       .trimEnd()
@@ -125,7 +135,7 @@ export function summarizeSkillDescription(text, maxChars) {
   const cap = Number.isFinite(Number(maxChars)) ? Math.max(12, Number(maxChars)) : 96;
   if (raw.length <= cap) return raw;
   const minSentenceLen = Math.min(20, Math.floor(cap * 0.35));
-  const sentenceMatch = raw.slice(0, cap + 1).match(/^(.+?[。！？；;.!?])(?:\s|$)/);
+  const sentenceMatch = safeSliceHead(raw, cap + 1).match(/^(.+?[。！？；;.!?])(?:\s|$)/);
   if (sentenceMatch && sentenceMatch[1].length >= minSentenceLen && sentenceMatch[1].length <= cap) {
     return sentenceMatch[1].trim();
   }
@@ -275,10 +285,11 @@ export function compactColdStartSkillsSection(promptText, options = {}) {
         ...projectEntries.map((item) => item.rawBlock),
         ...globalEntries.map((item) => item.rawBlock)
       ];
+      const replacement = `<available_skills>\n${inner.join("\n")}\n</available_skills>`;
       return {
         text: blockText.replace(
           /<available_skills>[\s\S]*?<\/available_skills>/,
-          `<available_skills>\n${inner.join("\n")}\n</available_skills>`
+          () => replacement
         ),
         empty: false
       };
@@ -397,7 +408,7 @@ export function compactColdStartSkillsSection(promptText, options = {}) {
 
     const replacement = `<available_skills>\n${innerBlocks.join("\n")}\n</available_skills>`;
     return {
-      text: blockText.replace(/<available_skills>[\s\S]*?<\/available_skills>/, replacement),
+      text: blockText.replace(/<available_skills>[\s\S]*?<\/available_skills>/, () => replacement),
       empty: false
     };
   };
