@@ -10,7 +10,7 @@ import type {
 import type { AgentBackend, AgentBackendFactoryContext } from "../agent-backend.js";
 import type { HubDaemonClient } from "../hub-daemon-client.js";
 import { buildDecryptedVaultEnv } from "../credential-vault.js";
-import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "../settings/shared.js";
+import { resolveEquaxisUserHomeDir, resolvePiAgentDir, resolveReadableAgentFile } from "../settings/shared.js";
 import type {
   InMemorySessionRecord,
   ManagedSessionRuntime,
@@ -72,21 +72,27 @@ export interface RuntimeCoordinatorContext {
 
 export function buildBackendEnv(params: EnsureRuntimeParams): Record<string, string | undefined> {
   const resolvedAgentDir = resolvePiAgentDir(params.piAgentHomeDir);
-  const authJsonPath = path.join(resolvedAgentDir, "auth.json");
+  const authJsonPath = resolveReadableAgentFile("auth.json", params.piAgentHomeDir);
   const rawAllowedProviders = params.allowedVaultProviders ? [...params.allowedVaultProviders] : undefined;
   const allowedProviders =
     rawAllowedProviders && rawAllowedProviders.length > 0 ? rawAllowedProviders : undefined;
   const rawPiAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() ?? "";
+  const shouldPinAgentDir = Boolean(
+    params.piAgentHomeDir?.trim() ||
+      process.env.EQUAXIS_AGENT_DIR?.trim() ||
+      !rawPiAgentDir ||
+      rawPiAgentDir === "~" ||
+      rawPiAgentDir.startsWith("~/") ||
+      rawPiAgentDir.startsWith("~\\")
+  );
   const backendEnv: Record<string, string | undefined> = {
     ...process.env,
     ...params.projectEnv,
-    ...(params.piAgentHomeDir?.trim() ||
-    process.env.EQUAXIS_AGENT_DIR?.trim() ||
-    !rawPiAgentDir ||
-    rawPiAgentDir === "~" ||
-    rawPiAgentDir.startsWith("~/") ||
-    rawPiAgentDir.startsWith("~\\")
-      ? { PI_CODING_AGENT_DIR: resolvedAgentDir }
+    ...(shouldPinAgentDir
+      ? {
+          EQUAXIS_AGENT_DIR: resolvedAgentDir,
+          PI_CODING_AGENT_DIR: resolvedAgentDir
+        }
       : {}),
     ...buildDecryptedVaultEnv(
       authJsonPath,

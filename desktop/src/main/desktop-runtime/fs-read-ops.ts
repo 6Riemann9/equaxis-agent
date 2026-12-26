@@ -675,6 +675,7 @@ export async function readWorkspaceOrExternalTree(
   const walkDir = (dirPath: string, prefixRel: string, depth: number): P.FileTreeNode[] => {
     if (totalNodes >= TREE_MAX_TOTAL_NODES) return [];
     const canon = workspaceAuth.resolveCanonicalOrAbs(dirPath);
+    if (!isZen && !isPathWithinCanonical(rootCanon, canon)) return [];
     const canonKey = process.platform === "win32" ? canon.toLowerCase() : canon;
     if (visitedCanons.has(canonKey)) return [];
     visitedCanons.add(canonKey);
@@ -690,6 +691,14 @@ export async function readWorkspaceOrExternalTree(
     const mapped: Array<{ entry: fs.Dirent; isDir: boolean; fullPath: string }> = [];
     for (const entry of dirents) {
       const fullPath = path.join(dirPath, entry.name);
+      // 阻断工作区或只读外部目录内的软链 / NTFS Junction 逃逸至 rootCanon 之外，并过滤外部只读树中的敏感文件
+      if (!isZen) {
+        if (entry.isSymbolicLink()) {
+          const childCanon = workspaceAuth.resolveCanonicalOrAbs(fullPath);
+          if (!isPathWithinCanonical(rootCanon, childCanon)) continue;
+        }
+        if (!isAuthWs && workspaceAuth.isSensitivePath(fullPath)) continue;
+      }
       const isDir = isTreeEntryDirectory(fullPath, entry);
       mapped.push({ entry, isDir, fullPath });
     }

@@ -118,14 +118,15 @@ export function isPrivateOrReservedIp(rawAddress: string): boolean {
   if ((words[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
   if ((words[0] & 0xff00) === 0xff00) return true; // multicast
 
-  // IPv4-mapped ::ffff:a.b.c.d / ::ffff:0:a.b.c.d
+  // IPv4-mapped ::ffff:a.b.c.d、IPv4-translated ::ffff:0:a.b.c.d 及已废弃 IPv4-compatible ::/96
   const is4in6 =
     words[0] === 0 &&
     words[1] === 0 &&
     words[2] === 0 &&
     words[3] === 0 &&
-    words[4] === 0 &&
-    words[5] === 0xffff;
+    ((words[4] === 0 && words[5] === 0xffff) ||
+      (words[4] === 0xffff && words[5] === 0) ||
+      (words[4] === 0 && words[5] === 0));
   if (is4in6) {
     return isBlockedIpv4Bytes([
       (words[6] >>> 8) & 0xff,
@@ -134,7 +135,10 @@ export function isPrivateOrReservedIp(rawAddress: string): boolean {
       words[7] & 0xff
     ]);
   }
-  // NAT64 64:ff9b::/96
+  // NAT64 well-known 64:ff9b::/96 & local-use 64:ff9b:1::/48 (RFC 8215)
+  if (words[0] === 0x0064 && words[1] === 0xff9b && words[2] === 0x0001) {
+    return true;
+  }
   if (
     words[0] === 0x0064 &&
     words[1] === 0xff9b &&

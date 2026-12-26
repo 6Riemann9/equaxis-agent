@@ -124,19 +124,50 @@ function isSensitiveFieldKey(key: string): boolean {
   return Boolean(key && !NON_SECRET_TOKEN_COUNT_KEY_RE.test(key) && SENSITIVE_KEY_RE.test(key));
 }
 
-function redactStructuredValue(value: unknown, counter: { count: number }, keyHint?: string, forceRedact = false): unknown {
+const MAX_REDACT_DEPTH = 32;
+
+function redactStructuredValue(
+  value: unknown,
+  counter: { count: number },
+  keyHint?: string,
+  forceRedact = false,
+  ancestors: WeakSet<object> = new WeakSet(),
+  depth = 0
+): unknown {
   if (value === null || value === undefined) return value;
-  if (Array.isArray(value)) return value.map((item) => redactStructuredValue(item, counter, keyHint, forceRedact));
   if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactStructuredValue(v, counter, k, forceRedact || isSensitiveFieldKey(k));
+    if (depth >= MAX_REDACT_DEPTH || ancestors.has(value)) {
+      return "[TRUNCATED]";
     }
-    return out;
+    ancestors.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.map((item) =>
+          redactStructuredValue(item, counter, keyHint, forceRedact, ancestors, depth + 1)
+        );
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = redactStructuredValue(
+          v,
+          counter,
+          k,
+          forceRedact || isSensitiveFieldKey(k),
+          ancestors,
+          depth + 1
+        );
+      }
+      return out;
+    } finally {
+      ancestors.delete(value);
+    }
   }
   if (forceRedact) {
     if (value !== "[REDACTED]") counter.count += 1;
     return "[REDACTED]";
+  }
+  if (typeof value === "bigint") {
+    return value.toString();
   }
   if (typeof value === "string") {
     const cleaned = redactSecretText(value, { mode: "full", structuralKey: keyHint ? STRUCTURAL_METADATA_KEYS.has(keyHint) : false });

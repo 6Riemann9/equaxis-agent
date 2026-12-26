@@ -132,9 +132,12 @@ export function computeStructuredOutputDiff(entries: ModelCompareEntryResult[]):
   };
 }
 
-function killTimedOutChild(child: ChildProcess): void {
-  if (child.pid) void killProcessTreeSafe(child.pid).catch(() => false);
-  else try { child.kill("SIGKILL"); } catch { /* catch-ok: 超时终止时进程可能已退出 */ }
+async function killTimedOutChild(child: ChildProcess): Promise<void> {
+  if (child.pid && child.exitCode === null && child.signalCode === null) {
+    await killProcessTreeSafe(child.pid, { signal: "SIGKILL", timeoutMs: 5000 }).catch(() => false);
+  } else {
+    try { child.kill("SIGKILL"); } catch { /* catch-ok: 超时终止时进程可能已退出 */ }
+  }
 }
 
 export async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Promise<ModelCompareRunnerOutput> {
@@ -158,6 +161,7 @@ export async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Pro
       cwd: req.cwd,
       env: { ...process.env, ...cliCfg.envOverrides },
       windowsHide: true,
+      detached: process.platform !== "win32",
       shell: false,
       stdio: ["ignore", "pipe", "pipe"]
     });
@@ -208,10 +212,11 @@ export async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Pro
     const fail = (error: string) =>
       resolve({ ok: false, output: "", ttftMs, totalMs: Math.max(1, Math.round(performance.now() - startedAt)), error: stripAnsiEscapes(error) });
     const timer = setTimeout(() => {
-      killTimedOutChild(child);
-      if (settled) return;
-      settled = true;
-      resolve({ ok: false, output: (deltaText || finalText || plainText).trim(), ttftMs, totalMs: Math.max(1, Math.round(performance.now() - startedAt)), outputTokens: usageOutputTokens, estimatedUsd: usageCostUsd, error: `Timed out after ${req.timeoutMs}ms` });
+      void killTimedOutChild(child).finally(() => {
+        if (settled) return;
+        settled = true;
+        resolve({ ok: false, output: (deltaText || finalText || plainText).trim(), ttftMs, totalMs: Math.max(1, Math.round(performance.now() - startedAt)), outputTokens: usageOutputTokens, estimatedUsd: usageCostUsd, error: `Timed out after ${req.timeoutMs}ms` });
+      });
     }, req.timeoutMs);
     timer.unref?.();
 

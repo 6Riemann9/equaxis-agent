@@ -245,6 +245,7 @@ export async function agentSendOperation(
   const allowedVaultProviders = collectAllowedVaultProviders({
     cwd: params.cwd,
     piAgentHomeDir: ctx.piAgentHomeDir,
+    settingsFile: ctx.settingsFile,
     sessionProvider: prevSessionModel?.provider,
     requestedProvider: params.model?.provider,
     fallbackProvider: desktopSettings.code.fallbackProvider
