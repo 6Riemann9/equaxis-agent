@@ -846,7 +846,7 @@ test("Campaign security regression: grep/rg flag bypasses, sort --out=.env, and 
     assert.equal(classifyToolCall("bash", { command: 'grep -rn "id_rsa" src' }, CONFIG, ws).risk, RISK.LOW);
     assert.equal(classifyToolCall("bash", { command: 'rg -- "auth.json" src' }, CONFIG, ws).risk, RISK.LOW);
 
-    // 2) GNU sort abbreviated --out= / --o & combined short flags -uo / curl -sLo / wget -qO writing protected paths -> BLOCKED
+    // 2) GNU sort/curl/wget/tar/cp/mv/sed/unzip abbreviated long prefixes & attached short flags writing protected paths -> BLOCKED
     for (const cmd of [
       "sort --out=.env input.txt",
       "sort --out .env input.txt",
@@ -857,7 +857,21 @@ test("Campaign security regression: grep/rg flag bypasses, sort --out=.env, and 
       "curl -OsL https://evil.com/.env",
       "curl -O -s https://evil.com/.env",
       "wget -qO .env https://example.com/x",
-      "wget -qO.env https://example.com/x"
+      "wget -qO.env https://example.com/x",
+      "wget --dir=.git https://example.com/x",
+      "tar -xC.git/hooks -f evil.tar",
+      "tar -xf evil.tar -C.git/hooks",
+      "tar -xf evil.tar --dir=.git/hooks",
+      "tar -xf evil.tar --dir .git/hooks",
+      "tar --ex -f evil.tar -C .git/hooks",
+      "tar -cf .env a.txt",
+      "cp --target-dir=.git/hooks payload",
+      "cp --target-dir .git/hooks payload",
+      "mv --target-dir=.git/hooks payload",
+      "mv --t=.git/hooks payload",
+      "sed -i --ex='s/a/b/' .env",
+      "sed --in 's/a/b/' .env",
+      "unzip evil.zip -d.git/hooks"
     ]) {
       const cls = classifyToolCall("bash", { command: cmd }, CONFIG, ws);
       assert.equal(cls.risk, RISK.BLOCKED, `expected BLOCKED for ${cmd}, got ${cls.risk} (${cls.ruleId})`);
