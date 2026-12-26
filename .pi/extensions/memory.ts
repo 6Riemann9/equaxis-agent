@@ -1,3 +1,4 @@
+import path from "node:path";
 import { executeCrossProjectCommand, recallCrossProject } from "../../src/cross-project-memory.mjs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -277,6 +278,12 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
 
   let memoryPort = buildPort();
 
+  function syncWorkspacePort(ctx?: Pick<ExtensionContext, "cwd"> | null): void {
+    if (ctx?.cwd && path.resolve(ctx.cwd) !== services.cwd) {
+      memoryPort = buildPort(ctx.cwd);
+    }
+  }
+
   function updateStatus(ctx: ExtensionContext): void {
     const cfg = memoryConfig();
     if (cfg.enabled === false || cfg.backend === "unconfigured") {
@@ -323,9 +330,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
           details: { ok: false, disabled: true }
         };
       }
-      if (ctx?.cwd && ctx.cwd !== services.cwd) {
-        memoryPort = buildPort(ctx.cwd);
-      }
+      syncWorkspacePort(ctx);
       const sessionId = ctx?.sessionManager?.getSessionId?.() ?? "";
       const sourceEntryId =
         (ctx?.sessionManager as { getLeafId?: () => string | null } | undefined)?.getLeafId?.() ?? "";
@@ -415,7 +420,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
         if (midTurnCompactMemoryText === null) {
           const cfg = memoryConfig();
           if (cfg.enabled !== false && cfg.autoRecall !== false && cfg.backend !== "unconfigured") {
-            if (ctx?.cwd && ctx.cwd !== services.cwd) memoryPort = buildPort(ctx.cwd);
+            syncWorkspacePort(ctx);
             const { sessionId, branchEntryIds } = collectBranchLineageContext(ctx);
             const injected = (await memoryPort.loadInjectedContext({
               prompt: activePrompt,
@@ -512,6 +517,8 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     if (cfg.enabled === false || cfg.backend === "unconfigured" || !lastRunWasUser) {
       activePrompt = "";
       lastRunWasUser = false;
+      pendingMidTurnCompactReinject = false;
+      midTurnCompactMemoryText = null;
       return;
     }
 
@@ -562,6 +569,8 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     } finally {
       activePrompt = "";
       lastRunWasUser = false;
+      pendingMidTurnCompactReinject = false;
+      midTurnCompactMemoryText = null;
     }
   });
 
@@ -624,9 +633,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     description: "Show Equaxis file-based memory status, promote note (/memory promote <relPath>), search, and dream panel",
     handler: async (args, ctx: ExtensionContext) => {
       latestCtx = ctx;
-      if (ctx?.cwd && ctx.cwd !== services.cwd) {
-        memoryPort = buildPort(ctx.cwd);
-      }
+      syncWorkspacePort(ctx);
       const trimmed = String(args ?? "").trim();
       const promoteMatch = trimmed.match(/^promote(?:\s+(.+))?$/i);
       if (promoteMatch) {
@@ -683,6 +690,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     description: "Search Equaxis project memory notes and wiki: /memory-search <query>",
     handler: async (args, ctx: ExtensionContext) => {
       latestCtx = ctx;
+      syncWorkspacePort(ctx);
       const query = args.trim();
       if (!query) {
         ctx.ui.notify("Usage: /memory-search <query>", "warning");
@@ -704,9 +712,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     description: "Consolidate transcripts, notes, and wiki into MEMORY.md (/memory-dream [--if-due | history | rollback [cycleId]])",
     handler: async (args, ctx: ExtensionContext) => {
       latestCtx = ctx;
-      if (ctx?.cwd && ctx.cwd !== services.cwd) {
-        memoryPort = buildPort(ctx.cwd);
-      }
+      syncWorkspacePort(ctx);
       const trimmed = String(args ?? "").trim();
       const tokens = trimmed ? trimmed.split(/\s+/) : [];
       const subcommand = tokens[0]?.toLowerCase() ?? "";

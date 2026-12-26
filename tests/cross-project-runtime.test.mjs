@@ -62,4 +62,19 @@ test("only a real linked worktree shares the main repository's authorization",t=
   assert.equal(resolveMemoryProjectRoot(other),fs.realpathSync.native(other));
   fs.writeFileSync(path.join(other,".git"),"gitdir: "+path.join(main,".git")+"\n");
   assert.equal(resolveMemoryProjectRoot(other),fs.realpathSync.native(other));
+
+  // Linked worktree whose admin gitdir file points through a symlinked/junction parent alias must still match main
+  const wtParent = temp(t);
+  const aliasParent = path.join(temp(t), "alias-parent");
+  const realLinked = path.join(wtParent, "wt-via-alias");
+  fs.symlinkSync(wtParent, aliasParent, process.platform === "win32" ? "junction" : "dir");
+  git("worktree", "add", "--detach", realLinked);
+  const adminGitDirLine = fs.readFileSync(path.join(realLinked, ".git"), "utf8").trim().replace(/^gitdir:\s*/i, "");
+  const adminDir = path.resolve(realLinked, adminGitDirLine);
+  fs.writeFileSync(path.join(adminDir, "gitdir"), `${path.join(aliasParent, "wt-via-alias", ".git")}\n`, "utf8");
+  assert.equal(
+    resolveMemoryProjectRoot(realLinked),
+    fs.realpathSync.native(main),
+    "real linked worktree whose admin gitdir points via symlinked parent alias must still share main repository authorization"
+  );
 });

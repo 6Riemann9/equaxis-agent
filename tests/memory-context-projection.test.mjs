@@ -428,5 +428,49 @@ test("memory.ts extension context hook projects before_agent_start memory and mi
   );
   assert.equal(afterNextTurnPlain, undefined, "mid-turn reinject flag must be cleared after before_agent_start");
 
+  // 6) agent_end(willRetry: true) preserves mid-turn compact reinject, while final agent_end clears it
+  const onAgentEnd = (memExt.handlers.get("agent_end") ?? [])[0];
+  await onCompact({}, ctx);
+  await onAgentEnd({ type: "agent_end", willRetry: true, messages: [] }, ctx);
+  const duringRetry = await onContext(
+    { type: "context", messages: [{ role: "user", content: [{ type: "text", text: "retry step" }], timestamp: 1700000306000 }] },
+    ctx
+  );
+  assert.ok(duringRetry?.messages?.[0]?.content?.[0]?.text?.startsWith("<equaxis_memory>"));
+
+  await onAgentEnd({ type: "agent_end", willRetry: false, messages: [] }, ctx);
+  const afterFinalEnd = await onContext(
+    { type: "context", messages: [{ role: "user", content: [{ type: "text", text: "post-turn internal" }], timestamp: 1700000307000 }] },
+    ctx
+  );
+  assert.equal(afterFinalEnd, undefined, "final agent_end must clear pendingMidTurnCompactReinject");
+
+  // 7) /memory-search syncs ctx.cwd when called on a different workspace
+  const ws2 = path.join(root, "ws2");
+  const ws2MemRoot = path.join(ws2, ".equaxis", "memory");
+  fs.mkdirSync(path.join(ws2, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws2, ".pi", "equaxis.json"),
+    JSON.stringify({
+      memory: { enabled: true, backend: "file", storage: "workspace", rootDir: ".equaxis/memory", autoRecall: true }
+    }),
+    "utf8"
+  );
+  executeMemoryCommand(ws2MemRoot, {
+    command: "create",
+    path: "notes/ws2-unique.md",
+    file_text: "---\nname: WS2 Marker\ndescription: Distinct ws2 marker\ntype: project\n---\nUnique marker: orion_ws2_search_token."
+  });
+  const notifications = [];
+  const ws2Ctx = {
+    cwd: ws2,
+    hasUI: true,
+    sessionManager: { getSessionId: () => "ws2-sess", getBranch: () => [] },
+    ui: { setStatus() {}, notify(msg, level) { notifications.push({ msg, level }); } }
+  };
+  const searchCmd = memExt.commands.get("memory-search");
+  await searchCmd.handler("orion_ws2_search_token", ws2Ctx);
+  assert.match(notifications.at(-1)?.msg ?? "", /ws2-unique\.md/, "/memory-search must sync ctx.cwd before searching");
+
   for (const h of memExt.handlers.get("session_shutdown") ?? []) await h({}, ctx);
 });
