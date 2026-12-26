@@ -450,7 +450,7 @@ export function createModelsCenterComponent({ ctx, pi, tui, theme, done, options
       return undefined;
     },
     render(width) {
-      const boxW = Math.max(40, Math.min(Math.floor(width || 80), 104)), innerW = boxW - 4;
+      const boxW = Math.max(16, Math.min(Math.floor(width || 80), 104)), innerW = Math.max(12, boxW - 4);
       const t = defaultThemeAdapter(theme ?? ctx?.ui?.theme);
       const bodyLines = [
         renderTabStrip({ tabs: [{ id: "slots", label: "功能模型槽位", count: state.slots.length }, { id: "providers", label: "服务商与凭据", count: state.providers.filter((p) => p.configured).length }], activeId: tab, width: innerW, theme: t }),

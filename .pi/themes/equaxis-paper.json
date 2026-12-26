@@ -5,17 +5,17 @@
   "vars": {
     "bgBase": "#F7F5EF",
     "bgSurface": "#EFECE4",
-    "bgSelected": "#E7E1D5",
-    "textPrimary": "#1B1916",
-    "textMuted": "#666057",
-    "textDim": "#8E877C",
-    "accent": "#A8411D",
-    "brand": "#D4724E",
-    "info": "#3B649B",
-    "success": "#2D7751",
-    "warning": "#A36019",
-    "error": "#B8433E",
-    "lavender": "#6C529E",
+    "bgSelected": "#ECE7DC",
+    "textPrimary": "#1F1D19",
+    "textMuted": "#524E48",
+    "textDim": "#6C6861",
+    "accent": "#9D4219",
+    "brand": "#87360F",
+    "info": "#2A5AAB",
+    "success": "#1C6142",
+    "warning": "#8D5B11",
+    "error": "#942337",
+    "lavender": "#7A3B9E",
     "border": "#B8B0A0",
     "borderMuted": "#D8D0C2"
   },
@@ -80,6 +80,6 @@
   "export": {
     "pageBg": "#F7F5EF",
     "cardBg": "#EFECE4",
-    "infoBg": "#E7E1D5"
+    "infoBg": "#ECE7DC"
   }
 }

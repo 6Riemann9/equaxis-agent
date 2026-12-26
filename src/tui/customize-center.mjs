@@ -477,7 +477,7 @@ export function createCustomizeCenterComponent({ ctx, pi, tui, theme, done, opti
       return undefined;
     },
     render(width) {
-      const boxW = Math.max(42, Math.min(Math.floor(width || 84), 108)), innerW = boxW - 4, t = defaultThemeAdapter(theme ?? ctx?.ui?.theme);
+      const boxW = Math.max(16, Math.min(Math.floor(width || 84), 108)), innerW = Math.max(12, boxW - 4), t = defaultThemeAdapter(theme ?? ctx?.ui?.theme);
       const bodyLines = [
         renderTabStrip({
           tabs: [{ id: "plugins", label: "扩展插件", count: pluginsState.plugins.length }, { id: "skills", label: "技能", count: skillsState.skills.length }, { id: "connectors", label: "连接器", count: connectorsState.connectors.length }, { id: "hooks", label: "Hooks", count: hooksState.hooks.length }],

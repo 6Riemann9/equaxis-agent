@@ -300,8 +300,8 @@ export function renderCheckpointPanelLines({
   theme
 } = {}) {
   const t = defaultThemeAdapter(theme);
-  const safeWidth = Math.max(44, Math.floor(width));
-  const innerWidth = safeWidth - 4;
+  const safeWidth = Math.max(16, Math.floor(width));
+  const innerWidth = Math.max(1, safeWidth - 4);
   const wide = safeWidth >= 76;
 
   const bodyLines = [
@@ -565,7 +565,7 @@ export class CheckpointOverlayPanel {
   }
 
   render(width) {
-    const safeWidth = Math.max(44, Math.floor(width));
+    const safeWidth = Math.max(16, Math.floor(width));
     const layout = renderCheckpointPanelLines({
       checkpoints: this.checkpoints,
       selectedIndex: this.selectedIndex,

@@ -13,7 +13,7 @@ export const EQUAXIS_BUILTIN_THEMES = Object.freeze([
     label: "Twilight Ink（青岚暮色）",
     appearance: "dark",
     description: "默认深色 · 青岚薄荷点缀 · 柔和对比与通透工具框",
-    swatches: ["#121621", "#7DCFB6", "#E6B87D", "#88B8E6"]
+    swatches: ["#121621", "#7BD1BE", "#EDC277", "#89BEFF"]
   },
   {
     id: "equaxis-obsidian",
@@ -21,7 +21,7 @@ export const EQUAXIS_BUILTIN_THEMES = Object.freeze([
     label: "01 暮墨温玉 · Obsidian（桌面暗色同源）",
     appearance: "dark",
     description: "对齐桌面端 01 暮墨温玉 · 温玉青强调、暖朱信号点与通透工具卡",
-    swatches: ["#1C202C", "#7DCFB6", "#E8B878", "#E87D7B"]
+    swatches: ["#181C1C", "#7BD1BE", "#EDC277", "#F99CA1"]
   },
   {
     id: "equaxis-tokyo",
@@ -45,7 +45,7 @@ export const EQUAXIS_BUILTIN_THEMES = Object.freeze([
     label: "02 汝窑瓷青 · Celadon（桌面浅色同源）",
     appearance: "light",
     description: "对齐桌面端 02 汝窑瓷青 · 宋瓷石青主调与朱砂低眩光阅读体验",
-    swatches: ["#F2F6F8", "#2E6485", "#1C7A57", "#C44536"]
+    swatches: ["#F2F7F9", "#286383", "#196144", "#9A2C32"]
   },
   {
     id: "equaxis-paper",
@@ -53,7 +53,7 @@ export const EQUAXIS_BUILTIN_THEMES = Object.freeze([
     label: "03 宣纸墨石 · Atelier（桌面暖纸同源）",
     appearance: "light",
     description: "对齐桌面端 03 宣纸墨石 · 棉纸底色与赤陶松烟炭墨质感",
-    swatches: ["#F7F5EF", "#A8411D", "#2D7751", "#3B649B"]
+    swatches: ["#F7F5EF", "#9D4219", "#1C6142", "#2A5AAB"]
   }
 ]);
 
@@ -220,8 +220,8 @@ export function renderThemePickerOverlayLines({
   const t = theme && typeof theme.fg === "function" && typeof theme.bold === "function"
     ? theme
     : { fg: (_c, s) => String(s ?? ""), bold: (s) => String(s ?? "") };
-  const safeWidth = Math.max(40, Math.floor(width));
-  const inner = safeWidth - 4;
+  const safeWidth = Math.max(16, Math.floor(width));
+  const inner = Math.max(1, safeWidth - 4);
   const b = (s) => t.fg("borderMuted", s);
   const visibleLen = (s) => visibleLength(s);
   const clipPad = (str, target) => {
@@ -252,9 +252,12 @@ export function renderThemePickerOverlayLines({
     return `${base}${" ".repeat(Math.max(0, target - visibleLen(base)))}`;
   };
 
-  const title = `${b("╭─")} ${t.fg("accent", "◈")} ${t.bold("Equaxis 主题选择器（实时预览）")} `;
-  const fill = Math.max(1, safeWidth - visibleLen(title) - 2);
-  const out = [`${title}${b(`${"─".repeat(fill)}╮`)}`];
+  const titleRaw = `${b("╭─")} ${t.fg("accent", "◈")} ${t.bold("Equaxis 主题选择器（实时预览）")} `;
+  const titleHead = visibleLen(titleRaw) > safeWidth - 2
+    ? clipPad(titleRaw, Math.max(4, safeWidth - 2)).trimEnd()
+    : titleRaw;
+  const fill = Math.max(1, safeWidth - visibleLen(titleHead) - 2);
+  const out = [clipPad(`${titleHead}${b(`${"─".repeat(fill)}╮`)}`, safeWidth)];
 
   items.forEach((item, idx) => {
     const isSel = idx === selectedIndex;

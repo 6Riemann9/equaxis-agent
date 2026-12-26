@@ -91,8 +91,8 @@ export function renderSwarmPanelLines({
   composing = false, inputLines = [], confirmAction = null, feedback = null, theme
 } = {}) {
   const t = defaultThemeAdapter(theme);
-  const safeWidth = Math.max(44, Math.floor(width));
-  const innerWidth = safeWidth - 4;
+  const safeWidth = Math.max(16, Math.floor(width));
+  const innerWidth = Math.max(1, safeWidth - 4);
   const workers = Array.isArray(overview?.workers) ? overview.workers : [];
   const headSeq = overview?.headSeq ?? board.at(-1)?.seq ?? 0;
   const workingCount = workers.filter((w) => w.state === "working").length;
@@ -336,8 +336,8 @@ export class SwarmOverlayPanel {
   }
 
   render(width) {
-    const safeWidth = Math.max(44, Math.floor(width));
-    const inputLines = this.composing ? this.composeInput.render(safeWidth - 4) : [];
+    const safeWidth = Math.max(16, Math.floor(width));
+    const inputLines = this.composing ? this.composeInput.render(Math.max(8, safeWidth - 4)) : [];
     const layout = renderSwarmPanelLines({
       overview: this.overview, board: this.board, swarmId: this.swarmId, activeTab: this.activeTab,
       selectedIndex: this.selectedIndex, boardOffset: this.boardOffset, width: safeWidth,

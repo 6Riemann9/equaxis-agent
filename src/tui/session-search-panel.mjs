@@ -113,8 +113,8 @@ export function renderSessionSearchPanelLines({
   theme
 } = {}) {
   const t = defaultThemeAdapter(theme);
-  const safeWidth = Math.max(44, Math.floor(width));
-  const innerWidth = safeWidth - 4;
+  const safeWidth = Math.max(16, Math.floor(width));
+  const innerWidth = Math.max(1, safeWidth - 4);
   const wide = safeWidth >= 76;
 
   const searchBar = inputLines[0] ?? `${t.fg(searchFocused ? "accent" : "muted", "⌕ ")} ${t.fg("dim", query || "输入关键词检索历史会话...")}`;
@@ -254,7 +254,7 @@ export class SessionSearchOverlayPanel {
   }
 
   render(width) {
-    const safeWidth = Math.max(44, Math.floor(width));
+    const safeWidth = Math.max(16, Math.floor(width));
     const layout = renderSessionSearchPanelLines({
       results: this.results,
       query: this.searchInput.getValue(),
@@ -263,7 +263,7 @@ export class SessionSearchOverlayPanel {
       onlyCurrentCwd: this.onlyCurrentCwd,
       backend: this.backend,
       searchFocused: this.searchFocused,
-      inputLines: this.searchInput.render(Math.max(16, safeWidth - 4)),
+      inputLines: this.searchInput.render(Math.max(8, safeWidth - 4)),
       feedback: this.feedback,
       width: safeWidth,
       theme: this.theme

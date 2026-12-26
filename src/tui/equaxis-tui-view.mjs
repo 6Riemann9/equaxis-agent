@@ -578,20 +578,23 @@ export function renderOnboardingWidgetLines({ width = 80, hasCredentials = true,
  */
 export function renderEquaxisHelpOverlayLines({ width = 76, theme } = {}) {
   const t = defaultThemeAdapter(theme);
-  const safeWidth = Math.max(36, Math.floor(width));
-  const inner = safeWidth - 4;
+  const safeWidth = Math.max(16, Math.floor(width));
+  const inner = Math.max(1, safeWidth - 4);
   const b = (text) => t.fg("borderMuted", text);
   const wrap = (content) => `${b("│")} ${fitCellWidth(content, inner)} ${b("│")}`;
-  const titleHead = `${b("╭─")} ${t.fg("accent", "◈")} ${t.bold("Equaxis 交互快捷键与命令速查")} `;
-  const tailFill = Math.max(1, safeWidth - visibleTuiWidth(titleHead) - 2);
+  const rawHead = `${b("╭─")} ${t.fg("accent", "◈")} ${t.bold("Equaxis 交互快捷键与命令速查")} `;
+  const titleHead = visibleTuiWidth(rawHead) > safeWidth - 2
+    ? truncateAnsiWidth(rawHead, Math.max(4, safeWidth - 2))
+    : rawHead;
+  const tailFill = Math.max(0, safeWidth - visibleTuiWidth(titleHead) - 2);
   const rows = [
-    `${titleHead}${b(`${"─".repeat(tailFill)}╮`)}`,
+    `${titleHead}${b(`${"─".repeat(tailFill)}─╮`)}`,
     wrap(`${t.fg("accent", "Ctrl+K")} / ${t.fg("accent", "/cmd")}          打开统一中文命令面板（检索并执行全部工作台）`),
     wrap(`${t.fg("accent", "F2")} / ${t.fg("accent", "/config")}           打开可视化 7 大分组设置中心`),
-    wrap(`${t.fg("accent", "/models")} / ${t.fg("accent", "/customize")}   管理 5 槽位模型服务商 与 插件/Skills/连接器/Hooks`),
+    wrap(`${t.fg("accent", "/models")} / ${t.fg("accent", "/customize")}   管理 7 槽位模型服务商 与 插件/Skills/连接器/Hooks`),
     wrap(`${t.fg("accent", "/theme")} (/equaxis-theme)  实时切换桌面同源 6 套皮肤`),
     wrap(`${t.fg("accent", "/tui")} (/equaxis-tui)      切换标准圆角/极简无框与工具卡片`),
-    wrap(`${t.fg("accent", "/mode")} / ${t.fg("accent", "/swarm")} / ${t.fg("accent", "/memory")} 切换 6 档权限 / Swarm 蜂巢 / 记忆检索`),
+    wrap(`${t.fg("accent", "/mode")} / ${t.fg("accent", "/swarm")} / ${t.fg("accent", "/memory")} 切换 7 档权限 / Swarm 蜂巢 / 记忆检索`),
     wrap(`${t.fg("accent", "/tasks")} / ${t.fg("accent", "/dashboard")}   打开任务进度看板 与 运行时健康体检`),
     wrap(`${t.fg("accent", "/search")} / ${t.fg("accent", "/export")} / ${t.fg("accent", "/rewind")} 全文检索 / 脱敏导出 / 回滚快照`),
     wrap(`${t.fg("accent", "Ctrl+O")} / ${t.fg("accent", "Alt+S")}         展开思考与输出详情 / 暂存恢复草稿`),

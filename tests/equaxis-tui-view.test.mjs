@@ -599,3 +599,106 @@ test("command palette aggregates workbench entries, deduplicates aliases, filter
   await executePaletteSelection({ action: "run", item: items.find((i) => i.primaryName === "memory-search"), ctx: mockCtx, pi: mockPi });
   assert.deepEqual(calls[0], ["editor", "/memory-search "]);
 });
+
+test("TUI 2.0 Batch 2: OKLCH 3-brand theme parity, narrow terminal (28-40 cols) zero overflow, and 7-mode/7-slot copy", async () => {
+  const { renderThemePickerOverlayLines } = await import("../src/tui/equaxis-tui-themes.mjs");
+  const { renderTuiQuickOverlayLines } = await import("../src/tui/command-palette.mjs");
+  const { renderCheckpointPanelLines } = await import("../src/tui/checkpoint-panel.mjs");
+  const { renderMemoryPanelLines } = await import("../src/tui/memory-panel.mjs");
+  const { renderSwarmPanelLines } = await import("../src/tui/swarm-panel.mjs");
+  const { renderSessionSearchPanelLines } = await import("../src/tui/session-search-panel.mjs");
+  const { renderExportOverlayLines, renderSessionHtml } = await import("../src/tui/session-export.mjs");
+  const { createSettingsCenter, loadSettingsCenterState } = await import("../src/tui/settings-center.mjs");
+  const { createModelsCenterComponent } = await import("../src/tui/models-center.mjs");
+  const { createCustomizeCenterComponent } = await import("../src/tui/customize-center.mjs");
+  const { SLASH_ZH_DESC_MAP } = await import("../src/tui/footer-hygiene.mjs");
+
+  // 1) OKLCH 三品牌色盘严格对齐 Desktop (#7BD1BE / #286383 / #9D4219)
+  const expectedAccents = {
+    "equaxis-obsidian": { bg: "#181C1C", accent: "#7BD1BE" },
+    "equaxis-celadon": { bg: "#F2F7F9", accent: "#286383" },
+    "equaxis-paper": { bg: "#F7F5EF", accent: "#9D4219" }
+  };
+  for (const [id, exp] of Object.entries(expectedAccents)) {
+    const meta = EQUAXIS_BUILTIN_THEMES.find((t) => t.id === id);
+    assert.ok(meta, `missing theme meta ${id}`);
+    assert.equal(meta.swatches[0].toUpperCase(), exp.bg, `${id} swatch[0] bg drift`);
+    assert.equal(meta.swatches[1].toUpperCase(), exp.accent, `${id} swatch[1] accent drift`);
+    const rawTheme = JSON.parse(fs.readFileSync(path.join(repoRoot, ".pi", "themes", `${id}.json`), "utf8"));
+    assert.equal(rawTheme.vars.accent.toUpperCase(), exp.accent, `.pi/themes/${id}.json accent drift`);
+  }
+  const htmlExport = renderSessionHtml({ session: { id: "s1", name: "Demo", cwd: repoRoot }, messages: [], redactionCount: 0 });
+  assert.match(htmlExport, /--accent:#7bd1be/i);
+  assert.doesNotMatch(htmlExport, /#7dcfb6/i);
+
+  // 2) 窄终端（28 / 34 / 40 列）下全部 TUI 浮层严格不超宽（visibleTuiWidth <= width）
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-tui-narrow-"));
+  const prevEqxHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(sandbox, "home");
+  try {
+    const settingsState = loadSettingsCenterState(sandbox, {
+      globalConfigPath: path.join(sandbox, "home", ".equaxis", "config.json"),
+      agentDir: path.join(sandbox, "home", ".equaxis", "agent")
+    });
+    const settingsComp = createSettingsCenter({
+      cwd: sandbox,
+      equaxisLayers: settingsState.equaxisLayers,
+      piSettingsLayers: settingsState.piSettingsLayers,
+      done() {},
+      requestRender() {}
+    });
+    const modelsComp = createModelsCenterComponent({
+      ctx: { cwd: sandbox, ui: {} },
+      pi: {},
+      tui: { requestRender() {} },
+      done() {},
+      options: { cwd: sandbox, homeDir: path.join(sandbox, "home"), agentDir: path.join(sandbox, "home", ".equaxis", "agent"), env: {} }
+    });
+    const custComp = createCustomizeCenterComponent({
+      ctx: { cwd: sandbox, ui: {} },
+      pi: {},
+      tui: { requestRender() {} },
+      done() {},
+      options: { cwd: sandbox, homeDir: path.join(sandbox, "home") }
+    });
+    const paletteItems = buildCommandPaletteItems([]);
+
+    for (const w of [28, 34, 40]) {
+      const checks = [
+        ["help", renderEquaxisHelpOverlayLines({ width: w })],
+        ["theme-picker", renderThemePickerOverlayLines({ width: w })],
+        ["command-palette", renderCommandPaletteLines({ items: paletteItems, width: w })],
+        ["tui-quick", renderTuiQuickOverlayLines({ width: w })],
+        ["checkpoint", renderCheckpointPanelLines({ width: w }).lines],
+        ["memory", renderMemoryPanelLines({ width: w }).lines],
+        ["swarm", renderSwarmPanelLines({ width: w }).lines],
+        ["session-search", renderSessionSearchPanelLines({ width: w }).lines],
+        ["export", renderExportOverlayLines({ width: w })],
+        ["settings-center", settingsComp.render(w)],
+        ["models-center", modelsComp.render(w)],
+        ["customize-center", custComp.render(w)]
+      ];
+      for (const [name, lines] of checks) {
+        assert.ok(lines.length >= 3, `${name} at width=${w} rendered too few lines`);
+        for (const line of lines) {
+          assert.ok(
+            visibleTuiWidth(line) <= w,
+            `${name} overflow at width=${w} (actual=${visibleTuiWidth(line)}): ${stripAnsi(line)}`
+          );
+        }
+      }
+    }
+  } finally {
+    if (prevEqxHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqxHome;
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+
+  // 3) 域术语文案与 7 档权限 / 7 大模型槽位一致
+  assert.match(SLASH_ZH_DESC_MAP.models, /7 大功能槽位/);
+  assert.match(SLASH_ZH_DESC_MAP.mode, /7 档/);
+  assert.match(WORKBENCH_COMMAND_ENTRIES.find((e) => e.id === "mode")?.descriptionZh ?? "", /7 档/);
+  const helpText = stripAnsi(renderEquaxisHelpOverlayLines({ width: 78 }).join("\n"));
+  assert.match(helpText, /7 槽位/);
+  assert.match(helpText, /7 档权限/);
+});

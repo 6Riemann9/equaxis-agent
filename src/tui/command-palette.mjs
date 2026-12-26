@@ -28,7 +28,7 @@ export const WORKBENCH_COMMAND_ENTRIES = Object.freeze([
   { id: "theme", primaryName: "theme", fallbackCommands: ["equaxis-theme"], aliases: ["equaxis-theme"], titleZh: "外观与主题", command: "/theme", descriptionZh: "6 套桌面同源高定皮肤实时预览切换", shortcut: "", keywords: "theme skin 主题 皮肤 外观 配色" },
   { id: "tui", primaryName: "tui", fallbackCommands: ["equaxis-tui"], aliases: ["equaxis-tui"], titleZh: "TUI 界面快捷开关", command: "/tui", descriptionZh: "切换标准圆角/极简无框与工具卡片开关", shortcut: "", keywords: "tui style minimal rounded 工具卡片 界面" },
   { id: "customize", primaryName: "customize", fallbackCommands: ["skills"], aliases: [], titleZh: "扩展与生态", command: "/customize", descriptionZh: "管理扩展插件、技能、连接器与 Hooks", shortcut: "", keywords: "customize plugins skills mcp hooks 扩展 技能" },
-  { id: "mode", primaryName: "mode", fallbackCommands: ["equaxis-mode"], aliases: ["equaxis-mode"], titleZh: "权限模式", command: "/mode", descriptionZh: "6 档审批与沙箱安全边界快速切换", shortcut: "", keywords: "mode permission enforce plan bypass 权限 模式" },
+  { id: "mode", primaryName: "mode", fallbackCommands: ["equaxis-mode"], aliases: ["equaxis-mode"], titleZh: "权限模式", command: "/mode", descriptionZh: "7 档审批与沙箱安全边界快速切换", shortcut: "", keywords: "mode permission enforce plan bypass 权限 模式" },
   { id: "swarm", primaryName: "swarm", fallbackCommands: [], aliases: [], titleZh: "Swarm 蜂巢看板", command: "/swarm", descriptionZh: "查看多智能体名册、状态与公共消息板", shortcut: "", keywords: "swarm agent worker board 蜂巢 多智能体" },
   { id: "memory", primaryName: "memory", fallbackCommands: [], aliases: [], titleZh: "记忆与知识", command: "/memory", descriptionZh: "检索项目笔记、Wiki 与长期记忆归并", shortcut: "", keywords: "memory wiki dream notes 记忆 知识" },
   { id: "tasks", primaryName: "tasks", fallbackCommands: [], aliases: [], titleZh: "任务清单", command: "/tasks", descriptionZh: "查看结构化任务进度条与依赖 DAG", shortcut: "", keywords: "tasks todo plan checklist 任务 清单" },
@@ -146,8 +146,8 @@ export function renderCommandPaletteLines({
   theme
 } = {}) {
   const t = defaultThemeAdapter(theme);
-  const safeWidth = Math.max(44, Math.floor(width));
-  const innerWidth = safeWidth - 4;
+  const safeWidth = Math.max(16, Math.floor(width));
+  const innerWidth = Math.max(1, safeWidth - 4);
   const rows = [];
   const searchLine = Array.isArray(inputLines) && inputLines.length > 0 ? inputLines[0] : `${t.fg("accent", "⌕ ")} ${query}`;
   rows.push(fitOverlayWidth(searchLine, innerWidth));
@@ -249,8 +249,8 @@ export async function openCommandPaletteOverlay(ctx, pi) {
         },
         handleMouse: (event) => (event.type === "wheel" ? (move((event.wheelDelta ?? 0) < 0 ? -1 : 1), { handled: true }) : undefined),
         render(width) {
-          const boxWidth = Math.min(Math.max(44, width), 76);
-          const inputLines = searchInput.render(Math.max(16, boxWidth - 4));
+          const boxWidth = Math.min(Math.max(16, Math.floor(width)), 76);
+          const inputLines = searchInput.render(Math.max(8, boxWidth - 4));
           return renderCommandPaletteLines({ items: filtered, selectedIndex, maxListRows: 13, query: searchInput.getValue(), inputLines, width: boxWidth, theme: ctx.ui.theme ?? theme });
         }
       };
@@ -333,8 +333,8 @@ export function persistEquaxisUiPatch(cwd, patch = {}) {
 /** 渲染 `/tui` 外观快捷开关浮层行数组（供测试与实时渲染共用）。 */
 export function renderTuiQuickOverlayLines({ style = "rounded", toolCards = true, themeName = "", externalCount = 0, selectedIndex = 0, message = "", width = 66, theme } = {}) {
   const t = defaultThemeAdapter(theme);
-  const safeWidth = Math.max(44, Math.floor(width));
-  const innerWidth = safeWidth - 4;
+  const safeWidth = Math.max(16, Math.floor(width));
+  const innerWidth = Math.max(1, safeWidth - 4);
   const styleLabel = style === "minimal" ? t.fg("warning", "极简无框 (minimal)") : t.fg("accent", "标准圆角 (rounded)");
   const rows = [
     { text: `${t.fg("text", "界面视觉风格")} ${t.fg("dim", "(Enter / Space 切换)")}`, rightText: styleLabel },
