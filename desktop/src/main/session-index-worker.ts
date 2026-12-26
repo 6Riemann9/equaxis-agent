@@ -66,7 +66,7 @@ function flushDirtyFiles(): void {
   const batch = [...dirtyFiles];
   dirtyFiles.clear();
   try {
-    const { stats } = store.syncSessionFiles(batch);
+    const { stats } = store.syncSessionFiles(batch, { includeRecords: false });
     parentPort?.postMessage({ type: "synced", stats });
   } catch (err) {
     console.warn(
@@ -141,7 +141,9 @@ function handleRequest(msg: WorkerRequestMessage): unknown {
       return stats;
     }
     case "syncFiles": {
-      return store.syncSessionFiles(Array.isArray(msg.filePaths) ? msg.filePaths : []).stats;
+      return store.syncSessionFiles(Array.isArray(msg.filePaths) ? msg.filePaths : [], {
+        includeRecords: false
+      }).stats;
     }
     case "watchStart": {
       stopWatchers();

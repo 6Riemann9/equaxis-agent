@@ -307,7 +307,7 @@ export class SessionIndexService {
     }
     this.mode = "fallback";
     await new Promise<void>((resolve) => setImmediate(resolve));
-    return this.getStore().syncSessionFiles(filePaths).stats;
+    return this.getStore().syncSessionFiles(filePaths, { includeRecords: false }).stats;
   }
 
   /** 启动后台目录监听（500ms 防抖合批）与非阻塞初始全量同步 */

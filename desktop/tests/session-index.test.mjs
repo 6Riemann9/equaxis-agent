@@ -52,7 +52,7 @@ async function compileModulesForTest() {
 }
 
 const { sessionIndexMod, projectsServiceMod } = await compileModulesForTest();
-const { SessionIndexStore, loadNodeSqliteModule } = sessionIndexMod;
+const { SessionIndexStore, loadNodeSqliteModule, parsePiSessionFile } = sessionIndexMod;
 const {
   buildGlobalSessionEntries,
   deleteSessionFileSafe,
@@ -990,4 +990,204 @@ test("FTS5 检索对 NUL 控制符、畸形语法安全降级不崩溃，且按�
   assert.deepEqual(store.searchIndexedSessions({ query: "hello\u0000world" }), []);
   assert.deepEqual(store.searchIndexedSessions({ query: 'unmatched"quote\u0000' }), []);
   assert.deepEqual(store.searchIndexedSessions({ query: "NEAR(a b" }), []);
+});
+
+test("parsePiSessionFile 对 12MiB 单行 base64 JSONL 避免 O(N^2) 拼接，并在非法文件头首行即早停 (#127.1)", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-jsonl-huge-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 40 }));
+
+  const hugeFile = path.join(root, "huge-base64.jsonl");
+  const header = JSON.stringify({
+    type: "session",
+    version: 3,
+    id: "sess-huge-12mb",
+    timestamp: "2026-12-05T10:00:00.000Z",
+    cwd: "/repo/vision"
+  });
+  const hugeLine = JSON.stringify({
+    type: "message",
+    id: "m-img-1",
+    timestamp: "2026-12-05T10:01:00.000Z",
+    message: {
+      role: "user",
+      content: [
+        { type: "text", text: "请分析这张 12MB 架构截图" },
+        { type: "image", mimeType: "image/png", data: "A".repeat(12 * 1024 * 1024) }
+      ],
+      timestamp: 1_764_928_860_000
+    }
+  });
+  const followUpLine = JSON.stringify({
+    type: "message",
+    id: "m-follow-2",
+    timestamp: "2026-12-05T10:02:00.000Z",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "截图分析完成 followup_marker_after_blob" }],
+      timestamp: 1_764_928_920_000
+    }
+  });
+  fs.writeFileSync(hugeFile, `${header}\n${hugeLine}\n${followUpLine}\n`, "utf8");
+
+  const t0 = performance.now();
+  const parsed = parsePiSessionFile(hugeFile);
+  const elapsedMs = performance.now() - t0;
+
+  assert.ok(parsed, "含 12MiB base64 单行的合法会话文件应成功提取索引");
+  assert.equal(parsed.id, "sess-huge-12mb");
+  assert.equal(parsed.messageCount, 2, "超长单行与其后的正常消息均应准确计数");
+  assert.equal(parsed.firstMessage, "请分析这张 12MB 架构截图");
+  assert.match(parsed.searchText, /followup_marker_after_blob/);
+  assert.ok(elapsedMs < 200, `12MiB 单行流式解析耗时过高: ${elapsedMs.toFixed(1)}ms`);
+
+  // 非法文件头后跟 5MiB 噪声：首行即返回 false 中止扫描
+  const invalidFile = path.join(root, "invalid-header-5mb.jsonl");
+  fs.writeFileSync(invalidFile, `{"type":"not_session"}\n${"{\"noise\":\"1\"}\n".repeat(350_000)}`, "utf8");
+  const t1 = performance.now();
+  const invalidRes = parsePiSessionFile(invalidFile);
+  const invalidElapsedMs = performance.now() - t1;
+  assert.equal(invalidRes, null);
+  assert.ok(invalidElapsedMs < 50, `非法文件头应首行早停，实测 ${invalidElapsedMs.toFixed(1)}ms`);
+});
+
+test("extractMatchSnippet 保证 UTF-16 代理对完整不劈裂且修正 Unicode 大小写展开偏移漂移 (#127.4)", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-snippet-utf16-"));
+  const store = new SessionIndexStore({ dbPath: path.join(root, "snippet.sqlite") });
+  t.after(() => {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 40 });
+  });
+
+  const ts = "2026-12-06T08:00:00.000Z";
+  store.upsertRecordsBatch([
+    {
+      id: "sess-emoji-match",
+      path: path.join(root, "emoji-match.jsonl"),
+      cwd: path.join(root, "p"),
+      name: "Emoji 命中窗口测试",
+      firstMessage: `${"🔥".repeat(80)} TARGET_ANCHOR ${"🚀".repeat(80)}`,
+      messageCount: 1,
+      createdAt: ts,
+      modifiedAt: ts,
+      fileSizeBytes: 512,
+      mtimeMs: Date.parse(ts),
+      searchText: `${"🔥".repeat(80)} TARGET_ANCHOR ${"🚀".repeat(80)}`
+    },
+    {
+      id: "sess-emoji-fallback",
+      path: path.join(root, "emoji-fallback.jsonl"),
+      cwd: path.join(root, "p"),
+      name: "fallback_emoji_case",
+      firstMessage: "🔥".repeat(100),
+      messageCount: 1,
+      createdAt: ts,
+      modifiedAt: ts,
+      fileSizeBytes: 512,
+      mtimeMs: Date.parse(ts),
+      searchText: `fallback_emoji_case ${"🔥".repeat(100)}`
+    },
+    {
+      id: "sess-turkish-i",
+      path: path.join(root, "turkish.jsonl"),
+      cwd: path.join(root, "p"),
+      name: "Turkish Case Expand",
+      firstMessage: `${"İ".repeat(90)} ISTANBUL_ANCHOR tail`,
+      messageCount: 1,
+      createdAt: ts,
+      modifiedAt: ts,
+      fileSizeBytes: 512,
+      mtimeMs: Date.parse(ts),
+      searchText: `${"İ".repeat(90)} ISTANBUL_ANCHOR tail`
+    }
+  ]);
+
+  const emojiHits = store.searchIndexedSessionsWithSnippets({ query: "TARGET_ANCHOR" });
+  assert.equal(emojiHits.length, 1);
+  assert.equal(emojiHits[0].snippet.isWellFormed(), true, "命中窗口切片不得劈裂 UTF-16 代理对");
+  assert.ok(emojiHits[0].snippet.includes("TARGET_ANCHOR"));
+
+  // 无查询词时走 fallback 截断（140 字符上限落在 137 奇数偏移，恰好切在 emoji 代理对中间）
+  const fallbackHits = store.searchIndexedSessionsWithSnippets({ query: "", limit: 10 });
+  const fallbackEmoji = fallbackHits.find((h) => h.record.id === "sess-emoji-fallback");
+  assert.ok(fallbackEmoji);
+  assert.equal(fallbackEmoji.snippet.isWellFormed(), true, "fallback 截断不得产生孤立代理码元");
+  assert.ok(fallbackEmoji.snippet.endsWith("..."));
+
+  // 90 个 "İ" 小写展开后多出 90 个码元：必须准确居中命中 ISTANBUL_ANCHOR 而非偏移错位
+  const turkishHits = store.searchIndexedSessionsWithSnippets({ query: "istanbul_anchor" });
+  assert.equal(turkishHits.length, 1);
+  assert.equal(turkishHits[0].snippet.isWellFormed(), true);
+  assert.ok(
+    turkishHits[0].snippet.includes("ISTANBUL_ANCHOR"),
+    `大小写展开字符前置时应精准定位目标词，实际 snippet=${turkishHits[0].snippet}`
+  );
+});
+
+test("SQLite 精确短词 LIKE 转义（%、_、\\）、时间/limit SQL 下推与分批 getByPaths 与 JSON 后端完全一致", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sql-parity-"));
+  const sqliteStore = new SessionIndexStore({ dbPath: path.join(root, "parity.sqlite") });
+  const jsonStore = new SessionIndexStore({
+    jsonFallbackPath: path.join(root, "parity.json"),
+    forceJsonFallback: true
+  });
+  t.after(() => {
+    sqliteStore.close();
+    jsonStore.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 40 });
+  });
+
+  const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+  const records = [];
+  for (let i = 0; i < 240; i += 1) {
+    const ts = new Date(baseMs + i * 60_000).toISOString();
+    records.push({
+      id: `p-${i}`,
+      path: path.join(root, "repo", `s-${i}.jsonl`),
+      cwd: i % 2 === 0 ? path.join(root, "repo-a") : path.join(root, "repo-b"),
+      name: i === 5 ? "Rate 100% done" : i === 6 ? "Rate 1000 done" : i === 7 ? "a_b literal" : i === 8 ? "qZb other" : `Task ${i}`,
+      firstMessage: i === 9 ? "Win path C:\\z\\k" : `Prompt ${i}`,
+      messageCount: 1,
+      createdAt: ts,
+      modifiedAt: ts,
+      fileSizeBytes: 256,
+      mtimeMs: baseMs + i * 60_000,
+      searchText: i === 5 ? "100% rate" : i === 6 ? "1000 rate" : i === 7 ? "a_b literal" : i === 8 ? "qZb other" : i === 9 ? "C:\\z\\k" : `body ${i}`
+    });
+  }
+  sqliteStore.upsertRecordsBatch(records);
+  jsonStore.upsertRecordsBatch(records);
+
+  // 短词（<3 字符）或含 LIKE 通配符转义：% / _ / \ 均按字面匹配，且双后端结果严格一致
+  for (const q of ["%", "a_", "10", "\\z", "QZ"]) {
+    const sqIds = sqliteStore.searchIndexedSessions({ query: q }).map((r) => r.id);
+    const jsIds = jsonStore.searchIndexedSessions({ query: q }).map((r) => r.id);
+    assert.deepEqual(sqIds, jsIds, `query="${q}" 双后端结果应完全一致`);
+  }
+  assert.deepEqual(
+    sqliteStore.searchIndexedSessions({ query: "a_" }).map((r) => r.id),
+    ["p-7"],
+    "下划线 _ 必须按字面转义，不得误命中非下划线文本"
+  );
+  assert.deepEqual(
+    sqliteStore.searchIndexedSessions({ query: "QZ" }).map((r) => r.id),
+    ["p-8"],
+    "ASCII 短词大小写不敏感 LIKE 必须命中 qZb"
+  );
+
+  // listIndexedSessions SQL 下推（cwd + fromMs + toMs + limit）双后端严格一致
+  const listOpts = {
+    cwd: path.join(root, "repo-a"),
+    fromMs: baseMs + 50 * 60_000,
+    toMs: baseMs + 150 * 60_000,
+    limit: 12
+  };
+  assert.deepEqual(
+    sqliteStore.listIndexedSessions(listOpts).map((r) => r.id),
+    jsonStore.listIndexedSessions(listOpts).map((r) => r.id)
+  );
+
+  // 超过单批 200 上限的 getByPaths 分片 IN 查询返回全部 240 条记录
+  const allPaths = records.map((r) => r.path);
+  const byPaths = sqliteStore.getByPaths(allPaths);
+  assert.equal(byPaths.size, 240);
 });

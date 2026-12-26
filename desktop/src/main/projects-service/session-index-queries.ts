@@ -69,6 +69,7 @@ export function buildGlobalSessionEntries(params: {
   sessionIndex?: SessionIndexStore;
   indexDbPath?: string;
   skipIndexSync?: boolean;
+  preloadedIndexedByPathKey?: ReadonlyMap<string, IndexedSessionRecord>;
   query?: string;
   filter?: "all" | "unassigned" | "archived";
   limit?: number;
@@ -79,15 +80,19 @@ export function buildGlobalSessionEntries(params: {
     projectByPath.set(normalizePathForCompare(project.path), project);
   }
 
-  const sessionPaths = params.sessions
-    .map((s) => s.path)
-    .filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+  const sessionPaths = params.preloadedIndexedByPathKey
+    ? []
+    : params.sessions
+        .map((s) => s.path)
+        .filter((p): p is string => typeof p === "string" && p.trim().length > 0);
 
   let ephemeralStore: SessionIndexStore | null = null;
   let activeStore: SessionIndexStore | null =
-    params.sessionIndex && !params.sessionIndex.isClosed() ? params.sessionIndex : null;
+    !params.preloadedIndexedByPathKey && params.sessionIndex && !params.sessionIndex.isClosed()
+      ? params.sessionIndex
+      : null;
 
-  if (!activeStore && sessionPaths.length > 0) {
+  if (!params.preloadedIndexedByPathKey && !activeStore && sessionPaths.length > 0) {
     const resolvedDbPath =
       params.indexDbPath?.trim() ||
       (params.scratchSessionsDir &&
@@ -101,11 +106,13 @@ export function buildGlobalSessionEntries(params: {
   }
 
   try {
-    const indexedByPathKey = activeStore
-      ? params.skipIndexSync
-        ? activeStore.getByPaths(sessionPaths)
-        : activeStore.syncSessionFiles(sessionPaths).recordsByPathKey
-      : new Map<string, IndexedSessionRecord>();
+    const indexedByPathKey = params.preloadedIndexedByPathKey
+      ? params.preloadedIndexedByPathKey
+      : activeStore
+        ? params.skipIndexSync
+          ? activeStore.getByPaths(sessionPaths)
+          : activeStore.syncSessionFiles(sessionPaths).recordsByPathKey
+        : new Map<string, IndexedSessionRecord>();
 
     const cwdExistsCache = new Map<string, boolean>();
     const enrichedWithSearch: Array<{ entry: GlobalSessionEntry; searchText: string }> = [];
@@ -184,8 +191,14 @@ export function buildGlobalSessionEntries(params: {
       const terms = q.split(/\s+/).filter(Boolean);
       if (terms.length > 0) {
         filtered = filtered.filter(({ entry, searchText }) => {
-          const haystack = `${entry.name} ${entry.customName ?? ""} ${entry.firstMessage} ${entry.cwd} ${entry.registeredProjectName ?? ""} ${entry.id} ${searchText}`.toLowerCase();
-          return terms.every((term) => haystack.includes(term));
+          const smallHaystack = `${entry.name} ${entry.customName ?? ""} ${entry.firstMessage} ${entry.cwd} ${entry.registeredProjectName ?? ""} ${entry.id}`.toLowerCase();
+          let searchLower: string | null = null;
+          for (const term of terms) {
+            if (smallHaystack.includes(term)) continue;
+            if (searchLower === null) searchLower = searchText.toLowerCase();
+            if (!searchLower.includes(term)) return false;
+          }
+          return true;
         });
       }
     }
@@ -248,21 +261,34 @@ export function queryIndexedGlobalSessions(params: {
   const canPreFilterInIndex =
     Boolean(trimmedQuery) &&
     !hasAnyQueryTermInMetadata(trimmedQuery, params.registeredProjects, params.sessionMeta);
+  const canPushLimitToIndex =
+    (!params.filter || params.filter === "all") &&
+    (!trimmedQuery || canPreFilterInIndex);
+  const sqlLimit =
+    canPushLimitToIndex && typeof params.limit === "number" && Number.isFinite(params.limit) && params.limit > 0
+      ? Math.floor(params.limit)
+      : undefined;
 
   const indexedRecords = canPreFilterInIndex
     ? params.sessionIndex.searchIndexedSessions({
         query: trimmedQuery,
         cwd: params.cwd,
         fromMs: params.fromMs,
-        toMs: params.toMs
+        toMs: params.toMs,
+        ...(sqlLimit !== undefined ? { limit: sqlLimit } : {})
       })
     : params.sessionIndex.listIndexedSessions({
         cwd: params.cwd,
         fromMs: params.fromMs,
-        toMs: params.toMs
+        toMs: params.toMs,
+        ...(sqlLimit !== undefined ? { limit: sqlLimit } : {})
       });
 
-  const sessions = indexedRecords.map((rec) => indexedSessionToDesktopInfo(rec));
+  const preloadedIndexedByPathKey = new Map<string, IndexedSessionRecord>();
+  const sessions = indexedRecords.map((rec) => {
+    preloadedIndexedByPathKey.set(normalizeIndexPathKey(rec.path), rec);
+    return indexedSessionToDesktopInfo(rec);
+  });
   return buildGlobalSessionEntries({
     sessions,
     registeredProjects: params.registeredProjects,
@@ -270,6 +296,7 @@ export function queryIndexedGlobalSessions(params: {
     scratchSessionsDir: params.scratchSessionsDir,
     sessionIndex: params.sessionIndex,
     skipIndexSync: true,
+    preloadedIndexedByPathKey,
     query: trimmedQuery || undefined,
     filter: params.filter,
     limit: params.limit

@@ -25,7 +25,7 @@ const preparedStmtCache = new WeakMap<
   Map<string, ReturnType<SqliteDatabaseSync["prepare"]>>
 >();
 
-function getCachedStatement(db: SqliteDatabaseSync, sql: string) {
+export function getCachedStatement(db: SqliteDatabaseSync, sql: string) {
   let perDb = preparedStmtCache.get(db);
   if (!perDb) {
     perDb = new Map();
@@ -34,7 +34,7 @@ function getCachedStatement(db: SqliteDatabaseSync, sql: string) {
   let stmt = perDb.get(sql);
   if (!stmt) {
     stmt = db.prepare(sql);
-    if (perDb.size < 64) {
+    if (perDb.size < 128) {
       perDb.set(sql, stmt);
     }
   }
@@ -67,6 +67,8 @@ function createCoreTables(db: SqliteDatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_session_index_cwd_key ON session_index(cwd_key);
     CREATE INDEX IF NOT EXISTS idx_session_index_modified_ms ON session_index(modified_ms DESC);
+    CREATE INDEX IF NOT EXISTS idx_session_index_modified_path ON session_index(modified_ms DESC, path ASC);
+    CREATE INDEX IF NOT EXISTS idx_session_index_cwd_modified_path ON session_index(cwd_key, modified_ms DESC, path ASC);
     CREATE INDEX IF NOT EXISTS idx_session_index_id ON session_index(id);
   `);
 }
@@ -165,6 +167,39 @@ export function buildFtsTrigramQuery(terms: string[]): {
   };
 }
 
+function escapeLikePattern(term: string): string {
+  return `%${term.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_")}%`;
+}
+
+function appendTermColumnPredicate(
+  rawTerm: string,
+  clauses: string[],
+  params: SqliteParamValue[]
+): boolean {
+  if (rawTerm.includes("\0")) {
+    // NUL 控制字符在会话正文中不可能出现，安全返回空集避免 SQLite C 字符串截断或崩溃
+    return false;
+  }
+  const trimmed = rawTerm.trim();
+  if (!trimmed) return true;
+  // 按列短路匹配（小字段优先于 64KB search_text），避免每行拼接并 lower 整段 64KB 文本：
+  // - 纯无大小写字符（CJK/数字/符号）直接用零分配 instr(col, ?)；
+  // - 含 ASCII 字母时用 SQLite 原生大小写不敏感 LIKE ... ESCAPE '\' 实现原地扫描。
+  if (trimmed.toLowerCase() === trimmed.toUpperCase()) {
+    clauses.push(
+      "(instr(s.name, ?) > 0 OR instr(s.first_message, ?) > 0 OR instr(s.cwd, ?) > 0 OR instr(s.id, ?) > 0 OR instr(s.search_text, ?) > 0)"
+    );
+    params.push(trimmed, trimmed, trimmed, trimmed, trimmed);
+  } else {
+    const pattern = escapeLikePattern(trimmed);
+    clauses.push(
+      "(s.name LIKE ? ESCAPE '\\' OR s.first_message LIKE ? ESCAPE '\\' OR s.cwd LIKE ? ESCAPE '\\' OR s.id LIKE ? ESCAPE '\\' OR s.search_text LIKE ? ESCAPE '\\')"
+    );
+    params.push(pattern, pattern, pattern, pattern, pattern);
+  }
+  return true;
+}
+
 function buildPlainTableQuery<TRecord>(
   db: SqliteDatabaseSync,
   options: {
@@ -191,16 +226,9 @@ function buildPlainTableQuery<TRecord>(
     params.push(options.toMs);
   }
   for (const rawTerm of options.terms) {
-    if (rawTerm.includes("\0")) {
-      // NUL 控制字符在会话正文中不可能出现，安全返回空集避免 SQLite C 字符串截断或崩溃
+    if (!appendTermColumnPredicate(rawTerm, clauses, params)) {
       return [];
     }
-    const lower = rawTerm.trim().toLowerCase();
-    if (!lower) continue;
-    clauses.push(
-      "instr(lower(s.name || char(10) || s.first_message || char(10) || s.search_text || char(10) || s.cwd || char(10) || s.id), ?) > 0"
-    );
-    params.push(lower);
   }
   const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   const sql = `
@@ -263,11 +291,9 @@ export function querySqliteSessionsFts<TRecord>(
     params.push(options.toMs);
   }
   for (const shortTerm of shortTerms) {
-    const lower = shortTerm.toLowerCase();
-    clauses.push(
-      "instr(lower(s.name || char(10) || s.first_message || char(10) || s.search_text || char(10) || s.cwd || char(10) || s.id), ?) > 0"
-    );
-    params.push(lower);
+    if (!appendTermColumnPredicate(shortTerm, clauses, params)) {
+      return [];
+    }
   }
 
   const whereClause = `WHERE ${clauses.join(" AND ")}`;
@@ -277,6 +303,8 @@ export function querySqliteSessionsFts<TRecord>(
     !(typeof options.fromMs === "number" && Number.isFinite(options.fromMs)) &&
     !(typeof options.toMs === "number" && Number.isFinite(options.toMs)) &&
     shortTerms.length === 0;
+  // 两段式 CTE：排序临时 B-Tree 仅携带 rowid / bm25 / modified_ms 轻量标量，
+  // 截断 LIMIT 后再回表取 64KB search_text，消除带过滤条件时的巨型排序拷贝。
   const sql = ftsOnly
     ? `
       WITH fts_hits AS (
@@ -289,14 +317,21 @@ export function querySqliteSessionsFts<TRecord>(
       SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
       FROM fts_hits
       JOIN session_index s ON s.rowid = fts_hits.rowid
+      ORDER BY fts_hits.fts_rank ASC, fts_hits.rowid DESC
     `
     : `
+      WITH ranked AS (
+        SELECT s.rowid, bm25(session_index_fts, 10.0, 6.0, 2.0, 1.0, 1.0) AS fts_rank, s.modified_ms
+        FROM session_index_fts
+        JOIN session_index s ON s.rowid = session_index_fts.rowid
+        ${whereClause}
+        ORDER BY fts_rank ASC, s.modified_ms DESC
+        LIMIT ?
+      )
       SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
-      FROM session_index_fts
-      JOIN session_index s ON s.rowid = session_index_fts.rowid
-      ${whereClause}
-      ORDER BY bm25(session_index_fts, 10.0, 6.0, 2.0, 1.0, 1.0) ASC, s.modified_ms DESC
-      LIMIT ?
+      FROM ranked
+      JOIN session_index s ON s.rowid = ranked.rowid
+      ORDER BY ranked.fts_rank ASC, ranked.modified_ms DESC
     `;
 
   try {
@@ -313,6 +348,7 @@ export function querySqliteSessionsFts<TRecord>(
         rowToRecord: options.rowToRecord
       });
     } catch {
+      // catch-ok: 降级查询仍失败时返回空集，保障检索接口不抛未捕获异常
       return [];
     }
   }
@@ -353,10 +389,30 @@ export function scoreAndRankIndexedRecords<
     const firstLower = rec.firstMessage.toLowerCase();
     const cwdLower = rec.cwd.toLowerCase();
     const idLower = rec.id.toLowerCase();
-    const searchLower = rec.searchText.toLowerCase();
-    const combined = `${nameLower}\n${firstLower}\n${cwdLower}\n${idLower}\n${searchLower}`;
-    if (!terms.every((t) => combined.includes(t))) continue;
+    let searchLower: string | null = null;
+    let allMatched = true;
+    for (const term of terms) {
+      if (
+        nameLower.includes(term) ||
+        firstLower.includes(term) ||
+        cwdLower.includes(term) ||
+        idLower.includes(term)
+      ) {
+        continue;
+      }
+      if (searchLower === null) {
+        searchLower = rec.searchText.toLowerCase();
+      }
+      if (!searchLower.includes(term)) {
+        allMatched = false;
+        break;
+      }
+    }
+    if (!allMatched) continue;
 
+    if (searchLower === null) {
+      searchLower = rec.searchText.toLowerCase();
+    }
     let score = 0;
     if (nameLower.includes(normalized)) score += 100;
     if (firstLower.includes(normalized)) score += 80;
@@ -375,6 +431,102 @@ export function scoreAndRankIndexedRecords<
     return a.record.path.localeCompare(b.record.path);
   });
   return scored.map(({ record, score }) => ({ record, score }));
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/**
+ * 按 UTF-16 代理对安全边界切片，避免在 emoji / 扩展汉字等双码元字符中间截断导致 lone surrogate。
+ */
+function sliceUtf16Safe(
+  text: string,
+  start: number,
+  end: number,
+  expandStart: boolean = true
+): { slice: string; start: number; end: number } {
+  let safeStart = Math.max(0, Math.min(text.length, start));
+  let safeEnd = Math.max(safeStart, Math.min(text.length, end));
+  if (
+    safeStart > 0 &&
+    safeStart < text.length &&
+    isLowSurrogate(text.charCodeAt(safeStart)) &&
+    isHighSurrogate(text.charCodeAt(safeStart - 1))
+  ) {
+    safeStart = expandStart ? safeStart - 1 : safeStart + 1;
+  }
+  if (
+    safeEnd > safeStart &&
+    safeEnd < text.length &&
+    isHighSurrogate(text.charCodeAt(safeEnd - 1)) &&
+    isLowSurrogate(text.charCodeAt(safeEnd))
+  ) {
+    safeEnd -= 1;
+  }
+  if (safeEnd <= safeStart) {
+    return { slice: "", start: safeStart, end: safeStart };
+  }
+  return { slice: text.slice(safeStart, safeEnd), start: safeStart, end: safeEnd };
+}
+
+/**
+ * 大小写不敏感查找首个命中词的原串 UTF-16 区间；兼容如 "İ" -> "i\u0307" 的 Unicode 长度展开。
+ */
+function findCaseInsensitiveSpan(
+  text: string,
+  terms: readonly string[]
+): { start: number; length: number } | null {
+  if (terms.length === 0) return null;
+  const lower = text.toLowerCase();
+  if (lower.length === text.length) {
+    let bestIdx = -1;
+    let bestLen = 0;
+    for (const term of terms) {
+      const idx = lower.indexOf(term);
+      if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+        bestIdx = idx;
+        bestLen = term.length;
+      }
+    }
+    return bestIdx !== -1 ? { start: bestIdx, length: bestLen } : null;
+  }
+
+  let loweredText = "";
+  const lowerToOrigStart: number[] = [];
+  const lowerToOrigEnd: number[] = [];
+  for (let origIdx = 0; origIdx < text.length; ) {
+    const cp = text.codePointAt(origIdx) ?? 0;
+    const charLen = cp > 0xffff ? 2 : 1;
+    const low = text.slice(origIdx, origIdx + charLen).toLowerCase();
+    for (let j = 0; j < low.length; j += 1) {
+      lowerToOrigStart.push(origIdx);
+      lowerToOrigEnd.push(origIdx + charLen);
+    }
+    loweredText += low;
+    origIdx += charLen;
+  }
+
+  let bestLowerIdx = -1;
+  let bestTermLen = 0;
+  for (const term of terms) {
+    const idx = loweredText.indexOf(term);
+    if (idx !== -1 && (bestLowerIdx === -1 || idx < bestLowerIdx)) {
+      bestLowerIdx = idx;
+      bestTermLen = term.length;
+    }
+  }
+  if (bestLowerIdx === -1) return null;
+  const origStart = lowerToOrigStart[bestLowerIdx] ?? 0;
+  const origEnd =
+    bestTermLen > 0
+      ? (lowerToOrigEnd[bestLowerIdx + bestTermLen - 1] ?? text.length)
+      : origStart;
+  return { start: origStart, length: Math.max(0, origEnd - origStart) };
 }
 
 /**
@@ -416,31 +568,26 @@ export function extractMatchSnippet(
     // Mask before extracting a window, which could otherwise expose a token suffix.
     const text = redactSessionPreview(raw);
     if (!text) continue;
-    const lower = text.toLowerCase();
-    let bestIdx = -1;
-    let bestLen = 0;
-    for (const term of terms) {
-      const idx = lower.indexOf(term);
-      if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
-        bestIdx = idx;
-        bestLen = term.length;
-      }
-    }
-    if (bestIdx !== -1) {
-      const halfWindow = Math.max(24, Math.floor((maxLen - bestLen) / 2));
-      const start = Math.max(0, bestIdx - halfWindow);
-      const end = Math.min(text.length, bestIdx + bestLen + halfWindow);
+    const match = findCaseInsensitiveSpan(text, terms);
+    if (match) {
+      const halfWindow = Math.max(24, Math.floor((maxLen - match.length) / 2));
+      const rawStart = Math.max(0, match.start - halfWindow);
+      const rawEnd = Math.min(text.length, match.start + match.length + halfWindow);
+      const { slice, start, end } = sliceUtf16Safe(text, rawStart, rawEnd, true);
       const prefix = start > 0 ? "..." : "";
       const suffix = end < text.length ? "..." : "";
       return {
-        snippet: `${prefix}${text.slice(start, end).trim()}${suffix}`,
+        snippet: `${prefix}${slice.trim()}${suffix}`,
         matchedField: field
       };
     }
   }
 
   const fallback = redactSessionPreview(record.firstMessage || record.searchText || record.name).trim();
-  const sliced = fallback.length > maxLen ? `${fallback.slice(0, maxLen - 3)}...` : fallback;
+  const sliced =
+    fallback.length > maxLen
+      ? `${sliceUtf16Safe(fallback, 0, Math.max(0, maxLen - 3), false).slice}...`
+      : fallback;
   return {
     snippet: sliced,
     matchedField: record.firstMessage ? "firstMessage" : "searchText"
