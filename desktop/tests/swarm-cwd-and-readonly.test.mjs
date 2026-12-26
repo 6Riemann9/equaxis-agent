@@ -64,6 +64,7 @@ async function loadModules() {
           stdin: {
             contents: [
               'export * from "./src/main/desktop-runtime/swarm-ops.ts";',
+              'export * from "./src/main/swarm-event-normalizer.ts";',
               'export { WorkspaceAuthManager } from "./src/main/desktop-runtime/workspace-auth.ts";'
             ].join("\n"),
             resolveDir: desktopRoot,
@@ -480,4 +481,105 @@ test("Bug 7: appendSwarmBoardMessage 支持 autoSelect:false 且 swarm-slice 5 �
   await Promise.all([postP, modelP, killP, mergeP]);
   assert.equal(store.getState().swarmsById.sw1, undefined);
   assert.equal(store.getState().swarmError, null);
+});
+
+test("Defect 7 (TEAM-06): swarmWorktreeDiffOperation stays read-only without spawning .hub-cli-* & swarm-event-normalizer preserves ts/costUsd/maxCostUsd/recentBoard", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const os = await import("node:os");
+  const { resolveSwarmDir } = await import("../../src/swarm/board-store.mjs");
+  const { createRosterStore, createMemberRecord } = await import("../../src/swarm/roster-store.mjs");
+  const { createSwarmWorktree } = await import("../../src/swarm/worktree-ops.mjs");
+  const { main } = await loadModules();
+
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "eqx-diff-ro-"));
+  const repoDir = path.join(baseDir, "repo");
+  const scratchDir = path.join(baseDir, "scratch");
+  const isolatedHome = path.join(baseDir, "h");
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(scratchDir, { recursive: true });
+  fs.mkdirSync(isolatedHome, { recursive: true });
+
+  const prevHubEnv = process.env.EQUAXIS_HUB_STATE_DIR;
+  const prevEqHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = isolatedHome;
+  delete process.env.EQUAXIS_HUB_STATE_DIR;
+  t.after(() => {
+    if (prevHubEnv === undefined) delete process.env.EQUAXIS_HUB_STATE_DIR;
+    else process.env.EQUAXIS_HUB_STATE_DIR = prevHubEnv;
+    if (prevEqHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqHome;
+    fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, windowsHide: true });
+  execFileSync("git", ["config", "user.email", "ro@equaxis.local"], { cwd: repoDir, windowsHide: true });
+  execFileSync("git", ["config", "user.name", "RO Test"], { cwd: repoDir, windowsHide: true });
+  fs.writeFileSync(path.join(repoDir, "file.txt"), "hello\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: repoDir, windowsHide: true });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, windowsHide: true });
+
+  const wt = await createSwarmWorktree({ projectRoot: repoDir, swarmId: "ro1", memberName: "bee1" });
+  fs.writeFileSync(path.join(wt.worktreePath, "file.txt"), "hello world\n", "utf8");
+
+  const rosterStore = createRosterStore({ projectRoot: repoDir, swarmId: "ro1" });
+  rosterStore.upsertMember(createMemberRecord({
+    name: "bee1",
+    cwd: wt.worktreePath,
+    workspaceMode: "worktree",
+    worktreeId: wt.worktreeId,
+    worktreePath: wt.worktreePath,
+    worktreeBranch: wt.branch,
+    state: "waiting"
+  }));
+
+  const workspaceAuth = new main.WorkspaceAuthManager({
+    defaultCwd: repoDir,
+    projectsFile: path.join(baseDir, "projects.json"),
+    scratchSessionsDir: scratchDir
+  });
+  workspaceAuth.authorizeDirectoryOnly(repoDir);
+  const clientPool = new Map();
+  t.after(async () => {
+    await main.disposeSwarmClients(clientPool).catch(() => null);
+  });
+  const swarmCtx = {
+    repoRoot,
+    defaultCwd: repoDir,
+    nativeClient: { isAvailable: () => false },
+    workspaceAuth,
+    clientPool
+  };
+
+  const diffRes = await main.swarmWorktreeDiffOperation(swarmCtx, { cwd: repoDir, swarmId: "ro1", workerName: "bee1" });
+  assert.equal(diffRes.ok, true);
+  assert.equal(diffRes.files.length, 1);
+  assert.equal(diffRes.files[0].path, "file.txt");
+
+  const swarmsDir = path.dirname(resolveSwarmDir(repoDir, "ro1"));
+  const hubDirs = fs.existsSync(swarmsDir)
+    ? fs.readdirSync(swarmsDir).filter((entry) => entry.startsWith(".hub-cli-"))
+    : [];
+  assert.deepEqual(hubDirs, [], "read-only swarmWorktreeDiffOperation must not spawn .hub-cli-* daemon");
+  assert.equal(clientPool.size, 0, "read-only swarmWorktreeDiffOperation must not leave a client in clientPool");
+
+  // (b) swarm-event-normalizer preserves ts, costUsd, maxCostUsd, recentBoard
+  const boardNorm = main.normalizeSwarmBoardMessage(
+    { seq: 5, swarmId: "ro1", agent: "bee1", text: "hi", ts: "2026-12-01T10:20:30.000Z" },
+    "ro1"
+  );
+  assert.equal(boardNorm?.message.createdAt, "2026-12-01T10:20:30.000Z");
+
+  const ovNorm = main.normalizeSwarmOverviewSnapshot(
+    {
+      swarmId: "ro1",
+      maxCostUsd: 3.5,
+      workers: [{ name: "bee1", state: "waiting", costUsd: 0.42 }],
+      recentBoard: [{ seq: 1, swarmId: "ro1", agent: "bee1", text: "done", ts: "2026-12-01T10:21:00.000Z" }]
+    },
+    "sess-1"
+  );
+  assert.equal(ovNorm?.budgetUsd, 3.5);
+  assert.equal(ovNorm?.workers[0]?.totalCostUsd, 0.42);
+  assert.equal(ovNorm?.board?.length, 1);
+  assert.equal(ovNorm?.board?.[0]?.createdAt, "2026-12-01T10:21:00.000Z");
 });

@@ -108,7 +108,8 @@ function normalizeSwarmWorker(raw: unknown, fallbackIso: string): SwarmWorkerCar
     ["lastSeq", true],
     ["totalCostUsd", false]
   ] as const) {
-    const val = numOpt(raw[k], intOnly);
+    const rawVal = k === "totalCostUsd" ? (raw.totalCostUsd ?? raw.costUsd) : raw[k];
+    const val = numOpt(rawVal, intOnly);
     if (val !== undefined) (card as unknown as Record<string, number>)[k] = val;
   }
   if (raw.updatedAt !== undefined) card.updatedAt = normalizeIso(raw.updatedAt, fallbackIso);
@@ -164,7 +165,7 @@ export function normalizeSwarmBoardMessage(
   const swarmId = sanitizeText(source.swarmId ?? rawPayload.swarmId, 128, true) || fallbackSessionId || "default";
   const mentions = normalizeStringArray(source.mentions, 64);
   const msgKind = strOpt(source.msgKind ?? source.kind, 64);
-  const createdAt = normalizeIso(source.createdAt ?? rawPayload.createdAt, new Date().toISOString());
+  const createdAt = normalizeIso(source.createdAt ?? source.ts ?? rawPayload.createdAt ?? rawPayload.ts, new Date().toISOString());
   const time = sanitizeText(source.time, 64, true) || createdAt;
   return {
     swarmId,
@@ -204,10 +205,15 @@ export function normalizeSwarmOverviewSnapshot(
   }
 
   let board: SwarmBoardMessage[] | undefined;
-  if (Array.isArray(source.board)) {
+  const rawBoardList = Array.isArray(source.board)
+    ? source.board
+    : Array.isArray(source.recentBoard)
+      ? source.recentBoard
+      : null;
+  if (rawBoardList) {
     board = [];
     const seenSeq = new Set<number>();
-    for (const rawMsg of source.board) {
+    for (const rawMsg of rawBoardList) {
       if (board.length >= MAX_SWARM_BOARD_ITEMS) break;
       const normalized = normalizeSwarmBoardMessage(rawMsg, swarmId);
       if (normalized && !seenSeq.has(normalized.message.seq)) {
@@ -224,7 +230,7 @@ export function normalizeSwarmOverviewSnapshot(
   const cwd = strOpt(source.cwd, 512);
   const sessionId = strOpt(source.sessionId, 128) || fallbackSessionId || undefined;
   const totalCostUsd = numOpt(source.totalCostUsd);
-  const budgetUsd = numOpt(source.budgetUsd);
+  const budgetUsd = numOpt(source.budgetUsd ?? source.maxCostUsd);
   const plan = normalizeSwarmPlanDoc(source.plan, nowIso);
 
   return {

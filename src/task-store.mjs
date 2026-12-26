@@ -28,6 +28,16 @@ export const MAX_RECOMMENDED_TODOS = 12;
 export const TASK_STATUSES = TASK_ITEM_STATUSES;
 
 const VALID_STATUSES = new Set(TASK_STATUSES);
+const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
+const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function pauseSyncMs(ms) {
+  try {
+    Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
+  } catch {
+    // catch-ok: 环境不支持 Atomics.wait 时退化为无停顿重试
+  }
+}
 
 const nowIso = (now) => {
   const value = typeof now === "function" ? now() : now;
@@ -79,7 +89,15 @@ export function saveTaskGraph(filePath, graph) {
   const tmp = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
     fs.writeFileSync(tmp, `${JSON.stringify(graph, null, 2)}\n`, "utf8");
-    fs.renameSync(tmp, filePath);
+    for (let attempt = 1; attempt <= 6; attempt += 1) {
+      try {
+        fs.renameSync(tmp, filePath);
+        return filePath;
+      } catch (err) {
+        if (!WINDOWS_RETRY_CODES.has(err?.code) || attempt === 6) throw err;
+        pauseSyncMs(attempt * 8);
+      }
+    }
   } catch (err) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* catch-ok: 清理临时文件失败不影响主异常抛出 */ }
     throw err;
@@ -153,16 +171,41 @@ function normalizeBlockedBy(raw) {
 
 const effectiveOwner = (item) => (typeof item?.owner === "string" && item.owner.trim()) || DEFAULT_TASK_OWNER;
 
-function pauseStaleDependents(items,previous,ts) {
-  const before = new Map(previous.map(item=>[item.id,item]));
-  const reopened = new Set(items.filter(item=>item.acceptance?.result.status === "stale" &&
-    item.status !== "completed" && before.get(item.id)?.status === "completed").map(item=>item.id));
-  if (!reopened.size) return items;
-  return items.map(item=>{
+function pauseStaleDependents(items, previous, ts) {
+  const before = new Map(previous.map((item) => [item.id, item]));
+  const affected = new Set(
+    items
+      .filter((item) => item.acceptance?.result?.status === "stale" && item.status !== "completed" && before.get(item.id)?.status === "completed")
+      .map((item) => item.id)
+  );
+  if (!affected.size) return items;
+  // 多跳传播：与 refreshAcceptance 对齐，沿 blockedBy 级联覆盖 A -> B -> C 下游活跃任务
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const item of items) {
+      const prior = before.get(item.id);
+      if (
+        !affected.has(item.id) &&
+        Array.isArray(item.blockedBy) &&
+        item.blockedBy.some((id) => affected.has(id) && prior?.blockedBy?.includes(id))
+      ) {
+        affected.add(item.id);
+        grew = true;
+      }
+    }
+  }
+  return items.map((item) => {
     const prior = before.get(item.id);
-    if (item.status !== "in_progress" || prior?.status !== "in_progress" || !Array.isArray(item.blockedBy) ||
-        !item.blockedBy.some(id=>reopened.has(id) && prior.blockedBy?.includes(id))) return item;
-    return {...item,status:"blocked",updatedAt:ts};
+    if (
+      item.status !== "in_progress" ||
+      prior?.status !== "in_progress" ||
+      !Array.isArray(item.blockedBy) ||
+      !item.blockedBy.some((id) => affected.has(id) && prior.blockedBy?.includes(id))
+    ) {
+      return item;
+    }
+    return { ...item, status: "blocked", updatedAt: ts };
   });
 }
 
@@ -225,10 +268,23 @@ export function reconcileAndValidateTaskGraph(graph, options = {}) {
   const cycle = detectBlockedByCycle(items);
   if (cycle) throw new Error(`Dependency cycle detected in blockedBy: ${cycle.join(" -> ")}`);
 
-  // 前置全部终结（completed 或 cancelled）时自动将被阻塞项由 blocked 解锁为 pending，防止取消前置导致下游永久死锁
-  const isDepSettled = (d) => {
-    const s = byId.get(d)?.status;
-    return s === "completed" || s === "cancelled";
+  // 传递前置终结判定：completed 节点仅在其全部前置均终结时才算真正就绪（防止祖先 stale 重开后被误解锁或误启动）
+  const settledMemo = new Map();
+  const isDepSettled = (depId) => {
+    if (settledMemo.has(depId)) return settledMemo.get(depId);
+    const node = byId.get(depId);
+    if (!node) return false;
+    if (node.status === "cancelled") {
+      settledMemo.set(depId, true);
+      return true;
+    }
+    if (node.status !== "completed") {
+      settledMemo.set(depId, false);
+      return false;
+    }
+    const ok = (node.blockedBy ?? []).every(isDepSettled);
+    settledMemo.set(depId, ok);
+    return ok;
   };
   const unlockedIds = [];
   for (const item of items) {
@@ -239,11 +295,11 @@ export function reconcileAndValidateTaskGraph(graph, options = {}) {
     }
   }
 
-  // 门控检查：前置未全部终结时禁止切 in_progress；同一 owner 最多 1 条 in_progress
+  // 门控检查：前置（含传递祖先）未全部终结时禁止切 in_progress；同一 owner 最多 1 条 in_progress
   const inProgressByOwner = new Map();
   for (const item of items) {
     if (item.status !== "in_progress") continue;
-    const incompleteDeps = item.blockedBy.map((d) => byId.get(d)).filter((d) => d && d.status !== "completed" && d.status !== "cancelled");
+    const incompleteDeps = item.blockedBy.filter((d) => !isDepSettled(d)).map((d) => byId.get(d)).filter(Boolean);
     if (incompleteDeps.length > 0) {
       const details = incompleteDeps.map((d) => `${d.id} (${d.title}: ${d.status})`).join(", ");
       throw new Error(`Cannot mark task "${item.id}" as in_progress; blocked by incomplete prerequisite(s): ${details}`);
@@ -286,6 +342,26 @@ export function reconcileAndValidateTaskGraph(graph, options = {}) {
 export function summarizeTaskGraph(graph) {
   const items = Array.isArray(graph?.items) ? graph.items : [];
   const byId = new Map(items.map((item) => [item.id, item]));
+  const memo = new Map();
+  const isDepSettled = (depId, visiting = new Set()) => {
+    if (memo.has(depId)) return memo.get(depId);
+    if (visiting.has(depId)) return false;
+    const node = byId.get(depId);
+    if (!node) return false;
+    if (node.status === "cancelled") {
+      memo.set(depId, true);
+      return true;
+    }
+    if (node.status !== "completed") {
+      memo.set(depId, false);
+      return false;
+    }
+    visiting.add(depId);
+    const ok = (node.blockedBy ?? []).every((p) => isDepSettled(p, visiting));
+    visiting.delete(depId);
+    memo.set(depId, ok);
+    return ok;
+  };
   const counts = { total: items.length, pending: 0, in_progress: 0, completed: 0, blocked: 0, cancelled: 0, ready: 0 };
   const readyItems = [];
   for (const item of items) {
@@ -293,10 +369,7 @@ export function summarizeTaskGraph(graph) {
     if (
       item.status === "pending" &&
       !item.acceptance?.blocker &&
-      (item.blockedBy ?? []).every((d) => {
-        const s = byId.get(d)?.status;
-        return s === "completed" || s === "cancelled";
-      })
+      (item.blockedBy ?? []).every((d) => isDepSettled(d))
     ) {
       counts.ready += 1;
       readyItems.push(item);

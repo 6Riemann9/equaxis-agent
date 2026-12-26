@@ -24,6 +24,7 @@ interface SwarmClientModule {
   readSwarmListFromDisk?: (projectRoot: string) => { swarms?: unknown[] };
   readSwarmOverviewFromDisk?: (projectRoot: string, swarmId: string) => { overview?: unknown };
   readSwarmBoardFromDisk?: (projectRoot: string, params: Record<string, unknown>) => { messages?: unknown[]; headSeq?: number };
+  readSwarmWorktreeDiffFromDisk?: (projectRoot: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
 }
 
 interface CheckpointManagerModule {
@@ -325,9 +326,19 @@ export async function swarmWorktreeDiffOperation(
   params: SwarmRpcSchema["swarmWorktreeDiff"]["params"]
 ): Promise<P.SwarmWorktreeDiffResult> {
   const cwd = resolveProjectRoot(ctx, params?.cwd);
-  const client = await getSwarmClient(ctx, cwd);
+  const swarmId = params?.swarmId || "default";
   const name = params?.name?.trim() || params?.workerName?.trim() || "";
-  const raw = await client.worktreeDiff({ swarmId: params?.swarmId || "default", name });
+  const raw = await runReadOnlySwarmQuery(
+    ctx,
+    cwd,
+    (client) => client.worktreeDiff({ swarmId, name }),
+    async (mod) => {
+      if (typeof mod.readSwarmWorktreeDiffFromDisk === "function") {
+        return await mod.readSwarmWorktreeDiffFromDisk(cwd, { swarmId, name });
+      }
+      throw new Error(`Unknown swarm worker: "${name}"`);
+    }
+  );
   const patch = typeof raw.patch === "string" ? raw.patch : "";
   const hunksByFile = patch ? parsePatchHunksByFile(patch) : new Map();
   const filesRaw = Array.isArray(raw.files) ? (raw.files as Array<Record<string, unknown>>) : [];
@@ -378,9 +389,10 @@ export async function swarmWorktreeMergeOperation(
       await cp.createTurnCheckpoint({ cwd, label: `pre-swarm-merge:${name}` }, { nativeClient: ctx.nativeClient, repoRoot: ctx.repoRoot });
     } catch (err) {
       // 合并前置影子快照失败时记录脱敏告警，但不阻断显式合并指令
-      console.warn(
-        `[Equaxis Swarm] pre-merge checkpoint failed (${name || "default"}): ${redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" })}`
-      );
+      console.warn("[Equaxis Swarm] pre-merge checkpoint failed:", {
+        worker: name || "default",
+        error: redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" })
+      });
     }
   }
   const raw = await client.worktreeMerge({
