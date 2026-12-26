@@ -109,7 +109,14 @@ String sanitizeTransportError(
     (m) => '${m.group(1)}[REDACTED]',
   );
   text = text.replaceAllMapped(
-    RegExp(r'(Bearer\s+)([^\s\x27"\)]+)', caseSensitive: false),
+    RegExp(r'(Bearer\s+)([^\s\x27"\),}]+)', caseSensitive: false),
+    (m) => '${m.group(1)}[REDACTED]',
+  );
+  text = text.replaceAllMapped(
+    RegExp(
+      r'((?:X-Equaxis-Claim-Secret|Authorization)\s*:\s*)([^\s\x27"\),}]+)',
+      caseSensitive: false,
+    ),
     (m) => '${m.group(1)}[REDACTED]',
   );
   text = text.replaceAll(RegExp(r'eq(?:dv|pa|nd)_[A-Za-z0-9_-]+'), '[REDACTED]');
@@ -564,10 +571,28 @@ class DefaultPaTransportClient implements PaTransportClient {
       if (token != null && token.isNotEmpty) 'Authorization': 'Bearer $token',
       ...?extraHeaders,
     };
-    final res = await (method == 'POST'
-            ? _http.post(uri, headers: headers, body: jsonEncode(body ?? const {}))
-            : _http.get(uri, headers: headers))
-        .timeout(httpTimeout);
+    final http.Response res;
+    try {
+      res = await (method == 'POST'
+              ? _http.post(uri, headers: headers, body: jsonEncode(body ?? const {}))
+              : _http.get(uri, headers: headers))
+          .timeout(httpTimeout);
+    } on TimeoutException catch (err) {
+      throw TimeoutException(
+        sanitizeTransportError(
+          err.message ?? '请求超时',
+          secrets: [?token, ...?extraHeaders?.values],
+        ),
+        err.duration,
+      );
+    } catch (err) {
+      throw StateError(
+        sanitizeTransportError(
+          err,
+          secrets: [?token, ...?extraHeaders?.values],
+        ),
+      );
+    }
     dynamic decoded = <String, dynamic>{};
     if (res.body.isNotEmpty) {
       try {

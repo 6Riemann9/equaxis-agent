@@ -43,7 +43,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _lastDraftInjectVersion = widget.controller.draftInjectVersion;
     _promptCtrl.text = widget.controller.currentDraftText;
     _scrollCtrl.addListener(_handleScroll);
-    widget.controller.setDraftFlushHandler(_flushPendingDraftSync);
+    widget.controller.setDraftFlushHandler(() => _flushPendingDraftSync(persist: false));
     widget.controller.addListener(_onControllerUpdated);
   }
 
@@ -57,7 +57,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
   }
 
-  void _flushPendingDraftSync() {
+  void _flushPendingDraftSync({bool persist = true}) {
     final hadPending = _draftDebounce?.isActive == true;
     _draftDebounce?.cancel();
     if (widget.controller.authGen != _lastAuthGen) return;
@@ -67,6 +67,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final key = _lastDraftKey.isNotEmpty
         ? _lastDraftKey
         : widget.controller.currentDraftContextKey;
+    if (!persist) {
+      widget.controller.syncDraftInMemory(
+        key,
+        _promptCtrl.text,
+        expectedAuthGen: _lastAuthGen,
+      );
+      return;
+    }
     unawaited(
       widget.controller.saveDraftForKey(
         key,

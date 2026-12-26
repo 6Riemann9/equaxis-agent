@@ -67,6 +67,8 @@ class PaController extends ChangeNotifier {
   final Set<String> _checkedArchiveNodeIds = {};
   final Set<String> _staleAuthCmdIds = {};
   Future<void> _pendingAccountReset = Future<void>.value();
+  Future<void> _pendingDraftWrite = Future<void>.value();
+  Future<void> _pendingOutboxWrite = Future<void>.value();
   void Function()? _draftFlushHandler;
   Map<String, String> _recoverableDrafts = {};
   List<PaOutboxItem> _recoverableOutbox = [];

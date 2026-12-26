@@ -10,22 +10,43 @@ import 'package:equaxis_mobile/transport/pa_transport.dart';
 import 'package:equaxis_mobile/ui/diff_screen.dart';
 import 'package:equaxis_mobile/ui/files_screen.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
 import 'pa_protocol_and_controller_test.dart';
+
+class _ThrowingHttpClient extends http.BaseClient {
+  _ThrowingHttpClient(this.errorBuilder);
+  final Object Function(http.BaseRequest req) errorBuilder;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    throw errorBuilder(request);
+  }
+}
 
 class _RacyStorageKvBackend extends MemoryKvBackend {
   bool failRelayWrite = false;
   bool failTokenWrite = false;
   bool failDraftsWrite = false;
   bool failOutboxWrite = false;
+  int draftsWriteCount = 0;
   Completer<void>? removeTokenGate;
   Completer<bool>? saveOutboxGate;
+  Completer<void>? saveDraftsGate;
 
   @override
   Future<bool> setString(String key, String value) async {
     if (key == 'eq.pa.relay' && failRelayWrite) return false;
     if (key == 'eq.pa.token' && failTokenWrite) return false;
-    if (key == 'eq.pa.drafts' && failDraftsWrite) return false;
+    if (key == 'eq.pa.drafts') {
+      draftsWriteCount += 1;
+      if (saveDraftsGate != null) {
+        final gate = saveDraftsGate!;
+        saveDraftsGate = null;
+        await gate.future;
+      }
+      if (failDraftsWrite) return false;
+    }
     if (key == 'eq.pa.outbox') {
       if (saveOutboxGate != null) {
         final gate = saveOutboxGate!;
@@ -1060,6 +1081,131 @@ void main() {
       gate.complete();
       await pumpEventQueue();
       expect(ctrl.isAuthenticated, isFalse, reason: '_resetAccountState 期间用户已取消配对，绝不得继续写入旧配对 token');
+    });
+  });
+
+  group('M13-M14: #83 登出/1008 草稿与清理竞态隔离 + _requestJson 异常凭据脱敏', () {
+    testWidgets('M13: ChatScreen 防抖草稿在登出/1008 吊销时仅内存同步归档，不触发延迟 saveDrafts 回写污染 Account B (PA-02)', (tester) async {
+      tester.view.physicalSize = const Size(390, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final kv = _RacyStorageKvBackend();
+      final store = PaLocalStore(kv);
+      await store.saveRelayUrl('https://relay.local');
+      await store.saveToken('eqdv_acc_a');
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(store: store, transport: transport);
+      addTearDown(ctrl.dispose);
+
+      transport.emitFrame({
+        'type': 'fleet_state',
+        'nodes': [
+          {
+            'nodeId': 'win-1',
+            'name': 'Win',
+            'platform': 'win32',
+            'online': true,
+            'projects': [{'name': 'equaxis', 'path': 'C:/equaxis'}],
+          },
+        ],
+        'offlineQueue': [],
+      });
+      await tester.pump();
+      await tester.pumpWidget(EquaxisMobileApp(controller: ctrl));
+      await tester.pump();
+
+      // Account A 输入未防抖落盘的草稿
+      await tester.enterText(find.byKey(const Key('chat_prompt_input')), 'Account A top secret draft');
+      final draftsGate = Completer<void>();
+      kv.saveDraftsGate = draftsGate;
+      kv.draftsWriteCount = 0;
+
+      // 立即登出（或 1008 吊销）：clearAccountData 立刻清空 eq.pa.drafts，不应产生延迟 saveDrafts 回写
+      final logoutFut = ctrl.logout();
+      await tester.pump();
+      await tester.pump();
+      if (!draftsGate.isCompleted) {
+        draftsGate.complete();
+      }
+      await logoutFut;
+      await tester.pump();
+
+      expect(
+        kv.draftsWriteCount,
+        0,
+        reason: '登出归档草稿必须仅内存同步进 unsentArchive，不得发起与 clearAccountData 竞态的异步 saveDrafts',
+      );
+      expect(
+        store.drafts,
+        isEmpty,
+        reason: '登出后持久化 eq.pa.drafts 必须保持为空，防止 Account A 草稿泄漏到 Account B',
+      );
+      final archived = store.loadUnsentArchive();
+      expect(archived, isNotEmpty);
+      expect(
+        archived.any((e) => e.drafts.values.contains('Account A top secret draft')),
+        isTrue,
+        reason: 'Account A 防抖中的草稿必须完好保存在 unsentArchive 中',
+      );
+
+      // 额外验证：若在登出前已有在途 saveDraftForKey 挂在慢磁盘上，logout() 必须等待其完成后再 clearAccountData
+      await ctrl.connectManual(relayUrl: 'https://relay.local', token: 'eqdv_acc_a2');
+      transport.emitFrame({
+        'type': 'fleet_state',
+        'nodes': [
+          {
+            'nodeId': 'win-1',
+            'name': 'Win',
+            'platform': 'win32',
+            'online': true,
+            'projects': [{'name': 'equaxis', 'path': 'C:/equaxis'}],
+          },
+        ],
+        'offlineQueue': [],
+      });
+      await tester.pump();
+      final slowDraftGate = Completer<void>();
+      kv.saveDraftsGate = slowDraftGate;
+      final inFlightSave = ctrl.saveCurrentDraft('in-flight pre-logout draft');
+      final logout2 = ctrl.logout();
+      slowDraftGate.complete();
+      await Future.wait([inFlightSave, logout2]);
+      await tester.pump();
+      expect(
+        store.drafts,
+        isEmpty,
+        reason: '登出前在途 saveDraftForKey 落盘后不得盖掉 clearAccountData 的清理结果',
+      );
+    });
+
+    test('M14: _requestJson 底层 HTTP/Socket/超时异常必须脱敏 token 与 claimSecret 后再抛出', () async {
+      const leakedToken = 'eqdv_http_secret_token_999';
+      const leakedClaimSecret = 'cs_ultra_secret_header_888';
+      final client = DefaultPaTransportClient(
+        httpClient: _ThrowingHttpClient(
+          (req) => http.ClientException(
+            'Proxy failed for ${req.url}?token=$leakedToken headers={Authorization: Bearer $leakedToken, X-Equaxis-Claim-Secret: $leakedClaimSecret}',
+            req.url,
+          ),
+        ),
+      );
+      addTearDown(client.dispose);
+
+      Object? caught;
+      try {
+        await client.listDevices(
+          relayUrl: 'https://relay.local',
+          token: leakedToken,
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, isA<StateError>());
+      final msg = caught.toString();
+      expect(msg, isNot(contains(leakedToken)), reason: 'HTTP 传输异常不得泄露 Bearer/URL token');
+      expect(msg, isNot(contains(leakedClaimSecret)), reason: 'HTTP 传输异常不得泄露 claimSecret');
+      expect(msg, contains('[REDACTED]'));
     });
   });
 }

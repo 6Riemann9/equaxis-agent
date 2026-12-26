@@ -9,22 +9,36 @@ extension PaControllerStorage on PaController {
 
   String get currentDraftText => _drafts[_draftContextKey()] ?? '';
 
-  Future<bool> _persistOutbox() async {
-    try {
-      return await store.saveOutbox(_outbox);
-    } catch (_) {
-      // 存储层异常时返回 false，避免后台同步产生未捕获异步异常
-      return false;
-    }
+  Future<bool> _persistOutbox() {
+    final op = () async {
+      try {
+        return await store.saveOutbox(_outbox);
+      } catch (_) {
+        // 存储层异常时返回 false，避免后台同步产生未捕获异步异常
+        return false;
+      }
+    }();
+    _pendingOutboxWrite = _pendingOutboxWrite
+        .catchError((_) {})
+        .then((_) => op)
+        .then((_) {}, onError: (_) {});
+    return op;
   }
 
-  Future<bool> _persistDrafts() async {
-    try {
-      return await store.saveDrafts(_drafts);
-    } catch (_) {
-      // 草稿持久化异常时保留内存状态，避免打断输入与派单
-      return false;
-    }
+  Future<bool> _persistDrafts() {
+    final op = () async {
+      try {
+        return await store.saveDrafts(_drafts);
+      } catch (_) {
+        // 草稿持久化异常时保留内存状态，避免打断输入与派单
+        return false;
+      }
+    }();
+    _pendingDraftWrite = _pendingDraftWrite
+        .catchError((_) {})
+        .then((_) => op)
+        .then((_) {}, onError: (_) {});
+    return op;
   }
 
   Future<void> _preserveDraftIfUnchanged(
@@ -93,11 +107,12 @@ extension PaControllerStorage on PaController {
     }
   }
 
-  Future<void> saveDraftForKey(
+  /// 仅同步更新内存中的草稿映射而不触发异步落盘（用于登出/1008 归档前夕，避免与 clearAccountData 写盘竞态）
+  void syncDraftInMemory(
     String contextKey,
     String text, {
     int? expectedAuthGen,
-  }) async {
+  }) {
     if (_disposed || contextKey.isEmpty) return;
     if (expectedAuthGen != null && expectedAuthGen != _authGen) return;
     if (text.trim().isEmpty) {
@@ -105,6 +120,16 @@ extension PaControllerStorage on PaController {
     } else {
       _drafts[contextKey] = text;
     }
+  }
+
+  Future<void> saveDraftForKey(
+    String contextKey,
+    String text, {
+    int? expectedAuthGen,
+  }) async {
+    if (_disposed || contextKey.isEmpty) return;
+    if (expectedAuthGen != null && expectedAuthGen != _authGen) return;
+    syncDraftInMemory(contextKey, text, expectedAuthGen: expectedAuthGen);
     await _persistDrafts();
   }
 
@@ -312,7 +337,11 @@ extension PaControllerStorage on PaController {
     _recoverableNodeIds = {};
     _streamSeqGuard.reset();
     if (clearPersistedAccount) {
-      pendingOps.add(store.clearAccountData());
+      final drainBeforeClear = Future.wait([
+        _pendingDraftWrite.catchError((_) {}),
+        _pendingOutboxWrite.catchError((_) {}),
+      ]);
+      pendingOps.add(drainBeforeClear.then((_) => store.clearAccountData()));
     }
     if (pendingOps.isEmpty) return Future<void>.value();
     final op = Future.wait(pendingOps).then((_) {});

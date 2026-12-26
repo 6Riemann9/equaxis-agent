@@ -26,7 +26,6 @@ extension _ChatScreenDrawer on _ChatScreenState {
                   tooltip: '断开登录',
                   icon: const Icon(Icons.logout, size: 18),
                   onPressed: () {
-                    _flushPendingDraftSync();
                     Navigator.pop(context);
                     unawaited(c.logout());
                   },
@@ -115,7 +114,6 @@ extension _ChatScreenDrawer on _ChatScreenState {
                             minimumSize: Size.zero,
                           ),
                           onPressed: () {
-                            _flushPendingDraftSync();
                             Navigator.pop(context);
                             unawaited(c.logout());
                           },
