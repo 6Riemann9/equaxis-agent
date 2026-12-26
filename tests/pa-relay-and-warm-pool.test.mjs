@@ -1339,3 +1339,250 @@ test("CLI uplink 出站全通道脱敏：node_events、node_snapshot 审批摘�
     assert.equal(serializedAll.includes(secret), false, `Outbound relay frame leaked secret: ${secret.slice(0, 12)}...`);
   }
 });
+
+test("Legacy PWA 真实脚本运行态回归（PA-02 身份隔离/迟到 cmd_result 拒收、PA-05 待发队列不静默丢弃、deviceId 传参、agent_end 收敛工具与离线队列 nodeId）", async () => {
+  const vm = await import("node:vm");
+  const js = buildPaPwaJs({ defaultRelayUrl: "http://127.0.0.1:18787" });
+
+  // 构造最小真实 DOM + localStorage + WebSocket 运行沙箱执行完整 PWA 脚本
+  const lsMap = new Map([["eq.pa.token", "tok_identity_A"]]);
+  const localStorage = {
+    getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => lsMap.set(k, String(v)),
+    removeItem: (k) => lsMap.delete(k)
+  };
+  const elements = new Map();
+  const makeEl = (id = "") => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      id,
+      value: "",
+      innerHTML: "",
+      textContent: "",
+      placeholder: "",
+      className: "",
+      open: false,
+      style: {},
+      dataset: {},
+      options: [],
+      scrollHeight: 100,
+      scrollTop: 0,
+      clientHeight: 100,
+      firstElementChild: { classList: { toggle() {} } },
+      classList: {
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (force) classes.add(c);
+          else classes.delete(c);
+        },
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener(t, fn) {
+        const list = listeners.get(t) ?? [];
+        list.push(fn);
+        listeners.set(t, list);
+      },
+      dispatchEvent(ev) {
+        for (const fn of listeners.get(ev.type) ?? []) fn(ev);
+      },
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      closest: () => null,
+      focus() {},
+      onclick: null,
+      onchange: null,
+      oninput: null,
+      onkeydown: null,
+      onscroll: null,
+      onsubmit: null
+    };
+    return el;
+  };
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  const docListeners = new Map();
+  const createdSockets = [];
+  class FakeBrowserWs {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      createdSockets.push(this);
+    }
+    send(raw) { this.sent.push(JSON.parse(String(raw))); }
+    close(code = 1000, reason = "") {
+      this.readyState = 3;
+      this.onclose?.({ code, reason });
+    }
+    open() {
+      this.readyState = 1;
+      this.onopen?.({});
+    }
+    emit(frame) {
+      this.onmessage?.({ data: JSON.stringify(frame) });
+    }
+  }
+
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    Promise,
+    Event: class FakeEvent { constructor(type) { this.type = type; } preventDefault() {} },
+    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; },
+    clearTimeout,
+    setInterval: (fn, ms) => { const t = setInterval(fn, ms); t.unref?.(); return t; },
+    clearInterval,
+    localStorage,
+    WebSocket: FakeBrowserWs,
+    navigator: { platform: "TestPlatform" },
+    location: { origin: "http://127.0.0.1:18787", pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    document: {
+      visibilityState: "visible",
+      documentElement: { dataset: {} },
+      getElementById: getEl,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener(t, fn) {
+        const list = docListeners.get(t) ?? [];
+        list.push(fn);
+        docListeners.set(t, list);
+      },
+      createElement: () => makeEl()
+    },
+    window: null
+  };
+  sandbox.window = {
+    __EQ_PA_CFG__: { defaultRelayUrl: "http://127.0.0.1:18787" },
+    matchMedia: () => ({ matches: false }),
+    addEventListener() {},
+    SpeechRecognition: undefined,
+    webkitSpeechRecognition: undefined
+  };
+
+  vm.runInNewContext(js, sandbox);
+  const wsA = createdSockets[0];
+  assert.ok(wsA, "PWA should open WebSocket for identity A");
+
+  // 1) wsUrl 必须携带 deviceId 参数
+  const parsedWsUrl = new URL(wsA.url);
+  assert.ok(parsedWsUrl.searchParams.get("deviceId"), "PWA wsUrl must include deviceId query param");
+
+  wsA.open();
+  wsA.emit({
+    type: "fleet_state",
+    nodes: [{ nodeId: "node-1", name: "PC1", platform: "win32", online: true, projects: [{ name: "p", path: "/p" }], sessions: [], pendingApprovals: [] }],
+    offlineQueue: [{ id: "oq-1", nodeId: "node-1", payload: { prompt: "hi" }, status: "queued" }]
+  });
+
+  // 2) PA-05: 连续离线排队 32 条消息，第 1 条不得被静默挤掉 (slice(-30) 缺陷)
+  wsA.readyState = 3; // 模拟未联网
+  for (let i = 1; i <= 32; i += 1) {
+    getEl("promptBox").value = `offline-msg-${i}`;
+    getEl("composer").onsubmit({ preventDefault() {} });
+  }
+  const storedOutboxKey = [...lsMap.keys()].find((k) => k === "eq.pa.outbox" || k.startsWith("eq.pa.outbox:"));
+  assert.ok(storedOutboxKey, "outbox should be persisted in localStorage");
+  const savedOutboxA = JSON.parse(lsMap.get(storedOutboxKey));
+  assert.equal(savedOutboxA.length, 32, "PA-05: queueing 32 items must not silently evict items 1-2");
+  assert.equal(savedOutboxA[0].prompt, "offline-msg-1");
+  assert.equal(savedOutboxA[31].prompt, "offline-msg-32");
+
+  // 3) 离线队列点击操作 (data-qdel) 必须携带 nodeId
+  wsA.readyState = 1;
+  const clickHandlers = docListeners.get("click") ?? [];
+  const qdelBtn = makeEl("qdel");
+  qdelBtn.dataset = { qdel: "oq-1", qnid: "node-1" };
+  for (const fn of clickHandlers) {
+    await fn({ target: { closest: () => qdelBtn } });
+  }
+  const dropFrame = wsA.sent.find((f) => f.type === "drop_offline_item");
+  assert.equal(dropFrame?.id, "oq-1");
+  assert.equal(dropFrame?.nodeId, "node-1", "PWA drop_offline_item must include nodeId");
+
+  // 4) agent_end (willRetry !== true) 必须清理运行中工具卡片且退出 running 状态
+  wsA.emit({
+    type: "node_events",
+    nodeId: "node-1",
+    events: [
+      { type: "status", sessionId: "s-tool-1", isRunning: true },
+      { type: "tool_start", sessionId: "s-tool-1", toolCallId: "tc-1", toolName: "bash", args: { command: "ls" } },
+      { type: "agent_end", sessionId: "s-tool-1", willRetry: false }
+    ]
+  });
+  // 打开该会话确认渲染不含“执行中”运行态
+  const sessBtn = makeEl("sess");
+  sessBtn.dataset = { sid: "s-tool-1", sfile: "", scwd: "/p" };
+  for (const fn of clickHandlers) {
+    await fn({ target: { closest: () => sessBtn } });
+  }
+  assert.equal(getEl("messagesList").innerHTML.includes("is-running"), false, "agent_end must settle running tool cards");
+
+  // 5) PA-02: 退出身份 A 并登录身份 B，不得看到身份 A 的待发/历史，且未知 cmdId 迟到 cmd_result 必须被拒收
+  getEl("btnLogout").onclick();
+  getEl("tokenInput").value = "tok_identity_B";
+  getEl("btnConnect").onclick();
+  const wsB = createdSockets[createdSockets.length - 1];
+  wsB.open();
+  wsB.emit({
+    type: "fleet_state",
+    nodes: [{ nodeId: "node-1", name: "PC1", platform: "win32", online: true, projects: [{ name: "p", path: "/p" }], sessions: [], pendingApprovals: [] }],
+    offlineQueue: []
+  });
+  assert.equal(getEl("messagesList").innerHTML.includes("offline-msg-1"), false, "PA-02: identity B must not see identity A outbox");
+
+  // 向身份 B 注入未在 pCmds 登记的迟到 get_session_history cmd_result -> 必须被丢弃
+  wsB.emit({
+    type: "cmd_result",
+    cmdId: "stale_identity_A_cmd_999",
+    nodeId: "node-1",
+    action: "get_session_history",
+    ok: true,
+    data: {
+      sessionId: "s-secret-A",
+      messages: [{ id: "m-secret", role: "assistant", text: "IDENTITY_A_PRIVATE_SECRET" }]
+    }
+  });
+  const secretSessBtn = makeEl("secretSess");
+  secretSessBtn.dataset = { sid: "s-secret-A", sfile: "", scwd: "/p" };
+  for (const fn of clickHandlers) {
+    await fn({ target: { closest: () => secretSessBtn } });
+  }
+  assert.equal(getEl("messagesList").innerHTML.includes("IDENTITY_A_PRIVATE_SECRET"), false, "stale cmd_result must be rejected");
+
+  // 重新登录身份 A 后，其隔离落盘的 32 条未发待办仍可找回 (PA-02)
+  getEl("btnLogout").onclick();
+  getEl("tokenInput").value = "tok_identity_A";
+  getEl("btnConnect").onclick();
+  const wsA2 = createdSockets[createdSockets.length - 1];
+  wsA2.open();
+  wsA2.emit({
+    type: "fleet_state",
+    nodes: [{ nodeId: "node-1", name: "PC1", platform: "win32", online: true, projects: [{ name: "p", path: "/p" }], sessions: [], pendingApprovals: [] }],
+    offlineQueue: []
+  });
+  assert.equal(getEl("messagesList").innerHTML.includes("offline-msg-1"), true, "PA-02: identity A recovers its own unsent outbox on re-auth");
+});

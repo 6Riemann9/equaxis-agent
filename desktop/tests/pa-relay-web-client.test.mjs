@@ -527,3 +527,169 @@ test("PaRelayWebClient Wave 2 回归：node_events 去重、logout 先发 RTC by
     client.dispose();
   }
 });
+
+test("PaRelayWebClient PA-08 断线重连自动 resume_session 补帧、snapshotRequired 清理游标与离线队列携带 nodeId", async () => {
+  const { PaRelayWebClient, PA_WEB_STORAGE_KEYS } = await loadPaRelayClientModule();
+  const storage = createMemoryStorage({
+    [PA_WEB_STORAGE_KEYS.token]: "tok_resume",
+    [PA_WEB_STORAGE_KEYS.activeNodeId]: "node-r1"
+  });
+  const { factory, sockets } = createFakeWsFactory();
+  const events = [];
+
+  const client = new PaRelayWebClient({
+    storage,
+    origin: "https://relay.example.com",
+    locationHref: "https://relay.example.com/",
+    webSocketFactory: factory
+  });
+  client.api.onPaEvent((ev) => events.push(ev));
+
+  try {
+    client.connectWs();
+    const ws1 = sockets[0];
+    ws1.triggerOpen();
+    ws1.triggerFrame({
+      type: "fleet_state",
+      nodes: [
+        {
+          nodeId: "node-r1",
+          name: "Node R1",
+          platform: "win32",
+          online: true,
+          capabilities: ["stream_seq_v1"],
+          projects: [],
+          runningCount: 1,
+          pendingApprovalCount: 0,
+          warmPool: { ready: false, warming: false, hits: 0, misses: 0 },
+          sessions: [],
+          pendingApprovals: []
+        }
+      ],
+      offlineQueue: [{ id: "oq-99", nodeId: "node-r1", action: "dispatch_task", status: "queued", queuedAt: new Date().toISOString() }]
+    });
+
+    // 验证 paRemoteOfflineAction 携带精确 nodeId
+    const dropPromise = client.api.paRemoteOfflineAction({ id: "oq-99", action: "drop" });
+    const dropFrame = ws1.sentFrames.find((f) => f.type === "drop_offline_item");
+    assert.equal(dropFrame?.id, "oq-99");
+    assert.equal(dropFrame?.nodeId, "node-r1", "offline queue action must include nodeId");
+    ws1.triggerFrame({ type: "fleet_state", nodes: [], offlineQueue: [] });
+    await dropPromise;
+
+    // 接收初始流式帧 seq=1,2 建立游标
+    ws1.triggerFrame({
+      type: "node_events",
+      nodeId: "node-r1",
+      events: [
+        { type: "text_delta", sessionId: "s-res-1", streamId: "st-1", seq: 1, delta: "part1" },
+        { type: "text_delta", sessionId: "s-res-1", streamId: "st-1", seq: 2, delta: "part2" }
+      ]
+    });
+
+    // 模拟断网 1006 -> 自动或手动重连 -> 新 WS 收到 fleet_state 后必须自动发 resume_session
+    ws1.triggerClose(1006, "Network drop");
+    client.connectWs();
+    assert.equal(sockets.length, 2);
+    const ws2 = sockets[1];
+    ws2.triggerOpen();
+    events.length = 0;
+
+    ws2.triggerFrame({
+      type: "fleet_state",
+      nodes: [
+        {
+          nodeId: "node-r1",
+          name: "Node R1",
+          platform: "win32",
+          online: true,
+          capabilities: ["stream_seq_v1"],
+          projects: [],
+          runningCount: 1,
+          pendingApprovalCount: 0,
+          warmPool: { ready: false, warming: false, hits: 0, misses: 0 },
+          sessions: [],
+          pendingApprovals: []
+        }
+      ],
+      offlineQueue: []
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    const resumeFrame = ws2.sentFrames.find((f) => f.type === "client_cmd" && f.action === "resume_session");
+    assert.ok(resumeFrame, "reconnect must automatically send resume_session for tracked stream cursors");
+    assert.equal(resumeFrame.nodeId, "node-r1");
+    assert.equal(resumeFrame.payload.sessionId, "s-res-1");
+    assert.equal(resumeFrame.payload.streamId, "st-1");
+    assert.equal(resumeFrame.payload.lastSeq, 2);
+
+    // 服务端返回断线期间遗漏的 seq=3 -> 客户端立即派发 node_events 并推进游标防重复
+    ws2.triggerFrame({
+      type: "cmd_result",
+      cmdId: resumeFrame.cmdId,
+      nodeId: "node-r1",
+      action: "resume_session",
+      ok: true,
+      data: {
+        sessionId: "s-res-1",
+        streamId: "st-1",
+        snapshotRequired: false,
+        lastSeq: 3,
+        events: [{ type: "text_delta", sessionId: "s-res-1", streamId: "st-1", seq: 3, delta: "missed-part3" }]
+      }
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const replayed = events.filter((e) => e.type === "node_events").flatMap((e) => e.events);
+    assert.deepEqual(replayed.map((e) => e.delta), ["missed-part3"]);
+
+    // 后续重复到达 seq=3 必须被游标去重
+    const beforeDup = events.filter((e) => e.type === "node_events").length;
+    ws2.triggerFrame({
+      type: "node_events",
+      nodeId: "node-r1",
+      events: [{ type: "text_delta", sessionId: "s-res-1", streamId: "st-1", seq: 3, delta: "dup-part3" }]
+    });
+    assert.equal(events.filter((e) => e.type === "node_events").length, beforeDup);
+
+    // 再次断连并在 resume_session 返回 snapshotRequired=true 时清理旧游标并通知刷新
+    ws2.triggerClose(1006, "Drop again");
+    client.connectWs();
+    const ws3 = sockets[2];
+    ws3.triggerOpen();
+    events.length = 0;
+    ws3.triggerFrame({
+      type: "fleet_state",
+      nodes: [
+        {
+          nodeId: "node-r1",
+          name: "Node R1",
+          platform: "win32",
+          online: true,
+          capabilities: ["stream_seq_v1"],
+          projects: [],
+          runningCount: 0,
+          pendingApprovalCount: 0,
+          warmPool: { ready: false, warming: false, hits: 0, misses: 0 },
+          sessions: [],
+          pendingApprovals: []
+        }
+      ],
+      offlineQueue: []
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const resumeFrame2 = ws3.sentFrames.find((f) => f.type === "client_cmd" && f.action === "resume_session");
+    assert.ok(resumeFrame2);
+    ws3.triggerFrame({
+      type: "cmd_result",
+      cmdId: resumeFrame2.cmdId,
+      nodeId: "node-r1",
+      action: "resume_session",
+      ok: true,
+      data: { sessionId: "s-res-1", streamId: "st-1", snapshotRequired: true, events: [] }
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(events.some((e) => e.type === "state_changed"), true, "snapshotRequired must trigger state_changed refresh");
+  } finally {
+    client.dispose();
+  }
+});

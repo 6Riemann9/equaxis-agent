@@ -193,6 +193,8 @@ export class PaRelayWebClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private missedPongs = 0;
+  private pendingStreamResume = false;
+  private readonly visibilityHandler: (() => void) | null = null;
   private disposed = false;
 
   private pendingPair: WebPendingPairState | null = null;
@@ -291,6 +293,18 @@ export class PaRelayWebClient {
           // catch-ok: history.replaceState 在受限环境下忽略
         }
       }
+    }
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      this.visibilityHandler = () => {
+        if (this.disposed || !this.token || document.visibilityState !== "visible") return;
+        if (!this.ws || (this.ws.readyState !== 1 && this.ws.readyState !== 0)) {
+          this.connectWs();
+        } else if (this.ws.readyState === 1) {
+          this.sendWsFrame({ type: "ping", ts: Date.now() });
+        }
+      };
+      document.addEventListener("visibilitychange", this.visibilityHandler);
     }
 
     this.api = this.buildDesktopApi();
@@ -602,6 +616,7 @@ export class PaRelayWebClient {
 
       if (ev?.code === 1008) {
         this.token = "";
+        this.pendingStreamResume = false;
         this.streamCursors.clear();
         this.writeStore(PA_WEB_STORAGE_KEYS.token, "");
         this.authError = "设备授权已失效或被撤销，请重新配对";
@@ -609,6 +624,10 @@ export class PaRelayWebClient {
         this.emitUiState();
         this.emitPaEvent({ type: "state_changed", state: this.buildStateSnapshot() });
         return;
+      }
+
+      if (this.streamCursors.size > 0) {
+        this.pendingStreamResume = true;
       }
 
       this.emitUiState();
@@ -657,6 +676,59 @@ export class PaRelayWebClient {
       out.push(ev);
     }
     return out;
+  }
+
+  private resumeTrackedStreamsAfterReconnect(nodes: PaNodeSummary[]): void {
+    const myGen = this.wsGen;
+    const onlineNodes = new Map<string, PaNodeSummary>();
+    for (const n of nodes) {
+      if (n.online) onlineNodes.set(n.nodeId, n);
+    }
+    for (const [key, cursor] of [...this.streamCursors.entries()]) {
+      const sep = key.indexOf("\0");
+      if (sep <= 0) continue;
+      const nodeId = key.slice(0, sep);
+      const sessionId = key.slice(sep + 1);
+      if (!sessionId || sessionId === "__node__") continue;
+      const node = onlineNodes.get(nodeId);
+      if (!node) continue;
+      if (
+        Array.isArray(node.capabilities) &&
+        node.capabilities.length > 0 &&
+        !node.capabilities.includes("stream_seq_v1")
+      ) {
+        continue;
+      }
+      void this.sendRemoteCommand(nodeId, "resume_session", {
+        sessionId,
+        streamId: cursor.streamId,
+        lastSeq: cursor.lastSeq
+      })
+        .then((res) => {
+          if (this.disposed || myGen !== this.wsGen) return;
+          const data = (res.data ?? {}) as Partial<PaResumeSessionResult>;
+          if (!res.ok || data.snapshotRequired === true) {
+            this.streamCursors.delete(key);
+            this.emitPaEvent({ type: "state_changed", state: this.buildStateSnapshot() });
+            return;
+          }
+          const rawEvents = Array.isArray(data.events) ? (data.events as PaStreamEvent[]) : [];
+          if (rawEvents.length === 0) return;
+          const normalized = rawEvents.map((ev) => ({
+            ...ev,
+            sessionId: (ev as unknown as Record<string, unknown>).sessionId
+              ? ev.sessionId
+              : sessionId
+          }));
+          const deduped = this.dedupNodeEvents(nodeId, normalized);
+          if (deduped.length > 0) {
+            this.emitPaEvent({ type: "node_events", nodeId, events: deduped });
+          }
+        })
+        .catch(() => {
+          // catch-ok: 重连补帧失败时不阻断主通道，等待下次快照或用户刷新恢复
+        });
+    }
   }
 
   private handleRelayFrame(frame: Record<string, unknown>): void {
@@ -711,6 +783,10 @@ export class PaRelayWebClient {
         nodes.find((n) => n.online) ??
         null;
       void this.rtc.maybeStart(targetNode, this.connStatus === "open", this.rtcEnabled);
+      if (this.connStatus === "open" && this.pendingStreamResume) {
+        this.pendingStreamResume = false;
+        this.resumeTrackedStreamsAfterReconnect(nodes);
+      }
       this.emitUiState();
       return;
     }
@@ -757,7 +833,7 @@ export class PaRelayWebClient {
       const cmdId = typeof frame.cmdId === "string" ? frame.cmdId : "";
       let entry = cmdId ? this.pendingCommands.get(cmdId) : undefined;
       let resolvedKey = cmdId;
-      if (!entry && frame.action === "resolve_approval") {
+      if (!entry && frame.action === "resolve_approval" && (!cmdId || cmdId.startsWith("app_"))) {
         const nodeId = String(frame.nodeId ?? "");
         for (const [k, cand] of this.pendingCommands.entries()) {
           if (cand.action === "resolve_approval" && cand.nodeId === nodeId) {
@@ -958,6 +1034,7 @@ export class PaRelayWebClient {
         // catch-ok: 退出登录关闭 WebSocket 忽略异常
       }
     }
+    this.pendingStreamResume = false;
     this.streamCursors.clear();
     this.rejectPendingCommands(new Error("Logged out"));
     this.token = "";
@@ -998,6 +1075,10 @@ export class PaRelayWebClient {
 
   dispose(): void {
     this.disposed = true;
+    this.pendingStreamResume = false;
+    if (this.visibilityHandler && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.visibilityHandler);
+    }
     this.pairGen += 1;
     this.pairClaimInFlight = false;
     this.stopPairPolling();
@@ -1278,7 +1359,8 @@ export class PaRelayWebClient {
         }
         const id = String(params.id ?? "").trim();
         const frameType = params.action === "flush" ? "flush_offline_item" : "drop_offline_item";
-        const alreadyGone = !this.fleetState.offlineQueue.some((item) => item.id === id);
+        const matchedItem = this.fleetState.offlineQueue.find((item) => item.id === id);
+        const alreadyGone = !matchedItem;
         const waitPromise = alreadyGone
           ? Promise.resolve()
           : new Promise<void>((resolve) => {
@@ -1292,7 +1374,8 @@ export class PaRelayWebClient {
               };
               this.offlineWaiters.add(entry);
             });
-        if (!this.sendWsFrame({ type: frameType, id })) {
+        const targetNodeId = matchedItem?.nodeId ? String(matchedItem.nodeId).trim() : "";
+        if (!this.sendWsFrame({ type: frameType, id, ...(targetNodeId ? { nodeId: targetNodeId } : {}) })) {
           throw new Error("Failed to send offline queue action");
         }
         await waitPromise;
