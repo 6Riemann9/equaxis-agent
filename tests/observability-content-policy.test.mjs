@@ -14,6 +14,8 @@ import {
   stripSourceBodyAndRedact
 } from "#observability/otlp";
 import {
+  buildOtlpAuditLogsPayload,
+  buildOtlpMetricsPayload,
   createOtlpTelemetryExporter,
   resolveExtendedOtlpConfig
 } from "#observability/otlp-extended";
@@ -620,4 +622,125 @@ test("Phase 1 pointers: turn_end records messageEntryId/toolResultEntryIds, sess
 
   for (const h of panelExt.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, ctx);
   for (const h of reliabilityExt.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, ctx);
+});
+
+test("Campaign OBS-02: standard OpenTelemetry gen_ai.* prompt/completion/system_instructions keys never leak when contentCapture is OFF", () => {
+  const sentinels = [
+    "PRIVATE_USER_PROMPT_SENTINEL",
+    "PRIVATE_MODEL_COMPLETION_SENTINEL",
+    "PRIVATE_SYS_PROMPT_SENTINEL",
+    "PRIVATE_CONTENT_PROMPT_SENTINEL",
+    "PRIVATE_CONTENT_COMPLETION_SENTINEL",
+    "PRIVATE_INDEXED_PROMPT_SENTINEL",
+    "PRIVATE_INDEXED_COMPLETION_SENTINEL",
+    "PRIVATE_USER_MSG_SENTINEL",
+    "PRIVATE_ASSISTANT_MSG_SENTINEL",
+    "PRIVATE_CONTENT_THINKING_SENTINEL",
+    "PRIVATE_EVENT_PROMPT_SENTINEL"
+  ];
+  const rawAttrs = {
+    "gen_ai.system": "openai",
+    "gen_ai.request.model": "gpt-4o",
+    "gen_ai.usage.input_tokens": 120,
+    "gen_ai.usage.output_tokens": 45,
+    "gen_ai.prompt": "PRIVATE_USER_PROMPT_SENTINEL",
+    "gen_ai.completion": "PRIVATE_MODEL_COMPLETION_SENTINEL",
+    "gen_ai.system_instructions": "PRIVATE_SYS_PROMPT_SENTINEL",
+    "gen_ai.content.prompt": "PRIVATE_CONTENT_PROMPT_SENTINEL",
+    "gen_ai.content.completion": "PRIVATE_CONTENT_COMPLETION_SENTINEL",
+    "gen_ai.prompt.0.content": "PRIVATE_INDEXED_PROMPT_SENTINEL",
+    "gen_ai.completion.0.content": "PRIVATE_INDEXED_COMPLETION_SENTINEL",
+    "gen_ai.user.message": "PRIVATE_USER_MSG_SENTINEL",
+    "gen_ai.assistant.message": "PRIVATE_ASSISTANT_MSG_SENTINEL",
+    "gen_ai.content.thinking": "PRIVATE_CONTENT_THINKING_SENTINEL"
+  };
+
+  const span = {
+    traceId: "a".repeat(32),
+    spanId: "b".repeat(16),
+    name: "chat",
+    startedAtMs: 1_700_000_000_000,
+    endedAtMs: 1_700_000_000_100,
+    status: "ok",
+    attributes: rawAttrs,
+    events: [
+      {
+        name: "gen_ai.content.prompt",
+        timestampMs: 1_700_000_000_050,
+        attributes: {
+          "gen_ai.prompt": "PRIVATE_EVENT_PROMPT_SENTINEL",
+          "gen_ai.content.completion": "PRIVATE_CONTENT_COMPLETION_SENTINEL"
+        }
+      }
+    ]
+  };
+
+  // 1) Traces / span events with default contentCapture OFF and redactionMode="disabled"
+  const otlpSpan = spanToOtlpJson(span, { redactionMode: "disabled" });
+  const traceJson = JSON.stringify(buildOtlpTracesPayload([span], { redactionMode: "disabled" }));
+  const attrs = attrsToMap(otlpSpan);
+  for (const s of sentinels) {
+    assert.equal(traceJson.includes(s), false, `trace payload leaked ${s}`);
+  }
+  for (const droppedKey of [
+    "gen_ai.prompt",
+    "gen_ai.completion",
+    "gen_ai.system_instructions",
+    "gen_ai.content.prompt",
+    "gen_ai.content.completion",
+    "gen_ai.content.thinking"
+  ]) {
+    assert.equal(attrs[droppedKey], undefined, `${droppedKey} must be dropped when contentCapture is OFF`);
+  }
+  // Safe GenAI metadata remains intact
+  assert.equal(attrs["gen_ai.system"], "openai");
+  assert.equal(attrs["gen_ai.request.model"], "gpt-4o");
+  assert.equal(attrs["gen_ai.usage.input_tokens"], "120");
+  assert.equal(attrs["gen_ai.usage.output_tokens"], "45");
+
+  // 2) Audit logs & metrics must also strip all gen_ai.* content keys
+  const logsJson = JSON.stringify(
+    buildOtlpAuditLogsPayload([{ event: "llm_audit", attributes: rawAttrs }], { redactionMode: "disabled" })
+  );
+  const metricsJson = JSON.stringify(
+    buildOtlpMetricsPayload([{ name: "gen_ai.client.operation.duration", value: 10, attributes: rawAttrs }], { redactionMode: "disabled" })
+  );
+  for (const s of sentinels.slice(0, 10)) {
+    assert.equal(logsJson.includes(s), false, `audit log payload leaked ${s}`);
+    assert.equal(metricsJson.includes(s), false, `metrics payload leaked ${s}`);
+  }
+
+  // 3) Opt-in capturePrompts captures gen_ai.prompt with redaction without leaking completion
+  const promptOnly = spanToOtlpJson(
+    {
+      ...span,
+      attributes: {
+        "gen_ai.prompt": `Prompt ${SECRET_OPENAI} PRIVATE_USER_PROMPT_SENTINEL`,
+        "gen_ai.completion": "PRIVATE_MODEL_COMPLETION_SENTINEL"
+      },
+      events: []
+    },
+    { redactionMode: "disabled", contentCapture: { capturePrompts: true } }
+  );
+  const promptOnlyAttrs = attrsToMap(promptOnly);
+  assert.match(promptOnlyAttrs["gen_ai.input.messages"], /PRIVATE_USER_PROMPT_SENTINEL/);
+  assert.doesNotMatch(JSON.stringify(promptOnly), /policy_secret_key_9876543210/);
+  assert.doesNotMatch(JSON.stringify(promptOnly), /PRIVATE_MODEL_COMPLETION_SENTINEL/);
+
+  // 4) Opt-in captureResponses captures gen_ai.completion with redaction without leaking prompt/system_instructions
+  const respOnly = spanToOtlpJson(
+    {
+      ...span,
+      attributes: {
+        "gen_ai.system_instructions": "PRIVATE_SYS_PROMPT_SENTINEL",
+        "gen_ai.content.completion": `Completion ${SECRET_BEARER} PRIVATE_CONTENT_COMPLETION_SENTINEL`
+      },
+      events: []
+    },
+    { redactionMode: "disabled", contentCapture: { captureResponses: true } }
+  );
+  const respOnlyAttrs = attrsToMap(respOnly);
+  assert.match(respOnlyAttrs["gen_ai.output.messages"], /PRIVATE_CONTENT_COMPLETION_SENTINEL/);
+  assert.doesNotMatch(JSON.stringify(respOnly), /policy_super_secret_bearer_token_abc123/);
+  assert.doesNotMatch(JSON.stringify(respOnly), /PRIVATE_SYS_PROMPT_SENTINEL/);
 });
