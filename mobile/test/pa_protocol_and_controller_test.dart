@@ -124,12 +124,12 @@ class FakePaTransportClient implements PaTransportClient {
 
 void main() {
   test('桌面三套主题色值与圆角与 globals.css 精确一致', () {
-    expect(EquaxisPalette.obsidian.canvas, const Color(0xFF191B20));
-    expect(EquaxisPalette.obsidian.accent, const Color(0xFF7DCFB6));
-    expect(EquaxisPalette.celadon.canvas, const Color(0xFFFBFCFD));
-    expect(EquaxisPalette.celadon.accent, const Color(0xFF2E6485));
+    expect(EquaxisPalette.obsidian.canvas, const Color(0xFF181C1C));
+    expect(EquaxisPalette.obsidian.accent, const Color(0xFF7BD1BE));
+    expect(EquaxisPalette.celadon.canvas, const Color(0xFFF2F7F9));
+    expect(EquaxisPalette.celadon.accent, const Color(0xFF286383));
     expect(EquaxisPalette.atelier.canvas, const Color(0xFFF7F5EF));
-    expect(EquaxisPalette.atelier.accent, const Color(0xFFA8411D));
+    expect(EquaxisPalette.atelier.accent, const Color(0xFF9D4219));
     expect(kEquaxisCtrlRadius, 6.0);
     expect(kEquaxisCardRadius, 10.0);
   });
