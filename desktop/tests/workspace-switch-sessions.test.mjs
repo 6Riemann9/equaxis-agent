@@ -901,3 +901,260 @@ test("Fix #5: trailing agent_end 在 gitRefreshPromise 挂起期间触发会话�
     "尾随 agent_end 刷新会话列表时绝不能让启动恢复静默放弃 activeSessionId"
   );
 });
+
+test("Fix #5b: 并发 refreshSessions 报错或 agent_end 返回空数组时不得造成 activeSessionId 已恢复但 state.sessions 为空的脑裂", async (t) => {
+  const { useDesktopStore } = await loadStoreModule();
+  const cwd = "C:\\work\\split-brain-guard";
+  const sess1 = {
+    id: "sess-sb-1",
+    path: "C:\\sessions\\sess-sb-1.jsonl",
+    cwd,
+    name: "Split Brain Session 1",
+    createdAt: "2026-12-26T01:00:00.000Z",
+    updatedAt: "2026-12-26T01:10:00.000Z",
+    messageCount: 2,
+    firstMessage: "hi",
+    isRunning: false
+  };
+  const sess2 = {
+    id: "sess-sb-2",
+    path: "C:\\sessions\\sess-sb-2.jsonl",
+    cwd,
+    name: "Split Brain Session 2",
+    createdAt: "2026-12-26T01:05:00.000Z",
+    updatedAt: "2026-12-26T01:12:00.000Z",
+    messageCount: 1,
+    firstMessage: "yo",
+    isRunning: false
+  };
+
+  for (const mode of ["reject", "agent_end_empty"]) {
+    let resolveFirstList;
+    const firstListDeferred = new Promise((resolve) => {
+      resolveFirstList = resolve;
+    });
+    let resolveWorktrees;
+    const worktreesDeferred = new Promise((resolve) => {
+      resolveWorktrees = resolve;
+    });
+    let listCalls = 0;
+
+    installFakeWindow(
+      t,
+      createStubClient({
+        gitWorktrees: async () => await worktreesDeferred,
+        sessionsList: async () => {
+          listCalls += 1;
+          if (listCalls === 1) return await firstListDeferred;
+          if (mode === "reject") throw new Error("transient IPC failure");
+          return [];
+        },
+        sessionsRead: async ({ sessionPath }) => ({
+          session: sessionPath === sess1.path ? sess1 : sess2,
+          messages: [],
+          model: null,
+          thinkingLevel: "off",
+          permissionMode: "auto"
+        })
+      })
+    );
+
+    useDesktopStore.setState({
+      cwd,
+      topMode: "code",
+      registeredProjects: [
+        {
+          id: `proj-sb-${mode}`,
+          name: "split-brain-guard",
+          path: cwd,
+          exists: true,
+          pinned: false,
+          lastOpenedAt: Date.now(),
+          sessionCount: 2,
+          hasEquaxisConfig: false,
+          hasPiSettings: false
+        }
+      ],
+      worktrees: [],
+      sessions: [],
+      sessionMeta: {},
+      activeSessionId: null,
+      activeSessionPath: null,
+      activeSessionCwd: cwd,
+      lastActiveSessionByMode: { chat: null, code: sess1.id }
+    });
+
+    const refreshPromise = useDesktopStore.getState().refreshWorkspace(cwd, {
+      restoreSavedSession: true,
+      preferredSessionId: sess1.id
+    });
+
+    // 在 refreshWorkspace 的 sessionsList() 尚未返回前，并发触发一个报错的 refreshSessions 或返回空数组的 agent_end
+    if (mode === "reject") {
+      await useDesktopStore.getState().refreshSessions();
+    } else {
+      useDesktopStore.getState().handleAgentEvent({
+        sessionId: sess1.id,
+        type: "agent_end"
+      });
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    resolveFirstList([sess1, sess2]);
+    resolveWorktrees([{ path: cwd, branch: "main", head: "abc", isMain: true }]);
+    await refreshPromise;
+
+    const after = useDesktopStore.getState();
+    assert.equal(after.activeSessionId, sess1.id, `${mode}: 应正常恢复目标活跃会话`);
+    assert.deepEqual(
+      after.sessions.map((s) => s.id),
+      [sess1.id, sess2.id],
+      `${mode}: state.sessions 不得保持为空数组造成侧边栏与活跃会话脑裂`
+    );
+  }
+});
+
+test("Fix #5b: 在途 sessionsList 不得抹除并发 createUnassignedSession / createSession 刚创建的新会话", async (t) => {
+  const { useDesktopStore } = await loadStoreModule();
+  const cwd = "C:\\work\\create-wipe-guard";
+  const existing1 = {
+    id: "sess-old-1",
+    path: "C:\\sessions\\sess-old-1.jsonl",
+    cwd,
+    name: "Existing 1",
+    createdAt: "2026-12-26T01:00:00.000Z",
+    updatedAt: "2026-12-26T01:05:00.000Z",
+    messageCount: 1,
+    firstMessage: "old",
+    isRunning: false
+  };
+  const createdChat = {
+    id: "sess-chat-new",
+    path: "C:\\sessions\\sess-chat-new.jsonl",
+    cwd: "",
+    name: "New Chat",
+    createdAt: "2026-12-26T01:10:00.000Z",
+    updatedAt: "2026-12-26T01:10:00.000Z",
+    messageCount: 0,
+    firstMessage: "",
+    isRunning: false
+  };
+  const createdCode = {
+    id: "sess-code-new",
+    path: "C:\\sessions\\sess-code-new.jsonl",
+    cwd,
+    name: "New Code",
+    createdAt: "2026-12-26T01:11:00.000Z",
+    updatedAt: "2026-12-26T01:11:00.000Z",
+    messageCount: 0,
+    firstMessage: "",
+    isRunning: false
+  };
+
+  // 子场景 1: refreshWorkspace 已发出 sessionsList()，期间 createUnassignedSession() 完成，随后旧 sessionsList() 返回
+  let resolveStaleList1;
+  const staleList1 = new Promise((resolve) => {
+    resolveStaleList1 = resolve;
+  });
+  let resolveWorktrees1;
+  const worktrees1 = new Promise((resolve) => {
+    resolveWorktrees1 = resolve;
+  });
+  installFakeWindow(
+    t,
+    createStubClient({
+      gitWorktrees: async () => await worktrees1,
+      sessionsList: async () => await staleList1,
+      sessionsCreateUnassigned: async () => ({
+        session: createdChat,
+        messages: [],
+        model: null,
+        thinkingLevel: "off",
+        permissionMode: "auto"
+      })
+    })
+  );
+
+  useDesktopStore.setState({
+    cwd,
+    topMode: "chat",
+    registeredProjects: [
+      { id: "p-cw", name: "cw", path: cwd, exists: true, pinned: false, lastOpenedAt: Date.now(), sessionCount: 1, hasEquaxisConfig: false, hasPiSettings: false }
+    ],
+    worktrees: [],
+    sessions: [existing1],
+    sessionMeta: {},
+    activeSessionId: null,
+    activeSessionPath: null,
+    activeSessionCwd: cwd
+  });
+
+  const refresh1 = useDesktopStore.getState().refreshWorkspace(cwd, {
+    restoreSavedSession: true,
+    preferredSessionId: existing1.id
+  });
+  await useDesktopStore.getState().createUnassignedSession();
+  resolveStaleList1([existing1]);
+  resolveWorktrees1([{ path: cwd, branch: "main", head: "abc", isMain: true }]);
+  await refresh1;
+
+  assert.equal(useDesktopStore.getState().activeSessionId, createdChat.id);
+  assert.ok(
+    useDesktopStore.getState().sessions.some((s) => s.id === createdChat.id),
+    "旧 sessionsList 绝不能抹除 createUnassignedSession 刚创建的新会话"
+  );
+
+  // 子场景 2: createSession({ cwd }) 正在等待 sessionsCreate IPC，期间 refreshWorkspace 发出 sessionsList() 快照旧列表，随后新建先返回、旧列表后返回
+  let resolveCreateIpc;
+  const createIpc = new Promise((resolve) => {
+    resolveCreateIpc = resolve;
+  });
+  let resolveStaleList2;
+  const staleList2 = new Promise((resolve) => {
+    resolveStaleList2 = resolve;
+  });
+  let resolveWorktrees2;
+  const worktrees2 = new Promise((resolve) => {
+    resolveWorktrees2 = resolve;
+  });
+  installFakeWindow(
+    t,
+    createStubClient({
+      gitWorktrees: async () => await worktrees2,
+      sessionsList: async () => await staleList2,
+      sessionsCreate: async () => await createIpc
+    })
+  );
+
+  useDesktopStore.setState({
+    cwd,
+    topMode: "code",
+    sessions: [existing1],
+    activeSessionId: null,
+    activeSessionPath: null,
+    activeSessionCwd: cwd
+  });
+
+  const createPromise = useDesktopStore.getState().createSession({ cwd });
+  const refresh2 = useDesktopStore.getState().refreshWorkspace(cwd, {
+    restoreSavedSession: true,
+    preferredSessionId: existing1.id
+  });
+  resolveCreateIpc({
+    session: createdCode,
+    messages: [],
+    model: null,
+    thinkingLevel: "off",
+    permissionMode: "auto"
+  });
+  await createPromise;
+  resolveStaleList2([existing1]);
+  resolveWorktrees2([{ path: cwd, branch: "main", head: "abc", isMain: true }]);
+  await refresh2;
+
+  assert.equal(useDesktopStore.getState().activeSessionId, createdCode.id);
+  assert.ok(
+    useDesktopStore.getState().sessions.some((s) => s.id === createdCode.id),
+    "createSession IPC 期间启动的旧 sessionsList 绝不能抹除刚创建的会话"
+  );
+});

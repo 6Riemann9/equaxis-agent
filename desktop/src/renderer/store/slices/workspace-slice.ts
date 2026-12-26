@@ -346,32 +346,38 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             return;
           }
           const allSessions = Array.isArray(sessions) ? sessions : [];
-          // 仅当本轮 sessionsList 仍为最新会话列表世代时才写入 state.sessions 与执行自动归档，
-          // 防止过期响应覆盖并发 refreshSessions / agent_end 写入的新列表；
-          // 但绝不因 sessionsRefresh 递增而提前 return，避免在 reload 后中断启动会话恢复。
-          if (storeEpochs.sessionsRefresh === sessionsEpoch) {
+          // 仅当本轮 sessionsList 仍为最新会话列表世代，或更新世代尚未落盘任何列表且本轮非空时写入 state.sessions：
+          // - 防止过期响应覆盖已落盘的新列表 / 新建 / 删除结果；
+          // - 同时避免更新世代失败（如并发 refreshSessions 报错或 agent_end 返回空）导致 activeSessionId 已恢复但 state.sessions 仍为空的脑裂；
+          // - 自动归档仅在严格最新世代执行，且绝不因 sessionsRefresh 递增而中断启动会话恢复。
+          const isLatestSessionsEpoch = storeEpochs.sessionsRefresh === sessionsEpoch;
+          const canApplyFallbackList =
+            storeEpochs.sessionsRefreshApplied < sessionsEpoch && allSessions.length > 0;
+          if (isLatestSessionsEpoch || canApplyFallbackList) {
             storeEpochs.sessionsRefreshApplied = Math.max(
               storeEpochs.sessionsRefreshApplied,
               sessionsEpoch
             );
             set((state) => ({ sessions: mergeServerSessionsWithLocal(allSessions, state) }));
 
-            // 根据设置自动归档超时非活跃、未运行、非置顶会话
-            const archivePolicy = get().settings.code.archiveInactiveSessions;
-            const daysLimit =
-              archivePolicy === "7d" ? 7 : archivePolicy === "14d" ? 14 : archivePolicy === "30d" ? 30 : 0;
-            if (daysLimit > 0) {
-              const cutoffMs = Date.now() - daysLimit * 86_400_000;
-              const metaMap = get().sessionMeta;
-              const stale = allSessions.filter((s) => {
-                if (s.isRunning) return false;
-                const meta = metaMap[s.id];
-                if (meta?.pinned || meta?.archived) return false;
-                const ts = Date.parse(s.updatedAt);
-                return Number.isFinite(ts) && ts < cutoffMs;
-              });
-              for (const s of stale.slice(0, 12)) {
-                void get().archiveSession(s.id, true);
+            if (isLatestSessionsEpoch) {
+              // 根据设置自动归档超时非活跃、未运行、非置顶会话
+              const archivePolicy = get().settings.code.archiveInactiveSessions;
+              const daysLimit =
+                archivePolicy === "7d" ? 7 : archivePolicy === "14d" ? 14 : archivePolicy === "30d" ? 30 : 0;
+              if (daysLimit > 0) {
+                const cutoffMs = Date.now() - daysLimit * 86_400_000;
+                const metaMap = get().sessionMeta;
+                const stale = allSessions.filter((s) => {
+                  if (s.isRunning) return false;
+                  const meta = metaMap[s.id];
+                  if (meta?.pinned || meta?.archived) return false;
+                  const ts = Date.parse(s.updatedAt);
+                  return Number.isFinite(ts) && ts < cutoffMs;
+                });
+                for (const s of stale.slice(0, 12)) {
+                  void get().archiveSession(s.id, true);
+                }
               }
             }
           }

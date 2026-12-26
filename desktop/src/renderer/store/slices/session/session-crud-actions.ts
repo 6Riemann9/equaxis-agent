@@ -267,6 +267,8 @@ export function createSessionCrudActions(deps: {
     sessionMode?: TopNavMode
   ) => {
     storeEpochs.sessionSelect += 1;
+    // 递增 sessionsRefresh 与 sessionsRefreshApplied，使新建 IPC 之前或期间发出的旧 sessionsList 响应失效，防止抹除刚创建的会话
+    storeEpochs.sessionsRefresh += 1;
     storeEpochs.sessionsRefreshApplied = Math.max(
       storeEpochs.sessionsRefreshApplied,
       storeEpochs.sessionsRefresh
