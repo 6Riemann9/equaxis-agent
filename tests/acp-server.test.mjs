@@ -919,3 +919,221 @@ rl.on("line", (line) => {
   assert.deepEqual(followRes, { jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } });
   assert.ok(chunks.includes("FOLLOWUP_OK"), `Follow-up response was swallowed: ${JSON.stringify(chunks)}`);
 });
+
+test("Campaign P0: ACP extension_ui_request enforces risk tier, escalation, workspace trust, ask_user separation, and bypass sandbox gate", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-perm-guard-"));
+  const mockPiPath = path.join(tempDir, "mock-pi-perm.mjs");
+  const replyLogPath = path.join(tempDir, "replies.jsonl");
+
+  fs.writeFileSync(
+    mockPiPath,
+    `
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const replyLog = path.join(process.cwd(), "replies.jsonl");
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+
+let queue = [];
+const nextStep = () => {
+  if (queue.length === 0) {
+    emit({ type: "agent_end" });
+    emit({ type: "agent_settled" });
+    return;
+  }
+  const step = queue.shift();
+  for (const pre of step.before ?? []) emit(pre);
+  emit(step.req);
+};
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === "prompt") {
+    emit({ id: msg.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
+    emit({ type: "agent_start" });
+    const text = String(msg.message ?? "");
+    if (text === "suite-auto") {
+      queue = [
+        {
+          before: [{
+            type: "extension_ui_request", id: "st-high", method: "setStatus", statusKey: "equaxis.event",
+            statusText: "equaxis.event:v1:" + JSON.stringify({ kind: "approval.request", approvalId: "ap-high", toolName: "bash", risk: "high", summary: "rm -rf /tmp/x" })
+          }],
+          req: { type: "extension_ui_request", id: "ui-high-confirm", method: "confirm", title: "[approval:ap-high] High-risk bash action", message: "Run rm -rf /tmp/x?" }
+        },
+        {
+          before: [{
+            type: "extension_ui_request", id: "st-med", method: "setStatus", statusKey: "equaxis.event",
+            statusText: "equaxis.event:v1:" + JSON.stringify({ kind: "approval.request", approvalId: "ap-med", toolName: "write", risk: "medium", summary: "write foo.txt" })
+          }],
+          req: { type: "extension_ui_request", id: "ui-med-confirm", method: "confirm", title: "[approval:ap-med] Medium-risk write action", message: "Write foo.txt?" }
+        },
+        {
+          before: [{
+            type: "extension_ui_request", id: "st-esc", method: "setStatus", statusKey: "equaxis.event",
+            statusText: "equaxis.event:v1:" + JSON.stringify({ kind: "sandbox.escalation", approvalId: "ap-esc", toolName: "bash", risk: "medium", summary: "network evil.example" })
+          }],
+          req: { type: "extension_ui_request", id: "ui-esc-confirm", method: "confirm", title: "[sandbox-escalation] [approval:ap-esc] Sandbox escalation", message: "Allow evil.example?" }
+        },
+        {
+          req: { type: "extension_ui_request", id: "ui-trust-confirm", method: "confirm", title: "Equaxis 工作区信任确认", message: "是否信任此工作区？" }
+        },
+        {
+          req: { type: "extension_ui_request", id: "ui-ask-select", method: "select", title: "Choose region", options: ["us-east-1", "eu-west-1"] }
+        },
+        {
+          before: [{
+            type: "extension_ui_request", id: "st-high-sel", method: "setStatus", statusKey: "equaxis.event",
+            statusText: "equaxis.event:v1:" + JSON.stringify({ kind: "approval.request", approvalId: "ap-high-sel", toolName: "bash", risk: "high", summary: "git push --force" })
+          }],
+          req: { type: "extension_ui_request", id: "ui-high-select", method: "select", title: "[approval:ap-high-sel] High-risk bash action", options: ["Approve this call", "Deny"] }
+        }
+      ];
+    } else {
+      queue = [
+        {
+          before: [{
+            type: "extension_ui_request", id: "st-high-2", method: "setStatus", statusKey: "equaxis.event",
+            statusText: "equaxis.event:v1:" + JSON.stringify({ kind: "approval.request", approvalId: "ap-high-2", toolName: "bash", risk: "high", summary: "rm -rf /tmp/y" })
+          }],
+          req: { type: "extension_ui_request", id: "ui-high-2", method: "confirm", title: "[approval:ap-high-2] High-risk bash action", message: "Run rm -rf?" }
+        },
+        {
+          req: { type: "extension_ui_request", id: "ui-ask-2", method: "select", title: "Pick color", options: ["red", "blue"] }
+        }
+      ];
+    }
+    nextStep();
+  } else if (msg.type === "extension_ui_response") {
+    fs.appendFileSync(replyLog, JSON.stringify(msg) + "\\n", "utf8");
+    nextStep();
+  } else {
+    emit({ id: msg.id, type: "response", command: msg.type, success: true, data: {} });
+  }
+});
+`.trim(),
+    "utf8"
+  );
+
+  let hostServer = null;
+  let sbxServer = null;
+  t.after(async () => {
+    await hostServer?.dispose().catch(() => {});
+    await sbxServer?.dispose().catch(() => {});
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const readReplies = () => {
+    const lines = fs.readFileSync(replyLogPath, "utf8").trim().split("\n").filter(Boolean);
+    fs.rmSync(replyLogPath, { force: true });
+    return Object.fromEntries(lines.map((l) => {
+      const parsed = JSON.parse(l);
+      return [parsed.id, parsed];
+    }));
+  };
+
+  // 1) auto 模式：高风险 confirm/select、沙箱提权、工作区信任与 ask_user 一律拒批取消，仅放行中风险普通审批
+  hostServer = createAcpServer({
+    cliPath: mockPiPath,
+    isSandboxed: () => false,
+    onNotification: () => {}
+  });
+  await hostServer.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+  const sAuto = await hostServer.handleMessage({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: tempDir, modeId: "auto" } });
+  await hostServer.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: sAuto.result.sessionId, prompt: [{ type: "text", text: "suite-auto" }] } });
+  const autoReplies = readReplies();
+  assert.equal(autoReplies["ui-high-confirm"].cancelled, true, "auto must NOT auto-approve HIGH-risk confirm");
+  assert.equal(autoReplies["ui-med-confirm"].confirmed, true, "auto should allow non-escalation MEDIUM-risk confirm");
+  assert.equal(autoReplies["ui-esc-confirm"].cancelled, true, "auto must NOT auto-approve sandbox escalation");
+  assert.equal(autoReplies["ui-trust-confirm"].cancelled, true, "auto must NOT auto-approve workspace trust");
+  assert.equal(autoReplies["ui-ask-select"].cancelled, true, "auto must NOT auto-pick ask_user select option");
+  assert.equal(autoReplies["ui-high-select"].cancelled, true, "auto must NOT auto-approve HIGH-risk select");
+
+  // 2) bypass 模式在宿主机（isSandboxed=false）必须拒批高风险弹窗
+  const sBypassHost = await hostServer.handleMessage({ jsonrpc: "2.0", id: 4, method: "session/new", params: { cwd: tempDir, modeId: "bypass" } });
+  await hostServer.handleMessage({ jsonrpc: "2.0", id: 5, method: "session/prompt", params: { sessionId: sBypassHost.result.sessionId, prompt: [{ type: "text", text: "suite-mode" }] } });
+  const bypassHostReplies = readReplies();
+  assert.equal(bypassHostReplies["ui-high-2"].cancelled, true, "bypass on host must NOT auto-approve");
+  assert.equal(bypassHostReplies["ui-ask-2"].cancelled, true, "bypass on host must NOT auto-pick ask_user");
+
+  // 3) bypass 模式在隔离沙箱内（isSandboxed=true）放行高风险审批，但仍不得静默代答 ask_user
+  sbxServer = createAcpServer({
+    cliPath: mockPiPath,
+    isSandboxed: () => true,
+    onNotification: () => {}
+  });
+  await sbxServer.handleMessage({ jsonrpc: "2.0", id: 6, method: "initialize", params: { protocolVersion: 1 } });
+  const sBypassSbx = await sbxServer.handleMessage({ jsonrpc: "2.0", id: 7, method: "session/new", params: { cwd: tempDir, modeId: "bypass" } });
+  await sbxServer.handleMessage({ jsonrpc: "2.0", id: 8, method: "session/prompt", params: { sessionId: sBypassSbx.result.sessionId, prompt: [{ type: "text", text: "suite-mode" }] } });
+  const bypassSbxReplies = readReplies();
+  assert.equal(bypassSbxReplies["ui-high-2"].confirmed, true, "bypass inside sandbox should approve");
+  assert.equal(bypassSbxReplies["ui-ask-2"].cancelled, true, "bypass inside sandbox must still cancel ask_user");
+
+  // 4) zen 模式放行高风险审批，但仍不得静默代答 ask_user
+  const sZen = await hostServer.handleMessage({ jsonrpc: "2.0", id: 9, method: "session/new", params: { cwd: tempDir, modeId: "zen" } });
+  await hostServer.handleMessage({ jsonrpc: "2.0", id: 10, method: "session/prompt", params: { sessionId: sZen.result.sessionId, prompt: [{ type: "text", text: "suite-mode" }] } });
+  const zenReplies = readReplies();
+  assert.equal(zenReplies["ui-high-2"].confirmed, true, "zen should approve high-risk confirm");
+  assert.equal(zenReplies["ui-ask-2"].cancelled, true, "zen must still cancel ask_user");
+});
+
+test("Campaign P1: ACP dispose kills full Windows process tree (including detached grandchildren) before parent exits", { skip: process.platform !== "win32" }, async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-tree-kill-"));
+  const gcPidFile = path.join(tempDir, "gc.pid");
+  const mockPiPath = path.join(tempDir, "mock-pi-tree.mjs");
+  fs.writeFileSync(
+    mockPiPath,
+    `
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import readline from "node:readline";
+const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true, detached: true });
+gc.unref();
+fs.writeFileSync(${JSON.stringify(gcPidFile)}, String(gc.pid), "utf8");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  if (cmd.type === "prompt") {
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+  } else {
+    process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} }) + "\\n");
+  }
+});
+`.trim(),
+    "utf8"
+  );
+
+  let gcPid = null;
+  const isAlive = (pid) => {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  };
+  const server = createAcpServer({ cliPath: mockPiPath, onNotification: () => {} });
+  t.after(async () => {
+    await server.dispose().catch(() => {});
+    if (gcPid && isAlive(gcPid)) {
+      try { process.kill(gcPid, "SIGKILL"); } catch { /* catch-ok: cleanup fallback */ }
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
+  const s = await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: tempDir } });
+  await server.handleMessage({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: s.result.sessionId, prompt: [{ type: "text", text: "spawn-gc" }] } });
+
+  for (let i = 0; i < 40 && !fs.existsSync(gcPidFile); i += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  gcPid = Number(fs.readFileSync(gcPidFile, "utf8").trim());
+  assert.equal(isAlive(gcPid), true, "grandchild should be alive before dispose");
+
+  await server.dispose();
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(isAlive(gcPid), false, "ACP dispose must kill detached grandchild via killProcessTree before parent exits");
+});
