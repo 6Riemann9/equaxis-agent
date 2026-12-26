@@ -4,7 +4,7 @@ part of 'pa_controller.dart';
 extension PaControllerStorage on PaController {
   String _draftContextKey() {
     final sid = activeSessionId.isEmpty ? '__new__' : activeSessionId;
-    return '$_activeNodeId:${currentCwd.toLowerCase()}:$sid';
+    return '$_activeNodeId:${normalizeWorkspacePathKey(currentCwd)}:$sid';
   }
 
   String get currentDraftText => _drafts[_draftContextKey()] ?? '';
@@ -27,17 +27,70 @@ extension PaControllerStorage on PaController {
     }
   }
 
-  Future<void> _preserveDraftIfAbsent(
+  Future<void> _preserveDraftIfUnchanged(
     String contextKey,
     String text, {
+    required String? snapshotBefore,
     required int expectedAuthGen,
   }) async {
     if (_disposed || _authGen != expectedAuthGen || contextKey.isEmpty || text.isEmpty) {
       return;
     }
-    if ((_drafts[contextKey] ?? '').trim().isNotEmpty) return;
+    // 仅在派单期间用户未进一步改写该上下文草稿时回写，避免旧草稿盖掉用户新提交的编辑内容
+    if (_drafts[contextKey] != snapshotBefore) return;
     _drafts[contextKey] = text;
     await _persistDrafts();
+  }
+
+  void _reconcileBoundOutboxIntoThread(PaOutboxItem ob) {
+    if (ob.sessionId.isEmpty || ob.prompt.isEmpty) return;
+    final th = _ensureThread(ob.nodeId, ob.sessionId);
+    if (th.cwd.isEmpty && ob.cwd.isNotEmpty) th.cwd = ob.cwd;
+    if (th.sessionFile.isEmpty && ob.sessionFile.isNotEmpty) th.sessionFile = ob.sessionFile;
+
+    final expectedUserId = ob.userMsgId.isNotEmpty ? ob.userMsgId : 'u_${ob.cmdId}';
+    final hasUserBubble = th.messages.any(
+      (m) => m.id == expectedUserId || (m.cmdId.isNotEmpty && m.cmdId == ob.cmdId),
+    );
+    if (!hasUserBubble) {
+      th.messages.add(
+        PaChatMessage(
+          id: expectedUserId,
+          role: 'user',
+          text: ob.prompt,
+          cmdId: ob.cmdId,
+          timestamp: ob.createdAt,
+        ),
+      );
+    }
+
+    if (ob.stage == 'failed' && ob.error.isNotEmpty) {
+      if (!th.messages.any((m) => m.retryCmdId == ob.cmdId)) {
+        th.messages.add(
+          PaChatMessage(
+            id: 'err_${ob.cmdId}',
+            role: 'system',
+            text: '[派单失败] ${ob.error}',
+            isError: true,
+            retryCmdId: ob.cmdId,
+            timestamp: ob.createdAt + 1,
+          ),
+        );
+      }
+    } else if (ob.stage == 'unknown') {
+      if (!th.messages.any((m) => m.retryCmdId == ob.cmdId)) {
+        th.messages.add(
+          PaChatMessage(
+            id: 'unk_${ob.cmdId}',
+            role: 'system',
+            text: '状态不明：对端未找到该任务记录，请核对后决定是否手动重试',
+            isError: false,
+            retryCmdId: ob.cmdId,
+            timestamp: ob.createdAt + 1,
+          ),
+        );
+      }
+    }
   }
 
   Future<void> saveDraftForKey(
@@ -120,43 +173,7 @@ extension PaControllerStorage on PaController {
           ),
         );
       } else if (ob.sessionId.isNotEmpty && ob.prompt.isNotEmpty) {
-        final th = _ensureThread(ob.nodeId, ob.sessionId);
-        if (th.cwd.isEmpty && ob.cwd.isNotEmpty) th.cwd = ob.cwd;
-        if (th.sessionFile.isEmpty && ob.sessionFile.isNotEmpty) th.sessionFile = ob.sessionFile;
-        if (th.messages.isEmpty) {
-          th.messages.add(
-            PaChatMessage(
-              id: ob.userMsgId.isNotEmpty ? ob.userMsgId : 'u_${ob.cmdId}',
-              role: 'user',
-              text: ob.prompt,
-              cmdId: ob.cmdId,
-              timestamp: ob.createdAt,
-            ),
-          );
-          if (ob.stage == 'failed' && ob.error.isNotEmpty) {
-            th.messages.add(
-              PaChatMessage(
-                id: 'err_${ob.cmdId}',
-                role: 'system',
-                text: '[派单失败] ${ob.error}',
-                isError: true,
-                retryCmdId: ob.cmdId,
-                timestamp: ob.createdAt + 1,
-              ),
-            );
-          } else if (ob.stage == 'unknown') {
-            th.messages.add(
-              PaChatMessage(
-                id: 'unk_${ob.cmdId}',
-                role: 'system',
-                text: '状态不明：对端未找到该任务记录，请核对后决定是否手动重试',
-                isError: false,
-                retryCmdId: ob.cmdId,
-                timestamp: ob.createdAt + 1,
-              ),
-            );
-          }
-        }
+        _reconcileBoundOutboxIntoThread(ob);
       }
     }
 
@@ -204,15 +221,32 @@ extension PaControllerStorage on PaController {
     await store.saveUnsentArchive(existing);
   }
 
+  void _recordStaleAuthCmdIds() {
+    for (final id in _pendingCmds.keys) {
+      if (id.isNotEmpty) _staleAuthCmdIds.add(id);
+    }
+    for (final ob in _outbox) {
+      if (ob.cmdId.isNotEmpty) _staleAuthCmdIds.add(ob.cmdId);
+    }
+    while (_staleAuthCmdIds.length > 512) {
+      _staleAuthCmdIds.remove(_staleAuthCmdIds.first);
+    }
+  }
+
   Future<void> _resetAccountState({
     required bool clearPersistedAccount,
     required bool archiveUnsent,
     String authError = '',
   }) {
+    if (archiveUnsent) {
+      // 同步将编辑框防抖中的最新草稿并入 _drafts，确保登出或 1008 吊销归档零丢失
+      _draftFlushHandler?.call();
+    }
     final pendingOps = <Future<void>>[];
     if (archiveUnsent) {
       pendingOps.add(_archiveCurrentUnsent());
     }
+    _recordStaleAuthCmdIds();
     _authGen += 1;
     _navGen += 1;
     _pairGen += 1;
@@ -271,7 +305,7 @@ extension PaControllerStorage on PaController {
     _devices = const [];
     _pendingPairs = const [];
     _loadingDevices = false;
-    _archiveCheckedForSession = false;
+    _checkedArchiveNodeIds.clear();
     _recoverableDrafts = {};
     _recoverableOutbox = [];
     _recoverableRelayUrl = '';
@@ -281,14 +315,22 @@ extension PaControllerStorage on PaController {
       pendingOps.add(store.clearAccountData());
     }
     if (pendingOps.isEmpty) return Future<void>.value();
-    return Future.wait(pendingOps);
+    final op = Future.wait(pendingOps).then((_) {});
+    _pendingAccountReset = _pendingAccountReset
+        .catchError((_) {})
+        .then((_) => op)
+        .catchError((_) {});
+    return op;
   }
 
   Future<void> _restoreSameTokenArchive() async {
     final fp = tokenFingerprint(_token);
     if (_relayUrl.isEmpty || fp.isEmpty) return;
+    final myAuthGen = _authGen;
     final archive = store.loadUnsentArchive();
     final remaining = <PaUnsentArchiveEntry>[];
+    final beforeOutboxLen = _outbox.length;
+    final beforeDraftKeys = _drafts.keys.toSet();
     var changed = false;
     for (final entry in archive) {
       if (entry.relayUrl == _relayUrl && entry.tokenFingerprint == fp) {
@@ -315,11 +357,19 @@ extension PaControllerStorage on PaController {
       }
     }
     if (!changed) return;
-    await Future.wait([
-      _persistDrafts(),
-      _persistOutbox(),
-      store.saveUnsentArchive(remaining),
-    ]);
+    final draftsOk = await _persistDrafts();
+    final outboxOk = await _persistOutbox();
+    if (_disposed || _authGen != myAuthGen) return;
+    if (!draftsOk || !outboxOk) {
+      if (_outbox.length > beforeOutboxLen) {
+        final addedIds = _outbox.sublist(beforeOutboxLen).map((e) => e.cmdId).toSet();
+        _outbox.removeRange(beforeOutboxLen, _outbox.length);
+        _draftTurns.removeWhere((t) => addedIds.contains(t.cmdId));
+      }
+      _drafts.removeWhere((k, _) => !beforeDraftKeys.contains(k));
+      return;
+    }
+    await store.saveUnsentArchive(remaining);
   }
 
   List<PaOutboxItem> _mergeRecoveredItems(
@@ -361,45 +411,57 @@ extension PaControllerStorage on PaController {
             error: copy.error,
           ),
         );
+      } else if (copy.sessionId.isNotEmpty && copy.prompt.isNotEmpty) {
+        _reconcileBoundOutboxIntoThread(copy);
       }
     }
     return overflow;
   }
 
   void _detectRecoverableArchiveForFleet() {
-    if (_archiveCheckedForSession || _relayUrl.isEmpty || _fleet.nodes.isEmpty) return;
+    if (_relayUrl.isEmpty || _fleet.nodes.isEmpty) return;
     final fleetNodeIds = _fleet.nodes.map((n) => n.nodeId).where((id) => id.isNotEmpty).toSet();
-    if (fleetNodeIds.isEmpty) return;
-    _archiveCheckedForSession = true;
+    final uncheckedNodes = fleetNodeIds.difference(_checkedArchiveNodeIds);
+    if (uncheckedNodes.isEmpty) return;
+    _checkedArchiveNodeIds.addAll(uncheckedNodes);
 
     final archive = store.loadUnsentArchive();
-    final matchedDrafts = <String, String>{};
-    final matchedOutbox = <PaOutboxItem>[];
-    final seenCmds = _outbox.map((e) => e.cmdId).toSet();
+    final matchedDrafts = Map<String, String>.from(_recoverableDrafts);
+    final matchedOutbox = List<PaOutboxItem>.from(_recoverableOutbox);
+    final seenCmds = {
+      ..._outbox.map((e) => e.cmdId),
+      ...matchedOutbox.map((e) => e.cmdId),
+    };
+    var foundAny = false;
 
     for (final entry in archive) {
       if (entry.relayUrl != _relayUrl) continue;
-      if (!entry.nodeIds.any(fleetNodeIds.contains)) continue;
+      if (!entry.nodeIds.any(uncheckedNodes.contains)) continue;
       entry.drafts.forEach((k, v) {
         final sep = k.indexOf(':');
         final nodePrefix = sep > 0 ? k.substring(0, sep) : '';
-        if (nodePrefix.isNotEmpty && fleetNodeIds.contains(nodePrefix) && !_drafts.containsKey(k)) {
+        if (nodePrefix.isNotEmpty &&
+            uncheckedNodes.contains(nodePrefix) &&
+            !_drafts.containsKey(k) &&
+            !matchedDrafts.containsKey(k)) {
           matchedDrafts[k] = v;
+          foundAny = true;
         }
       });
       for (final ob in entry.outbox) {
-        if (fleetNodeIds.contains(ob.nodeId) && !seenCmds.contains(ob.cmdId)) {
+        if (uncheckedNodes.contains(ob.nodeId) && !seenCmds.contains(ob.cmdId)) {
           matchedOutbox.add(PaOutboxItem.fromJson(ob.toJson()));
           seenCmds.add(ob.cmdId);
+          foundAny = true;
         }
       }
     }
 
-    if (matchedDrafts.isNotEmpty || matchedOutbox.isNotEmpty) {
+    if (foundAny || matchedDrafts.isNotEmpty || matchedOutbox.isNotEmpty) {
       _recoverableDrafts = matchedDrafts;
       _recoverableOutbox = matchedOutbox;
       _recoverableRelayUrl = _relayUrl;
-      _recoverableNodeIds = fleetNodeIds;
+      _recoverableNodeIds = {..._recoverableNodeIds, ...uncheckedNodes};
     }
   }
 

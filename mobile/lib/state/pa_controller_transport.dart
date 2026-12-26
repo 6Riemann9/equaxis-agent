@@ -13,9 +13,22 @@ extension PaControllerTransport on PaController {
     'get_status',
   };
 
+  static final RegExp _cmdAuthGenRe = RegExp(r'^mc_g(\d+)_');
+
   String _nextCmdId() {
     _seqCounter += 1;
-    return 'mc_${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}_$_seqCounter';
+    return 'mc_g${_authGen}_${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}_$_seqCounter';
+  }
+
+  bool _isStaleAuthCmdId(String cmdId) {
+    if (cmdId.isEmpty) return false;
+    if (_staleAuthCmdIds.contains(cmdId)) return true;
+    final m = _cmdAuthGenRe.firstMatch(cmdId);
+    if (m != null) {
+      final parsedGen = int.tryParse(m.group(1) ?? '');
+      if (parsedGen != null && parsedGen != _authGen) return true;
+    }
+    return false;
   }
 
   String _sendCommand(
@@ -28,6 +41,7 @@ extension PaControllerTransport on PaController {
     bool staged = false,
     int? reqGen,
     String checkCmdId = '',
+    String prevValue = '',
   }) {
     return _sendRawCommand(
       cmdId: _nextCmdId(),
@@ -43,6 +57,7 @@ extension PaControllerTransport on PaController {
       staged: staged,
       reqGen: reqGen,
       checkCmdId: checkCmdId,
+      prevValue: prevValue,
     );
   }
 
@@ -61,6 +76,7 @@ extension PaControllerTransport on PaController {
     bool staged = false,
     int? reqGen,
     String checkCmdId = '',
+    String prevValue = '',
   }) {
     if (nodeId.isEmpty || transport.currentStatus.phase != PaConnectionPhase.open) {
       return '';
@@ -99,6 +115,7 @@ extension PaControllerTransport on PaController {
       staged: staged,
       reqGen: reqGen,
       checkCmdId: checkCmdId,
+      prevValue: prevValue,
       timer: tmr,
     );
     final frame = {
@@ -172,26 +189,36 @@ extension PaControllerTransport on PaController {
     });
   }
 
-  void _clearPendingRemoteQueriesOnDisconnect() {
+  void _clearPendingRemoteQueriesOnDisconnect({bool clearAllLiveApprovals = true}) {
     _cancelPendingReadOnlyQueries();
     _pendingCmds.removeWhere((_, p) {
-      if (p.action == 'resolve_approval') {
+      if (p.action == 'resolve_approval' &&
+          (clearAllLiveApprovals || p.nodeId == _activeNodeId)) {
         p.timer?.cancel();
         return true;
       }
       return false;
     });
-    _busyApprovalIds.clear();
+    if (clearAllLiveApprovals) {
+      _busyApprovalIds.clear();
+      _liveApprovals.clear();
+    } else if (_activeNodeId.isNotEmpty) {
+      _liveApprovals.remove(_activeNodeId);
+      final prefix = '$_activeNodeId:';
+      _busyApprovalIds.removeWhere((k) => k.startsWith(prefix));
+    }
     _isSyncing = false;
 
     if (_diffLoading) {
       _diffReqGen += 1;
       _diffLoading = false;
-      final keepFiles = _diffOverview.cwd == currentCwd ? _diffOverview.files : const <PaDiffFileEntry>[];
+      final sameDiffCwd =
+          normalizeWorkspacePathKey(_diffOverview.cwd) == normalizeWorkspacePathKey(currentCwd);
+      final keepFiles = sameDiffCwd ? _diffOverview.files : const <PaDiffFileEntry>[];
       _diffOverview = PaDiffOverview(
         ok: false,
         cwd: currentCwd,
-        branch: _diffOverview.cwd == currentCwd ? _diffOverview.branch : '',
+        branch: sameDiffCwd ? _diffOverview.branch : '',
         files: keepFiles,
         error: '连接已断开，请重连后刷新',
       );
@@ -258,6 +285,7 @@ extension PaControllerTransport on PaController {
       _clearPendingRemoteQueriesOnDisconnect();
     } else if (st.phase == PaConnectionPhase.open) {
       _syncedNodes.clear();
+      _liveApprovals.clear();
       _cancelAllStatusPolls(resetAttempts: true);
       _pendingCmds.removeWhere((_, p) {
         if (p.action == 'dispatch_status') {
@@ -306,8 +334,8 @@ extension PaControllerTransport on PaController {
       payload: {if (cwd.isNotEmpty) 'cwd': cwd},
     );
     if (forceResume && nodeId == _activeNodeId && activeSessionId.isNotEmpty) {
-      final th = activeThread;
-      if (th != null && th.streamId.isNotEmpty && th.lastSeq > 0) {
+      final th = _ensureThread(nodeId, activeSessionId);
+      if (th.streamId.isNotEmpty && th.lastSeq > 0) {
         _sendRawCommand(
           cmdId: _nextCmdId(),
           action: 'resume_session',
@@ -317,6 +345,21 @@ extension PaControllerTransport on PaController {
           navGen: _navGen,
           payload: {'sessionId': th.sessionId, 'streamId': th.streamId, 'lastSeq': th.lastSeq},
         );
+      } else if (!th.loadingHistory) {
+        th.loadingHistory = true;
+        _sendRawCommand(
+          cmdId: _nextCmdId(),
+          action: 'get_session_history',
+          nodeId: nodeId,
+          sessionId: th.sessionId,
+          cwd: th.cwd.isNotEmpty ? th.cwd : cwd,
+          navGen: _navGen,
+          payload: {
+            'sessionId': th.sessionId,
+            if (th.sessionFile.isNotEmpty) 'sessionFile': th.sessionFile,
+            'limit': 40,
+          },
+        );
       }
     }
   }
@@ -324,8 +367,12 @@ extension PaControllerTransport on PaController {
   /// 统一流式事件入口：经 StreamSeqDeduplicator 跨重连去重后再应用至会话线程
   void _ingestNodeEvent(String nodeId, PaStreamEvent ev) {
     if (ev.sessionId.isEmpty && ev.turnId.isNotEmpty) {
-      final list = _preBindBuffer.putIfAbsent(ev.turnId, () => []);
+      final key = '$nodeId:${ev.turnId}';
+      final list = _preBindBuffer.putIfAbsent(key, () => []);
       if (list.length < 200) list.add(ev);
+      while (_preBindBuffer.length > 64) {
+        _preBindBuffer.remove(_preBindBuffer.keys.first);
+      }
       return;
     }
     final sid = ev.sessionId.isNotEmpty ? ev.sessionId : '__node__';
@@ -349,11 +396,20 @@ extension PaControllerTransport on PaController {
       _fleet = PaFleetState.fromJson(frame);
       _pickActiveNode();
       _detectRecoverableArchiveForFleet();
+      final fleetNodeIdSet = _fleet.nodes.map((n) => n.nodeId).toSet();
+      _liveApprovals.removeWhere((nodeId, _) => !fleetNodeIdSet.contains(nodeId));
       for (final n in _fleet.nodes) {
-        final live = _liveApprovals[n.nodeId];
-        if (live != null) {
-          final snapIds = n.pendingApprovals.map((a) => a.id).toSet();
-          live.removeWhere((id, _) => snapIds.contains(id));
+        if (!n.online) {
+          _liveApprovals.remove(n.nodeId);
+          if (n.nodeId == _activeNodeId && prevOnline.contains(n.nodeId)) {
+            _clearPendingRemoteQueriesOnDisconnect(clearAllLiveApprovals: false);
+          }
+        } else {
+          final live = _liveApprovals[n.nodeId];
+          if (live != null) {
+            final snapIds = n.pendingApprovals.map((a) => a.id).toSet();
+            live.removeWhere((id, _) => snapIds.contains(id));
+          }
         }
         for (final snap in n.sessions) {
           final th = _threads['${n.nodeId}:${snap.sessionId}'];
@@ -442,6 +498,8 @@ extension PaControllerTransport on PaController {
         _cancelPendingReadOnlyQueries();
         _clearDiffState(cwd: currentCwd);
         clearFileBrowserCache(notify: false);
+        _permissionMode = 'default';
+        _selectedModelKey = '';
         unawaited(store.saveLastNodeId(_activeNodeId));
       }
       return;
@@ -456,6 +514,8 @@ extension PaControllerTransport on PaController {
         _cancelPendingReadOnlyQueries();
         _clearDiffState(cwd: currentCwd);
         clearFileBrowserCache(notify: false);
+        _permissionMode = 'default';
+        _selectedModelKey = '';
         unawaited(store.saveLastNodeId(_activeNodeId));
         _showNotice('上次节点已离线，已自动切至在线节点 ${best.name}');
       }
@@ -482,7 +542,7 @@ extension PaControllerTransport on PaController {
     final cmdId = frame['cmdId']?.toString() ?? '';
     final stage = frame['stage']?.toString() ?? 'received';
     final ackNodeId = frame['nodeId']?.toString() ?? '';
-    if (cmdId.isEmpty) return;
+    if (cmdId.isEmpty || _isStaleAuthCmdId(cmdId)) return;
     _pendingCmds[cmdId]?.timer?.cancel();
     final ob = findOutbox(cmdId);
     if (ob != null && ackNodeId.isNotEmpty && ob.nodeId.isNotEmpty && ob.nodeId != ackNodeId) {
@@ -507,6 +567,7 @@ extension PaControllerTransport on PaController {
     final sid = frame['sessionId']?.toString() ?? '';
     final nodeId = frame['nodeId']?.toString() ?? _activeNodeId;
     final turnId = frame['turnId']?.toString() ?? '';
+    if (cmdId.isNotEmpty && _isStaleAuthCmdId(cmdId)) return;
     if (sid.isEmpty || nodeId.isEmpty) return;
 
     _pendingCmds[cmdId]?.timer?.cancel();
@@ -556,6 +617,7 @@ extension PaControllerTransport on PaController {
             timestamp: DateTime.now().millisecondsSinceEpoch,
           ),
         );
+        _persistTailCache();
       }
     }
     _showNotice('派单失败: $error', isError: true);

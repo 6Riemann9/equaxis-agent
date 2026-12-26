@@ -56,6 +56,7 @@ class _PendingCommand {
     this.reqGen,
     this.checkCmdId = '',
     this.approvalId = '',
+    this.prevValue = '',
     this.timer,
   });
 
@@ -74,6 +75,7 @@ class _PendingCommand {
   final int? reqGen;
   final String checkCmdId;
   final String approvalId;
+  final String prevValue;
   bool boundShown = false;
   Timer? timer;
 }

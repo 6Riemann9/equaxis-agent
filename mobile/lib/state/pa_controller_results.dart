@@ -4,6 +4,7 @@ part of 'pa_controller.dart';
 extension PaControllerResults on PaController {
   void _onCmdResult(Map<String, dynamic> frame) {
     final cmdId = frame['cmdId']?.toString() ?? '';
+    if (cmdId.isNotEmpty && _isStaleAuthCmdId(cmdId)) return;
     _PendingCommand? req = cmdId.isNotEmpty ? _pendingCmds.remove(cmdId) : null;
     final rawAction = frame['action']?.toString() ?? '';
     // 兼容旧版中继将 approve_action 的 cmdId 重写为 app_* 时按 nodeId 回退匹配
@@ -34,21 +35,27 @@ extension PaControllerResults on PaController {
         : <String, dynamic>{};
 
     if (action == 'resolve_approval') {
+      if (cmdId.isNotEmpty && req == null) return;
       final targetApprovalId = (req?.approvalId.isNotEmpty == true)
           ? req!.approvalId
           : (data['approvalId']?.toString() ?? frame['approvalId']?.toString() ?? '');
+      final busyKey = PaController._approvalKey(nodeId, targetApprovalId);
       if (targetApprovalId.isNotEmpty) {
         final stillPending = _pendingCmds.values.any(
-          (other) => other.action == 'resolve_approval' && other.approvalId == targetApprovalId,
+          (other) =>
+              other.action == 'resolve_approval' &&
+              other.nodeId == nodeId &&
+              other.approvalId == targetApprovalId,
         );
         if (!stillPending) {
+          _busyApprovalIds.remove(busyKey);
           _busyApprovalIds.remove(targetApprovalId);
         }
       }
       if (ok) {
         if (targetApprovalId.isNotEmpty) {
           _liveApprovals[nodeId]?.remove(targetApprovalId);
-          _resolvedApprovalAt[targetApprovalId] = DateTime.now().millisecondsSinceEpoch;
+          _resolvedApprovalAt[busyKey] = DateTime.now().millisecondsSinceEpoch;
         }
       } else {
         final err = frame['error']?.toString().trim() ?? '';
@@ -64,13 +71,58 @@ extension PaControllerResults on PaController {
       return;
     }
 
+    if (action == 'set_mode') {
+      if (cmdId.isNotEmpty && req == null) return;
+      if (req != null && req.navGen != null && req.navGen != _navGen) return;
+      if (nodeId != _activeNodeId) return;
+      if (!ok) {
+        if (req != null && req.prevValue.isNotEmpty) {
+          _permissionMode = normalizePermissionMode(req.prevValue);
+        }
+        final err = frame['error']?.toString().trim() ?? '';
+        _showNotice(err.isNotEmpty ? '权限模式切换失败：$err' : '权限模式切换失败，已回滚', isError: true);
+      } else {
+        final confirmed = data['permissionMode']?.toString().trim() ?? '';
+        if (confirmed.isNotEmpty) {
+          _permissionMode = normalizePermissionMode(confirmed);
+        }
+      }
+      _safeNotify();
+      return;
+    }
+
+    if (action == 'set_model') {
+      if (cmdId.isNotEmpty && req == null) return;
+      if (req != null && req.navGen != null && req.navGen != _navGen) return;
+      if (nodeId != _activeNodeId) return;
+      if (!ok) {
+        if (req != null) {
+          _selectedModelKey = req.prevValue;
+        }
+        final err = frame['error']?.toString().trim() ?? '';
+        _showNotice(err.isNotEmpty ? '模型切换失败：$err' : '模型切换失败，已回滚', isError: true);
+      }
+      _safeNotify();
+      return;
+    }
+
+    if (action == 'abort_session') {
+      if (cmdId.isNotEmpty && req == null) return;
+      if (!ok) {
+        final err = frame['error']?.toString().trim() ?? '';
+        _showNotice(err.isNotEmpty ? '中止失败：$err' : '中止失败，请重试', isError: true);
+        _safeNotify();
+      }
+      return;
+    }
+
     if (action == 'list_sessions') {
       if (cmdId.isNotEmpty && req == null) return;
       if (req != null &&
           ((req.navGen != null && req.navGen != _navGen) ||
               (req.cwd.isNotEmpty &&
                   nodeId == _activeNodeId &&
-                  req.cwd.toLowerCase() != currentCwd.toLowerCase()))) {
+                  normalizeWorkspacePathKey(req.cwd) != normalizeWorkspacePathKey(currentCwd)))) {
         return;
       }
       _isSyncing = false;
@@ -90,7 +142,7 @@ extension PaControllerResults on PaController {
           ((req.navGen != null && req.navGen != _navGen) ||
               (req.cwd.isNotEmpty &&
                   nodeId == _activeNodeId &&
-                  req.cwd.toLowerCase() != currentCwd.toLowerCase()))) {
+                  normalizeWorkspacePathKey(req.cwd) != normalizeWorkspacePathKey(currentCwd)))) {
         return;
       }
       if (ok && data['models'] is List) {
@@ -353,6 +405,7 @@ extension PaControllerResults on PaController {
                   timestamp: DateTime.now().millisecondsSinceEpoch,
                 ),
               );
+              _persistTailCache();
             }
           }
           if (isManual) {
@@ -365,7 +418,16 @@ extension PaControllerResults on PaController {
     }
 
     if (action == 'get_session_history') {
-      final sid = data['sessionId']?.toString() ?? req?.sessionId ?? activeSessionId;
+      if (cmdId.isNotEmpty && req == null) return;
+      String firstNonEmpty(List<dynamic> candidates) {
+        for (final c in candidates) {
+          final s = c?.toString().trim() ?? '';
+          if (s.isNotEmpty) return s;
+        }
+        return '';
+      }
+
+      final sid = firstNonEmpty([data['sessionId'], req?.sessionId, activeSessionId]);
       if (sid.isEmpty) return;
       final th = _ensureThread(nodeId, sid);
       th.loadingHistory = false;
@@ -395,13 +457,37 @@ extension PaControllerResults on PaController {
         th.loadedStart = (th.loadedStart - inc.length).clamp(0, total);
       } else {
         final incIds = inc.map((m) => m.id).toSet();
-        final tail = th.isRunning
-            ? th.messages.where((m) => m.streaming && !incIds.contains(m.id)).toList()
-            : <PaChatMessage>[];
+        final incCmdIds = inc
+            .where((m) => m.cmdId.isNotEmpty)
+            .map((m) => m.cmdId)
+            .toSet();
+        final pendingOutboxIds = _outbox
+            .where((ob) => ob.nodeId == nodeId && ob.sessionId == sid)
+            .map((ob) => ob.cmdId)
+            .toSet();
+        final tail = <PaChatMessage>[];
+        for (final m in th.messages) {
+          if (incIds.contains(m.id)) continue;
+          final isLiveStream = th.isRunning && m.streaming;
+          final isPendingOutboxUser = m.cmdId.isNotEmpty &&
+              pendingOutboxIds.contains(m.cmdId) &&
+              !incCmdIds.contains(m.cmdId);
+          final isPendingOutboxBanner = m.retryCmdId.isNotEmpty &&
+              pendingOutboxIds.contains(m.retryCmdId) &&
+              !incCmdIds.contains(m.retryCmdId);
+          if (isLiveStream || isPendingOutboxUser || isPendingOutboxBanner) {
+            tail.add(m);
+          }
+        }
         th.messages
           ..clear()
           ..addAll(inc)
           ..addAll(tail);
+        for (final ob in _outbox) {
+          if (ob.nodeId == nodeId && ob.sessionId == sid && !incCmdIds.contains(ob.cmdId)) {
+            _reconcileBoundOutboxIntoThread(ob);
+          }
+        }
         th.loadedStart = (total - inc.length).clamp(0, total);
       }
       th.hasMore = data['hasMore'] == true || data['hasMoreBefore'] == true || th.loadedStart > 0;
@@ -411,7 +497,7 @@ extension PaControllerResults on PaController {
     }
 
     if (action == 'dispatch_task' || action == 'send_prompt') {
-      if (ok && frame['queuedOffline'] == true) {
+      if (ok && (frame['queuedOffline'] == true || data['queuedOffline'] == true)) {
         final ob = findOutbox(cmdId);
         if (ob != null) {
           ob.stage = 'queued';
@@ -451,11 +537,11 @@ extension PaControllerResults on PaController {
             th.messages.add(uMsg);
           }
         }
-        final cwdLower = cwd.toLowerCase();
-        final activeCwdLower = currentCwd.toLowerCase();
+        final cwdKey = normalizeWorkspacePathKey(cwd);
+        final activeCwdKey = normalizeWorkspacePathKey(currentCwd);
         final matchesActiveCwd =
-            (cwdLower.isNotEmpty && activeCwdLower.isNotEmpty && cwdLower == activeCwdLower) ||
-            (matchedOutbox != null && (cwdLower.isEmpty || activeCwdLower.isEmpty));
+            (cwdKey.isNotEmpty && activeCwdKey.isNotEmpty && cwdKey == activeCwdKey) ||
+            (matchedOutbox != null && (cwdKey.isEmpty || activeCwdKey.isEmpty));
         final sameView = req?.navGen != null
             ? req!.navGen == _navGen
             : (req == null && activeSessionId.isEmpty && matchesActiveCwd);
@@ -493,7 +579,8 @@ extension PaControllerResults on PaController {
           req.nodeId != _activeNodeId ||
           req.navGen != _navGen ||
           (req.reqGen != null && req.reqGen != _diffReqGen) ||
-          (req.cwd.isNotEmpty && req.cwd.toLowerCase() != currentCwd.toLowerCase())) {
+          (req.cwd.isNotEmpty &&
+              normalizeWorkspacePathKey(req.cwd) != normalizeWorkspacePathKey(currentCwd))) {
         return;
       }
       _diffLoading = false;
@@ -521,7 +608,8 @@ extension PaControllerResults on PaController {
           req.nodeId != _activeNodeId ||
           req.navGen != _navGen ||
           (req.reqGen != null && req.reqGen != _diffReqGen) ||
-          (req.cwd.isNotEmpty && req.cwd.toLowerCase() != currentCwd.toLowerCase())) {
+          (req.cwd.isNotEmpty &&
+              normalizeWorkspacePathKey(req.cwd) != normalizeWorkspacePathKey(currentCwd))) {
         return;
       }
       final fp = data['filePath']?.toString().trim().isNotEmpty == true
@@ -556,7 +644,8 @@ extension PaControllerResults on PaController {
           req.nodeId != _activeNodeId ||
           req.navGen != _navGen ||
           req.reqGen != _filesReqGen ||
-          (req.cwd.isNotEmpty && req.cwd.toLowerCase() != currentCwd.toLowerCase())) {
+          (req.cwd.isNotEmpty &&
+              normalizeWorkspacePathKey(req.cwd) != normalizeWorkspacePathKey(currentCwd))) {
         return;
       }
       _filesLoading = false;
@@ -591,7 +680,8 @@ extension PaControllerResults on PaController {
           req.nodeId != _activeNodeId ||
           req.navGen != _navGen ||
           req.reqGen != _fileReadReqGen ||
-          (req.cwd.isNotEmpty && req.cwd.toLowerCase() != currentCwd.toLowerCase())) {
+          (req.cwd.isNotEmpty &&
+              normalizeWorkspacePathKey(req.cwd) != normalizeWorkspacePathKey(currentCwd))) {
         return;
       }
       if (!ok) {
@@ -671,20 +761,24 @@ extension PaControllerResults on PaController {
         }
         return;
       case 'message_start':
+        th.isRunning = true;
         getAssistant(ev.messageId, ev.raw['modelLabel']?.toString() ?? '');
         return;
       case 'thinking_delta':
       case 'thinking':
         final d = ev.raw['delta']?.toString() ?? ev.raw['thinking']?.toString() ?? '';
         if (d.isEmpty) return;
+        th.isRunning = true;
         getAssistant(ev.messageId).thinking += d;
         return;
       case 'text_delta':
         if (ev.delta.isEmpty) return;
+        th.isRunning = true;
         getAssistant(ev.messageId).text += ev.delta;
         return;
       case 'tool_start':
       case 'tool_execution_start':
+        th.isRunning = true;
         final m = getAssistant(ev.messageId);
         final tid = ev.raw['toolCallId']?.toString() ??
             ev.raw['toolId']?.toString() ??
@@ -743,17 +837,21 @@ extension PaControllerResults on PaController {
         _persistTailCache();
         return;
       case 'agent_end':
-        if (ev.raw['willRetry'] == true) return;
+      case 'agent_settled':
+        if (ev.type == 'agent_end' && ev.raw['willRetry'] == true) return;
         th.isRunning = false;
         for (final m in th.messages) {
           m.streaming = false;
+          for (final t in m.tools) {
+            if (t.status == 'running') t.status = 'done';
+          }
         }
-        if (ev.sessionId.isNotEmpty) {
+        if (sid.isNotEmpty) {
           final doneIds = _outbox
               .where(
                 (x) =>
                     x.nodeId == nodeId &&
-                    x.sessionId == ev.sessionId &&
+                    x.sessionId == sid &&
                     (x.stage == 'bound' || x.stage == 'running'),
               )
               .map((x) => x.cmdId)
@@ -778,15 +876,23 @@ extension PaControllerResults on PaController {
             rawApp.map((k, v) => MapEntry(k.toString(), v)),
             fallbackNodeId: nodeId,
           );
+          if (item.id.isEmpty) return;
+          final resolvedAt = _resolvedApprovalAt[PaController._approvalKey(nodeId, item.id)];
+          if (resolvedAt != null &&
+              DateTime.now().millisecondsSinceEpoch - resolvedAt <= 3000) {
+            return;
+          }
           _liveApprovals.putIfAbsent(nodeId, () => {})[item.id] = item;
         }
         return;
       case 'approval_resolved':
         final id = ev.raw['id']?.toString() ?? '';
         if (id.isNotEmpty) {
+          final scopedKey = PaController._approvalKey(nodeId, id);
           _liveApprovals[nodeId]?.remove(id);
+          _busyApprovalIds.remove(scopedKey);
           _busyApprovalIds.remove(id);
-          _resolvedApprovalAt[id] = DateTime.now().millisecondsSinceEpoch;
+          _resolvedApprovalAt[scopedKey] = DateTime.now().millisecondsSinceEpoch;
         }
         return;
       case 'error':

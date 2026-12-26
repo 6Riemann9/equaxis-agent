@@ -85,6 +85,37 @@ abstract class PaTransportClient {
   void dispose();
 }
 
+/// 对传输层异常文本做凭据脱敏，防止 `?token=`、`claimSecret`、`Bearer` 或 `eqdv_`/`eqpa_`/`eqnd_` 明文泄露到状态与日志
+String sanitizeTransportError(
+  Object err, {
+  Iterable<String> secrets = const [],
+}) {
+  var text = err.toString();
+  for (final raw in secrets) {
+    final secret = raw.trim();
+    if (secret.isNotEmpty) {
+      text = text.replaceAll(secret, '[REDACTED]');
+      final encoded = Uri.encodeQueryComponent(secret);
+      if (encoded != secret) {
+        text = text.replaceAll(encoded, '[REDACTED]');
+      }
+    }
+  }
+  text = text.replaceAllMapped(
+    RegExp(
+      r'((?:approvalSecret|deviceToken|claimSecret|token|secret|key)=)([^&\s\x27"\)]+)',
+      caseSensitive: false,
+    ),
+    (m) => '${m.group(1)}[REDACTED]',
+  );
+  text = text.replaceAllMapped(
+    RegExp(r'(Bearer\s+)([^\s\x27"\)]+)', caseSensitive: false),
+    (m) => '${m.group(1)}[REDACTED]',
+  );
+  text = text.replaceAll(RegExp(r'eq(?:dv|pa|nd)_[A-Za-z0-9_-]+'), '[REDACTED]');
+  return text;
+}
+
 /// 默认基于 HTTP + 加密 WebSocket (WSS) 的 PA Relay 客户端（含 15s 前台保活、握手/HTTP 超时与抖动退避重连）
 class DefaultPaTransportClient implements PaTransportClient {
   DefaultPaTransportClient({
@@ -95,10 +126,12 @@ class DefaultPaTransportClient implements PaTransportClient {
     this.foregroundPingTimeout = const Duration(seconds: 3),
     this.connectingStallThreshold = const Duration(seconds: 8),
   })  : _http = httpClient ?? http.Client(),
-        _wsConnector = wsConnector ?? WebSocketChannel.connect;
+        _wsConnector = wsConnector ?? WebSocketChannel.connect,
+        _usesCustomWsConnector = wsConnector != null;
 
   final http.Client _http;
   final PaWebSocketConnector _wsConnector;
+  final bool _usesCustomWsConnector;
   final Duration wsConnectTimeout;
   final Duration httpTimeout;
   final Duration foregroundPingTimeout;
@@ -226,9 +259,11 @@ class DefaultPaTransportClient implements PaTransportClient {
       await channel.ready.timeout(wsConnectTimeout);
       if (_disposed || _stopped || _revoked || myGen != _connGen) {
         try {
-          await channel.sink.close(1000, 'superseded');
+          await channel.sink
+              .close(1000, 'superseded')
+              .timeout(const Duration(milliseconds: 200));
         } catch (_) {
-          // 忽略已被新连接取代的通道关闭异常
+          // 忽略已被新连接取代的通道关闭异常或超时
         }
         if (identical(_channel, channel)) {
           _channel = null;
@@ -266,7 +301,10 @@ class DefaultPaTransportClient implements PaTransportClient {
         },
         onError: (Object err) {
           if (myGen != _connGen || _disposed) return;
-          _handleDisconnect(myGen, error: err.toString());
+          _handleDisconnect(
+            myGen,
+            error: sanitizeTransportError(err, secrets: [_token]),
+          );
         },
         onDone: () {
           if (myGen != _connGen || _disposed) return;
@@ -278,16 +316,61 @@ class DefaultPaTransportClient implements PaTransportClient {
     } catch (err) {
       if (channel != null) {
         try {
-          await channel.sink.close(
-            1000,
-            identical(_channel, channel) ? 'connect failed' : 'superseded',
-          );
+          await channel.sink
+              .close(
+                1000,
+                identical(_channel, channel) ? 'connect failed' : 'superseded',
+              )
+              .timeout(const Duration(milliseconds: 200));
         } catch (_) {
-          // 忽略已被新连接取代或已关闭的通道异常
+          // 握手失败后的 IOWebSocketChannel.sink.close 可能永不完成，超时保护避免卡死重连状态机
         }
       }
       if (myGen != _connGen || _disposed) return;
-      _handleDisconnect(myGen, error: err.toString());
+      final rawErrText = err.toString();
+      var unauthorized = _looksLikeUnauthorizedHandshake(rawErrText);
+      if (!unauthorized &&
+          !_usesCustomWsConnector &&
+          rawErrText.contains('was not upgraded to websocket')) {
+        unauthorized = await _probeRelayTokenUnauthorized(myGen);
+        if (myGen != _connGen || _disposed) return;
+      }
+      if (unauthorized) {
+        _handleDisconnect(
+          myGen,
+          closeCode: 1008,
+          error: '设备授权已失效或被撤销',
+        );
+        return;
+      }
+      _handleDisconnect(
+        myGen,
+        error: sanitizeTransportError(err, secrets: [_token]),
+      );
+    }
+  }
+
+  static bool _looksLikeUnauthorizedHandshake(String raw) {
+    return RegExp(r'\b401\b|HTTP status code:\s*401|Unauthorized', caseSensitive: false)
+        .hasMatch(raw);
+  }
+
+  /// 真实 WS 升级失败且 Dart WebSocketException 未携带 HTTP 状态码时，轻量探查 `/api/devices` 鉴别 401 吊销
+  Future<bool> _probeRelayTokenUnauthorized(int myGen) async {
+    if (_disposed || _stopped || myGen != _connGen || _relayUrl.isEmpty || _token.isEmpty) {
+      return false;
+    }
+    try {
+      final base = _relayUrl.replaceFirst(RegExp(r'/+$'), '');
+      final uri = Uri.parse('$base/api/devices');
+      final res = await _http.get(
+        uri,
+        headers: {'Authorization': 'Bearer $_token'},
+      ).timeout(const Duration(seconds: 2));
+      return res.statusCode == 401;
+    } catch (_) {
+      // 网络不可达或探活超时按普通断连退避重试，不误判为吊销
+      return false;
     }
   }
 
@@ -385,9 +468,11 @@ class DefaultPaTransportClient implements PaTransportClient {
     _channel = null;
     if (ch != null) {
       try {
-        await ch.sink.close(1000, 'client reconnect');
+        await ch.sink
+            .close(1000, 'client reconnect')
+            .timeout(const Duration(milliseconds: 200));
       } catch (_) {
-        // 忽略已关闭连接抛出的异常
+        // 忽略已关闭连接或卡滞通道抛出的异常
       }
     }
   }
@@ -495,7 +580,13 @@ class DefaultPaTransportClient implements PaTransportClient {
         ? decoded.map((k, v) => MapEntry(k.toString(), v))
         : <String, dynamic>{};
     if (res.statusCode < 200 || res.statusCode >= 300 || map['ok'] == false) {
-      throw StateError(map['error']?.toString() ?? 'HTTP ${res.statusCode}');
+      final rawMsg = map['error']?.toString() ?? 'HTTP ${res.statusCode}';
+      throw StateError(
+        sanitizeTransportError(
+          rawMsg,
+          secrets: [?token, ...?extraHeaders?.values],
+        ),
+      );
     }
     return map;
   }
