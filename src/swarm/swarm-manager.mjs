@@ -102,9 +102,13 @@ export function createSwarmManager({
     const parentMember = parentName !== "coordinator" ? ctx.store.getMember(parentName) : null;
     if (parentMember && parentMember.state !== "killed") {
       if (parentMember.state === "working") {
-        parentMember.pendingMentions.push({ seq: msg.seq, agent: msg.agent, kind: msg.kind, text: msg.text, ts: msg.ts });
-        if (parentMember.pendingMentions.length > 50) parentMember.pendingMentions.shift();
-        ctx.store.saveRoster();
+        ctx.store.mutateRoster((r) => {
+          const live = r.members[parentName];
+          if (!live) return { skipSave: true };
+          live.pendingMentions = Array.isArray(live.pendingMentions) ? live.pendingMentions : [];
+          live.pendingMentions.push({ seq: msg.seq, agent: msg.agent, kind: msg.kind, text: msg.text, ts: msg.ts });
+          if (live.pendingMentions.length > 50) live.pendingMentions.shift();
+        });
       } else if (parentMember.state === "waiting" || parentMember.state === "stopped") {
         void deliverWakeupToWorker(ctx, parentMember, [msg], ctx.board.getHeadSeq()).catch((err) => {
           console.warn("[swarm] parent system notice wakeup failed:", err instanceof Error ? err.message : String(err));
@@ -195,34 +199,31 @@ export function createSwarmManager({
       const managed = coord.sessionId
         ? sessions.listManagedSessions({ sessionId: coord.sessionId })[0]
         : null;
-      let dirty = false;
       if (managed?.sessionFile && managed.sessionFile !== coord.sessionFile) {
-        coord.sessionFile = managed.sessionFile;
-        const roster = ctx.store.getRoster();
-        roster.coordinatorSessionFile = managed.sessionFile;
-        dirty = true;
+        ctx.store.mutateRoster((r) => {
+          r.members.coordinator.sessionFile = managed.sessionFile;
+          r.coordinatorSessionFile = managed.sessionFile;
+        });
       }
-      if (coord.sessionFile) {
-        const diskCost = readSessionFileCostUsd(coord.sessionFile);
-        if (coord.costBaselineUsd === undefined) {
-          coord.costBaselineUsd = 0;
-          dirty = true;
+      const latestCoord = ctx.store.getMember("coordinator");
+      if (latestCoord?.sessionFile) {
+        const diskCost = readSessionFileCostUsd(latestCoord.sessionFile);
+        if (latestCoord.costBaselineUsd === undefined || (diskCost > 0 && latestCoord.sessionCostUsd !== diskCost)) {
+          ctx.store.mutateRoster((r) => {
+            const c = r.members.coordinator;
+            if (c.costBaselineUsd === undefined) c.costBaselineUsd = 0;
+            if (diskCost > 0 && c.sessionCostUsd !== diskCost) c.sessionCostUsd = diskCost;
+          });
         }
-        if (diskCost > 0 && coord.sessionCostUsd !== diskCost) {
-          coord.sessionCostUsd = diskCost;
-          dirty = true;
-        }
-        if (dirty) ctx.store.saveRoster();
-        const swarmCost = Math.max(0, Number((diskCost - (coord.costBaselineUsd ?? 0)).toFixed(6)));
-        if (swarmCost > (coord.costUsd ?? 0)) {
+        const syncedCoord = ctx.store.getMember("coordinator");
+        const swarmCost = Math.max(0, Number((diskCost - (syncedCoord.costBaselineUsd ?? 0)).toFixed(6)));
+        if (swarmCost > (syncedCoord.costUsd ?? 0)) {
           recordUsage({
             swarmId: ctx.swarmId,
             agent: "coordinator",
-            costUsd: swarmCost - (coord.costUsd ?? 0)
+            costUsd: swarmCost - (syncedCoord.costUsd ?? 0)
           });
         }
-      } else if (dirty) {
-        ctx.store.saveRoster();
       }
       return managed ?? null;
     } finally {
@@ -237,8 +238,11 @@ export function createSwarmManager({
       ? sessions.listManagedSessions({ sessionId: live.sessionId })[0] ?? null
       : null;
     if (managed?.sessionFile && managed.sessionFile !== live.sessionFile) {
+      ctx.store.mutateRoster((r) => {
+        if (!r.members[live.name]) return { skipSave: true };
+        r.members[live.name].sessionFile = managed.sessionFile;
+      });
       live.sessionFile = managed.sessionFile;
-      ctx.store.saveRoster();
     }
     const diskCost = readSessionFileCostUsd(live.sessionFile);
     const baselineCost =
@@ -256,13 +260,39 @@ export function createSwarmManager({
     return managed;
   }
 
+  function cascadeStopPendingDependents(ctx, failedDepName, reasonCode, reasonSummary) {
+    const blockedQueue = [failedDepName];
+    const visited = new Set(blockedQueue);
+    while (blockedQueue.length > 0) {
+      const failedDep = blockedQueue.shift();
+      for (const w of ctx.store.listWorkers({ includeKilled: false })) {
+        if (!w.pendingStart || visited.has(w.name)) continue;
+        if (!Array.isArray(w.dependsOn) || !w.dependsOn.includes(failedDep)) continue;
+        visited.add(w.name);
+        ctx.store.setMemberState(w.name, "stopped", {
+          pendingStart: false,
+          stoppedReason: reasonCode,
+          waitSince: null
+        });
+        postSystemParentNotice(
+          ctx,
+          w,
+          `@${w.parent || "coordinator"} [worker-interrupted] Dependent worker @${w.name} stopped because dependency @${failedDep} ${reasonSummary}.`
+        );
+        blockedQueue.push(w.name);
+      }
+    }
+  }
+
   async function enforceCostBrake(ctx) {
     const roster = ctx.store.getRoster();
     if (!roster.costBrakeTriggered) return;
     for (const w of ctx.store.listWorkers({ includeKilled: false })) {
-      if (w.state === "working") {
-        await sessions.abortManagedSession({ sessionId: w.sessionId }).catch(() => null);
-        ctx.store.setMemberState(w.name, "stopped", { stoppedReason: "cost_brake", waitSince: null });
+      if (w.state === "working" || w.pendingStart) {
+        if (w.sessionId && w.state === "working") {
+          await sessions.abortManagedSession({ sessionId: w.sessionId }).catch(() => null);
+        }
+        ctx.store.setMemberState(w.name, "stopped", { stoppedReason: "cost_brake", pendingStart: false, waitSince: null });
       }
     }
     const msg = ctx.board.appendMessage({
@@ -273,6 +303,7 @@ export function createSwarmManager({
     });
     emitBoardMsg(ctx, msg);
     emitUpdate(ctx);
+    notifyAllIdleWaiters(ctx);
   }
 
   async function enforceWorkerCostBrake(ctx, workerName, workerCostUsd, workerMaxCostUsd) {
@@ -283,6 +314,7 @@ export function createSwarmManager({
     }
     ctx.store.setMemberState(workerName, "stopped", {
       stoppedReason: "worker_cost_brake",
+      pendingStart: false,
       waitSince: null,
       workerCostBrakeTriggered: true
     });
@@ -292,6 +324,9 @@ export function createSwarmManager({
       live,
       `@${parentName} [worker-cost-brake] @${workerName} reached its budget (${workerCostUsd}/${workerMaxCostUsd} USD) and was paused (other workers unaffected).`
     );
+    if (live.completed !== true && live.worktreeMerged !== true) {
+      cascadeStopPendingDependents(ctx, workerName, "dependency_cost_brake", "reached its cost brake before completing");
+    }
     emitUpdate(ctx);
     notifyAllIdleWaiters(ctx);
   }
@@ -318,19 +353,21 @@ export function createSwarmManager({
     }
     const wakeKey = `${ctx.swarmId}:${member.name}`;
     const queueIntoMember = (targetName, incoming) => {
-      const fresh = ctx.store.getMember(targetName);
-      if (!fresh) return;
-      const seen = new Set((fresh.pendingMentions ?? []).map((m) => m.seq));
-      for (const m of incoming) {
-        if (!seen.has(m.seq)) {
-          fresh.pendingMentions.push(m);
-          seen.add(m.seq);
+      ctx.store.mutateRoster((r) => {
+        const fresh = r.members[targetName];
+        if (!fresh) return { skipSave: true };
+        fresh.pendingMentions = Array.isArray(fresh.pendingMentions) ? fresh.pendingMentions : [];
+        const seen = new Set(fresh.pendingMentions.map((m) => m.seq));
+        for (const m of incoming) {
+          if (!seen.has(m.seq)) {
+            fresh.pendingMentions.push(m);
+            seen.add(m.seq);
+          }
         }
-      }
-      if (fresh.pendingMentions.length > 50) {
-        fresh.pendingMentions = fresh.pendingMentions.slice(-50);
-      }
-      ctx.store.saveRoster();
+        if (fresh.pendingMentions.length > 50) {
+          fresh.pendingMentions = fresh.pendingMentions.slice(-50);
+        }
+      });
     };
 
     if (wakingMembers.has(wakeKey)) {
@@ -371,6 +408,8 @@ export function createSwarmManager({
         completed: false,
         completedSeq: null,
         completedAt: null,
+        worktreeMerged: false,
+        worktreeMergedHeadSha: null,
         lastReadSeq: effectiveHead,
         pendingMentions: []
       });
@@ -674,9 +713,12 @@ export function createSwarmManager({
       const coordAfterCtx = ctx.store.getMember("coordinator");
       if (coordAfterCtx?.sessionFile && coordAfterCtx.costBaselineUsd === undefined) {
         const preSwarmCost = readSessionFileCostUsd(coordAfterCtx.sessionFile);
-        coordAfterCtx.costBaselineUsd = preSwarmCost;
-        coordAfterCtx.sessionCostUsd = preSwarmCost;
-        ctx.store.saveRoster();
+        ctx.store.mutateRoster((r) => {
+          const c = r.members.coordinator;
+          if (c.costBaselineUsd !== undefined) return { skipSave: true };
+          c.costBaselineUsd = preSwarmCost;
+          c.sessionCostUsd = preSwarmCost;
+        });
       }
     } else if (params.maxCostUsd !== undefined && params.maxCostUsd !== null) {
       throw new Error("Permission denied: only coordinator may modify swarm maxCostUsd");
@@ -807,6 +849,14 @@ export function createSwarmManager({
         });
       }
 
+      if (deferredSpecs.length > 0) {
+        await triggerReadyDependentWorkers(ctx);
+        for (const spec of deferredSpecs) {
+          const refreshed = ctx.store.getMember(spec.name);
+          if (refreshed) addedByName.set(spec.name, refreshed);
+        }
+      }
+
       const added = specs.map((s) => addedByName.get(s.name)).filter(Boolean);
       if (warnings.length) ctx.board.appendMessage({ agent: callerAgent, text: warnings.join("\n"), kind: "post" });
       return { ok: true, swarmId: ctx.swarmId, added, ...(warnings.length ? { ownershipConflicts: conflicts, warnings } : {}), overview: compactOverviewForTool(emitUpdate(ctx)) };
@@ -829,17 +879,18 @@ export function createSwarmManager({
     const ctx = getContext(swarmId);
     const sender = String(agent ?? "coordinator").trim() || "coordinator";
     const entry = ctx.board.appendMessage({ agent: sender, text, kind });
-    const senderMember = ctx.store.getMember(sender);
-    if (senderMember) {
-      senderMember.lastPostedSeq = entry.seq;
-      senderMember.lastReadSeq = Math.max(senderMember.lastReadSeq ?? 0, entry.seq);
+    const senderMember = ctx.store.mutateRoster((r) => {
+      const m = r.members[sender];
+      if (!m) return { skipSave: true, value: null };
+      m.lastPostedSeq = entry.seq;
+      m.lastReadSeq = Math.max(m.lastReadSeq ?? 0, entry.seq);
       if (entry.kind === "done") {
-        senderMember.completed = true;
-        senderMember.completedSeq = entry.seq;
-        senderMember.completedAt = entry.ts;
+        m.completed = true;
+        m.completedSeq = entry.seq;
+        m.completedAt = entry.ts;
       }
-      ctx.store.saveRoster();
-    }
+      return { ...m };
+    });
     emitBoardMsg(ctx, entry);
     if (entry.kind === "done" && senderMember && senderMember.state !== "working") {
       void triggerReadyDependentWorkers(ctx);
@@ -855,13 +906,15 @@ export function createSwarmManager({
       if (member.pendingStart) continue;
       if (member.state === "working") {
         if (member.workerCostBrakeTriggered) continue;
-        const live = ctx.store.getMember(member.name);
-        if (live) {
+        const queued = ctx.store.mutateRoster((r) => {
+          const live = r.members[member.name];
+          if (!live) return { skipSave: true, value: false };
+          live.pendingMentions = Array.isArray(live.pendingMentions) ? live.pendingMentions : [];
           live.pendingMentions.push({ seq: entry.seq, agent: entry.agent, kind: entry.kind, text: entry.text, ts: entry.ts });
           if (live.pendingMentions.length > 50) live.pendingMentions.shift();
-          ctx.store.saveRoster();
-          queuedAgents.push(member.name);
-        }
+          return true;
+        });
+        if (queued) queuedAgents.push(member.name);
       } else if (member.state === "waiting" || member.state === "stopped") {
         try {
           const bySeq = new Map((member.pendingMentions ?? []).map((m) => [m.seq, m]));
@@ -871,10 +924,10 @@ export function createSwarmManager({
           else if (res.queued) queuedAgents.push(member.name);
         } catch (err) {
           // 单个成员唤醒异常不得中断同条消息中其他目标成员的广播唤醒
-          console.warn(
-            `[swarm] wakeup delivery failed for @${member.name}:`,
-            err instanceof Error ? err.message : String(err)
-          );
+          console.warn("[swarm] wakeup delivery failed:", {
+            worker: member.name,
+            error: err instanceof Error ? err.message : String(err)
+          });
         }
       }
     }
@@ -899,12 +952,18 @@ export function createSwarmManager({
     const initial = ctx.board.collectUnread({ agent: caller, group: member?.group, since: minSeq, mentionsOnly });
     if (initial.matched.length > 0) {
       if (member) {
-        member.lastReadSeq = Math.max(member.lastReadSeq ?? 0, initial.head);
-        member.pendingMentions = (member.pendingMentions ?? []).filter((m) => m.seq > initial.head);
-        if (member.state === "waiting") {
-          ctx.store.setMemberState(caller, "working", { waitSince: null });
-          emitUpdate(ctx);
-        } else ctx.store.saveRoster();
+        const wasWaiting = member.state === "waiting";
+        ctx.store.mutateRoster((r) => {
+          const live = r.members[caller];
+          if (!live) return { skipSave: true };
+          live.lastReadSeq = Math.max(live.lastReadSeq ?? 0, initial.head);
+          live.pendingMentions = (live.pendingMentions ?? []).filter((m) => m.seq > initial.head);
+          if (live.state === "waiting") {
+            live.state = "working";
+            live.waitSince = null;
+          }
+        });
+        if (wasWaiting) emitUpdate(ctx);
       }
       return { ok: true, swarmId: ctx.swarmId, woke: true, waiting: false, messages: initial.matched, head: initial.head };
     }
@@ -1024,9 +1083,11 @@ export function createSwarmManager({
 
     if (member.pendingStart || !member.sessionId) {
       const nextModel = { provider: modelSpec.provider, modelId: modelSpec.modelId };
-      member.model = nextModel;
-      member.modelLabel = modelSpec.modelLabel;
-      ctx.store.saveRoster();
+      ctx.store.mutateRoster((r) => {
+        if (!r.members[targetName]) return { skipSave: true };
+        r.members[targetName].model = nextModel;
+        r.members[targetName].modelLabel = modelSpec.modelLabel;
+      });
       return { ok: true, swarmId: ctx.swarmId, name: targetName, model: modelSpec, overview: compactOverviewForTool(emitUpdate(ctx)) };
     }
 
@@ -1034,13 +1095,22 @@ export function createSwarmManager({
     const nextModel = { provider: modelSpec.provider, modelId: modelSpec.modelId };
     if (!managed || member.state === "stopped") await ensureWorkerSession(ctx, member, nextModel);
     else await sessions.setManagedSessionModel({ sessionId: member.sessionId, ...nextModel });
-    member.model = nextModel;
-    member.modelLabel = modelSpec.modelLabel;
-    ctx.store.saveRoster();
+    ctx.store.mutateRoster((r) => {
+      if (!r.members[targetName]) return { skipSave: true };
+      r.members[targetName].model = nextModel;
+      r.members[targetName].modelLabel = modelSpec.modelLabel;
+    });
 
     if (notify && targetName !== callerAgent) {
       const note = reason ? ` (reason: ${reason})` : "";
-      ctx.store.setMemberState(targetName, "working", { waitSince: null, completed: false, completedSeq: null, completedAt: null });
+      ctx.store.setMemberState(targetName, "working", {
+        waitSince: null,
+        completed: false,
+        completedSeq: null,
+        completedAt: null,
+        worktreeMerged: false,
+        worktreeMergedHeadSha: null
+      });
       beginWorkerTurn(member);
       await sessions.promptManagedSession({
         sessionId: member.sessionId,
@@ -1061,14 +1131,22 @@ export function createSwarmManager({
     }
     if (member.state === "killed") return { ok: true, alreadyKilled: true, name: targetName, swarmId: ctx.swarmId };
 
-    await assertMemberKillableWorktree(resolvedRoot, member, { force, execImpl: gitImpl });
+    const killGuard = await assertMemberKillableWorktree(resolvedRoot, member, { force, execImpl: gitImpl });
     if (member.sessionId) {
       await sessions.stopManagedSession({ sessionId: member.sessionId });
       sessionToMember.delete(member.sessionId);
       workerTurnState.delete(member.sessionId);
     }
     if (member.workspaceMode === "worktree" && member.worktreeId) {
-      await cleanupSwarmWorktree({ projectRoot: resolvedRoot, worktreeId: member.worktreeId, branch: member.worktreeBranch, deleteBranch: Boolean(force || member.worktreeMerged), execImpl: gitImpl });
+      const forceDelBranch = Boolean(force || killGuard?.mergedShaMatches);
+      await cleanupSwarmWorktree({
+        projectRoot: resolvedRoot,
+        worktreeId: member.worktreeId,
+        branch: member.worktreeBranch,
+        deleteBranch: true,
+        forceDeleteBranch: forceDelBranch,
+        execImpl: gitImpl
+      });
     }
     const preserveCompleted = member.completed === true || member.worktreeMerged === true;
     ctx.store.setMemberState(targetName, "killed", {
@@ -1079,27 +1157,7 @@ export function createSwarmManager({
       completed: preserveCompleted
     });
     if (!preserveCompleted) {
-      const blockedQueue = [targetName];
-      const visited = new Set(blockedQueue);
-      while (blockedQueue.length > 0) {
-        const failedDep = blockedQueue.shift();
-        for (const w of ctx.store.listWorkers({ includeKilled: false })) {
-          if (!w.pendingStart || visited.has(w.name)) continue;
-          if (!Array.isArray(w.dependsOn) || !w.dependsOn.includes(failedDep)) continue;
-          visited.add(w.name);
-          ctx.store.setMemberState(w.name, "stopped", {
-            pendingStart: false,
-            stoppedReason: "dependency_killed",
-            waitSince: null
-          });
-          postSystemParentNotice(
-            ctx,
-            w,
-            `@${w.parent || "coordinator"} [worker-interrupted] Dependent worker @${w.name} stopped because dependency @${failedDep} was killed before completing.`
-          );
-          blockedQueue.push(w.name);
-        }
-      }
+      cascadeStopPendingDependents(ctx, targetName, "dependency_killed", "was killed before completing");
     }
     await triggerReadyDependentWorkers(ctx);
     notifyAllIdleWaiters(ctx);
@@ -1218,8 +1276,12 @@ export function createSwarmManager({
       });
       const conflictReport = res.conflicted ? await attachConflictReport(ctx, member, targetBranch, autoCommit, res, notifyOnConflict) : null;
       if (res.merged) {
-        member.worktreeMerged = true;
-        ctx.store.saveRoster();
+        ctx.store.mutateRoster((r) => {
+          const live = r.members[member.name];
+          if (!live) return { skipSave: true };
+          live.worktreeMerged = true;
+          live.worktreeMergedHeadSha = res.worktreeHeadSha ?? null;
+        });
         emitUpdate(ctx);
         void triggerReadyDependentWorkers(ctx);
       }
@@ -1375,18 +1437,19 @@ export function createSwarmManager({
         for (const w of ctx.store.listWorkers({ includeKilled: false })) {
           ctx.store.setMemberState(w.name, "stopped", {
             stoppedReason: "coordinator_exited",
+            pendingStart: false,
             waitSince: null
           });
           if (w.sessionId) {
             void sessions.stopManagedSession({ sessionId: w.sessionId }).catch(() => {});
           }
         }
-        if (roster.status !== "stopped") {
-          roster.status = "stopped";
-          roster.updatedAt = new Date().toISOString();
-          ctx.store.saveRoster();
-        }
+        ctx.store.mutateRoster((r) => {
+          if (r.status === "stopped") return { skipSave: true };
+          r.status = "stopped";
+        });
         emitUpdate(ctx);
+        notifyAllIdleWaiters(ctx);
       }
     },
     async dispose() {

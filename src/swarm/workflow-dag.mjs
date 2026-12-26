@@ -237,21 +237,8 @@ function computeRecheckNodes(workflow, repairTargetId, failureNodeId) {
     }
   };
   collectDown(repairTargetId, forwardReachable);
-
-  if (forwardReachable.has(failureNodeId)) {
-    const canReachFailure = new Set([failureNodeId]);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const id of forwardReachable) {
-        if (!canReachFailure.has(id) && (workflow.dependents.get(id) ?? []).some((d) => canReachFailure.has(d))) {
-          canReachFailure.add(id);
-          changed = true;
-        }
-      }
-    }
-    for (const id of canReachFailure) recheck.add(id);
-  }
+  // 凡位于 repairTargetId 下游的全部非 merge/repair 节点（含同级兄弟评估门禁）都依赖旧版上游输出，必须全部重检
+  for (const id of forwardReachable) recheck.add(id);
   collectDown(failureNodeId, recheck);
   return [...recheck];
 }
@@ -304,7 +291,7 @@ export async function executeSwarmWorkflowDag(workflowInput, { runNode, now = ()
     : parseAndValidateWorkflowDag(workflowInput);
 
   const states = new Map(
-    workflow.nodes.map((n) => [n.id, { status: n.kind === "repair" ? "standby" : "pending", attempts: 0, result: null, blockedByRepair: false }])
+    workflow.nodes.map((n) => [n.id, { status: n.kind === "repair" ? "standby" : "pending", attempts: 0, generation: 0, result: null, blockedByRepair: false }])
   );
   let totalCostUsd = 0;
   let repairCycles = 0;
@@ -348,6 +335,7 @@ export async function executeSwarmWorkflowDag(workflowInput, { runNode, now = ()
     st.status = "running";
     st.attempts += 1;
     const attempt = st.attempts;
+    const runGeneration = st.generation;
     const startedAt = now();
     if (node.kind === "merge") mergeExecuted = true;
     emit({ type: "node.start", nodeId: node.id, kind: node.kind, attempt, repairContext: repairCtx });
@@ -405,12 +393,18 @@ export async function executeSwarmWorkflowDag(workflowInput, { runNode, now = ()
         return;
       }
 
+      if (st.generation !== runGeneration) {
+        // 本轮执行已因上游回流修复作废，保留成本/轨迹但不得以旧结果覆盖新代待检状态
+        return;
+      }
+
       if (status === "pass") {
         st.status = node.kind === "repair" ? "standby" : "pass";
         if (repairCtx?.recheckNodes) {
           for (const targetId of repairCtx.recheckNodes) {
             const targetState = states.get(targetId);
             if (!targetState) continue;
+            targetState.generation += 1;
             targetState.status = "pending";
             targetState.blockedByRepair = false;
           }
@@ -440,8 +434,13 @@ export async function executeSwarmWorkflowDag(workflowInput, { runNode, now = ()
 
       repairCycles += 1;
       gateRetryCounts.set(node.id, nodeFailCount);
-      st.blockedByRepair = true;
       const recheckNodes = computeRecheckNodes(workflow, node.onFail.routeTo, node.id);
+      for (const targetId of recheckNodes) {
+        const targetState = states.get(targetId);
+        if (!targetState) continue;
+        targetState.blockedByRepair = true;
+        if (targetId !== node.id) targetState.generation += 1;
+      }
       const payload = {
         failureNodeId: node.id, failureKind: node.kind, diagnostics, attempt: nodeFailCount, totalRepairCycle: repairCycles, recheckNodes
       };

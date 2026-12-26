@@ -2,8 +2,44 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertPathInsideProjectOrRuntime, listProjectRuntimeCandidateDirs, resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
+import { withFileLeaseSync } from "#protocol/file-lease";
 import { loadEquaxisConfig } from "../equaxis-config.mjs";
 import { forkPiSession } from "../pi-adapter/index.mjs";
+
+const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
+const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function pauseSyncMs(ms) {
+  try {
+    Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
+  } catch {
+    // catch-ok: 环境不支持 Atomics.wait 时退化为无停顿重试
+  }
+}
+
+function renameWithWindowsRetry(tmpPath, targetPath) {
+  for (let attempt = 1; attempt <= 6; attempt += 1) {
+    try {
+      fs.renameSync(tmpPath, targetPath);
+      return;
+    } catch (err) {
+      if (!WINDOWS_RETRY_CODES.has(err?.code) || attempt === 6) throw err;
+      pauseSyncMs(attempt * 8);
+    }
+  }
+}
+
+function appendFileWithWindowsRetry(filePath, content) {
+  for (let attempt = 1; attempt <= 6; attempt += 1) {
+    try {
+      fs.appendFileSync(filePath, content, "utf8");
+      return;
+    } catch (err) {
+      if (!WINDOWS_RETRY_CODES.has(err?.code) || attempt === 6) throw err;
+      pauseSyncMs(attempt * 8);
+    }
+  }
+}
 
 const SWARM_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MENTION_RE = /(?<![A-Za-z0-9_.+-])@([a-z0-9][a-z0-9_-]*)/g;
@@ -97,16 +133,16 @@ function parseCostLines(text, carryRemainder = "") {
  */
 export function readSessionFileCostUsd(sessionFile) {
   if (!sessionFile) return 0;
+  const key = path.resolve(sessionFile);
   let stat;
   try {
-    stat = fs.statSync(sessionFile);
+    stat = fs.statSync(key);
   } catch {
     // catch-ok: 会话文件不存在或不可读时清除缓存并返回 0
-    sessionCostCache.delete(sessionFile);
+    sessionCostCache.delete(key);
     return 0;
   }
   if (!stat.isFile()) return 0;
-  const key = path.resolve(sessionFile);
   const cached = sessionCostCache.get(key);
   if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs && cached.ino === stat.ino) {
     return Number(cached.totalCostUsd.toFixed(6));
@@ -334,18 +370,17 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
   const safeSwarmId = sanitizeSwarmId(swarmId);
   const dir = resolveSwarmDir(projectRoot, safeSwarmId);
   const boardFile = path.join(dir, "board.jsonl");
+  const leaseFile = `${boardFile}.lock`;
   const waiters = new Set();
   let cacheLoaded = false;
   let boardStatKey = "";
   let cachedEntries = [];
   let headSeq = 0;
 
-  function ensureLoaded() {
-    const nextKey = readFileStatKey(boardFile);
-    if (cacheLoaded && nextKey === boardStatKey) return;
+  function loadFromDiskUnconditional() {
     cacheLoaded = true;
-    boardStatKey = nextKey;
-    if (!nextKey || !fs.existsSync(boardFile)) {
+    boardStatKey = readFileStatKey(boardFile);
+    if (!boardStatKey || !fs.existsSync(boardFile)) {
       cachedEntries = [];
       headSeq = 0;
       return;
@@ -353,6 +388,12 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
     const parsed = parseBoardLines(fs.readFileSync(boardFile, "utf8"), safeSwarmId);
     cachedEntries = parsed.entries;
     headSeq = parsed.maxSeq;
+  }
+
+  function ensureLoaded() {
+    const nextKey = readFileStatKey(boardFile);
+    if (cacheLoaded && nextKey === boardStatKey) return;
+    loadFromDiskUnconditional();
   }
 
   function reload() {
@@ -363,7 +404,6 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
   }
 
   function appendMessage({ agent, text, kind = "post", mentions } = {}) {
-    ensureLoaded();
     const sender = String(agent ?? "").trim();
     if (!sender) throw new Error("board post requires a non-empty agent name");
     const body = String(text ?? "").trim();
@@ -377,22 +417,25 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
         ? "done"
         : String(kind || "post");
 
-    const entry = {
-      seq: headSeq + 1,
-      ts: new Date().toISOString(),
-      agent: sender,
-      kind: effectiveKind,
-      text: body,
-      mentions: resolvedMentions,
-      swarmId: safeSwarmId
-    };
-
-    fs.mkdirSync(dir, { recursive: true });
-    // 单次 appendFileSync 追加单行 JSONL，防止半行写坏
-    fs.appendFileSync(boardFile, `${JSON.stringify(entry)}\n`, "utf8");
-    boardStatKey = readFileStatKey(boardFile);
-    headSeq = entry.seq;
-    cachedEntries.push(entry);
+    const entry = withFileLeaseSync(leaseFile, () => {
+      // 锁内无条件重读磁盘，避免同毫秒同字节写入命中 stat 缓存或并发产生重复 seq
+      loadFromDiskUnconditional();
+      const nextEntry = {
+        seq: headSeq + 1,
+        ts: new Date().toISOString(),
+        agent: sender,
+        kind: effectiveKind,
+        text: body,
+        mentions: resolvedMentions,
+        swarmId: safeSwarmId
+      };
+      fs.mkdirSync(dir, { recursive: true });
+      appendFileWithWindowsRetry(boardFile, `${JSON.stringify(nextEntry)}\n`);
+      boardStatKey = readFileStatKey(boardFile);
+      headSeq = nextEntry.seq;
+      cachedEntries.push(nextEntry);
+      return nextEntry;
+    }, { timeoutMs: 8000 });
 
     for (const waiter of [...waiters]) {
       if (entry.seq > waiter.since && messageMatchesAgent(entry, waiter.agent, waiter.group, waiter.mentionsOnly)) {
@@ -407,34 +450,36 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
    * 原子回滚指定 seq 的消息（仅在成员孵化失败时清理未送达的孤立 brief）。
    */
   function rollbackMessage(seq) {
-    ensureLoaded();
     const targetSeq = Number(seq);
     if (!Number.isInteger(targetSeq) || targetSeq <= 0) return false;
-    const idx = cachedEntries.findIndex((item) => item.seq === targetSeq);
-    if (idx === -1) return false;
-    cachedEntries.splice(idx, 1);
-    headSeq = cachedEntries.reduce((max, item) => Math.max(max, item.seq), 0);
-    if (fs.existsSync(boardFile)) {
-      fs.mkdirSync(dir, { recursive: true });
-      const content =
-        cachedEntries.length > 0
-          ? `${cachedEntries.map((item) => JSON.stringify(item)).join("\n")}\n`
-          : "";
-      const tmpPath = `${boardFile}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
-      try {
-        fs.writeFileSync(tmpPath, content, "utf8");
-        fs.renameSync(tmpPath, boardFile);
-        boardStatKey = readFileStatKey(boardFile);
-      } catch (err) {
+    return withFileLeaseSync(leaseFile, () => {
+      loadFromDiskUnconditional();
+      const idx = cachedEntries.findIndex((item) => item.seq === targetSeq);
+      if (idx === -1) return false;
+      cachedEntries.splice(idx, 1);
+      headSeq = cachedEntries.reduce((max, item) => Math.max(max, item.seq), 0);
+      if (fs.existsSync(boardFile)) {
+        fs.mkdirSync(dir, { recursive: true });
+        const content =
+          cachedEntries.length > 0
+            ? `${cachedEntries.map((item) => JSON.stringify(item)).join("\n")}\n`
+            : "";
+        const tmpPath = `${boardFile}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
         try {
-          fs.rmSync(tmpPath, { force: true });
-        } catch {
-          // catch-ok: 回滚临时文件清理失败时不覆盖主回滚状态
+          fs.writeFileSync(tmpPath, content, "utf8");
+          renameWithWindowsRetry(tmpPath, boardFile);
+          boardStatKey = readFileStatKey(boardFile);
+        } catch (err) {
+          try {
+            fs.rmSync(tmpPath, { force: true });
+          } catch {
+            // catch-ok: 回滚临时文件清理失败时不覆盖主回滚状态
+          }
+          throw err;
         }
-        throw err;
       }
-    }
-    return true;
+      return true;
+    }, { timeoutMs: 8000 });
   }
 
   function readBoard({ since, seqs, limit } = {}) {
