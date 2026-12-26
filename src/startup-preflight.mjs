@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { loadEquaxisConfig } from "./equaxis-config.mjs";
-import { checkExtensionContracts, inspectPiInstallation } from "./extension-compat.mjs";
+import { checkExtensionContracts, inspectPiInstallation, satisfiesVersion } from "./extension-compat.mjs";
 import {
   isRuntimeProfile,
   resolveEffectiveExtensionSelection,
@@ -179,16 +179,30 @@ export function createPreflightProbes() {
       name: "Core runtime dependency",
       category: "runtime",
       checkFn(c) {
-        const resolution = inspectPiInstallation({
-          runtimeRoot: c.runtimeRoot,
-          packageRoot: c.packageRoot,
-          invocationRoot: c.invocationRoot,
-          allowPackageFallback: c.allowPackageFallback,
-          piEntry: c.piEntryOverride,
-          piVersion: c.piVersionOverride,
-          expectedVersion: c.expectedPiVersion,
-          manifestPiRange: c.extensionContracts?.manifest?.piRange
-        });
+        const manifestPiRange =
+          typeof c.extensionContracts?.manifest?.piRange === "string" &&
+          c.extensionContracts.manifest.piRange.trim()
+            ? c.extensionContracts.manifest.piRange.trim()
+            : null;
+        // 复用 buildPreflightContext 已完成的 Pi 三件套探测，避免重复扫描 node_modules 与读取 package.json；
+        // 仅当尚无缓存或存在不满足 manifest.piRange 需报告版本冲突时才重新探测。
+        const canReuse =
+          Boolean(c.piResolution) &&
+          (!manifestPiRange ||
+            !c.piResolution.piVersion ||
+            satisfiesVersion(c.piResolution.piVersion, manifestPiRange));
+        const resolution = canReuse
+          ? c.piResolution
+          : inspectPiInstallation({
+              runtimeRoot: c.runtimeRoot,
+              packageRoot: c.packageRoot,
+              invocationRoot: c.invocationRoot,
+              allowPackageFallback: c.allowPackageFallback,
+              piEntry: c.piEntryOverride,
+              piVersion: c.piVersionOverride,
+              expectedVersion: c.expectedPiVersion,
+              manifestPiRange: c.extensionContracts?.manifest?.piRange
+            });
         c.piResolution = resolution;
         if (!resolution.ok) {
           return {

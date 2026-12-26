@@ -3,82 +3,31 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { loadEquaxisConfig, loadEquaxisConfigLayers } from "../src/equaxis-config.mjs";
-import {
-  KNOWN_SUBCOMMANDS,
-  checkProviderCredentials,
-  detectCliProviderCredentials,
-  inspectCliSubcommandArgv,
-  loadCliModelCatalog,
-  resolveCliHomeDir,
-  resolveCliPiAgentDir,
-  translateEquaxisPromptArgs
-} from "../src/cli-subcommands.mjs";
 import { isRuntimeProfile, resolveEffectiveExtensionSelection, resolveRequiredExtensionsFromEnv, resolveSlimExtensionsState } from "../src/runtime-profiles.mjs";
-import {
-  checkExtensionContracts,
-  extensionPaths,
-  formatExtensionContractReport,
-  readInstalledPiVersion,
-  resolveInvocationRoot,
-  resolvePiEntry
-} from "../src/extension-compat.mjs";
-import { detectTerminalCapabilities, renderErrorBox } from "../src/cli-terminal.mjs";
-import { resolveRuntimeRoot } from "../src/runtime-root.mjs";
+import { createTerminalStyle, detectTerminalCapabilities, renderErrorBox } from "../src/cli-terminal.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const { ensureGitInfoExcludeRules, findEquaxisProjectRoot, migrateLegacyPiAgentDirIfNeeded } = await import("#protocol/equaxis-paths");
-const { redactSecretText } = await import("#protocol/secrets");
-const KNOWN_SUBCOMMAND_SET = new Set(KNOWN_SUBCOMMANDS);
+const KNOWN_SUBCOMMAND_SET = new Set(["doctor", "status", "setup", "model", "teleport", "protocols", "config", "resources", "runtime", "diagnostics", "versions", "hub", "pa", "ext", "help"]);
 const FLAGS_WITH_VALUE = new Set(["--prompt", "--mode", "--provider", "--model", "--thinking"]);
 
-function computeRuntimeRoot() {
-  return resolveRuntimeRoot(findProjectRoot(process.cwd()), packageRoot);
-}
-
-function sameFsPath(a, b) {
-  const pa = path.resolve(a);
-  const pb = path.resolve(b);
+const sameFsPath = (a, b) => {
+  const pa = path.resolve(a), pb = path.resolve(b);
   return process.platform === "win32" ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
-}
+};
 
-function findProjectRoot(start) {
-  return findEquaxisProjectRoot(start, { fallbackRoot: packageRoot, env: process.env });
-}
-
-function isInsideDirectory(child, parent) {
+const isInsideDirectory = (child, parent) => {
   const rel = path.relative(path.resolve(parent), path.resolve(child));
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
+};
 
 function readPackageVersion() {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")).version ?? "1.5.0";
-  } catch {
+  try { return JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")).version ?? "1.5.0"; } catch {
     // catch-ok: package.json 异常时安全回退默认版本号，避免帮助与诊断崩盘。
     return "1.5.0";
   }
 }
 
-const projectRoot = findProjectRoot(process.cwd());
-const invocationRoot = resolveInvocationRoot();
-let cachedPiEntry;
-function getPiEntry() {
-  if (cachedPiEntry !== undefined) return cachedPiEntry;
-  cachedPiEntry = resolvePiEntry({ runtimeRoot: computeRuntimeRoot(), packageRoot, invocationRoot }) ?? "";
-  return cachedPiEntry;
-}
-
 const cliArgs = process.argv.slice(2);
-const rawPiDir = String(process.env.PI_CODING_AGENT_DIR ?? "").trim();
-if (String(process.env.EQUAXIS_AGENT_DIR ?? "").trim() || !rawPiDir || /^~(?:$|[\\/])/.test(rawPiDir)) {
-  process.env.PI_CODING_AGENT_DIR = resolveCliPiAgentDir(process.env);
-}
-const migrationResult = migrateLegacyPiAgentDirIfNeeded({ env: process.env });
-if (migrationResult?.reason === "error") {
-  const r = (v) => redactSecretText(String(v ?? ""), { mode: "full" });
-  console.warn(`[equaxis] legacy agent dir migration failed (${r(migrationResult.legacyDir)} -> ${r(migrationResult.targetDir)}): ${r(migrationResult.error ?? "unknown error")}`);
-}
 
 function parseProfileCliOption(args) {
   let cliProfile;
@@ -201,17 +150,51 @@ function extractLeadingMetaCommand(args) {
 
 const metaCommand = extractLeadingMetaCommand(cliArgsWithoutProfile);
 if (metaCommand?.kind === "version") {
-  const { renderCliVersion } = await import("../src/cli-help.mjs");
-  process.stdout.write(
-    renderCliVersion({
-      version: readPackageVersion(),
-      runtimeVersion: readInstalledPiVersion(computeRuntimeRoot(), { packageRoot, invocationRoot }) ?? null,
-      nodeVersion: process.versions.node,
-      json: metaCommand.json,
-      caps
-    })
-  );
+  const version = readPackageVersion();
+  if (metaCommand.json) {
+    const [{ findEquaxisProjectRoot }, { resolveRuntimeRoot }, { readInstalledPiVersion, resolveInvocationRoot }] = await Promise.all([
+      import("#protocol/equaxis-paths"),
+      import("../src/runtime-root.mjs"),
+      import("../src/extension-compat.mjs")
+    ]);
+    const projRoot = findEquaxisProjectRoot(process.cwd(), { fallbackRoot: packageRoot, env: process.env });
+    const runtimeVersion = readInstalledPiVersion(resolveRuntimeRoot(projRoot, packageRoot), { packageRoot, invocationRoot: resolveInvocationRoot() }) ?? null;
+    process.stdout.write(`${JSON.stringify({ name: "equaxis", version, runtimeVersion, nodeVersion: process.versions.node }, null, 2)}\n`);
+  } else {
+    const s = createTerminalStyle(caps);
+    const g = s.glyphs;
+    process.stdout.write(`${s.accent(g.diamond)} ${s.bold("equaxis")} v${version} ${s.dim(g.dot)} ${s.dim(`node v${process.versions.node}`)}\n`);
+  }
   process.exit(0);
+}
+
+const [
+  { loadEquaxisConfig, loadEquaxisConfigLayers },
+  { checkProviderCredentials, detectCliProviderCredentials, inspectCliSubcommandArgv, loadCliModelCatalog, resolveCliHomeDir, resolveCliPiAgentDir, translateEquaxisPromptArgs },
+  { checkExtensionContracts, extensionPaths, formatExtensionContractReport, resolveInvocationRoot, resolvePiEntry },
+  { resolveRuntimeRoot },
+  { ensureGitInfoExcludeRules, findEquaxisProjectRoot, migrateLegacyPiAgentDirIfNeeded },
+  { redactSecretText }
+] = await Promise.all([
+  import("../src/equaxis-config.mjs"), import("../src/cli-subcommands.mjs"), import("../src/extension-compat.mjs"),
+  import("../src/runtime-root.mjs"), import("#protocol/equaxis-paths"), import("#protocol/secrets")
+]);
+
+const findProjectRoot = (start) => findEquaxisProjectRoot(start, { fallbackRoot: packageRoot, env: process.env });
+const computeRuntimeRoot = () => resolveRuntimeRoot(findProjectRoot(process.cwd()), packageRoot);
+const projectRoot = findProjectRoot(process.cwd());
+const invocationRoot = resolveInvocationRoot();
+let cachedPiEntry;
+const getPiEntry = () => (cachedPiEntry ??= resolvePiEntry({ runtimeRoot: computeRuntimeRoot(), packageRoot, invocationRoot }) ?? "");
+
+const rawPiDir = String(process.env.PI_CODING_AGENT_DIR ?? "").trim();
+if (String(process.env.EQUAXIS_AGENT_DIR ?? "").trim() || !rawPiDir || /^~(?:$|[\\/])/.test(rawPiDir)) {
+  process.env.PI_CODING_AGENT_DIR = resolveCliPiAgentDir(process.env);
+}
+const migrationResult = migrateLegacyPiAgentDirIfNeeded({ env: process.env });
+if (migrationResult?.reason === "error") {
+  const r = (v) => redactSecretText(String(v ?? ""), { mode: "full" });
+  console.warn(`[equaxis] legacy agent dir migration failed (${r(migrationResult.legacyDir)} -> ${r(migrationResult.targetDir)}): ${r(migrationResult.error ?? "unknown error")}`);
 }
 
 let unifiedConfig;
@@ -264,8 +247,8 @@ async function writeFormatted(wantsJson, value, formatterName, { stream = proces
 }
 
 async function buildDoctorReportNow() {
-  const { runDoctor } = await import("../src/runtime-doctor.mjs");
-  const rawReport = runDoctor({
+  const { runDoctorAsync } = await import("../src/runtime-doctor.mjs");
+  const rawReport = await runDoctorAsync({
     projectRoot,
     runtimeRoot: computeRuntimeRoot(),
     cwd: process.cwd(),
@@ -619,6 +602,32 @@ try {
   process.exit(1);
 }
 
+const hasFlag = (name) => {
+  for (const arg of cliArgsWithoutProfile) {
+    if (arg === "--") break;
+    if (arg === name) return true;
+  }
+  return false;
+};
+const hasOption = (name) => {
+  for (const arg of cliArgsWithoutProfile) {
+    if (arg === "--") break;
+    if (arg === name || arg.startsWith(`${name}=`)) return true;
+  }
+  return false;
+};
+
+if (hasFlag("--doctor")) {
+  const report = await buildDoctorReportNow();
+  await writeFormatted(cliArgsWithoutProfile.includes("--json"), report, "formatPrettyDoctorReport");
+  process.exit(report.ok ? 0 : 1);
+}
+if (hasFlag("--diagnostics")) {
+  const bundle = await buildDiagnosticReport();
+  await writeFormatted(cliArgsWithoutProfile.includes("--json"), bundle, "formatPrettyDiagnosticSummary");
+  process.exit(bundle.doctor?.ok ? 0 : 1);
+}
+
 const runtimeRoot = computeRuntimeRoot();
 const piEntry = getPiEntry() || undefined;
 const { runStartupPreflight } = await import("../src/startup-preflight.mjs");
@@ -639,13 +648,6 @@ if (!extensionContracts.ok) {
   process.exit(1);
 }
 
-const hasOption = (name) => {
-  for (const arg of cliArgsWithoutProfile) {
-    if (arg === "--") break;
-    if (arg === name || arg.startsWith(`${name}=`)) return true;
-  }
-  return false;
-};
 const modeFlagIdx = cliArgsWithoutProfile.indexOf("--mode");
 const modeValue = hasOption("--mode")
   ? (cliArgsWithoutProfile.find((a) => a.startsWith("--mode="))?.slice(7) ?? (modeFlagIdx !== -1 ? cliArgsWithoutProfile[modeFlagIdx + 1] : ""))
@@ -670,18 +672,6 @@ if (!(loadsEquaxisTui && !isStructuredLaunch)) {
   if (shouldShowBanner(cliArgsWithoutProfile, { suppressForTui: false })) {
     process.stdout.write(formatEquaxisBanner({ caps, version: readPackageVersion(), profile: runtimeProfile }));
   }
-}
-
-if (cliArgsWithoutProfile.includes("--doctor")) {
-  const report = await buildDoctorReportNow();
-  await writeFormatted(cliArgsWithoutProfile.includes("--json"), report, "formatPrettyDoctorReport");
-  process.exit(report.ok ? 0 : 1);
-}
-
-if (cliArgsWithoutProfile.includes("--diagnostics")) {
-  const bundle = await buildDiagnosticReport();
-  await writeFormatted(cliArgsWithoutProfile.includes("--json"), bundle, "formatPrettyDiagnosticSummary");
-  process.exit(bundle.doctor?.ok ? 0 : 1);
 }
 
 const hasExplicitToolsOption = (args) => {
