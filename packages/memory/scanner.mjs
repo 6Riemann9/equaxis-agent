@@ -244,35 +244,14 @@ export function readMemoryIndex(
   { maxLines = MEMORY_LIMITS.MAX_INDEX_LINES, maxBytes = MEMORY_LIMITS.MAX_INDEX_BYTES } = {}
 ) {
   const indexPath = path.join(path.resolve(String(memoryRoot || "")), "MEMORY.md");
-  if (!fs.existsSync(indexPath)) {
-    return {
-      exists: false,
-      path: indexPath,
-      content: "",
-      rawLines: 0,
-      rawBytes: 0,
-      truncated: false,
-      truncatedBy: null,
-      warning: ""
-    };
-  }
-
   let stat;
   try {
-    stat = fs.statSync(indexPath);
+    stat = fs.lstatSync(indexPath, { throwIfNoEntry: false });
   } catch {
-    return {
-      exists: false,
-      path: indexPath,
-      content: "",
-      rawLines: 0,
-      rawBytes: 0,
-      truncated: false,
-      truncatedBy: null,
-      warning: ""
-    };
+    // catch-ok: MEMORY.md 无权限读取 stat 时按不存在降级，保持只读安全
+    stat = null;
   }
-  if (!stat.isFile()) {
+  if (!stat || stat.isSymbolicLink() || !stat.isFile()) {
     return {
       exists: false,
       path: indexPath,

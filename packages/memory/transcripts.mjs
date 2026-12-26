@@ -7,14 +7,42 @@ import { atomicWriteFile, withMemoryWriteLock } from "./store.mjs";
 const DEFAULT_MAX_TRANSCRIPT_FILE_BYTES = 512 * 1024;
 const DEFAULT_MAX_ARCHIVE_FILES = 3;
 const DEFAULT_MAX_TAIL_READ_BYTES = 512 * 1024;
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function pauseSyncMs(ms) {
+  try {
+    Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
+  } catch {
+    // catch-ok: 禁用 SharedArrayBuffer 时降级跳过同步休眠，不阻断重试流程
+  }
+}
+
+function retryWindowsFsOp(op) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    try {
+      return op();
+    } catch (err) {
+      lastErr = err;
+      if (process.platform !== "win32" || !WINDOWS_RETRY_CODES.has(err?.code) || attempt === 4) {
+        throw err;
+      }
+      pauseSyncMs(8 * attempt);
+    }
+  }
+  throw lastErr;
+}
 
 export function sanitizeSessionId(sessionId) {
   const cleaned = String(sessionId ?? "default")
     .trim()
     .replace(/[^A-Za-z0-9._-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
+    .replace(/^[._-]+|[._-]+$/g, "")
     .slice(0, 80);
-  return cleaned || "default";
+  if (!cleaned) return "default";
+  return WINDOWS_RESERVED_NAME_RE.test(cleaned) ? `s_${cleaned}`.slice(0, 80) : cleaned;
 }
 
 function archivePathForSession(filePath, index) {
@@ -23,30 +51,33 @@ function archivePathForSession(filePath, index) {
 }
 
 function rotateTranscriptIfNeeded(filePath, incomingBytes, maxFileBytes, maxArchives) {
-  if (!fs.existsSync(filePath)) return;
-  let currentBytes = 0;
-  try {
-    currentBytes = fs.statSync(filePath).size;
-  } catch {
-    return;
-  }
+  const activeStat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!activeStat || activeStat.isSymbolicLink() || !activeStat.isFile()) return;
+  const currentBytes = activeStat.size;
   if (currentBytes === 0 || currentBytes + incomingBytes <= maxFileBytes) return;
 
   for (let idx = maxArchives; idx >= 1; idx -= 1) {
     const dst = archivePathForSession(filePath, idx);
     const src = idx === 1 ? filePath : archivePathForSession(filePath, idx - 1);
     try {
-      if (fs.existsSync(dst)) fs.rmSync(dst, { force: true });
-      if (fs.existsSync(src)) fs.renameSync(src, dst);
+      const dstStat = fs.lstatSync(dst, { throwIfNoEntry: false });
+      if (dstStat) {
+        if (dstStat.isSymbolicLink()) retryWindowsFsOp(() => fs.unlinkSync(dst));
+        else retryWindowsFsOp(() => fs.rmSync(dst, { force: true }));
+      }
+      const srcStat = fs.lstatSync(src, { throwIfNoEntry: false });
+      if (srcStat && !srcStat.isSymbolicLink() && srcStat.isFile()) {
+        retryWindowsFsOp(() => fs.renameSync(src, dst));
+      }
     } catch {
-      // catch-ok: 多进程并发轮转日志归档冲突时不阻塞新轮次追加写入
+      // catch-ok: 锁内轮转归档遇瞬时平台冲突时不阻断新轮次追加写入
     }
   }
 }
 
 /**
- * Layer 1（Ground Truth）：将每轮交互脱敏截断后追加写入 `transcripts/<sessionId>.jsonl`，
- * 并对单会话日志文件实施体积上限轮转保护。
+ * Layer 1（Ground Truth）：将每轮交互脱敏截断后加锁轮转并追加写入 `transcripts/<sessionId>.jsonl`，
+ * 拒绝跟随符号链接/junction，防止多进程并发轮转毁档或越界写入。
  */
 export function appendTranscriptTurn(
   memoryRoot,
@@ -65,10 +96,18 @@ export function appendTranscriptTurn(
 ) {
   const resolvedRoot = path.resolve(String(memoryRoot || ""));
   const transcriptsDir = path.join(resolvedRoot, "transcripts");
-  fs.mkdirSync(transcriptsDir, { recursive: true });
+  const preDirStat = fs.lstatSync(transcriptsDir, { throwIfNoEntry: false });
+  if (preDirStat && (preDirStat.isSymbolicLink() || !preDirStat.isDirectory())) {
+    throw new Error(`Refusing to write transcripts through symlink or non-directory: ${transcriptsDir}`);
+  }
 
   const safeId = sanitizeSessionId(sessionId);
   const filePath = path.join(transcriptsDir, `${safeId}.jsonl`);
+  const preFileStat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (preFileStat && (preFileStat.isSymbolicLink() || !preFileStat.isFile())) {
+    throw new Error(`Refusing to append transcript through symlink or non-file: ${filePath}`);
+  }
+
   const cap = Math.max(256, Number(maxChars) || MEMORY_LIMITS.MAX_TRANSCRIPT_CHARS);
   const byteLimit =
     Number.isInteger(maxFileBytes) && maxFileBytes >= 512
@@ -98,9 +137,24 @@ export function appendTranscriptTurn(
   };
 
   const line = `${JSON.stringify(entry)}\n`;
-  rotateTranscriptIfNeeded(filePath, Buffer.byteLength(line, "utf8"), byteLimit, archiveCount);
-  fs.appendFileSync(filePath, line, "utf8");
-  return { ok: true, sessionId: safeId, filePath };
+  const incomingBytes = Buffer.byteLength(line, "utf8");
+
+  return withMemoryWriteLock(resolvedRoot, () => {
+    const dirStat = fs.lstatSync(transcriptsDir, { throwIfNoEntry: false });
+    if (dirStat && (dirStat.isSymbolicLink() || !dirStat.isDirectory())) {
+      throw new Error(`Refusing to write transcripts through symlink or non-directory: ${transcriptsDir}`);
+    }
+    fs.mkdirSync(transcriptsDir, { recursive: true });
+
+    const fileStat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (fileStat && (fileStat.isSymbolicLink() || !fileStat.isFile())) {
+      throw new Error(`Refusing to append transcript through symlink or non-file: ${filePath}`);
+    }
+
+    rotateTranscriptIfNeeded(filePath, incomingBytes, byteLimit, archiveCount);
+    retryWindowsFsOp(() => fs.appendFileSync(filePath, line, "utf8"));
+    return { ok: true, sessionId: safeId, filePath };
+  });
 }
 
 function filterTranscriptContent(raw, { afterTimestampMs, removedSet }) {
@@ -361,11 +415,11 @@ export function readRecentTranscripts(
       continue;
     }
 
-    // 刚发生单文件轮转时若当前活跃文件不足预算，可补读一份最新归档尾部防止上下文断崖
+    // 刚发生单文件轮转时若当前活跃文件不足预算，可补读一份最新归档尾部防止上下文断崖（绝不跟随符号链接）
     const archive1 = archivePathForSession(session.filePath, 1);
-    if (turns.length < 2 && fs.existsSync(archive1)) {
+    const archStat = fs.lstatSync(archive1, { throwIfNoEntry: false });
+    if (turns.length < 2 && archStat && !archStat.isSymbolicLink() && archStat.isFile()) {
       try {
-        const archStat = fs.statSync(archive1);
         const { raw: archRaw } = readTailUtf8(archive1, archStat.size, tailCap);
         turns = [...parseTurnLines(archRaw), ...turns];
       } catch {

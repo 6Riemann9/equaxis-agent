@@ -316,6 +316,100 @@ export function recordNoteProvenance(
 }
 
 /**
+ * 清除指定笔记在 `.branch-lineage.json` 中的陈旧溯源/回滚隔离记录。
+ * 若 `.branch-lineage.json` 不存在或不包含该键，严格保持零磁盘副作用。
+ */
+export function clearNoteProvenance(memoryRoot, relPath) {
+  const resolvedRoot = path.resolve(String(memoryRoot || ""));
+  if (!resolvedRoot || !fs.existsSync(lineageFilePath(resolvedRoot))) {
+    return { ok: true, skipped: true };
+  }
+  const cleanRel = normalizeRelPath(relPath);
+  if (!cleanRel) return { ok: true, skipped: true };
+  const dirPrefix = `${cleanRel}/`;
+  const hasMatch = (notes) =>
+    Object.prototype.hasOwnProperty.call(notes, cleanRel) ||
+    Object.keys(notes).some((k) => k.startsWith(dirPrefix));
+  const preLineage = readBranchLineage(resolvedRoot);
+  if (!hasMatch(preLineage.notes)) {
+    return { ok: true, skipped: true };
+  }
+  return withMemoryWriteLock(resolvedRoot, () => {
+    const lineage = readBranchLineage(resolvedRoot);
+    if (!hasMatch(lineage.notes)) {
+      return { ok: true, skipped: true };
+    }
+    delete lineage.notes[cleanRel];
+    for (const key of Object.keys(lineage.notes)) {
+      if (key.startsWith(dirPrefix)) {
+        delete lineage.notes[key];
+      }
+    }
+    writeBranchLineage(resolvedRoot, lineage);
+    return { ok: true, skipped: false, relPath: cleanRel };
+  });
+}
+
+/**
+ * 在笔记或目录重命名时同步迁移 `.branch-lineage.json` 中的溯源与晋升记录。
+ * 若 `.branch-lineage.json` 不存在或源路径无记录，严格保持零磁盘副作用。
+ */
+export function moveNoteProvenance(memoryRoot, oldRelPath, newRelPath) {
+  const resolvedRoot = path.resolve(String(memoryRoot || ""));
+  if (!resolvedRoot || !fs.existsSync(lineageFilePath(resolvedRoot))) {
+    return { ok: true, skipped: true };
+  }
+  const oldRel = normalizeRelPath(oldRelPath);
+  const newRel = normalizeRelPath(newRelPath);
+  if (!oldRel || !newRel || oldRel === newRel) {
+    return { ok: true, skipped: true };
+  }
+  const oldPrefix = `${oldRel}/`;
+  const newPrefix = `${newRel}/`;
+  const hasAny = (notes) =>
+    Object.prototype.hasOwnProperty.call(notes, oldRel) ||
+    Object.prototype.hasOwnProperty.call(notes, newRel) ||
+    Object.keys(notes).some((k) => k.startsWith(oldPrefix) || k.startsWith(newPrefix));
+  const preLineage = readBranchLineage(resolvedRoot);
+  if (!hasAny(preLineage.notes)) {
+    return { ok: true, skipped: true };
+  }
+  return withMemoryWriteLock(resolvedRoot, () => {
+    const lineage = readBranchLineage(resolvedRoot);
+    if (!hasAny(lineage.notes)) {
+      return { ok: true, skipped: true };
+    }
+    let changed = false;
+    if (Object.prototype.hasOwnProperty.call(lineage.notes, oldRel)) {
+      lineage.notes[newRel] = { ...lineage.notes[oldRel] };
+      delete lineage.notes[oldRel];
+      changed = true;
+    } else if (Object.prototype.hasOwnProperty.call(lineage.notes, newRel)) {
+      delete lineage.notes[newRel];
+      changed = true;
+    }
+    const movedChildren = [];
+    for (const key of Object.keys(lineage.notes)) {
+      if (key.startsWith(oldPrefix)) {
+        movedChildren.push([key, `${newPrefix}${key.slice(oldPrefix.length)}`, lineage.notes[key]]);
+      } else if (key.startsWith(newPrefix)) {
+        delete lineage.notes[key];
+        changed = true;
+      }
+    }
+    for (const [srcKey, dstKey, entry] of movedChildren) {
+      delete lineage.notes[srcKey];
+      lineage.notes[dstKey] = { ...entry };
+      changed = true;
+    }
+    if (changed) {
+      writeBranchLineage(resolvedRoot, lineage);
+    }
+    return { ok: true, skipped: !changed, oldRelPath: oldRel, newRelPath: newRel };
+  });
+}
+
+/**
  * 记录会话分叉父子边并同步复制分叉点前的 Layer 1 转录。
  * `memoryRoot` 尚未初始化时严格零磁盘副作用跳过。
  */
