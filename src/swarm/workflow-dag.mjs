@@ -285,6 +285,12 @@ function computeRecheckNodes(workflow, repairTargetId, failureNodeId) {
     for (const mergeId of downstreamMerges) {
       collectAncestors(mergeId, candidates);
     }
+    for (const candId of candidates) {
+      const cand = workflow.nodeMap.get(candId);
+      if (cand && cand.kind !== "merge" && cand.kind !== "repair" && !VERIFICATION_NODE_KINDS.has(cand.kind)) {
+        collectAncestors(candId, strictlyBeforeProducer);
+      }
+    }
 
     for (const candId of candidates) {
       const cand = workflow.nodeMap.get(candId);

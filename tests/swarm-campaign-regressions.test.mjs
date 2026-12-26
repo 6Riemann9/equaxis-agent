@@ -926,3 +926,65 @@ test("Challenge #78: standby kind=repair node rechecks sibling verification gate
   assert.equal(resInFlight.mergeExecuted, true);
   assert.equal(resInFlight.results.gate_slow?.output?.verifiedV2, true, `in-flight v1 gate_slow must be superseded and re-run on v2 (trace=${trace2.join(" -> ")})`);
 });
+
+test("Review #90: multi-branch DAG repair rechecks post-producer sibling gates without re-running sibling pre-producer review or producer", async () => {
+  const dag = parseAndValidateWorkflowDag({
+    version: 1,
+    name: "multi-branch-repair-no-sibling-producer-rerun",
+    maxRepairLoops: 2,
+    nodes: [
+      { id: "plan_a", kind: "plan" },
+      { id: "review_plan_a", kind: "review", dependsOn: ["plan_a"] },
+      { id: "impl_a", kind: "implement", dependsOn: ["review_plan_a"] },
+      { id: "gate_a", kind: "gate", dependsOn: ["impl_a"], onFail: { routeTo: "repair", maxRetries: 2 } },
+      { id: "plan_b", kind: "plan" },
+      { id: "review_plan_b", kind: "review", dependsOn: ["plan_b"] },
+      { id: "impl_b", kind: "implement", dependsOn: ["review_plan_b"] },
+      { id: "gate_b", kind: "gate", dependsOn: ["impl_b"] },
+      { id: "repair", kind: "repair" },
+      { id: "merge", kind: "merge", dependsOn: ["gate_a", "gate_b"] }
+    ]
+  });
+
+  const runCounts = new Map();
+  let workspaceCode = "init";
+  const res = await executeSwarmWorkflowDag(dag, {
+    runNode: async ({ node }) => {
+      const count = (runCounts.get(node.id) ?? 0) + 1;
+      runCounts.set(node.id, count);
+      if (node.id === "impl_a") {
+        workspaceCode = "impl_a_v1";
+        return { status: "pass" };
+      }
+      if (node.id === "impl_b") {
+        // If impl_b spuriously re-runs after repair, it overwrites the repaired workspace!
+        workspaceCode = count === 1 ? workspaceCode : "clobbered_by_impl_b";
+        return { status: "pass" };
+      }
+      if (node.id === "gate_a") {
+        await new Promise((r) => setTimeout(r, 15));
+        if (workspaceCode === "repaired_v2") return { status: "pass" };
+        return { status: "fail", error: `gate_a rejected ${workspaceCode}` };
+      }
+      if (node.id === "gate_b") {
+        if (workspaceCode === "clobbered_by_impl_b") return { status: "fail", error: "repair was clobbered by impl_b" };
+        return { status: "pass", output: { seenCode: workspaceCode } };
+      }
+      if (node.id === "repair") {
+        workspaceCode = "repaired_v2";
+        return { status: "pass" };
+      }
+      return { status: "pass" };
+    }
+  });
+
+  assert.equal(res.ok, true, `workflow should complete cleanly (haltedReason=${res.haltedReason})`);
+  assert.equal(res.mergeExecuted, true);
+  assert.equal(runCounts.get("review_plan_a"), 1, "branch A pre-producer review must not re-run");
+  assert.equal(runCounts.get("impl_a"), 1, "branch A producer must not re-run");
+  assert.equal(runCounts.get("review_plan_b"), 1, "branch B pre-producer review must not re-run");
+  assert.equal(runCounts.get("impl_b"), 1, "branch B producer must not re-run and clobber repair");
+  assert.equal(runCounts.get("gate_a"), 2, "failed gate_a must re-run after repair");
+  assert.equal(runCounts.get("gate_b"), 2, "sibling post-producer gate_b must re-check repaired workspace");
+  assert.equal(res.results.gate_b?.output?.seenCode, "repaired_v2");
+});
