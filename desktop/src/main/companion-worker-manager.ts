@@ -9,6 +9,7 @@ import type {
 import {
   listDesktopProjectCompanionCandidateDirs,
   resolveDesktopProjectCompanionDir,
+  resolveEquaxisUserHomeDir,
   resolvePiAgentDir
 } from "./settings/shared.js";
 
@@ -314,12 +315,19 @@ export class CompanionWorkerManager {
     this.lastErrorByKey.delete(key);
     this.lastLogByKey.delete(key);
 
+    const resolvedAgentDir = resolvePiAgentDir(this.piAgentHomeDir);
+    const resolvedIsolatedHome =
+      typeof this.piAgentHomeDir === "string" && this.piAgentHomeDir.trim()
+        ? resolveEquaxisUserHomeDir(this.piAgentHomeDir)
+        : undefined;
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ELECTRON_RUN_AS_NODE: "1",
       EQUAXIS_COMPANION_PROJECT_ROOT: resolvedCwd,
       EQUAXIS_COMPANION_MANAGED_BY: "desktop",
-      PI_CODING_AGENT_DIR: resolvePiAgentDir(this.piAgentHomeDir)
+      PI_CODING_AGENT_DIR: resolvedAgentDir,
+      EQUAXIS_AGENT_DIR: resolvedAgentDir,
+      ...(resolvedIsolatedHome ? { EQUAXIS_HOME: resolvedIsolatedHome } : {})
     };
 
     const child = this.spawnImpl(

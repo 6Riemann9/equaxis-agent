@@ -14,7 +14,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawn } from "node:child_process";
+import { spawnManaged } from "#sandbox/spawn-managed";
 import { shouldRunGoal } from "./goal-state.mjs";
 
 const OWN_PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -87,10 +87,11 @@ export function scheduledTaskCommand({ projectRoot, intervalMinutes = 30, taskNa
   if (platform !== "win32") {
     return systemdUserTimerSnippet({ projectRoot, intervalMinutes, taskName: safeTaskName, nodeCmd, script: `${script}${cwdFlag}` });
   }
-  const winPath = (value) => String(value).replaceAll("/", "\\");
+  const winPath = (value) => String(value).replace(/[\r\n"]/g, "").replaceAll("/", "\\");
   const winCwdFlag = externalCwdArg ? ` --cwd "${winPath(externalCwdArg)}"` : "";
   const task = `"${winPath(nodeCmd)}" "${winPath(script)}" --scheduled${winCwdFlag}`;
-  return `schtasks /Create /TN "${safeTaskName}" /TR ${task} /SC MINUTE /MO ${Math.max(1, Math.floor(intervalMinutes))} /F`;
+  const quotedTr = `"${task.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1")}"`;
+  return `schtasks /Create /TN "${safeTaskName}" /TR ${quotedTr} /SC MINUTE /MO ${Math.max(1, Math.floor(intervalMinutes))} /F`;
 }
 
 /** Linux/macOS slice: systemd --user oneshot service + calendar timer.
@@ -168,7 +169,13 @@ export async function runScheduledWake({ projectRoot, config = {}, goal, spawnIm
   const args = [entryScript, "--mode", "json", "--thinking", "off", "--provider", provider, "--model", model, String(plan.nextAction)];
   const launch = spawnImpl ?? ((cmd, argv) => new Promise((resolve, reject) => {
     let settled = false;
-    const child = spawn(cmd, argv, { cwd: path.resolve(projectRoot), stdio: "inherit", windowsHide: true });
+    const child = spawnManaged(cmd, argv, {
+      cwd: path.resolve(projectRoot),
+      stdio: "inherit",
+      windowsHide: true,
+      trackProcessTree: true,
+      processLabel: "equaxis-wake"
+    });
     child.on("error", (error) => {
       if (settled) return;
       settled = true;

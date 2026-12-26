@@ -53,12 +53,12 @@ test("scheduledTaskCommand builds a schtasks registration string", () => {
   assert.match(command, /\/SC MINUTE \/MO 30/);
   assert.match(command, /--scheduled/);
   assert.match(command, /\/F$/);
-  // Both executables are quoted and backslash-normalized; the script path is
-  // derived from the same path.resolve the module uses, so the assertion is
-  // platform-neutral (POSIX embeds the drive-letter root differently).
+  // /TR must wrap the entire task command in outer double quotes with escaped inner quotes
+  // so cmd.exe passes it as a single argument to schtasks.exe even with spaces in paths.
   const winPath = (value) => String(value).replaceAll("/", "\\");
   const expectedScript = winPath(path.resolve("C:/proj", "scripts", "equaxis-wake.mjs"));
-  assert.ok(command.includes(`"${winPath("C:/node.exe")}" "${expectedScript}" --scheduled`), `command: ${command}`);
+  const expectedTr = `/TR "\\"${winPath("C:/node.exe")}\\" \\"${expectedScript}\\" --scheduled"`;
+  assert.ok(command.includes(expectedTr), `command: ${command}`);
   const clamped = scheduledTaskCommand({ projectRoot: "C:/proj", intervalMinutes: 0, platform: "win32" });
   assert.match(clamped, /\/MO 1/);
 });

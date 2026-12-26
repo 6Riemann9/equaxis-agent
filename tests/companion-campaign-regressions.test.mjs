@@ -666,6 +666,81 @@ test("campaign-7 wake: equaxis-wake.mjs handles --cwd=<dir> and ignores flag as 
   assert.equal(parsed.nextAction, "check");
 });
 
+test("campaign-7b wake: Windows scheduledTaskCommand wraps /TR in outer quotes with escaped inner quotes (cmd.exe argv verified)", () => {
+  const nodeWithSpaces = "C:/Program Files/nodejs/node.exe";
+  const projWithSpaces = "C:/Program Files/My Project";
+  const cmd = scheduledTaskCommand({
+    projectRoot: projWithSpaces,
+    intervalMinutes: 30,
+    taskName: "EquaxisWake",
+    nodeCmd: nodeWithSpaces,
+    platform: "win32"
+  });
+  const winPath = (v) => String(v).replaceAll("/", "\\");
+  const expectedScript = winPath(path.resolve(projWithSpaces, "scripts", "equaxis-wake.mjs"));
+  const expectedTr = `"\\"${winPath(nodeWithSpaces)}\\" \\"${expectedScript}\\" --scheduled"`;
+  assert.ok(
+    cmd.includes(`/TR ${expectedTr}`),
+    `expected outer-quoted /TR value ${expectedTr}, got:\n${cmd}`
+  );
+
+  // Also test external project (--cwd with spaces) and live cmd.exe /d /s /c argv parsing on Windows
+  const extDir = tmpRoot("camp wake ext ");
+  const extCmd = scheduledTaskCommand({
+    projectRoot: extDir,
+    intervalMinutes: 15,
+    taskName: "Equaxis Ext Wake",
+    nodeCmd: nodeWithSpaces,
+    platform: "win32"
+  });
+  assert.ok(extCmd.includes("--cwd"), `external project must include --cwd: ${extCmd}`);
+
+  if (process.platform === "win32") {
+    const rest = extCmd.replace(/^schtasks\s+/, "");
+    const probeLine = `"${process.execPath}" -e "console.log(JSON.stringify(process.argv.slice(1)))" ${rest}`;
+    const parsedOut = execFileSync("cmd.exe", ["/d", "/s", "/c", `"${probeLine}"`], {
+      encoding: "utf8",
+      windowsVerbatimArguments: true,
+      windowsHide: true
+    }).trim();
+    const argv = JSON.parse(parsedOut);
+    const trIdx = argv.indexOf("/TR");
+    assert.ok(trIdx >= 0, `expected /TR in argv: ${parsedOut}`);
+    assert.equal(argv[trIdx + 2], "/SC", `/TR must consume the entire command as one argument; argv=${parsedOut}`);
+    assert.ok(argv[trIdx + 1].includes(winPath(nodeWithSpaces)));
+    assert.ok(argv[trIdx + 1].includes("--scheduled"));
+    assert.ok(argv[trIdx + 1].includes(winPath(path.resolve(extDir))));
+  }
+});
+
+test("campaign-7c wake: runScheduledWake spawns child via spawnManaged with ELECTRON_RUN_AS_NODE=1", async () => {
+  const proj = tmpRoot("camp-wake-env-");
+  const outFile = path.join(proj, "child-env.json");
+  writeFile(
+    proj,
+    "scripts/equaxis.mjs",
+    `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(outFile)}, JSON.stringify({ electronRunAsNode: process.env.ELECTRON_RUN_AS_NODE ?? null, argv: process.argv.slice(2) }));\n`
+  );
+  const goal = createGoal({
+    id: "g-wake-env",
+    objective: "verify managed spawn",
+    nextAction: "run probe",
+    quota: { tokenBudget: 100, windowHours: 24 }
+  });
+  const cfg = { autoWake: { enabled: true, provider: "deepseek", model: "deepseek-v4-flash" } };
+  const prevElectron = process.env.ELECTRON_RUN_AS_NODE;
+  delete process.env.ELECTRON_RUN_AS_NODE;
+  try {
+    const res = await runScheduledWake({ projectRoot: proj, config: cfg, goal });
+    assert.equal(res.started, true);
+    const captured = JSON.parse(fs.readFileSync(outFile, "utf8"));
+    assert.equal(captured.electronRunAsNode, "1", "wake child must receive ELECTRON_RUN_AS_NODE=1 via spawnManaged");
+  } finally {
+    if (prevElectron === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+    else process.env.ELECTRON_RUN_AS_NODE = prevElectron;
+  }
+});
+
 // ---- 8. Extension empty-prefix & /companion approvals validation ----
 
 test("campaign-8 extension: /companion revert without id and /companion approvals approve without id refuse safely", async (t) => {

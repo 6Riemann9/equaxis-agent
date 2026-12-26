@@ -552,3 +552,60 @@ test("CompanionWorkerManager 在停止超时强制升级清理并在并发 ensur
   assert.deepEqual(killed, [61002], "dispose() racing with in-flight ensureStarted() must stop the spawned worker");
   assert.equal(mgr2.getStatus(workspaceDir).running, false);
 });
+
+test("CompanionWorkerManager 覆盖宿主 EQUAXIS_AGENT_DIR 与 EQUAXIS_HOME 以严格隔离 piAgentHomeDir", async () => {
+  const { workerMgrMod } = await loadModules();
+  const { CompanionWorkerManager } = workerMgrMod;
+
+  const workspaceDir = makeTempWorkspace("equaxis-cwm-env-ws-");
+  const isolatedHome = makeTempWorkspace("equaxis-cwm-env-home-");
+  const companionDir = path.join(workspaceDir, ".pi", "companion");
+  const cStore = CompanionStore.open(companionDir);
+  cStore.createTeammate({ name: "doc-writer", persona: "Docs", workspace: "." });
+
+  const prevAgentDir = process.env.EQUAXIS_AGENT_DIR;
+  const prevPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevEqHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_AGENT_DIR = path.join(os.tmpdir(), "host-poison-agent-dir");
+  process.env.PI_CODING_AGENT_DIR = path.join(os.tmpdir(), "host-poison-pi-dir");
+  process.env.EQUAXIS_HOME = path.join(os.tmpdir(), "host-poison-home");
+
+  const capturedEnvs = [];
+  const mgr = new CompanionWorkerManager({
+    repoRoot,
+    piAgentHomeDir: isolatedHome,
+    spawnImpl: (_cmd, _args, opts) => {
+      capturedEnvs.push(opts.env);
+      return createFakeChild(61009);
+    },
+    killTreeImpl: async (child) => {
+      child.exitCode = 0;
+      child.emit("exit", 0, "SIGTERM");
+    }
+  });
+
+  try {
+    await mgr.ensureStarted(workspaceDir);
+    assert.equal(capturedEnvs.length, 1);
+    const expectedAgentDir = path.join(path.resolve(isolatedHome), ".equaxis", "agent");
+    assert.equal(capturedEnvs[0].PI_CODING_AGENT_DIR, expectedAgentDir);
+    assert.equal(
+      capturedEnvs[0].EQUAXIS_AGENT_DIR,
+      expectedAgentDir,
+      "EQUAXIS_AGENT_DIR must override host env when piAgentHomeDir is configured"
+    );
+    assert.equal(
+      capturedEnvs[0].EQUAXIS_HOME,
+      path.resolve(isolatedHome),
+      "EQUAXIS_HOME must override host env when piAgentHomeDir is configured"
+    );
+  } finally {
+    await mgr.dispose();
+    if (prevAgentDir === undefined) delete process.env.EQUAXIS_AGENT_DIR;
+    else process.env.EQUAXIS_AGENT_DIR = prevAgentDir;
+    if (prevPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevPiAgentDir;
+    if (prevEqHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqHome;
+  }
+});
