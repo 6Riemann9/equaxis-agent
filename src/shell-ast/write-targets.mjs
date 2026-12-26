@@ -81,11 +81,14 @@ export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
       const a = argTexts[i];
       if (!stopOpts && a === "--") { stopOpts = true; continue; }
       if (!stopOpts && a.startsWith("-")) {
-        if ((a === "-t" || a === "--target-directory") && i + 1 < args.length) {
+        if ((a === "-t" || a === "--target-directory" || (!a.startsWith("--") && /^-[a-zA-Z]*t$/.test(a))) && i + 1 < args.length) {
           pushTarget(args[i + 1], "command");
           i += 1;
         } else if (a.startsWith("--target-directory=")) {
           pushTarget(a.slice("--target-directory=".length), "command");
+        } else if (!a.startsWith("--") && /^-[a-zA-Z]*t(.+)$/.test(a)) {
+          const m = /^-[a-zA-Z]*t(.+)$/.exec(a);
+          if (m) pushTarget(m[1], "command");
         }
         continue;
       }
@@ -156,10 +159,10 @@ export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
         pushTarget(a.slice("--output=".length), "command");
       } else if (sortLongOutputEq) {
         pushTarget(sortLongOutputEq[1], "command");
-      } else if (cmdName === "sort" && a === "-o" && i + 1 < args.length) {
+      } else if (cmdName === "sort" && !a.startsWith("--") && /^-[a-zA-Z]*o$/.test(a) && i + 1 < args.length) {
         pushTarget(args[i + 1], "command");
         i += 1;
-      } else if (cmdName === "sort" && /^-[a-zA-Z]*o(.+)$/.test(a)) {
+      } else if (cmdName === "sort" && !a.startsWith("--") && /^-[a-zA-Z]*o(.+)$/.test(a)) {
         const m = /^-[a-zA-Z]*o(.+)$/.exec(a);
         if (m) pushTarget(m[1], "command");
       }
@@ -170,17 +173,27 @@ export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
   if (cmdName === "curl" || cmdName === "wget") {
     for (let i = 0; i < args.length; i += 1) {
       const a = argTexts[i];
-      if ((a === "-o" || a === "-O" || a === "--output" || a === "--output-document" || a === "-T" || a === "--upload-file") && i + 1 < args.length) {
+      const isSeparateOutFlag =
+        a === "-o" ||
+        a === "-O" ||
+        a === "--output" ||
+        a === "--output-document" ||
+        a === "-T" ||
+        a === "--upload-file" ||
+        (cmdName === "curl" && !a.startsWith("--") && /^-[a-zA-Z]*[oT]$/.test(a)) ||
+        (cmdName === "wget" && !a.startsWith("--") && (/^-[a-zA-Z]*[OP]$/.test(a) || a === "--directory-prefix"));
+      if (isSeparateOutFlag && i + 1 < args.length) {
         pushTarget(args[i + 1], "command");
         i += 1;
-      } else if (a.startsWith("--output=") || a.startsWith("--output-document=")) {
+      } else if (a.startsWith("--output=") || a.startsWith("--output-document=") || (cmdName === "wget" && a.startsWith("--directory-prefix="))) {
         pushTarget(a.slice(a.indexOf("=") + 1), "command");
-      } else if (cmdName === "curl" && /^-[a-zA-Z]*[oO](.+)$/.test(a)) {
-        const m = /^-[a-zA-Z]*[oO](.+)$/.exec(a);
+      } else if (cmdName === "curl" && !a.startsWith("--") && /^-[a-zA-Z]*o(.+)$/.test(a)) {
+        const m = /^-[a-zA-Z]*o(.+)$/.exec(a);
         if (m) pushTarget(m[1], "command");
-      } else if (cmdName === "wget" && /^-O(.+)$/.test(a)) {
-        pushTarget(a.slice(2), "command");
-      } else if (cmdName === "curl" && (a === "-O" || a === "--remote-name")) {
+      } else if (cmdName === "wget" && !a.startsWith("--") && /^-[a-zA-Z]*[OP](.+)$/.test(a)) {
+        const m = /^-[a-zA-Z]*[OP](.+)$/.exec(a);
+        if (m) pushTarget(m[1], "command");
+      } else if (cmdName === "curl" && (a === "-O" || a === "--remote-name" || (!a.startsWith("--") && /^-[a-zA-Z]*O$/.test(a)))) {
         for (const u of argTexts) {
           if (/^https?:\/\//i.test(u)) {
             const base = u.split("?")[0].split("/").pop();
@@ -197,9 +210,11 @@ export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
     if (!isMutate) return;
     for (let i = 0; i < args.length; i += 1) {
       const a = argTexts[i];
-      if ((a === "-C" || a === "--directory") && i + 1 < args.length) {
+      if ((a === "-C" || a === "--directory" || (!a.startsWith("--") && /^-[a-zA-Z]*C$/.test(a))) && i + 1 < args.length) {
         pushTarget(args[i + 1], "command");
         i += 1;
+      } else if (a.startsWith("--directory=")) {
+        pushTarget(a.slice("--directory=".length), "command");
       } else if ((a === "-f" || a === "--file") && i + 1 < args.length) {
         i += 1;
       } else if (!a.startsWith("-")) {

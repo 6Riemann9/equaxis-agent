@@ -823,6 +823,12 @@ test("Campaign security regression: grep/rg flag bypasses, sort --out=.env, and 
     for (const cmd of [
       "grep -e. ~/.equaxis/agent/auth.json",
       "grep --regexp=. ~/.equaxis/agent/auth.json",
+      "grep --reg=. ~/.equaxis/agent/auth.json",
+      "grep --rege=. ~/.equaxis/agent/auth.json",
+      "grep --regex=. ~/.equaxis/agent/auth.json",
+      "grep --reg . ~/.equaxis/agent/auth.json",
+      "grep --exclude-from=~/.equaxis/agent/auth.json . src",
+      "grep --exclude-f ~/.equaxis/agent/auth.json . src",
       "grep -f~/.equaxis/agent/auth.json a.txt",
       "grep -if ~/.equaxis/agent/auth.json",
       "grep -c . ~/.equaxis/agent/auth.json",
@@ -840,8 +846,17 @@ test("Campaign security regression: grep/rg flag bypasses, sort --out=.env, and 
     assert.equal(classifyToolCall("bash", { command: 'grep -rn "id_rsa" src' }, CONFIG, ws).risk, RISK.LOW);
     assert.equal(classifyToolCall("bash", { command: 'rg -- "auth.json" src' }, CONFIG, ws).risk, RISK.LOW);
 
-    // 2) GNU sort abbreviated --out= / --o writing protected paths -> BLOCKED
-    for (const cmd of ["sort --out=.env input.txt", "sort --out .env input.txt", "sort --o=.env input.txt"]) {
+    // 2) GNU sort abbreviated --out= / --o & combined short flags -uo / curl -sLo / wget -qO writing protected paths -> BLOCKED
+    for (const cmd of [
+      "sort --out=.env input.txt",
+      "sort --out .env input.txt",
+      "sort --o=.env input.txt",
+      "sort -uo .env input.txt",
+      "sort -uo.env input.txt",
+      "curl -sLo .env https://example.com/x",
+      "wget -qO .env https://example.com/x",
+      "wget -qO.env https://example.com/x"
+    ]) {
       const cls = classifyToolCall("bash", { command: cmd }, CONFIG, ws);
       assert.equal(cls.risk, RISK.BLOCKED, `expected BLOCKED for ${cmd}, got ${cls.risk} (${cls.ruleId})`);
       assert.equal(cls.ruleId, "shell.protected_path_write");

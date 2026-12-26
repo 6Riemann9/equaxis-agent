@@ -312,16 +312,20 @@ function extractShellCommandPathCandidates(cmd) {
       }
       if (!stopOpts && a.startsWith("-") && a.length > 1) {
         if (a.startsWith("--")) {
-          if (low === "--regexp") {
+          if (/^--reg(?:e(?:x(?:p)?)?)?$/.test(low)) {
             hasExplicitPattern = true;
             i += 1;
-          } else if (low.startsWith("--regexp=")) {
+          } else if (/^--reg(?:e(?:x(?:p)?)?)?=/.test(low)) {
             hasExplicitPattern = true;
           } else if (low === "--file") {
             hasExplicitPattern = true;
             if (i + 1 < argPairs.length) pushArg(argPairs[++i]);
           } else if (low.startsWith("--file=")) {
             hasExplicitPattern = true;
+            targets.push(argPairs[i].win.slice(argPairs[i].win.indexOf("=") + 1));
+          } else if (/^--exclude-f(?:r(?:o(?:m)?)?)?$/.test(low)) {
+            if (i + 1 < argPairs.length) pushArg(argPairs[++i]);
+          } else if (/^--exclude-f(?:r(?:o(?:m)?)?)?=/.test(low)) {
             targets.push(argPairs[i].win.slice(argPairs[i].win.indexOf("=") + 1));
           } else if (low === "--glob" || low === "--iglob" || low === "--ignore-file") {
             if (i + 1 < argPairs.length) pushArg(argPairs[++i]);

@@ -536,15 +536,22 @@ test("Campaign security regression: Bash $((...)) quoted subs, PowerShell unspac
   assert.equal(classifyBash("ConvertTo-Json @{ a = 1; b = 'ok' }", { ...CONFIG, dialect: "powershell" }).risk, RISK.LOW);
   assert.equal(classifyBash("ConvertTo-Json @{ nested = @{ x = 1 } }", { ...CONFIG, dialect: "powershell" }).risk, RISK.LOW);
 
-  // 3) Inline script interpreters (-p, --print, --eval=, multi -e, attached -c/-E, bash -ce)
+  // 3) Inline script interpreters (-p, -pe, --print, --eval=, multi -e, combined -uc/-Ic/-ne, attached -c/-E, bash -ce)
   for (const blockedInline of [
     `node -p "require('fs').writeFileSync('.env','x')"`,
+    `node -pe "require('fs').writeFileSync('.env','x')"`,
+    `node -ep "require('fs').writeFileSync('.env','x')"`,
     `node --print="require('fs').writeFileSync('.env','x')"`,
     `node --eval="require('fs').writeFileSync('.env','x')"`,
     `node -e "1" -e "require('fs').writeFileSync('.env','x')"`,
     `python3 -c"open('.env','w').write('x')"`,
+    `python -uc "open('.env','w').write('x')"`,
+    `python3 -Ic "open('.env','w').write('x')"`,
+    `python3 -uc"open('.env','w').write('x')"`,
     `perl -E "open(F,'>.env')"`,
+    `perl -ne"open(F,'>.env')"`,
     `ruby -e"File.write('.env','x')"`,
+    `ruby -ne"File.write('.env','x')"`,
     `php -r "file_put_contents('.env','x');"`,
     `bash -ce "echo pwn > .env"`
   ]) {

@@ -239,9 +239,11 @@ export function analyzeShellAst(command, options = {}) {
     }
 
     if (SCRIPT_INTERPRETERS.has(cmdName)) {
+      const isNodeLike = cmdName === "node" || cmdName === "nodejs" || cmdName === "bun";
       const isPython = cmdName === "python" || cmdName === "python3" || cmdName === "python2";
       const isPerl = cmdName === "perl";
       const isRuby = cmdName === "ruby";
+      const isPhp = cmdName === "php";
       for (let i = 0; i < args.length; i += 1) {
         const a = argTexts[i];
         if (a === "--") break;
@@ -265,8 +267,11 @@ export function analyzeShellAst(command, options = {}) {
           a === "--eval" ||
           a === "--print" ||
           a === "eval" ||
-          (isPerl && /^-[a-zA-Z]*[eE]$/.test(a)) ||
-          (isRuby && /^-[a-zA-Z]*e$/.test(a));
+          (isNodeLike && !a.startsWith("--") && /^-[a-zA-Z]*[ep][a-zA-Z]*$/.test(a)) ||
+          (isPython && !a.startsWith("--") && /^-[a-zA-Z]*c$/.test(a)) ||
+          (isPerl && !a.startsWith("--") && /^-[a-zA-Z]*[eE]$/.test(a)) ||
+          (isRuby && !a.startsWith("--") && /^-[a-zA-Z]*e$/.test(a)) ||
+          (isPhp && !a.startsWith("--") && /^-[a-zA-Z]*r$/.test(a));
         if (isSeparateFlag) {
           const code = argTexts[i + 1] ?? "";
           analysis.inlineInterpreters.push({
@@ -279,21 +284,45 @@ export function analyzeShellAst(command, options = {}) {
           i += 1;
           continue;
         }
-        if (isPython && /^-c(.+)$/s.test(a)) {
+        const pyAttached = isPython && !a.startsWith("--") ? /^(-[bBdEhiIOPqsSuv]*c)(.+)$/s.exec(a) : null;
+        if (pyAttached) {
           analysis.inlineInterpreters.push({
             command: cmdName,
-            flag: "-c",
-            code: a.slice(2),
+            flag: pyAttached[1],
+            code: pyAttached[2],
             isDynamic: Boolean(args[i]?.hasVariable),
             kind: "script"
           });
           continue;
         }
-        if ((isPerl && /^-[eE](.+)$/s.test(a)) || (isRuby && /^-e(.+)$/s.test(a))) {
+        const perlAttached = isPerl && !a.startsWith("--") ? /^(-[npwilasuTC]*[eE])(.+)$/s.exec(a) : null;
+        if (perlAttached) {
           analysis.inlineInterpreters.push({
             command: cmdName,
-            flag: a.slice(0, 2),
-            code: a.slice(2),
+            flag: perlAttached[1],
+            code: perlAttached[2],
+            isDynamic: Boolean(args[i]?.hasVariable),
+            kind: "script"
+          });
+          continue;
+        }
+        const rubyAttached = isRuby && !a.startsWith("--") ? /^(-[npwlasuTK]*e)(.+)$/s.exec(a) : null;
+        if (rubyAttached) {
+          analysis.inlineInterpreters.push({
+            command: cmdName,
+            flag: rubyAttached[1],
+            code: rubyAttached[2],
+            isDynamic: Boolean(args[i]?.hasVariable),
+            kind: "script"
+          });
+          continue;
+        }
+        const phpAttached = isPhp && !a.startsWith("--") ? /^(-[a-zA-Z]*r)(.+)$/s.exec(a) : null;
+        if (phpAttached) {
+          analysis.inlineInterpreters.push({
+            command: cmdName,
+            flag: phpAttached[1],
+            code: phpAttached[2],
             isDynamic: Boolean(args[i]?.hasVariable),
             kind: "script"
           });
