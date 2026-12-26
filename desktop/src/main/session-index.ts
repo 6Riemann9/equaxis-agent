@@ -8,17 +8,16 @@ import { defaultEquaxisHomeDir, resolveReadableSessionsDir } from "./settings/sh
 import {
   DEFAULT_MAX_FIRST_MESSAGE_LENGTH,
   DEFAULT_MAX_SEARCH_TEXT_LENGTH,
-  FILE_READ_CHUNK_BYTES,
   SESSION_INDEX_SCHEMA_VERSION,
   clampText,
   extractMatchSnippet,
   getCachedStatement,
   initializeSessionIndexSchema,
-  parsePiSessionFile,
   querySqliteSessionsFts,
   scoreAndRankIndexedRecords,
   type SessionSearchMatchedField
 } from "./session-index-fts.js";
+import { FILE_READ_CHUNK_BYTES, parsePiSessionFile } from "./session-index-parser.js";
 
 export {
   DEFAULT_MAX_SEARCH_TEXT_LENGTH,
