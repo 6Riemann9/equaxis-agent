@@ -159,7 +159,24 @@ export function startCompanionWebhook({
         return;
       }
       if (error?.statusCode === 413) {
-        return sendJson(res, 413, { error: "request body too large" });
+        sendJson(res, 413, { error: "request body too large" }, { connection: "close" });
+        res.once("finish", () => {
+          if (!req.complete) {
+            const sock = req.socket;
+            if (sock && !sock.destroyed) {
+              const closeTimer = setTimeout(() => {
+                if (!sock.destroyed) sock.destroy();
+              }, 100);
+              sock.once("close", () => clearTimeout(closeTimer));
+              try {
+                sock.end();
+              } catch {
+                // catch-ok: 响应写完后半关闭连接失败时交由 closeTimer 兜底销毁
+              }
+            }
+          }
+        });
+        return res;
       }
       log?.(`companion webhook: ${error?.message ?? error}`);
       return sendJson(res, 500, { error: "internal error" });

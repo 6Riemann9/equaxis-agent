@@ -501,20 +501,25 @@ test("CompanionWorkerManager 在停止超时强制升级清理并在并发 ensur
   const cStore = CompanionStore.open(companionDir);
   cStore.createTeammate({ name: "doc-writer", persona: "Docs", workspace: "." });
 
-  // 1) Graceful killTreeImpl does not terminate child -> manager must escalate to force-kill child
-  let forceKillSignal = null;
+  // 1) Graceful killTreeImpl calls child.kill("SIGTERM") (setting child.killed=true),
+  //    but child traps/ignores SIGTERM (exitCode=null, signalCode=null) -> must STILL escalate to SIGKILL!
+  const killSignals = [];
   let gracefulCalls = 0;
   const stubbornChild = new EventEmitter();
   stubbornChild.pid = 61001;
   stubbornChild.exitCode = null;
+  stubbornChild.signalCode = null;
   stubbornChild.killed = false;
   stubbornChild.stdout = new PassThrough();
   stubbornChild.stderr = new PassThrough();
   stubbornChild.kill = (sig) => {
-    forceKillSignal = sig ?? "SIGTERM";
+    const signal = sig ?? "SIGTERM";
+    killSignals.push(signal);
     stubbornChild.killed = true;
-    stubbornChild.exitCode = 1;
-    queueMicrotask(() => stubbornChild.emit("exit", 1, forceKillSignal));
+    if (signal === "SIGKILL") {
+      stubbornChild.signalCode = "SIGKILL";
+      queueMicrotask(() => stubbornChild.emit("exit", null, "SIGKILL"));
+    }
     return true;
   };
 
@@ -522,16 +527,47 @@ test("CompanionWorkerManager 在停止超时强制升级清理并在并发 ensur
     repoRoot,
     stopTimeoutMs: 60,
     spawnImpl: () => stubbornChild,
-    killTreeImpl: async () => {
+    killTreeImpl: async (child) => {
       gracefulCalls += 1;
-      // Intentionally simulate a process ignoring SIGTERM
+      // Simulates Node's child.kill("SIGTERM") setting child.killed = true while process ignores SIGTERM
+      child.kill("SIGTERM");
     }
   });
   await mgr1.ensureStarted(workspaceDir);
   const afterStop = await mgr1.stop(workspaceDir);
   assert.equal(gracefulCalls, 1);
-  assert.equal(forceKillSignal, "SIGKILL", "must escalate to SIGKILL when worker ignores graceful stop");
+  assert.ok(killSignals.includes("SIGTERM"));
+  assert.ok(
+    killSignals.includes("SIGKILL"),
+    `must escalate to SIGKILL even when child.killed is already true after SIGTERM (signals=${JSON.stringify(killSignals)})`
+  );
   assert.equal(afterStop.running, false);
+
+  // 1b) Real OS child process that ignores graceful stop -> forceTerminateWorkerTree kills the live OS PID
+  const realScript = path.join(workspaceDir, "stubborn-worker.mjs");
+  fs.writeFileSync(realScript, "setTimeout(() => {}, 60000);\n", "utf8");
+  const mgrReal = new CompanionWorkerManager({
+    repoRoot,
+    scriptPath: realScript,
+    stopTimeoutMs: 60,
+    killTreeImpl: async () => {
+      // Simulate graceful stop failing to terminate the OS worker
+    }
+  });
+  const realStarted = await mgrReal.ensureStarted(workspaceDir);
+  assert.equal(realStarted.running, true);
+  assert.ok(realStarted.pid > 0);
+  try {
+    const realStopped = await mgrReal.stop(workspaceDir);
+    assert.equal(realStopped.running, false);
+    assert.equal(workerMgrMod.defaultIsPidAlive(realStarted.pid), false, "real stubborn OS worker PID must be dead after stop()");
+  } finally {
+    try {
+      process.kill(realStarted.pid, "SIGKILL");
+    } catch {
+      // catch-ok: cleanup if force-kill failed pre-fix
+    }
+  }
 
   // 2) Concurrent ensureStarted() + dispose() must still stop and reap the spawned worker
   const killed = [];

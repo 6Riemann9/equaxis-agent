@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { withIsolatedHome } from "./helpers/isolated-home.mjs";
-import { readApprovalDecision, writeApprovalRequest } from "../src/approval-queue.mjs";
+import { readApprovalDecision, writeApprovalDecision, writeApprovalRequest } from "../src/approval-queue.mjs";
 import {
   artifactDir,
   buildTaskPatch,
@@ -490,14 +490,63 @@ test("campaign-6 webhook: POST /reset/:name works, oversized body returns 413, r
     assert.equal(resetBody.previousSessionId, sid);
     assert.equal(store.getTeammate("scout").sessionId, null);
 
-    // 2) Oversized body (>32KB) returns 413 cleanly and server stays alive
+    // 2) Oversized body (>32KB) returns 413 with Connection: close and closes keep-alive streaming sockets
     const hugeRes = await fetch(`${base}/task/scout`, {
       method: "POST",
       headers: { ...authHeaders(), "content-type": "application/json" },
       body: JSON.stringify({ instruction: "x".repeat(40 * 1024) })
     });
     assert.equal(hugeRes.status, 413);
+    assert.equal(
+      String(hugeRes.headers.get("connection") ?? "").toLowerCase(),
+      "close",
+      "413 response must include Connection: close"
+    );
     assert.equal((await fetch(`${base}/healthz`)).status, 200);
+
+    // Streaming keep-alive client that never ends its oversized request must get 413 + Connection: close + closed socket
+    const streamRes = await new Promise((resolve) => {
+      const clientReq = http.request(
+        `${base}/task/scout`,
+        {
+          method: "POST",
+          headers: {
+            ...authHeaders(),
+            "content-type": "application/json",
+            "transfer-encoding": "chunked",
+            connection: "keep-alive"
+          }
+        },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (d) => { body += d; });
+          res.on("end", () => {
+            const sock = res.socket ?? clientReq.socket;
+            if (!sock || sock.destroyed || sock.closed) {
+              resolve({ status: res.statusCode, connection: res.headers.connection, body, closed: true });
+              return;
+            }
+            const timer = setTimeout(() => {
+              clientReq.destroy();
+              resolve({ status: res.statusCode, connection: res.headers.connection, body, closed: false });
+            }, 1000);
+            sock.once("close", () => {
+              clearTimeout(timer);
+              resolve({ status: res.statusCode, connection: res.headers.connection, body, closed: true });
+            });
+          });
+        }
+      );
+      clientReq.on("error", () => {
+        // catch-ok: server closing oversized streaming socket after 413 may reset client write side
+      });
+      clientReq.write("x".repeat(40 * 1024));
+      // Intentionally omit clientReq.end() to simulate an unbounded keep-alive streamer
+    });
+    assert.equal(streamRes.status, 413);
+    assert.equal(String(streamRes.connection ?? "").toLowerCase(), "close");
+    assert.equal(streamRes.closed, true, "server must close oversized keep-alive streaming socket instead of draining forever");
 
     // 3) POST/GET /notifications/routing must NEVER leak webhook secret, auth header, or URL token
     const secretVal = "whsec_top_secret_value_12345";
@@ -785,6 +834,38 @@ test("campaign-8 extension: /companion revert without id and /companion approval
   // Calling /companion approvals approve with no requestId must NOT write .json
   await cmdHandler("approvals approve", ctx);
   assert.equal(readApprovalDecision(root, ".equaxis/runtime", ""), null);
+
+  // Real EEXIST race on /companion approvals approve: competing decision wins right at fs.linkSync
+  const raceId = "req-ext-eexist-race";
+  writeApprovalRequest(root, ".equaxis/runtime", {
+    requestId: raceId,
+    toolName: "bash",
+    summary: "race test",
+    reason: "verify EEXIST handling"
+  });
+  notices.length = 0;
+  const origLinkSync = fs.linkSync;
+  let injectedRace = false;
+  fs.linkSync = (existingPath, newPath) => {
+    if (!injectedRace && String(newPath).includes(raceId)) {
+      injectedRace = true;
+      // Restore first, then write competing decision so origLinkSync throws genuine OS EEXIST
+      fs.linkSync = origLinkSync;
+      writeApprovalDecision(root, ".equaxis/runtime", raceId, "deny");
+    }
+    return origLinkSync(existingPath, newPath);
+  };
+  try {
+    await cmdHandler(`approvals approve ${raceId}`, ctx);
+  } finally {
+    fs.linkSync = origLinkSync;
+  }
+  assert.equal(injectedRace, true, "race hook must have triggered");
+  assert.equal(readApprovalDecision(root, ".equaxis/runtime", raceId)?.decision, "deny");
+  assert.ok(
+    notices.some((m) => m.includes(`Approval ${raceId} already decided (deny).`)),
+    `expected clean already-decided notice instead of raw EEXIST, got: ${JSON.stringify(notices)}`
+  );
 });
 
 // ---- 5b. Artifacts Windows junction/symlink-ancestor rollback protection ----
@@ -843,7 +924,7 @@ test("campaign-9 cli-worker: preserves Pi reply, records usage/budget, forwards 
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 const prompt = args[args.length - 1] || "";
-fs.appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify({ pid: process.pid, args }) + "\\n", "utf8");
+fs.appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify({ pid: process.pid, args, equaxisHome: process.env.EQUAXIS_HOME ?? null }) + "\\n", "utf8");
 if (prompt.includes("SLEEP_FOREVER")) {
   fs.writeFileSync(${JSON.stringify(path.join(root, "sleep.pid"))}, String(process.pid), "utf8");
   setTimeout(() => {}, 60000);
@@ -907,6 +988,12 @@ if (prompt.includes("SLEEP_FOREVER")) {
   assert.ok(
     store.listTasks({}).some((t) => t.runSource === "delegated:scout" && t.instruction === "build widget"),
     "DELEGATE directive from real Pi JSON reply must be applied"
+  );
+  const inv1 = fs.readFileSync(invocationsFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(
+    inv1[0].equaxisHome,
+    process.env.EQUAXIS_HOME,
+    "worker.mjs under --home shared must preserve EQUAXIS_HOME into the spawned Pi executor"
   );
 
   // Part B: while worker stays alive across 2 tasks:
@@ -984,10 +1071,17 @@ if (prompt.includes("SLEEP_FOREVER")) {
 
     // Stop the worker cleanly by invoking its SIGINT listener
     process.emit("SIGINT");
-    await Promise.race([
-      workerRun,
-      new Promise((_, reject) => setTimeout(() => reject(new Error("worker did not exit after SIGINT")), 5000))
-    ]);
+    let stopTimer;
+    try {
+      await Promise.race([
+        workerRun,
+        new Promise((_, reject) => {
+          stopTimer = setTimeout(() => reject(new Error("worker did not exit after SIGINT")), 5000);
+        })
+      ]);
+    } finally {
+      clearTimeout(stopTimer);
+    }
 
     assert.equal(store2.getTask(secondTask.id).status, "cancelled", "running Pi subprocess must be aborted when task is cancelled");
 

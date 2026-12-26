@@ -191,15 +191,17 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
       "ELECTRON_RUN_AS_NODE",
       "PI_CODING_AGENT_DIR",
       "EQUAXIS_AGENT_DIR",
+      "EQUAXIS_HOME",
       "HTTP_PROXY",
       "HTTPS_PROXY",
       "NO_PROXY",
       "http_proxy",
       "https_proxy",
       "no_proxy",
-      ...(homePath ? ["HOME", "USERPROFILE", "EQUAXIS_HOME"] : [])
+      ...(homePath ? ["HOME", "USERPROFILE"] : [])
     ];
     const isolatedAgentDir = homePath ? path.join(homePath, ".equaxis", "agent") : null;
+    const sharedEquaxisHome = String(process.env.EQUAXIS_HOME ?? "").trim();
     const executorEnv = {
       ...(homePath
         ? {
@@ -211,7 +213,8 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
           }
         : {
             PI_CODING_AGENT_DIR: piAgentDir,
-            EQUAXIS_AGENT_DIR: piAgentDir
+            EQUAXIS_AGENT_DIR: piAgentDir,
+            ...(sharedEquaxisHome ? { EQUAXIS_HOME: sharedEquaxisHome } : {})
           }),
       ...(process.env.ELECTRON_RUN_AS_NODE === "1" ? { ELECTRON_RUN_AS_NODE: "1" } : {})
     };

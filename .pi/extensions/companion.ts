@@ -901,7 +901,16 @@ export default function companionExtension(pi: ExtensionAPI): void {
                 decision: "approve" | "deny",
                 meta?: { exclusive?: boolean } | null
               ) => string;
-              writeDecisionFn(root, traceDir, reqId, action === "approve" ? "approve" : "deny", { exclusive: true });
+              try {
+                writeDecisionFn(root, traceDir, reqId, action === "approve" ? "approve" : "deny", { exclusive: true });
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+                  const winner = readApprovalDecision(root, traceDir, reqId) as { decision?: string } | null;
+                  notify(ctx, `Approval ${reqId} already decided (${winner?.decision ?? "unknown"}).`);
+                  return;
+                }
+                throw err;
+              }
               notify(ctx, `${action}d ${reqId}.`);
               return;
             }

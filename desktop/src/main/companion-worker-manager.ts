@@ -115,10 +115,15 @@ function readWorkerPidFile(workerFile: string): WorkerPidFileRecord | null {
   }
 }
 
+/** 判断托管子进程是否已真正退出（仅检查 exitCode/signalCode，避免 killed=true 误判存活进程）。 */
+function isChildExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode != null;
+}
+
 /** 安全终止托管 Worker 进程树，避免孤儿 Pi 子进程残留。 */
 async function terminateWorkerTree(child: ChildProcess): Promise<void> {
   const pid = child.pid;
-  if (!pid || child.exitCode !== null) return;
+  if (!pid || isChildExited(child)) return;
   if (process.platform === "win32") {
     await new Promise<void>((resolve) => {
       execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {
@@ -141,7 +146,7 @@ async function terminateWorkerTree(child: ChildProcess): Promise<void> {
 /** 强制终止超时未响应优雅退出的托管 Worker 进程树。 */
 async function forceTerminateWorkerTree(child: ChildProcess): Promise<void> {
   const pid = child.pid;
-  if (child.exitCode !== null) return;
+  if (isChildExited(child)) return;
   if (process.platform === "win32" && pid) {
     await new Promise<void>((resolve) => {
       execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {
@@ -155,7 +160,7 @@ async function forceTerminateWorkerTree(child: ChildProcess): Promise<void> {
       // catch-ok: 进程组已退出或不可达时回退单进程 SIGKILL
     }
   }
-  if (child.exitCode === null) {
+  if (!isChildExited(child)) {
     try {
       child.kill("SIGKILL");
     } catch {
@@ -227,7 +232,7 @@ export class CompanionWorkerManager {
     const key = normalizeWorkspaceKey(resolvedCwd);
 
     const managed = this.workers.get(key);
-    if (managed && managed.child.exitCode === null && !managed.child.killed) {
+    if (managed && !isChildExited(managed.child)) {
       const logTail = managed.logLines.length > 0 ? managed.logLines.join("\n") : undefined;
       return {
         running: true,
@@ -420,7 +425,7 @@ export class CompanionWorkerManager {
     await this.killTreeImpl(entry.child);
     await raceWithTimeout(entry.exitPromise, this.stopTimeoutMs);
 
-    if (entry.child.exitCode === null && !entry.child.killed) {
+    if (!isChildExited(entry.child)) {
       await forceTerminateWorkerTree(entry.child);
       await raceWithTimeout(entry.exitPromise, Math.min(1000, this.stopTimeoutMs));
     }

@@ -36,15 +36,27 @@ export function hostAllowed(allowed, rawHost) {
   return allowed.has(`${hostname}:*`);
 }
 
-export function sendJson(res, status, payload) {
+export function sendJson(res, status, payload, extraHeaders = null) {
   const body = JSON.stringify(payload);
-  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "content-length": Buffer.byteLength(body),
+    ...(extraHeaders ?? {})
+  });
   res.end(body);
   return res;
 }
 
 export function readBody(req) {
   return new Promise((resolve, reject) => {
+    const declaredLen = Number(req.headers?.["content-length"]);
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_BODY_BYTES) {
+      const err = new Error("request body too large");
+      err.statusCode = 413;
+      req.pause();
+      reject(err);
+      return;
+    }
     let size = 0;
     let settled = false;
     const chunks = [];
@@ -56,7 +68,7 @@ export function readBody(req) {
         chunks.length = 0;
         const err = new Error("request body too large");
         err.statusCode = 413;
-        req.resume();
+        req.pause();
         reject(err);
         return;
       }
