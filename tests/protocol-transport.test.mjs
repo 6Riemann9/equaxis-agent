@@ -126,3 +126,74 @@ test("spawnProtocolProcess fails fast (< 1.5s) on ENOENT without waiting for 15s
   assert.ok(Date.now() - t1 < 1500, "DAP initialize must fail fast when process ENOENT");
   dapHandle.close();
 });
+
+test("frame parser handles mixed LF (\\n\\n) followed by CRLF (\\r\\n\\r\\n) frames and caps malformed headers", () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const error = new PassThrough();
+  const transport = createStdioTransport({ input, output, error });
+  const messages = [];
+  const errors = [];
+  transport.onMessage((m) => messages.push(m));
+  transport.onError((e) => errors.push(e.message));
+
+  const body1 = JSON.stringify({ id: 1, style: "lf" });
+  const body2 = JSON.stringify({ id: 2, style: "crlf" });
+  const mixed =
+    `Content-Length: ${Buffer.byteLength(body1, "utf8")}\n\n${body1}` +
+    `Content-Length: ${Buffer.byteLength(body2, "utf8")}\r\n\r\n${body2}`;
+  output.write(mixed);
+
+  assert.deepEqual(messages, [{ id: 1, style: "lf" }, { id: 2, style: "crlf" }]);
+  assert.equal(transport.bufferedBytes, 0);
+
+  // Oversize stream without header delimiter emits error and clears buffer instead of leaking memory
+  output.write("X".repeat(70 * 1024));
+  assert.ok(errors.some((msg) => /header exceeds/i.test(msg)));
+  assert.equal(transport.bufferedBytes, 0);
+  transport.close();
+});
+
+test("spawnProtocolProcess.close terminates grandchild process tree without leaving orphans", async () => {
+  const spawnerScript = [
+    "const { spawn } = require('node:child_process');",
+    "const gc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore', windowsHide: true });",
+    "const body = JSON.stringify({ grandchildPid: gc.pid });",
+    "process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body);",
+    "setTimeout(() => {}, 30000);"
+  ].join("\n");
+  const handle = spawnProtocolProcess(process.execPath, ["-e", spawnerScript]);
+  const msg = await Promise.race([
+    new Promise((resolve, reject) => {
+      handle.transport.onMessage(resolve);
+      handle.transport.onError(reject);
+    }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("timed out waiting for grandchild pid")), 5000))
+  ]);
+  const gcPid = msg.grandchildPid;
+  assert.ok(Number.isInteger(gcPid) && gcPid > 0);
+  const isAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  assert.equal(isAlive(gcPid), true, "grandchild should be alive before close()");
+
+  handle.close();
+  assert.equal(handle.process.killed, true);
+
+  // Allow OS a brief window to reap the process entry
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && isAlive(gcPid)) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const gcStillAlive = isAlive(gcPid);
+  if (gcStillAlive) {
+    try { process.kill(gcPid, "SIGKILL"); } catch { /* catch-ok: cleanup fallback */ }
+  }
+  assert.equal(gcStillAlive, false, "grandchild process must be terminated when protocol process closes");
+});
+

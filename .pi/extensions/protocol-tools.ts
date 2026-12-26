@@ -289,10 +289,16 @@ async function runDapProbe(
     const capabilities = await client.initialize();
     if (request === "attach") {
       const attach = client.attach({ type: "python", request: "attach", name: "Equaxis attach", connect: { host: params.host, port: params.port }, justMyCode: false });
+      attach.catch(() => {
+        // catch-ok: 防止 configurationDone 先失败退出 finally 关闭传输时触发未捕获 Promise 拒绝
+      });
       await client.configurationDone();
       await attach;
     } else if (params.program) {
       const launch = client.launch({ type: "python", request: "launch", name: "Equaxis debug", program: params.program, cwd: params.cwd ?? process.cwd(), justMyCode: false });
+      launch.catch(() => {
+        // catch-ok: 防止 configurationDone 先失败退出 finally 关闭传输时触发未捕获 Promise 拒绝
+      });
       await client.configurationDone();
       await launch;
     }

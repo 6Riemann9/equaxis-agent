@@ -1,4 +1,4 @@
-import { spawn as nodeSpawn } from "node:child_process";
+import { spawnSync as nodeSpawnSync } from "node:child_process";
 import { clampInt } from "./policy.mjs";
 
 export const MAX_BUFFER_ITEMS = 200;
@@ -232,22 +232,24 @@ export function resolveKeyDescriptor(rawKey) {
 
 export function killProcessSafe(child) {
   if (!child || child.killed) return;
+  const pid = child.pid;
+  if (process.platform === "win32" && typeof pid === "number" && pid > 0) {
+    // Windows 下必须先对存活父 PID 执行 taskkill /T /F 清理整棵浏览器进程树（GPU/Renderer），
+    // 再调用 child.kill()，防止父进程先退出导致孤儿进程残留。
+    try {
+      nodeSpawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+        timeout: 1500
+      });
+    } catch {
+      // catch-ok: Windows 兜底清理进程树失败不影响后续 child.kill()
+    }
+  }
   try {
     child.kill("SIGTERM");
   } catch {
     // catch-ok: 托管浏览器子进程已退出时发送 SIGTERM 失败可安全忽略
-  }
-  const pid = child.pid;
-  if (process.platform === "win32" && typeof pid === "number" && pid > 0) {
-    try {
-      const killer = nodeSpawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true
-      });
-      killer.unref?.();
-    } catch {
-      // catch-ok: Windows 兜底清理进程树失败不影响主进程退出
-    }
   }
 }
 

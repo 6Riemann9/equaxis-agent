@@ -596,3 +596,54 @@ test("policy rejects unspecified and IPv4-mapped IPv6 loopback/unspecified addre
   assert.throws(() => validateCdpEndpoint("http://0.0.0.0:9222"), /loopback/i);
   assert.throws(() => validateCdpEndpoint("http://[::]:9222"), /loopback/i);
 });
+
+test("killProcessSafe terminates child and grandchild processes on Windows without leaving orphans", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("Windows taskkill /T process-tree order verification");
+    return;
+  }
+  const { spawn } = await import("node:child_process");
+  const { killProcessSafe } = await import("../src/browser-runtime/cdp-session.mjs");
+  const child = spawn(
+    process.execPath,
+    [
+      "-e",
+      "const { spawn } = require('node:child_process'); const gc = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 30000)'], { stdio: 'ignore', windowsHide: true }); console.log(gc.pid); setTimeout(()=>{}, 30000);"
+    ],
+    { stdio: ["ignore", "pipe", "ignore"], windowsHide: true }
+  );
+  const gcPid = await new Promise((resolve, reject) => {
+    let out = "";
+    const timer = setTimeout(() => reject(new Error("timed out waiting for grandchild pid")), 5000);
+    child.stdout.on("data", (d) => {
+      out += d.toString("utf8");
+      const n = Number(out.trim());
+      if (n > 0) {
+        clearTimeout(timer);
+        resolve(n);
+      }
+    });
+  });
+  const isAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  assert.equal(isAlive(gcPid), true);
+  killProcessSafe(child);
+
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && (isAlive(gcPid) || isAlive(child.pid))) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const gcAlive = isAlive(gcPid);
+  if (gcAlive) {
+    try { process.kill(gcPid, "SIGKILL"); } catch { /* catch-ok: cleanup fallback */ }
+  }
+  assert.equal(isAlive(child.pid), false, "managed browser parent must be terminated");
+  assert.equal(gcAlive, false, "managed browser grandchild must be terminated (no orphan renderer)");
+});
+

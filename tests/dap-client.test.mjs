@@ -179,3 +179,104 @@ test("synchronous transport.send failure rejects promise and clears pending entr
   await assert.rejects(() => client.request("threads"), /broken pipe sync/);
   assert.equal(client.pending.size, 0);
 });
+
+test("protocol-tools dap_probe does not emit unhandledRejection when configurationDone fails with in-flight launch", async (t) => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { default: protocolToolsExtension } = await import("../.pi/extensions/protocol-tools.ts");
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-dap-unhandled-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Real DAP server process: accepts initialize, holds launch pending, fails configurationDone
+  const adapterScript = path.join(dir, "fail-cfg-dap.mjs");
+  fs.writeFileSync(
+    adapterScript,
+    `
+let buf = Buffer.alloc(0);
+const send = (msg) => {
+  const body = JSON.stringify(msg);
+  process.stdout.write("Content-Length: " + Buffer.byteLength(body, "utf8") + "\\r\\n\\r\\n" + body);
+};
+let seq = 1;
+process.stdin.on("data", (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const idx = buf.indexOf("\\r\\n\\r\\n");
+    if (idx === -1) return;
+    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.subarray(0, idx).toString("utf8"));
+    if (!m) return;
+    const len = Number(m[1]);
+    if (buf.length < idx + 4 + len) return;
+    const req = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString("utf8"));
+    buf = buf.subarray(idx + 4 + len);
+    if (req.command === "initialize") {
+      send({ seq: seq++, type: "response", request_seq: req.seq, command: "initialize", success: true, body: {} });
+    } else if (req.command === "configurationDone") {
+      send({ seq: seq++, type: "response", request_seq: req.seq, command: "configurationDone", success: false, message: "config rejected" });
+    }
+    // intentionally leave "launch" unanswered so finally->close() rejects it
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+
+  const tools = new Map();
+  const handlers = new Map();
+  const mockPi = {
+    registerTool(def) { tools.set(def.name, def); },
+    on(event, fn) { handlers.set(event, [...(handlers.get(event) ?? []), fn]); }
+  };
+  const isoHome = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-dap-home-"));
+  const prevEqHome = process.env.EQUAXIS_HOME;
+  const prevAgentDir = process.env.EQUAXIS_AGENT_DIR;
+  process.env.EQUAXIS_HOME = isoHome;
+  delete process.env.EQUAXIS_AGENT_DIR;
+  t.after(() => {
+    if (prevEqHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqHome;
+    if (prevAgentDir === undefined) delete process.env.EQUAXIS_AGENT_DIR;
+    else process.env.EQUAXIS_AGENT_DIR = prevAgentDir;
+    fs.rmSync(isoHome, { recursive: true, force: true });
+  });
+  const { globalEquaxisConfigPath } = await import("../src/equaxis-config.mjs");
+  const globalCfgPath = globalEquaxisConfigPath();
+  fs.mkdirSync(path.dirname(globalCfgPath), { recursive: true });
+  fs.writeFileSync(
+    globalCfgPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      protocols: { dap: { command: process.execPath, args: [adapterScript] } }
+    }),
+    "utf8"
+  );
+  protocolToolsExtension(mockPi);
+  for (const fn of handlers.get("session_start") ?? []) {
+    await fn({}, { cwd: dir, hasUI: false, ui: { setStatus() {} } });
+  }
+  t.after(async () => {
+    for (const fn of handlers.get("session_shutdown") ?? []) await fn();
+  });
+  const dapProbe = tools.get("dap_probe");
+  assert.ok(dapProbe);
+
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+
+  const res = await dapProbe.execute("c1", {
+    mode: "process",
+    request: "launch",
+    program: path.join(dir, "app.py"),
+    timeoutMs: 3000
+  });
+  assert.equal(res.details.degraded, true);
+  assert.match(String(res.details.reason ?? ""), /config rejected/);
+  // Give Node a tick to surface any unhandledRejection
+  await new Promise((r) => setTimeout(r, 80));
+  assert.deepEqual(unhandled, [], "in-flight launch promise must not emit unhandledRejection when configurationDone fails");
+});
+
