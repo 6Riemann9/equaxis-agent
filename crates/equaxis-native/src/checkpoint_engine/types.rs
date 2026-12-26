@@ -182,14 +182,16 @@ pub(super) struct TempIndexGuard {
 
 impl TempIndexGuard {
     pub(super) fn new(shadow_dir: &Path) -> Self {
-        let path = shadow_dir.join(format!("tmp-index-{}", Uuid::new_v4()));
+        let short_id = Uuid::new_v4().simple().to_string();
+        let path = shadow_dir.join(format!("idx-{}", &short_id[..12]));
         Self { path }
     }
 }
 
 impl Drop for TempIndexGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let target = super::shadow_git::win_fs_path(&self.path);
+        let _ = fs::remove_file(&target);
     }
 }
 
