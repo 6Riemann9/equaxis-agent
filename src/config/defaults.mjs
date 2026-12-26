@@ -311,8 +311,8 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
 });
 
 /** User-level config layer: ~/.equaxis/config.json (applies to every project). */
-export function globalEquaxisConfigPath() {
-  return path.join(resolveEquaxisHomeDir(), "config.json");
+export function globalEquaxisConfigPath(homeDir, env = process.env) {
+  return path.join(resolveEquaxisHomeDir(homeDir, env), "config.json");
 }
 
 export function unifiedConfigPath(cwd) {

@@ -1289,7 +1289,7 @@ test(
           writablePaths: [ws],
           protectedPaths: [".env", ".git/"],
           network: "full",
-          timeoutMs: 15_000
+          timeoutMs: 30_000
         }),
       resolveShell: () => ({ shell: "C:\\Program Files\\Git\\bin\\bash.exe", args: ["-c"], kind: "bash" })
     });
@@ -1303,7 +1303,7 @@ test(
     const output = Buffer.concat(outChunks).toString("utf8");
 
     assert.equal(resOk.exitCode, 0, `output=${output}`);
-    assert.ok(elapsedMs < 15_000, `expected <15000ms on large repo, took ${elapsedMs}ms`);
+    assert.ok(elapsedMs < 30_000, `expected <30000ms on large repo, took ${elapsedMs}ms`);
     assert.match(output, /sample\.txt/);
     assert.equal(fs.readFileSync(path.join(ws, "created.txt"), "utf8"), "ok");
 

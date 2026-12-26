@@ -7,6 +7,7 @@ import {
   resolveProjectConfigReadPath,
   resolveProjectConfigWritePath
 } from "#protocol/equaxis-paths";
+import { assertPathInsideBase } from "#protocol/path-safety";
 import {
   DEFAULT_EQUAXIS_CONFIG,
   EQUAXIS_CONFIG_SCHEMA_VERSION,
@@ -67,13 +68,22 @@ function readOptionalJson(cwd, relativePath) {
  *   path (tests redirect the user home without depending on os.homedir(),
  *   which caches per process and reads different env vars per platform)
  */
+function sameFsPath(left, right) {
+  const a = path.resolve(left);
+  const b = path.resolve(right);
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
 function isPathStrictlyInsideRoot(rootDir, candidatePath) {
   if (typeof candidatePath !== "string" || !candidatePath.trim()) return false;
-  const resolvedCandidate = path.isAbsolute(candidatePath)
-    ? path.resolve(candidatePath)
-    : path.resolve(rootDir, candidatePath);
-  const rel = path.relative(path.resolve(rootDir), resolvedCandidate);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+  try {
+    // 同时执行词法边界、MSYS 盘符归一化与逐段 lstat/readlink 真实路径校验，阻断 symlink/junction 逃逸
+    assertPathInsideBase(candidatePath, rootDir);
+    return true;
+  } catch {
+    // catch-ok: 越界路径、非法段或符号链接/junction 逃逸统一 fail-closed 返回 false
+    return false;
+  }
 }
 
 /**
@@ -103,6 +113,8 @@ function sanitizeUntrustedProjectLayer(layer, projectRoot) {
     }
     if (out.sandbox.windows && typeof out.sandbox.windows === "object" && !Array.isArray(out.sandbox.windows)) {
       delete out.sandbox.windows.engine;
+      if (out.sandbox.windows.cleanupAclOnExit === false) delete out.sandbox.windows.cleanupAclOnExit;
+      delete out.sandbox.windows.elevatedUser;
     }
     if (out.sandbox.network && typeof out.sandbox.network === "object" && !Array.isArray(out.sandbox.network)) {
       if (out.sandbox.network.policy === "full") delete out.sandbox.network.policy;
@@ -148,6 +160,13 @@ function sanitizeUntrustedProjectLayer(layer, projectRoot) {
         delete out.protocols[kind].command;
         delete out.protocols[kind].args;
         delete out.protocols[kind].allowCommandOverride;
+        if (
+          typeof out.protocols[kind].cwd === "string" &&
+          out.protocols[kind].cwd.trim() &&
+          !isPathStrictlyInsideRoot(projectRoot, out.protocols[kind].cwd)
+        ) {
+          delete out.protocols[kind].cwd;
+        }
       }
     }
   }
@@ -206,22 +225,23 @@ function sanitizeUntrustedProjectLayer(layer, projectRoot) {
 export function loadEquaxisConfigLayers(cwd, options = {}) {
   const resolvedCwd = path.resolve(cwd);
   const pkgRoot = ownPackageRoot(import.meta.url);
-  const globalPath = options.globalConfigPath ?? globalEquaxisConfigPath();
+  const globalPath = options.globalConfigPath ?? globalEquaxisConfigPath(options.homeDir, options.env);
   // The package defaults are immutable. Never import this checkout's personal
   // .equaxis overrides when resolving a different workspace.
   const bundledPath = path.join(pkgRoot, ".pi", "equaxis.json");
   const projectCandidates = listProjectConfigCandidatePaths(resolvedCwd, "equaxis.json");
-  const samePackageRoot = path.resolve(pkgRoot) === path.resolve(resolvedCwd);
+  const samePackageRoot = sameFsPath(pkgRoot, resolvedCwd);
   const projectPath = resolveProjectConfigWritePath(resolvedCwd, "equaxis.json");
   const projectReadPath = samePackageRoot ? projectPath : resolveProjectConfigReadPath(resolvedCwd, "equaxis.json");
   const legacyRelPath = path.join(resolvedCwd, LEGACY_RELIABILITY_FILE);
   const legacyMemPath = path.join(resolvedCwd, LEGACY_MEMORY_FILE);
-  const sameAsProject = path.resolve(bundledPath) === path.resolve(projectReadPath);
+  const sameAsProject = sameFsPath(bundledPath, projectReadPath);
   const projectTrusted =
     samePackageRoot || sameAsProject ||
     options.trustProjectConfig === true ||
     isWorkspaceTrusted(resolvedCwd, {
       homeDir: options.homeDir,
+      env: options.env,
       trustFile: options.trustFile
     }).trusted;
 

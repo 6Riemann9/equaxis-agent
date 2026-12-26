@@ -1,7 +1,7 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { redactSensitiveValue } from "#observability";
+import { resolveUserHomeDir } from "#protocol/equaxis-paths";
 import {
   HOOK_LIFECYCLE_EVENTS,
   createHooksEngine,
@@ -236,14 +236,13 @@ export function summarizeToolResultContent(content, maxChars = DEFAULT_RESULT_SU
 }
 
 function resolveEffectiveHomeDir({ homeDir, env }) {
-  if (typeof homeDir === "string" && homeDir.trim()) {
-    return path.resolve(homeDir.trim());
-  }
-  const activeEnv = env ?? process.env;
-  if (typeof activeEnv?.EQUAXIS_HOME === "string" && activeEnv.EQUAXIS_HOME.trim()) {
-    return path.resolve(activeEnv.EQUAXIS_HOME.trim());
-  }
-  return os.homedir();
+  return resolveUserHomeDir(homeDir, env ?? process.env);
+}
+
+function sameFsPath(left, right) {
+  const a = path.resolve(left);
+  const b = path.resolve(right);
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 function statConfigFile(filePath) {
@@ -339,7 +338,7 @@ export function createRuntimeHooksBridge(options = {}) {
       : projectHooksConfigPath(cwd);
     const logFile = logFileOverride
       ? path.resolve(cwd, logFileOverride)
-      : defaultHooksLogPath(cwd);
+      : defaultHooksLogPath(cwd, { homeDir, env });
     return { cwd, homeDir, env, globalPath, projectPath, logFile };
   }
 
@@ -383,7 +382,7 @@ export function createRuntimeHooksBridge(options = {}) {
     const paths = resolvePaths(overrideCwd);
     const globalStat = statConfigFile(paths.globalPath);
     const projectStat =
-      path.resolve(paths.globalPath) === path.resolve(paths.projectPath)
+      sameFsPath(paths.globalPath, paths.projectPath)
         ? { exists: false, mtimeMs: 0, sig: "same-as-global" }
         : statConfigFile(paths.projectPath);
 
@@ -588,7 +587,7 @@ export function createRuntimeHooksBridge(options = {}) {
     const paths = resolvePaths(overrideCwd);
     const globalStat = statConfigFile(paths.globalPath);
     const projectStat =
-      path.resolve(paths.globalPath) === path.resolve(paths.projectPath)
+      sameFsPath(paths.globalPath, paths.projectPath)
         ? { exists: false }
         : statConfigFile(paths.projectPath);
     return {

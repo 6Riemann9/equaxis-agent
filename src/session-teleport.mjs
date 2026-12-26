@@ -113,7 +113,32 @@ export async function handoverSessionWriteLock(options = {}) {
   const explicitHub = Boolean(
     options.hubManager || options.hubStateDir || options.hubUrl || (options.hubHost && options.hubPort)
   );
+  const hasTeleportStateDir = Boolean(options.stateDir || process.env.EQUAXIS_TELEPORT_DIR?.trim());
+  const shouldRunLocalTeleport =
+    options.localTeleport === true ||
+    (options.localTeleport !== false && (hasTeleportStateDir || !explicitHub));
+
+  // 前置校验本地 Teleport 参数与乐观锁 seq，防止在本地接力必然冲突时提前变更 Hub 写锁造成脑裂
+  if (shouldRunLocalTeleport) {
+    validateSessionId(rawSessionId);
+    if (expectedSeq !== undefined) {
+      const currentStatus = await getSessionTeleportStatus({
+        sessionId: rawSessionId,
+        stateDir: options.stateDir
+      });
+      if (currentStatus.seq !== expectedSeq) {
+        throw new TeleportError(
+          TELEPORT_ERROR_CODES.SEQ_CONFLICT,
+          `TELEPORT_SEQ_CONFLICT: 会话 ${rawSessionId} 期望 seq=${expectedSeq}，当前 seq=${currentStatus.seq}`,
+          { expectedSeq, actualSeq: currentStatus.seq, lock: currentStatus }
+        );
+      }
+    }
+  }
+
   let hubHandover = null;
+  let activeHubConn = null;
+  const sender = options.hubRequestImpl ?? requestJson;
 
   if (options.hubManager && typeof options.hubManager.handoverSessionWriteLock === "function") {
     hubHandover = await options.hubManager.handoverSessionWriteLock({
@@ -150,7 +175,7 @@ export async function handoverSessionWriteLock(options = {}) {
     }
 
     if (conn) {
-      const sender = options.hubRequestImpl ?? requestJson;
+      activeHubConn = conn;
       const res = await sender({
         host: conn.host,
         port: conn.port,
@@ -183,26 +208,53 @@ export async function handoverSessionWriteLock(options = {}) {
     }
   }
 
-  const hasTeleportStateDir = Boolean(options.stateDir || process.env.EQUAXIS_TELEPORT_DIR?.trim());
-  const shouldRunLocalTeleport =
-    options.localTeleport === true ||
-    (options.localTeleport !== false && (hasTeleportStateDir || !explicitHub));
-
   let teleport = null;
   if (shouldRunLocalTeleport) {
-    validateSessionId(rawSessionId);
-    teleport = await transferSessionTeleport({
-      sessionId: rawSessionId,
-      to: target,
-      ...(options.from !== undefined && TELEPORT_TARGETS.includes(String(options.from)) ? { from: options.from } : {}),
-      expectedSeq,
-      cwd,
-      sessionFile,
-      holderId: toClientId,
-      ...(leaseMs !== undefined ? { leaseMs } : {}),
-      ...(reason ? { note: reason } : {}),
-      stateDir: options.stateDir
-    });
+    try {
+      teleport = await transferSessionTeleport({
+        sessionId: rawSessionId,
+        to: target,
+        ...(options.from !== undefined && TELEPORT_TARGETS.includes(String(options.from)) ? { from: options.from } : {}),
+        expectedSeq,
+        cwd,
+        sessionFile,
+        holderId: toClientId,
+        ...(leaseMs !== undefined ? { leaseMs } : {}),
+        ...(reason ? { note: reason } : {}),
+        stateDir: options.stateDir
+      });
+    } catch (teleportErr) {
+      // 并发竞态导致本地接力失败时，尽力将已变更的 Hub 写锁回滚至原持有者，防止双端脑裂
+      const prevHolder = hubHandover?.previousHolder;
+      if (prevHolder?.clientId) {
+        const rollbackBody = {
+          sessionId: rawSessionId,
+          toClientId: prevHolder.clientId,
+          toClientType: prevHolder.clientType || "cli",
+          fromClientId: toClientId,
+          ...(hubHandover.lockEpoch !== undefined ? { expectedLockEpoch: hubHandover.lockEpoch } : {}),
+          reason: "rollback_after_local_teleport_conflict"
+        };
+        try {
+          if (options.hubManager && typeof options.hubManager.handoverSessionWriteLock === "function") {
+            await options.hubManager.handoverSessionWriteLock(rollbackBody);
+          } else if (activeHubConn) {
+            await sender({
+              host: activeHubConn.host,
+              port: activeHubConn.port,
+              method: "POST",
+              reqPath: "/sessions/lock/handover",
+              token: activeHubConn.token,
+              body: rollbackBody,
+              timeoutMs: options.timeoutMs ?? 5000
+            });
+          }
+        } catch {
+          // catch-ok: 回滚 Hub 写锁尽力而为，保留原始 Teleport 冲突异常上抛
+        }
+      }
+      throw teleportErr;
+    }
   }
 
   const command =

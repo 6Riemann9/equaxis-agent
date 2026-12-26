@@ -19,10 +19,13 @@ import {
   computeWorkspaceGitFingerprint,
   isWorkspaceTrusted,
   listTrustedWorkspaces,
+  resolveTrustStorePath,
   revokeWorkspaceTrust,
   trustWorkspace,
   inspectWorkspaceExecutableRisks
 } from "../src/workspace-trust.mjs";
+import { globalHooksConfigPath } from "#protocol/hooks-schema";
+import { resolveDefaultTeleportStateDir } from "#protocol/teleport";
 import { createHarnessHooksRunner, createRuntimeHooksBridge } from "../src/harness/hooks-bridge.mjs";
 import { saveHooksConfig } from "../src/hooks-engine.mjs";
 
@@ -528,5 +531,51 @@ test("Wave1 regression: BUILTIN_EXTENSION_NAMES only exempted in Equaxis package
   assert.equal(ownRisks.riskItems.includes(".pi/extensions/sandbox.ts"), false);
   assert.equal(ownRisks.riskItems.includes(".pi/extensions/swarm.ts"), false);
   assert.equal(ownRisks.riskItems.includes(".pi/extensions/code-intelligence.ts"), false);
+});
+
+test("Campaign P1: workspace-trust, hooks-bridge, hooks-schema, and teleport honor EQUAXIS_E2E_HOME and HOME/USERPROFILE without host ~/.equaxis leak", (t) => {
+  const { homeDir: isoHome, workspace } = makeTempEnv(t, "equaxis-home-iso-");
+  const expectedPrefix = path.join(isoHome, ".equaxis");
+
+  // 1) workspace-trust honors EQUAXIS_E2E_HOME & HOME/USERPROFILE
+  assert.equal(
+    resolveTrustStorePath({ env: { EQUAXIS_E2E_HOME: isoHome } }),
+    path.join(expectedPrefix, "trust.json")
+  );
+  assert.equal(
+    resolveTrustStorePath({ env: { HOME: isoHome, USERPROFILE: isoHome } }),
+    path.join(expectedPrefix, "trust.json")
+  );
+
+  // 2) hooks-bridge honors EQUAXIS_E2E_HOME & HOME/USERPROFILE for BOTH globalConfigPath AND logFile
+  const bridgeE2e = createRuntimeHooksBridge({ cwd: workspace, env: { EQUAXIS_E2E_HOME: isoHome } });
+  const e2eStats = bridgeE2e.getStats();
+  assert.equal(e2eStats.globalConfigPath, path.join(expectedPrefix, "hooks.json"));
+  assert.equal(
+    e2eStats.logFile.startsWith(expectedPrefix),
+    true,
+    `hooks-bridge logFile must stay under EQUAXIS_E2E_HOME, got ${e2eStats.logFile}`
+  );
+
+  const bridgeExplicitHome = createRuntimeHooksBridge({ cwd: workspace, homeDir: isoHome, env: {} });
+  assert.equal(
+    bridgeExplicitHome.getStats().logFile.startsWith(expectedPrefix),
+    true,
+    `hooks-bridge logFile must honor explicit homeDir, got ${bridgeExplicitHome.getStats().logFile}`
+  );
+
+  // 3) hooks-schema & teleport honor EQUAXIS_E2E_HOME / HOME / USERPROFILE when homeDir is omitted
+  assert.equal(
+    globalHooksConfigPath(undefined, { EQUAXIS_E2E_HOME: isoHome }),
+    path.join(expectedPrefix, "hooks.json")
+  );
+  assert.equal(
+    resolveDefaultTeleportStateDir(undefined, { EQUAXIS_E2E_HOME: isoHome }),
+    path.join(expectedPrefix, "teleport")
+  );
+  assert.equal(
+    resolveDefaultTeleportStateDir(undefined, { HOME: isoHome, USERPROFILE: isoHome }),
+    path.join(expectedPrefix, "teleport")
+  );
 });
 

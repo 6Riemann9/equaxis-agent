@@ -939,3 +939,74 @@ test("Wave1 regression: sanitizeSyncValue keeps shared non-circular refs and S3 
   await assert.rejects(() => s3DefaultPinned.pull(), /Blocked private or reserved/);
 });
 
+test("Campaign P1: handoverSessionWriteLock prevents Hub/Teleport split-brain on expectedSeq conflict and rolls back Hub handover on concurrent local conflict", async (t) => {
+  const { acquireSessionTeleportLock } = await import("../src/session-teleport.mjs");
+  const hubStateDir = makeTempDir(t, "equaxis-m18-split-hub-");
+  const tpStateDir = makeTempDir(t, "equaxis-m18-split-tp-");
+  const manager = createHubDaemonManager({ stateDir: hubStateDir, port: 0 });
+  t.after(async () => {
+    await manager.stop().catch(() => {});
+  });
+  await manager.startDetached({ inProcess: true });
+  await manager.claimSessionWriteLock({ sessionId: "sess-split-1", clientId: "desk-1", clientType: "desktop" });
+  await acquireSessionTeleportLock({ sessionId: "sess-split-1", holder: "desktop", holderId: "desk-1", stateDir: tpStateDir });
+
+  // 1) Stale expectedSeq=0 (actual local seq=1) must fail BEFORE mutating Hub write lock
+  await assert.rejects(
+    () =>
+      handoverSessionWriteLock({
+        sessionId: "sess-split-1",
+        to: "cli",
+        toClientId: "cli-attacker",
+        fromClientId: "desk-1",
+        expectedLockEpoch: 1,
+        expectedSeq: 0,
+        hubStateDir,
+        stateDir: tpStateDir
+      }),
+    (err) => err?.code === "TELEPORT_SEQ_CONFLICT"
+  );
+  const lockAfterPrecheck = await manager.listSessionSubscribers("sess-split-1");
+  assert.equal(lockAfterPrecheck.writeLock?.holder?.clientId, "desk-1", "Hub write lock must remain unchanged after pre-check seq conflict");
+  assert.equal(lockAfterPrecheck.writeLock?.lockEpoch, 1, "Hub lockEpoch must not advance on rejected handover");
+
+  // 2) Concurrent race: local teleport seq advances WHILE Hub handover runs -> Hub must roll back to previousHolder
+  const handoverCalls = [];
+  const racingHubManager = {
+    async handoverSessionWriteLock(params) {
+      handoverCalls.push(params);
+      if (handoverCalls.length === 1) {
+        // Simulate concurrent local teleport transfer advancing seq from 1 -> 2 before local transfer runs
+        const { transferSessionTeleport } = await import("../src/session-teleport.mjs");
+        await transferSessionTeleport({ sessionId: "sess-split-1", to: "pwa", expectedSeq: 1, stateDir: tpStateDir });
+        return {
+          ok: true,
+          lockEpoch: 2,
+          seq: 2,
+          holder: { clientId: params.toClientId, clientType: params.toClientType },
+          previousHolder: { clientId: "desk-1", clientType: "desktop" }
+        };
+      }
+      return { ok: true, lockEpoch: 3, seq: 3, holder: { clientId: params.toClientId, clientType: params.toClientType } };
+    }
+  };
+  await assert.rejects(
+    () =>
+      handoverSessionWriteLock({
+        sessionId: "sess-split-1",
+        to: "cli",
+        toClientId: "cli-racer",
+        fromClientId: "desk-1",
+        expectedLockEpoch: 1,
+        expectedSeq: 1,
+        hubManager: racingHubManager,
+        stateDir: tpStateDir
+      }),
+    (err) => err?.code === "TELEPORT_SEQ_CONFLICT"
+  );
+  assert.equal(handoverCalls.length, 2, "Hub handover must be rolled back when local teleport transfer fails concurrently");
+  assert.equal(handoverCalls[1].toClientId, "desk-1");
+  assert.equal(handoverCalls[1].fromClientId, "cli-racer");
+  assert.equal(handoverCalls[1].expectedLockEpoch, 2);
+});
+

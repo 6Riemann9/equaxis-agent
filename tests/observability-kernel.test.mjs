@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import {
   STRUCTURAL_METADATA_KEYS,
+  buildOtlpAuditLogsPayload,
+  buildOtlpMetricsPayload,
   computeMetricsSnapshot,
   createDiagnosticBundle,
   createDoctorRegistry,
@@ -1163,6 +1165,44 @@ test("observability regression: redact offset/fullText, otlp flush race & DAG pr
     assert.equal(resolveGitCommonRoot(tmpWs, { execFileSyncImpl: () => { throw new Error("no git"); } }), tmpWs);
   } finally {
     fs.realpathSync.native = origRealpathNative;
+  }
+});
+
+test("Campaign P1: buildOtlpMetricsPayload and buildOtlpAuditLogsPayload redact secrets in name/description/unit/serviceName even when redactionMode=disabled/DISABLED", () => {
+  const secret = ["sk", "proj", "otlp_ext_secret_leak_77777"].join("-");
+  const bearer = "Bearer super_secret_otlp_bearer_9999";
+
+  for (const mode of ["disabled", "DISABLED", "none", "full"]) {
+    const metricsPayload = buildOtlpMetricsPayload(
+      [
+        {
+          name: `custom.metric.${secret}`,
+          description: `desc ${bearer}`,
+          unit: secret,
+          value: 42,
+          attributes: { detail: secret }
+        }
+      ],
+      { serviceName: `svc-${secret}`, redactionMode: mode }
+    );
+    const metricsJson = JSON.stringify(metricsPayload);
+    assert.doesNotMatch(metricsJson, /otlp_ext_secret_leak_77777/, `metrics leaked secret under mode=${mode}`);
+    assert.doesNotMatch(metricsJson, /super_secret_otlp_bearer_9999/, `metrics leaked bearer under mode=${mode}`);
+
+    const logsPayload = buildOtlpAuditLogsPayload(
+      [
+        {
+          event: "audit",
+          severity: "info",
+          message: `saw ${secret} and ${bearer}`,
+          attributes: { token: secret }
+        }
+      ],
+      { serviceName: `svc-${secret}`, redactionMode: mode }
+    );
+    const logsJson = JSON.stringify(logsPayload);
+    assert.doesNotMatch(logsJson, /otlp_ext_secret_leak_77777/, `logs leaked secret under mode=${mode}`);
+    assert.doesNotMatch(logsJson, /super_secret_otlp_bearer_9999/, `logs leaked bearer under mode=${mode}`);
   }
 });
 

@@ -74,14 +74,17 @@ function makeProductWorkspace(t, { withGit = false, withDesktop = false, version
 }
 
 function cleanProviderEnv(baseEnv = {}) {
-  const cleaned = { ...process.env, ...baseEnv };
+  const cleaned = { ...process.env };
   for (const key of Object.keys(cleaned)) {
     if (/_API_KEY$|_AUTH_TOKEN$|_OAUTH_TOKEN$|COPILOT_GITHUB_TOKEN|HF_TOKEN|AWS_BEARER_TOKEN_BEDROCK|AWS_PROFILE/i.test(key)) {
       delete cleaned[key];
     }
   }
   delete cleaned.PI_CODING_AGENT_DIR;
-  return cleaned;
+  delete cleaned.EQUAXIS_HOME;
+  delete cleaned.EQUAXIS_E2E_HOME;
+  delete cleaned.EQUAXIS_AGENT_DIR;
+  return { ...cleaned, ...baseEnv };
 }
 
 // ---------------------------------------------------------------------------

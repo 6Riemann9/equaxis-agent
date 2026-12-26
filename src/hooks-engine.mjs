@@ -133,8 +133,12 @@ export function loadHooksConfig(cwd = process.cwd(), options = {}) {
     : projectHooksConfigPath(resolvedCwd);
 
   const globalLayer = readAndValidateHooksFile(globalPath, "global");
+  const sameGlobalAndProject =
+    process.platform === "win32"
+      ? path.resolve(globalPath).toLowerCase() === path.resolve(projectPath).toLowerCase()
+      : path.resolve(globalPath) === path.resolve(projectPath);
   const projectLayer =
-    options.skipProject || path.resolve(globalPath) === path.resolve(projectPath)
+    options.skipProject || sameGlobalAndProject
       ? { exists: false, hooks: [] }
       : readAndValidateHooksFile(projectPath, "project");
 
