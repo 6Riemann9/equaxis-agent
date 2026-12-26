@@ -225,6 +225,8 @@ function normalizeRunStatus(rawResult, timedOut) {
   return rawResult?.error ? "fail" : "pass";
 }
 
+const VERIFICATION_NODE_KINDS = new Set(["review", "eval", "gate"]);
+
 function computeRecheckNodes(workflow, repairTargetId, failureNodeId) {
   const recheck = new Set([failureNodeId]);
   const forwardReachable = new Set();
@@ -239,6 +241,60 @@ function computeRecheckNodes(workflow, repairTargetId, failureNodeId) {
   collectDown(repairTargetId, forwardReachable);
   // 凡位于 repairTargetId 下游的全部非 merge/repair 节点（含同级兄弟评估门禁）都依赖旧版上游输出，必须全部重检
   for (const id of forwardReachable) recheck.add(id);
+
+  // 对于 kind="repair" 修复节点，修复动作会改写工作区代码：
+  // 同步作废并重检共享上游或汇聚至同一 downstream merge 的全部兄弟验证门禁（review/eval/gate），
+  // 同时跳过早于非验证前置产物的早期评审（如 plan -> review_plan -> implement）。
+  const repairTarget = workflow.nodeMap.get(repairTargetId);
+  if (repairTarget?.kind === "repair") {
+    const collectAncestors = (startId, seen) => {
+      const node = workflow.nodeMap.get(startId);
+      for (const depId of node?.dependsOn ?? []) {
+        if (seen.has(depId)) continue;
+        seen.add(depId);
+        collectAncestors(depId, seen);
+      }
+    };
+    const failureAncestors = new Set();
+    collectAncestors(failureNodeId, failureAncestors);
+
+    const strictlyBeforeProducer = new Set();
+    for (const ancId of failureAncestors) {
+      const anc = workflow.nodeMap.get(ancId);
+      if (anc && !VERIFICATION_NODE_KINDS.has(anc.kind)) {
+        collectAncestors(ancId, strictlyBeforeProducer);
+      }
+    }
+
+    const candidates = new Set();
+    for (const ancId of failureAncestors) {
+      if (strictlyBeforeProducer.has(ancId)) continue;
+      collectDown(ancId, candidates);
+    }
+    const downstreamMerges = new Set();
+    const visitDownAll = (id, visited = new Set()) => {
+      for (const childId of workflow.dependents.get(id) ?? []) {
+        if (visited.has(childId)) continue;
+        visited.add(childId);
+        const child = workflow.nodeMap.get(childId);
+        if (child?.kind === "merge") downstreamMerges.add(childId);
+        visitDownAll(childId, visited);
+      }
+    };
+    visitDownAll(failureNodeId);
+    for (const mergeId of downstreamMerges) {
+      collectAncestors(mergeId, candidates);
+    }
+
+    for (const candId of candidates) {
+      const cand = workflow.nodeMap.get(candId);
+      if (!cand || !VERIFICATION_NODE_KINDS.has(cand.kind)) continue;
+      if (strictlyBeforeProducer.has(candId)) continue;
+      recheck.add(candId);
+      collectDown(candId, recheck);
+    }
+  }
+
   collectDown(failureNodeId, recheck);
   return [...recheck];
 }

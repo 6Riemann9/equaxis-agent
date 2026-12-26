@@ -846,3 +846,83 @@ test("Review #49-3: workflow-dag superseded in-flight sibling timeout during rep
   assert.equal(wfRes.results.eval?.output?.fresh, true, "st.result for eval must reflect fresh v2 result");
   assert.equal(wfRes.results.eval?.output?.version, 2);
 });
+
+test("Challenge #78: standby kind=repair node rechecks sibling verification gates before merge", async () => {
+  const dag = parseAndValidateWorkflowDag({
+    version: 1,
+    name: "standby-repair-sibling-gate",
+    maxRepairLoops: 2,
+    nodes: [
+      { id: "impl", kind: "implement" },
+      { id: "gate_fast", kind: "review", dependsOn: ["impl"], onFail: { routeTo: "repair", maxRetries: 2 } },
+      { id: "gate_slow", kind: "eval", dependsOn: ["impl"] },
+      { id: "repair", kind: "repair" },
+      { id: "merge", kind: "merge", dependsOn: ["gate_fast", "gate_slow"] }
+    ]
+  });
+
+  // (a) gate_slow passes on v1 before gate_fast fails; repair mutates codeVersion=2 where gate_slow fails -> merge MUST NOT run!
+  let codeVersion = 1;
+  const runTrace = [];
+  const resBlocked = await executeSwarmWorkflowDag(dag, {
+    runNode: async ({ node }) => {
+      runTrace.push(`${node.id}@v${codeVersion}`);
+      if (node.id === "impl") return { status: "pass", output: { version: codeVersion } };
+      if (node.id === "gate_slow") {
+        return codeVersion === 1
+          ? { status: "pass", output: { version: 1 } }
+          : { status: "fail", error: "v2 regression detected by sibling gate" };
+      }
+      if (node.id === "gate_fast") {
+        await new Promise((r) => setTimeout(r, 15));
+        return codeVersion === 1
+          ? { status: "fail", error: "v1 review issue" }
+          : { status: "pass", output: { version: codeVersion } };
+      }
+      if (node.id === "repair") {
+        codeVersion = 2;
+        return { status: "pass", output: { fixed: true } };
+      }
+      if (node.id === "merge") return { status: "pass" };
+      return { status: "pass" };
+    }
+  });
+  assert.equal(resBlocked.ok, false, `must halt when sibling gate_slow fails on v2 (trace=${runTrace.join(" -> ")})`);
+  assert.equal(resBlocked.mergeExecuted, false, "merge must NOT ship broken v2 when sibling gate fails after repair");
+  assert.ok(runTrace.includes("gate_slow@v2"), `gate_slow must re-run on v2 (trace=${runTrace.join(" -> ")})`);
+
+  // (b) When gate_slow is STILL in-flight on v1 during repair, v1 pass must be superseded and gate_slow must re-run on v2 before merge
+  let ver2 = 1;
+  let slowRuns = 0;
+  const trace2 = [];
+  const resInFlight = await executeSwarmWorkflowDag(dag, {
+    runNode: async ({ node }) => {
+      const capturedVer = ver2;
+      trace2.push(`${node.id}@v${capturedVer}`);
+      if (node.id === "impl") return { status: "pass" };
+      if (node.id === "gate_fast") {
+        await new Promise((r) => setTimeout(r, 10));
+        return capturedVer === 1 ? { status: "fail", error: "fix v1" } : { status: "pass" };
+      }
+      if (node.id === "gate_slow") {
+        slowRuns += 1;
+        if (slowRuns === 1) {
+          // Finish AFTER repair already moved ver2=2
+          await new Promise((r) => setTimeout(r, 60));
+          return { status: "pass", output: { staleV1: true } };
+        }
+        return { status: "pass", output: { verifiedV2: capturedVer === 2 } };
+      }
+      if (node.id === "repair") {
+        await new Promise((r) => setTimeout(r, 10));
+        ver2 = 2;
+        return { status: "pass" };
+      }
+      if (node.id === "merge") return { status: "pass" };
+      return { status: "pass" };
+    }
+  });
+  assert.equal(resInFlight.ok, true);
+  assert.equal(resInFlight.mergeExecuted, true);
+  assert.equal(resInFlight.results.gate_slow?.output?.verifiedV2, true, `in-flight v1 gate_slow must be superseded and re-run on v2 (trace=${trace2.join(" -> ")})`);
+});
