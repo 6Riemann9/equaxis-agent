@@ -172,13 +172,16 @@ export function createDefaultSshTransport(options: {
 
     async closeTunnelProcess(handle) {
       if (!handle) return;
-      try {
-        handle.kill?.("SIGTERM");
-      } catch {
-        // catch-ok: 已退出子进程 kill 抛错属于竞态常态
-      }
+      // Redline #16: 先按 PID 终止整个进程树再回退清理父句柄，防止孤儿孙进程残留
       if (handle.pid) {
         await killProcessTreeSafe(handle.pid, { repoRoot: options.repoRoot, timeoutMs: 1000 });
+      }
+      if (!handle.pid || isTunnelHandleAlive(handle)) {
+        try {
+          handle.kill?.("SIGTERM");
+        } catch {
+          // catch-ok: 已退出子进程 kill 抛错属于竞态常态
+        }
       }
     }
   };
@@ -504,11 +507,12 @@ export async function listRemoteWorkspaceFiles(options: {
       ? "native-tunnel"
       : "ssh-ls";
 
+  const sameAsCurrentHost = Boolean(options.currentHost && targetHost === options.currentHost);
   try {
     const out = await options.transport.execSsh({
       host: targetHost,
-      user: options.currentUser ?? undefined,
-      port: options.currentPort ?? undefined,
+      user: sameAsCurrentHost ? (options.currentUser ?? undefined) : undefined,
+      port: sameAsCurrentHost ? (options.currentPort ?? undefined) : undefined,
       connectTimeoutSec: options.connectTimeoutSec,
       remoteCommand: buildRemoteLsScript(targetPath, limit),
       timeoutMs: options.execTimeoutMs

@@ -272,7 +272,10 @@ export class SshWorkspaceManager {
         if (!hasAliveTunnel || probeIdx + 1 >= this.tunnelReadyMaxAttempts) {
           break;
         }
-        await new Promise<void>((resolve) => setTimeout(resolve, this.tunnelReadyIntervalMs));
+        const probeAbort = new AbortController();
+        this.sleepAbort = probeAbort;
+        await this.sleepFn(this.tunnelReadyIntervalMs, probeAbort.signal);
+        if (this.sleepAbort === probeAbort) this.sleepAbort = null;
         if (this.operationEpoch !== epoch) {
           await this.closeAllTunnels();
           return this.getStatusSnapshot();
@@ -385,9 +388,30 @@ export class SshWorkspaceManager {
     options: { host?: string; resetAttempts?: boolean; immediate?: boolean } = {}
   ): Promise<SshWorkspaceStatus> {
     this.clearReconnectTimers();
-    const baseParams = options.host
-      ? { ...(this.lastConnectParams ?? {}), host: validateSshHostAlias(options.host) }
-      : this.lastConnectParams;
+    let baseParams = this.lastConnectParams;
+    if (options.host) {
+      const validatedHost = validateSshHostAlias(options.host);
+      if (!baseParams || baseParams.host !== validatedHost) {
+        const target = resolveSshConnectTarget(
+          this.sshConfigFile,
+          {
+            host: validatedHost,
+            remoteDir: baseParams?.remoteDir,
+            connectTimeoutSec: baseParams?.connectTimeoutSec,
+            ports: baseParams?.ports,
+            installMissing: baseParams?.installMissing,
+            autoReconnect: this.autoReconnect
+          },
+          this.defaultConnectTimeoutSec
+        );
+        this.host = target.host;
+        this.user = target.user;
+        this.port = target.port;
+        this.remoteDir = target.remoteDir;
+        this.lastConnectParams = target.normalizedParams;
+        baseParams = target.normalizedParams;
+      }
+    }
     if (!baseParams?.host) {
       this.lastError = "No SSH workspace target available for reconnect";
       this.diagnosticHint = this.lastError;
