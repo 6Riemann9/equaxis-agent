@@ -31,52 +31,26 @@ import type {
 import { DESKTOP_RPC_METHODS, type DesktopRpcApi } from "@shared/rpc/registry";
 import { createWebBridgeUnsupportedError } from "../renderer/lib/client";
 import { DEFAULT_CLIENT_SETTINGS } from "../renderer/store/slices/governance-slice";
+import {
+  PA_WEB_STORAGE_KEYS,
+  buildClientWsUrl,
+  createRandomDeviceId,
+  dedupPaStreamEvents,
+  normalizeHttpOrigin,
+  normalizeResumedStreamEvents,
+  parseBootstrapUrlParams,
+  type OfflineWaiterEntry,
+  type PendingRpcEntry,
+  type StorageLike,
+  type StreamCursorEntry,
+  type WebConnStatus,
+  type WebPendingPairState,
+  type WebSocketLike,
+  type WebUiSnapshot
+} from "./pa-relay-helpers";
 import { PaWebRtcController } from "./pa-relay-rtc";
 
-export const PA_WEB_STORAGE_KEYS = {
-  token: "eq.pa.token",
-  relay: "eq.pa.relay",
-  deviceId: "eq.pa.devId",
-  rtcEnabled: "eq.pa.rtc",
-  activeNodeId: "eq.pa.node",
-  sidebarCollapsed: "eq.pa.web.sbCollapsed"
-} as const;
-
-export type WebConnStatus = "disconnected" | "connecting" | "open";
-
-export interface WebPendingPairState {
-  pairId: string;
-  verifyCode: string;
-  expiresAt: string;
-  statusText: string;
-}
-
-export interface WebUiSnapshot {
-  authenticated: boolean;
-  connStatus: WebConnStatus;
-  relayUrl: string;
-  deviceId: string;
-  rtcEnabled: boolean;
-  rtcDirectNodeId: string | null;
-  pendingPair: WebPendingPairState | null;
-  authError: string | null;
-}
-
-interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
-}
-
-interface WebSocketLike {
-  readyState: number;
-  onopen: ((ev: unknown) => void) | null;
-  onmessage: ((ev: { data: unknown }) => void) | null;
-  onclose: ((ev: { code?: number; reason?: string }) => void) | null;
-  onerror: ((ev: unknown) => void) | null;
-  send(data: string): void;
-  close(code?: number, reason?: string): void;
-}
+export { PA_WEB_STORAGE_KEYS, type WebConnStatus, type WebPendingPairState, type WebUiSnapshot };
 
 export interface PaRelayWebClientOptions {
   storage?: StorageLike | null;
@@ -89,81 +63,9 @@ export interface PaRelayWebClientOptions {
   cmdTimeoutMs?: number;
 }
 
-interface PendingRpcEntry {
-  action: string;
-  nodeId: string;
-  timer: ReturnType<typeof setTimeout>;
-  resolve: (frame: Record<string, unknown>) => void;
-  reject: (err: Error) => void;
-}
-
-interface OfflineWaiterEntry {
-  itemId: string;
-  timer: ReturnType<typeof setTimeout>;
-  resolve: () => void;
-}
-
 const DEFAULT_CMD_TIMEOUT_MS = 30_000;
 const KEEPALIVE_INTERVAL_MS = 15_000;
 const PAIR_POLL_INTERVAL_MS = 1_500;
-
-function normalizeHttpOrigin(raw: string): string {
-  return String(raw || "")
-    .trim()
-    .replace(/\/+$/, "");
-}
-
-function buildClientWsUrl(baseHttp: string, token: string, deviceId: string): string {
-  const url = new URL(baseHttp);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.pathname = `${url.pathname.replace(/\/+$/, "")}/ws/client`;
-  url.searchParams.set("token", token);
-  if (deviceId) {
-    url.searchParams.set("deviceId", deviceId);
-  }
-  return url.toString();
-}
-
-function createRandomDeviceId(): string {
-  return `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function parseBootstrapUrlParams(rawHref: string): {
-  token?: string;
-  relay?: string;
-  pairId?: string;
-  cleanedHref?: string;
-} {
-  if (!rawHref) return {};
-  try {
-    const parsed = new URL(rawHref);
-    const hashRaw = parsed.hash.startsWith("#") ? parsed.hash.slice(1) : "";
-    const hashParams = hashRaw.includes("=") ? new URLSearchParams(hashRaw) : new URLSearchParams();
-    const relay = normalizeHttpOrigin(hashParams.get("relay") ?? parsed.searchParams.get("relay") ?? "");
-    const token = (hashParams.get("token") ?? "").trim();
-    const pairId = (hashParams.get("pair") ?? hashParams.get("pairId") ?? parsed.searchParams.get("pair") ?? "").trim();
-
-    if (!relay && !token && !pairId) return {};
-
-    hashParams.delete("relay");
-    hashParams.delete("token");
-    hashParams.delete("pair");
-    hashParams.delete("pairId");
-    parsed.searchParams.delete("relay");
-    parsed.searchParams.delete("pair");
-    const nextHash = hashParams.toString();
-    parsed.hash = nextHash ? `#${nextHash}` : "";
-    return {
-      ...(token ? { token } : {}),
-      ...(relay ? { relay } : {}),
-      ...(pairId ? { pairId } : {}),
-      cleanedHref: `${parsed.pathname}${parsed.search}${parsed.hash}`
-    };
-  } catch {
-    // catch-ok: URL 解析异常时跳过 hash 提取
-    return {};
-  }
-}
 
 /**
  * 纯浏览器端 PA Relay 传输客户端：
@@ -213,7 +115,7 @@ export class PaRelayWebClient {
     offlineQueue: []
   };
 
-  private readonly streamCursors = new Map<string, { streamId: string; lastSeq: number }>();
+  private readonly streamCursors = new Map<string, StreamCursorEntry>();
   private readonly pendingCommands = new Map<string, PendingRpcEntry>();
   private readonly offlineWaiters = new Set<OfflineWaiterEntry>();
   private readonly paListeners = new Set<(event: PaEventPayload) => void>();
@@ -650,32 +552,7 @@ export class PaRelayWebClient {
   }
 
   private dedupNodeEvents(nodeId: string, events: PaStreamEvent[]): PaStreamEvent[] {
-    if (!nodeId || events.length === 0) return events;
-    const out: PaStreamEvent[] = [];
-    for (const ev of events) {
-      if (!ev || typeof ev !== "object") continue;
-      const raw = ev as unknown as Record<string, unknown>;
-      const streamId = typeof raw.streamId === "string" ? raw.streamId.trim() : "";
-      const seq = raw.seq;
-      if (streamId && typeof seq === "number" && Number.isFinite(seq)) {
-        const rawSid = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
-        const sid = rawSid || "__node__";
-        const key = `${nodeId}\0${sid}`;
-        const prev = this.streamCursors.get(key);
-        if (prev && prev.streamId === streamId && seq <= prev.lastSeq) {
-          continue;
-        }
-        this.streamCursors.delete(key);
-        this.streamCursors.set(key, { streamId, lastSeq: seq });
-        while (this.streamCursors.size > 256) {
-          const oldest = this.streamCursors.keys().next().value;
-          if (oldest === undefined) break;
-          this.streamCursors.delete(oldest);
-        }
-      }
-      out.push(ev);
-    }
-    return out;
+    return dedupPaStreamEvents(this.streamCursors, nodeId, events);
   }
 
   private resumeTrackedStreamsAfterReconnect(nodes: PaNodeSummary[]): void {
@@ -714,12 +591,7 @@ export class PaRelayWebClient {
           }
           const rawEvents = Array.isArray(data.events) ? (data.events as PaStreamEvent[]) : [];
           if (rawEvents.length === 0) return;
-          const normalized = rawEvents.map((ev) => ({
-            ...ev,
-            sessionId: (ev as unknown as Record<string, unknown>).sessionId
-              ? ev.sessionId
-              : sessionId
-          }));
+          const normalized = normalizeResumedStreamEvents(rawEvents, sessionId);
           const deduped = this.dedupNodeEvents(nodeId, normalized);
           if (deduped.length > 0) {
             this.emitPaEvent({ type: "node_events", nodeId, events: deduped });
