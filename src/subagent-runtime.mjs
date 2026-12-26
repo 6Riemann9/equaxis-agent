@@ -62,8 +62,8 @@ export const POST_DISPATCH_CODES = new Set([
 
 export function classifyRetryFailure(error, { attempt = 0 } = {}) {
   const code = String(error?.code ?? "");
-  if (code === "ABORT_ERR" || code === "TIMEOUT") {
-    return { retry: false, class: "terminal", reason: "cancelled or budget exhausted" };
+  if (code === "ABORT_ERR" || code === "TIMEOUT" || code === "WORKTREE_REQUIRED") {
+    return { retry: false, class: "terminal", reason: "cancelled, budget exhausted, or environment precondition failed" };
   }
   if (SAFE_RETRY_CODES.has(code)) {
     return { retry: true, class: "pre_dispatch", reason: "executor rejected before dispatch; side effects cannot have applied" };
@@ -221,6 +221,10 @@ export class SubagentRuntime {
 
   #notifyComplete(task) {
     if (!task || task._completeNotified) return;
+    if (task._storeEpoch !== undefined && task._storeEpoch !== this._storeEpoch) {
+      task._completeNotified = true;
+      return;
+    }
     task._completeNotified = true;
     if (this.onTaskComplete) {
       try {
@@ -237,6 +241,7 @@ export class SubagentRuntime {
       const nextStore = options.stateStore ?? null;
       const storeChanged = nextStore !== this.stateStore;
       if (storeChanged) {
+        const oldStore = this.stateStore;
         this._storeEpoch += 1;
         // 切工作区时清理旧工作区任务映射与队列，并中止旧在途任务防止污染新状态库
         for (const prevTask of this.tasks.values()) {
@@ -247,6 +252,13 @@ export class SubagentRuntime {
               prevTask.status = "cancelled";
               prevTask.completedAt = now();
               prevTask.error = "workspace switched";
+              prevTask.failurePhase = "execution";
+              prevTask.failureKind = "cancelled";
+              try {
+                oldStore?.record?.("cancelled", prevTask);
+              } catch {
+                // catch-ok: 切换工作区时向旧状态库补记取消状态失败不阻断重配置
+              }
               prevTask.resolve?.();
             }
           }
@@ -425,6 +437,7 @@ export class SubagentRuntime {
       upstreamInjected: false,
       modelKey: request.model ?? this.categoryRoutes[request.category]?.model ?? this.defaultModelKey,
       allowedTools: Array.isArray(request.allowedTools) ? [...request.allowedTools] : null,
+      extraExtensions: Array.isArray(request.extraExtensions) ? [...request.extraExtensions] : null,
       schema: request.schema ?? null,
       dependencies,
       traceId,
@@ -646,6 +659,7 @@ export class SubagentRuntime {
           role: node.role,
           workspace: node.workspace,
           allowedTools: node.allowedTools,
+          extraExtensions: node.extraExtensions,
           timeoutMs: node.timeoutMs,
           maxRetries: node.maxRetries,
           traceId: node.traceId,
@@ -938,6 +952,9 @@ export class SubagentRuntime {
         provider: task.provider ?? null,
         workspace: task.workspace ?? null,
         allowedTools: task.allowedTools ?? null,
+        ...(Array.isArray(task.extraExtensions) && task.extraExtensions.length > 0
+          ? { extraExtensions: [...task.extraExtensions] }
+          : {}),
         traceId: task.traceId,
         attempt: task.attempts,
         timeoutMs: task.timeoutMs

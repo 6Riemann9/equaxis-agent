@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -5,6 +6,32 @@ import {
   listProjectRuntimeCandidateDirs,
   resolveProjectRuntimeDir
 } from "#protocol/equaxis-paths";
+
+const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
+const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function writeAtomicJsonWithRetry(filePath, content) {
+  const tmp = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, "utf8");
+    for (let attempt = 1; attempt <= 6; attempt += 1) {
+      try {
+        fs.renameSync(tmp, filePath);
+        return;
+      } catch (err) {
+        if (!WINDOWS_RETRY_CODES.has(err?.code) || attempt === 6) throw err;
+        try {
+          Atomics.wait(SYNC_WAIT_BUF, 0, 0, attempt * 8);
+        } catch {
+          // catch-ok: 环境不支持 Atomics.wait 时直接重试
+        }
+      }
+    }
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* catch-ok: 尽力清理临时快照文件 */ }
+    throw err;
+  }
+}
 
 function safeTaskFile(id) {
   return `${String(id).replace(/[^A-Za-z0-9_.-]/g, "_")}.json`;
@@ -73,7 +100,7 @@ export class SubagentStateStore {
     const status = publicStatus(task);
     const entry = JSON.stringify({ ts: new Date().toISOString(), event, task: status });
     fs.appendFileSync(this.eventFile, `${entry}\n`, "utf8");
-    fs.writeFileSync(path.join(this.snapshotDir, safeTaskFile(task.id)), JSON.stringify(status, null, 2), "utf8");
+    writeAtomicJsonWithRetry(path.join(this.snapshotDir, safeTaskFile(task.id)), JSON.stringify(status, null, 2));
   }
 
   loadSnapshots() {
