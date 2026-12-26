@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { withFileLeaseSync } from "#protocol/file-lease";
 import { containsSecretText, redactSecretText } from "#protocol/secrets";
 
+export const MAX_WEBHOOK_RETRIES = 10;
 export const EVENT_SEVERITIES = Object.freeze(["critical", "action_required", "info", "debug"]);
 
 export const SEVERITY_RANK = Object.freeze({
@@ -233,7 +235,9 @@ export function normalizeRoutingPolicy(routing = {}, env = {}) {
           : w.urgentBypass === false
             ? []
             : [...channels.webhook.bypassSeverities],
-        maxRetries: Number.isInteger(w.maxRetries) && w.maxRetries >= 0 ? w.maxRetries : undefined
+        maxRetries: Number.isInteger(w.maxRetries) && w.maxRetries >= 0
+          ? Math.min(MAX_WEBHOOK_RETRIES, w.maxRetries)
+          : undefined
       }))
     : [];
 
@@ -243,6 +247,38 @@ export function normalizeRoutingPolicy(routing = {}, env = {}) {
     severities: globalSeverities,
     bypassSeverities: globalBypass,
     channels,
+    webhooks
+  };
+}
+
+const SENSITIVE_HEADER_KEY_RE = /^(?:authorization|proxy-authorization|cookie|set-cookie|.*(?:token|secret|key|auth|pass|sig|cred).*)$/i;
+
+/** 对外展示或通过 HTTP 返回通知路由配置时脱敏所有密钥、认证请求头与 URL 令牌。 */
+export function sanitizeRoutingPolicyForDisplay(policy) {
+  if (!policy || typeof policy !== "object") return policy;
+  const webhooks = Array.isArray(policy.webhooks)
+    ? policy.webhooks.map((w) => {
+        let safeHeaders = null;
+        if (w.headers && typeof w.headers === "object") {
+          safeHeaders = {};
+          for (const [k, v] of Object.entries(w.headers)) {
+            const valStr = String(v ?? "");
+            safeHeaders[k] = SENSITIVE_HEADER_KEY_RE.test(k) || containsSecretText(valStr)
+              ? "[REDACTED]"
+              : valStr;
+          }
+        }
+        return {
+          ...w,
+          url: redactTargetUrl(w.url),
+          secret: null,
+          hasSecret: Boolean(w.secret),
+          headers: safeHeaders
+        };
+      })
+    : [];
+  return {
+    ...policy,
     webhooks
   };
 }
@@ -359,6 +395,17 @@ export function appendNotificationAudit(auditFile, entry) {
   fs.mkdirSync(path.dirname(auditFile), { recursive: true });
   fs.appendFileSync(auditFile, `${JSON.stringify(entry)}\n`, "utf8");
   return true;
+}
+
+/** 在跨进程文件租约保护下读取最新链尾哈希并追加审计条目，确保并发写者不产生哈希链分叉。 */
+export function appendChainedNotificationAudit(auditFile, buildEntry) {
+  const lockFile = `${auditFile}.lock`;
+  return withFileLeaseSync(lockFile, () => {
+    const prevHash = readLastAuditHash(auditFile);
+    const entry = buildEntry(prevHash);
+    appendNotificationAudit(auditFile, entry);
+    return entry;
+  });
 }
 
 export function loadAuditEntriesFromFile(auditFile) {

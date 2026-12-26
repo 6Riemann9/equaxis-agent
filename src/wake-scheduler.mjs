@@ -81,15 +81,16 @@ export function buildWakePlan({ goal, config = {}, now = () => new Date().toISOS
  * @param {{ projectRoot: string, intervalMinutes?: number, taskName?: string, nodeCmd?: string }} options
  */
 export function scheduledTaskCommand({ projectRoot, intervalMinutes = 30, taskName = "EquaxisWake", nodeCmd = process.execPath, platform = process.platform } = {}) {
+  const safeTaskName = String(taskName ?? "EquaxisWake").replace(/[\r\n"]/g, "").trim() || "EquaxisWake";
   const { script, externalCwdArg } = resolveWakeScript(projectRoot);
   const cwdFlag = externalCwdArg ? ` --cwd "${externalCwdArg}"` : "";
   if (platform !== "win32") {
-    return systemdUserTimerSnippet({ projectRoot, intervalMinutes, taskName, nodeCmd, script: `${script}${cwdFlag}` });
+    return systemdUserTimerSnippet({ projectRoot, intervalMinutes, taskName: safeTaskName, nodeCmd, script: `${script}${cwdFlag}` });
   }
   const winPath = (value) => String(value).replaceAll("/", "\\");
   const winCwdFlag = externalCwdArg ? ` --cwd "${winPath(externalCwdArg)}"` : "";
   const task = `"${winPath(nodeCmd)}" "${winPath(script)}" --scheduled${winCwdFlag}`;
-  return `schtasks /Create /TN "${taskName}" /TR ${task} /SC MINUTE /MO ${Math.max(1, Math.floor(intervalMinutes))} /F`;
+  return `schtasks /Create /TN "${safeTaskName}" /TR ${task} /SC MINUTE /MO ${Math.max(1, Math.floor(intervalMinutes))} /F`;
 }
 
 /** Linux/macOS slice: systemd --user oneshot service + calendar timer.
@@ -98,12 +99,13 @@ export function scheduledTaskCommand({ projectRoot, intervalMinutes = 30, taskNa
  * task name (lowercased, sanitized) so several projects can register their
  * own wake timers side by side. */
 function systemdUserTimerSnippet({ projectRoot, intervalMinutes, taskName, nodeCmd, script }) {
-  const unit = String(taskName).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "equaxis-wake";
+  const safeTaskName = String(taskName ?? "EquaxisWake").replace(/[\r\n]/g, " ").trim() || "EquaxisWake";
+  const unit = safeTaskName.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "equaxis-wake";
   const minutes = Math.max(1, Math.floor(intervalMinutes));
   // OnCalendar=*:0/N fires every N minutes on the wall clock.
   const service = [
     "[Unit]",
-    `Description=Equaxis scheduled wake probe (${taskName})`,
+    `Description=Equaxis scheduled wake probe (${safeTaskName})`,
     "",
     "[Service]",
     "Type=oneshot",
@@ -123,7 +125,11 @@ function systemdUserTimerSnippet({ projectRoot, intervalMinutes, taskName, nodeC
     "WantedBy=timers.target"
   ].join("\n");
   const base = "~/.config/systemd/user";
-  const asPrintf = (content) => content.replaceAll("\\", "\\\\").replaceAll("'", "\\'" ).replaceAll("\n", "\\n");
+  const asPrintf = (content) => content
+    .replaceAll("\\", "\\\\")
+    .replaceAll("%", "%%")
+    .replaceAll("\n", "\\n")
+    .replaceAll("'", "'\\''");
   return [
     "# Linux wake registration (systemd user timer, no root needed):",
     `mkdir -p ${base} \\`,
@@ -160,16 +166,36 @@ export async function runScheduledWake({ projectRoot, config = {}, goal, spawnIm
   }
   const entryScript = spawnImpl ? "scripts/equaxis.mjs" : resolveEquaxisEntry(projectRoot);
   const args = [entryScript, "--mode", "json", "--thinking", "off", "--provider", provider, "--model", model, String(plan.nextAction)];
-  const launch = spawnImpl ?? ((cmd, argv) => new Promise((resolve) => {
+  const launch = spawnImpl ?? ((cmd, argv) => new Promise((resolve, reject) => {
+    let settled = false;
     const child = spawn(cmd, argv, { cwd: path.resolve(projectRoot), stdio: "inherit", windowsHide: true });
-    child.on("close", resolve);
-    child.on("error", (error) => { log(`wake spawn failed: ${String(error?.message ?? error)}`); resolve(); });
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+    child.on("close", (code, sig) => {
+      if (settled) return;
+      settled = true;
+      resolve({ code, signal: sig });
+    });
   }));
+  let launchOutcome = null;
   try {
-    await launch(process.execPath, args);
+    launchOutcome = await launch(process.execPath, args);
   } catch (error) {
     log(`wake spawn failed: ${String(error?.message ?? error)}`);
     return { ...plan, started: false, args };
+  }
+  if (!spawnImpl && launchOutcome && (launchOutcome.code !== 0 || launchOutcome.signal)) {
+    log(`wake exited unsuccessfully: code=${launchOutcome.code ?? "null"} signal=${launchOutcome.signal ?? "none"}`);
+    return {
+      ...plan,
+      started: false,
+      args,
+      exitCode: launchOutcome.code ?? null,
+      ...(launchOutcome.signal ? { signal: launchOutcome.signal } : {})
+    };
   }
   log(`wake launched: ${provider}/${model} — ${plan.nextAction}`);
   return { ...plan, started: true, args };
