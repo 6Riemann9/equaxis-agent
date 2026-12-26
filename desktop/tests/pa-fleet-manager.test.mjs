@@ -4554,3 +4554,377 @@ test("Wave 2 回归：PaFleetManager 断连清空 streamRingBuffer；PaRtcBridge
   assert.equal(resAfterDrop.data.snapshotRequired, true);
   assert.deepEqual(resAfterDrop.data.events, []);
 });
+
+test("PA Relay 安全与回退闭环：真实 Relay 下 WebRTC 超 200 KiB 回退 WSS 单播路由 + Cloud DO 对称性回归", async (t) => {
+  // Part A: 真实 startLocalPaRelay + 真实多客户端 WS + PaFleetManager/PaRtcBridge 超 200 KiB WSS 回退单播验证
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-rtc-fallback-e2e-"));
+  const workDir = path.join(tmpDir, "work");
+  const paHome = path.join(tmpDir, "home");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(paHome, { recursive: true });
+
+  const masterToken = generateRelayToken();
+  const relay = await startLocalPaRelay({
+    host: "127.0.0.1",
+    port: 0,
+    token: masterToken,
+    stateFile: path.join(tmpDir, "relay.json")
+  });
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+
+  const pairLocalDevice = async (deviceId, role) => {
+    const tkt = await (
+      await fetch(`${relay.baseUrl}/api/pair/create`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+        body: "{}"
+      })
+    ).json();
+    const clm = await (
+      await fetch(`${relay.baseUrl}/api/pair/claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pairCode: tkt.pairCode, deviceId, deviceName: deviceId, role, platform: "win32" })
+      })
+    ).json();
+    await fetch(`${relay.baseUrl}/api/pair/approve`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ pairId: tkt.pairId })
+    });
+    const st = await (
+      await fetch(
+        `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(tkt.pairId)}&deviceId=${encodeURIComponent(deviceId)}`,
+        { headers: { "X-Equaxis-Claim-Secret": clm.claimSecret } }
+      )
+    ).json();
+    return st;
+  };
+
+  const deskPair = await pairLocalDevice("rtc-desk-1", "desktop");
+  const cliAPair = await pairLocalDevice("rtc-cli-a", "client");
+  const cliBPair = await pairLocalDevice("rtc-cli-b", "client");
+  const bigName = "X".repeat(215 * 1024);
+
+  const mgr = new PaFleetManager({
+    repoRoot,
+    paHomeDir: paHome,
+    piAgentHomeDir: paHome,
+    snapshotIntervalMs: 60_000,
+    host: {
+      defaultCwd: workDir,
+      repoRoot,
+      paHomeDir: paHome,
+      piAgentHomeDir: paHome,
+      assertAuthorizedWorkspace: (cwd) => path.resolve(cwd || workDir),
+      getAuthorizedWorkspaceRoots: () => [workDir],
+      projectsList: async () => [{ id: "p1", name: "work", path: workDir, exists: true }],
+      sessionsList: async () => [],
+      sessionsListAll: async () => [],
+      sessionsRead: async () => { throw new Error("not found"); },
+      sessionsReadRange: async () => ({ sessionId: "", sessionPath: "", totalMessages: 0, startIndex: 0, endIndex: 0, hasMoreBefore: false, messages: [] }),
+      sessionsCreate: async () => ({ session: { id: "s1", cwd: workDir, path: path.join(paHome, "s1.jsonl"), name: "s1", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), messageCount: 0, permissionMode: "default" }, messages: [] }),
+      agentSend: async () => ({ accepted: true }),
+      agentAbort: async () => {},
+      agentSetModel: async () => {},
+      agentSetThinkingLevel: async () => {},
+      setPermissionMode: async ({ mode }) => ({ ok: true, mode, requestedMode: mode }),
+      modelsList: async () => [{ provider: "test", id: "big-model", name: bigName, configured: true }],
+      approvalsList: async () => [],
+      approvalsResolve: async () => ({ ok: true }),
+      backgroundTasksSnapshot: async () => ({ managedByHub: false, sessions: [], pendingApprovals: [], pendingApprovalCount: 0, totalRunning: 0, totalPendingApprovals: 0, latestCursor: 0, updatedAt: new Date().toISOString() }),
+      onAgentEvent: () => () => {}
+    }
+  });
+
+  const wsBase = relay.baseUrl.replace("http://", "ws://");
+  const openClient = async (token) => {
+    const ws = new WebSocket(`${wsBase}/ws/client?token=${encodeURIComponent(token)}`);
+    const msgs = [];
+    ws.addEventListener("message", (e) => msgs.push(JSON.parse(String(e.data))));
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve, { once: true });
+      ws.addEventListener("error", reject, { once: true });
+    });
+    return { ws, msgs };
+  };
+  const clientA = await openClient(cliAPair.deviceToken);
+  const clientB = await openClient(cliBPair.deviceToken);
+  const mgrEvents = [];
+  mgr.onEvent((ev) => mgrEvents.push(ev));
+
+  t.after(async () => {
+    for (const c of [clientA, clientB]) {
+      try { c.ws.close(); } catch { /* catch-ok: 测试清理 */ }
+    }
+    await mgr.dispose();
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await mgr.updateConfig({
+    relayUrl: relay.baseUrl,
+    token: deskPair.deviceToken,
+    approvalSecret: deskPair.approvalSecret,
+    deviceId: deskPair.deviceId,
+    nodeId: deskPair.deviceId,
+    nodeName: "RTC Desk",
+    autoConnectNode: true,
+    autoConnectClient: false,
+    rtcDirectEnabled: true,
+    reconnect: true
+  });
+  await waitFor(async () => (await mgr.getState()).localStatus.nodeConnected, 4000, "desk node connected");
+
+  // clientA 通过真实 Relay 发送 RTC offer 给 rtc-desk-1
+  clientA.ws.send(JSON.stringify({
+    type: "rtc_signal",
+    connGen: "e2e-fb-gen-1",
+    targetDeviceId: "rtc-desk-1",
+    signalType: "offer",
+    payload: { sdp: "v=0" },
+    expiresAt: Date.now() + 30_000
+  }));
+  await waitFor(() => mgrEvents.some((e) => e.type === "rtc_signal" && e.signal?.connGen === "e2e-fb-gen-1"), 3000, "rtc offer arrived");
+
+  await mgr.rtcInboundFrame({
+    connGen: "e2e-fb-gen-1",
+    peerDeviceId: "rtc-cli-a",
+    frame: { type: "rtc_state", state: "open" }
+  });
+  const res = await mgr.rtcInboundFrame({
+    connGen: "e2e-fb-gen-1",
+    peerDeviceId: "rtc-cli-a",
+    frame: { type: "client_cmd", cmdId: "big-fb-cmd-1", action: "get_models", payload: {} }
+  });
+  assert.equal(res.ok, true);
+
+  // clientA 必须通过真实 WSS 收到 >200 KiB 回退响应，且旁观者 clientB 不得收到
+  const gotA = await waitFor(
+    () => clientA.msgs.find((m) => m.type === "cmd_result" && m.cmdId === "big-fb-cmd-1") ?? null,
+    3000,
+    "clientA receives >200 KiB WSS fallback result"
+  );
+  assert.equal(gotA.ok, true);
+  assert.equal(gotA.data?.models?.[0]?.name?.length, bigName.length);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(
+    clientB.msgs.some((m) => m.type === "cmd_result" && m.cmdId === "big-fb-cmd-1"),
+    false,
+    "bystander clientB must not receive unicast WSS fallback"
+  );
+
+  // Part B: Cloud DO (relay/src/index.ts + pairing.ts) 对称回归：已批准票据过期/吊销清理、同节点载荷冲突与 requestDeviceId 单播路由
+  const { DatabaseSync } = await import("node:sqlite");
+  const { pathToFileURL } = await import("node:url");
+  const { build } = await import("esbuild");
+  const doTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-do-p2-"));
+  const outFile = path.join(doTmpDir, "relay-do-p2.mjs");
+  t.after(() => fs.rmSync(doTmpDir, { recursive: true, force: true }));
+
+  await build({
+    entryPoints: [path.join(repoRoot, "relay", "src", "index.ts")],
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    outfile: outFile,
+    plugins: [
+      {
+        name: "stub-cf-workers-p2",
+        setup(pluginBuild) {
+          pluginBuild.onResolve({ filter: /^cloudflare:workers$/ }, () => ({
+            path: "cloudflare:workers",
+            namespace: "stub-cf-p2"
+          }));
+          pluginBuild.onLoad({ filter: /.*/, namespace: "stub-cf-p2" }, () => ({
+            contents: "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }",
+            loader: "js"
+          }));
+        }
+      }
+    ]
+  });
+
+  const { FleetRelayDO } = await import(pathToFileURL(outFile).href);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+
+  const accepted = new Map();
+  const makeFakeDoWs = () => {
+    const ws = {
+      sent: [],
+      closed: null,
+      send(raw) { ws.sent.push(JSON.parse(String(raw))); },
+      close(code, reason) { ws.closed = { code, reason }; }
+    };
+    return ws;
+  };
+  const prevWebSocketPair = globalThis.WebSocketPair;
+  let lastPair = null;
+  globalThis.WebSocketPair = class FakeWebSocketPair {
+    constructor() {
+      const client = makeFakeDoWs();
+      const server = makeFakeDoWs();
+      lastPair = { client, server };
+      return [client, server];
+    }
+  };
+  t.after(() => {
+    if (prevWebSocketPair === undefined) delete globalThis.WebSocketPair;
+    else globalThis.WebSocketPair = prevWebSocketPair;
+  });
+
+  const sql = {
+    exec(query, ...params) {
+      const trimmed = String(query).trim();
+      if (params.length === 0 && /^(CREATE|PRAGMA|ALTER|BEGIN|COMMIT|ROLLBACK)/i.test(trimmed)) {
+        db.exec(trimmed);
+        return { toArray: () => [], one: () => undefined };
+      }
+      const stmt = db.prepare(trimmed);
+      if (/^(SELECT|WITH)\b/i.test(trimmed)) {
+        const rows = stmt.all(...params);
+        return { toArray: () => rows, one: () => rows[0] };
+      }
+      stmt.run(...params);
+      return { toArray: () => [], one: () => undefined };
+    }
+  };
+  const doCtx = {
+    storage: { sql },
+    blockConcurrencyWhile(fn) { return fn(); },
+    acceptWebSocket(ws, tags = []) { accepted.set(ws, [...tags]); },
+    getWebSockets(tag) {
+      const out = [];
+      for (const [ws, tags] of accepted.entries()) {
+        if (!tag || tags.includes(tag)) out.push(ws);
+      }
+      return out;
+    },
+    getTags(ws) { return accepted.get(ws) ?? []; }
+  };
+
+  const doMaster = generateRelayToken();
+  const doInst = new FleetRelayDO(doCtx, { RELAY_TOKEN: doMaster });
+
+  const doCreateClaimApprove = async (deviceId, role) => {
+    const tkt = await (await doInst.fetch(new Request("https://relay.example.com/api/pair/create", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${doMaster}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ttlMs: 30_000 })
+    }))).json();
+    const clm = await (await doInst.fetch(new Request("https://relay.example.com/api/pair/claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.9" },
+      body: JSON.stringify({ pairCode: tkt.pairCode, deviceId, deviceName: deviceId, role, platform: "linux" })
+    }))).json();
+    await doInst.fetch(new Request("https://relay.example.com/api/pair/approve", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${doMaster}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ pairId: tkt.pairId })
+    }));
+    return { pairId: tkt.pairId, claimSecret: clm.claimSecret };
+  };
+
+  // B1) Cloud DO 已批准票据超时后过期且清空 pending_device_token / pending_approval_secret
+  const doExp = await doCreateClaimApprove("do-exp-node", "node");
+  const realNow = Date.now();
+  const nowMock = t.mock.method(Date, "now", () => realNow + 120_000);
+  const doExpSt = await (await doInst.fetch(new Request(
+    `https://relay.example.com/api/pair/status?pairId=${encodeURIComponent(doExp.pairId)}&deviceId=do-exp-node`,
+    { headers: { "X-Equaxis-Claim-Secret": doExp.claimSecret } }
+  ))).json();
+  nowMock.mock.restore();
+  assert.equal(doExpSt.status, "expired");
+  assert.equal(doExpSt.deviceToken, undefined);
+  assert.equal(doExpSt.approvalSecret, undefined);
+  const expRow = db.prepare("SELECT pending_device_token, pending_approval_secret FROM pairings WHERE pair_id = ?").get(doExp.pairId);
+  assert.equal(expRow.pending_device_token, null);
+  assert.equal(expRow.pending_approval_secret, null);
+
+  // B2) Cloud DO 消费前吊销设备，立刻擦除票据暂存凭据并拒发
+  const doRev = await doCreateClaimApprove("do-rev-node", "node");
+  await doInst.fetch(new Request("https://relay.example.com/api/devices/revoke", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${doMaster}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ deviceId: "do-rev-node" })
+  }));
+  const doRevSt = await (await doInst.fetch(new Request(
+    `https://relay.example.com/api/pair/status?pairId=${encodeURIComponent(doRev.pairId)}&deviceId=do-rev-node`,
+    { headers: { "X-Equaxis-Claim-Secret": doRev.claimSecret } }
+  ))).json();
+  assert.equal(doRevSt.deviceToken, undefined);
+  assert.equal(doRevSt.approvalSecret, undefined);
+  assert.notEqual(doRevSt.status, "approved");
+
+  // B3) Cloud DO 同节点离线队列载荷冲突拒收 + requestDeviceId WSS 回退单播路由
+  const doPairConsume = async (deviceId, role) => {
+    const info = await doCreateClaimApprove(deviceId, role);
+    return (await (await doInst.fetch(new Request(
+      `https://relay.example.com/api/pair/status?pairId=${encodeURIComponent(info.pairId)}&deviceId=${encodeURIComponent(deviceId)}`,
+      { headers: { "X-Equaxis-Claim-Secret": info.claimSecret } }
+    ))).json()).deviceToken;
+  };
+  const doNodeTok = await doPairConsume("do-node-1", "node");
+  const doCliATok = await doPairConsume("do-cli-a", "client");
+  const doCliBTok = await doPairConsume("do-cli-b", "client");
+
+  const attachDo = async (urlPath) => {
+    lastPair = null;
+    try {
+      await doInst.fetch(new Request(`https://relay.example.com${urlPath}`, { headers: { Upgrade: "websocket" } }));
+    } catch (err) {
+      if (!(err instanceof RangeError)) throw err;
+    }
+    return lastPair.server;
+  };
+  const doNodeWs = await attachDo(`/ws/node?nodeId=do-node-1&token=${encodeURIComponent(doNodeTok)}`);
+  const doCliAWs = await attachDo(`/ws/client?token=${encodeURIComponent(doCliATok)}`);
+  const doCliBWs = await attachDo(`/ws/client?token=${encodeURIComponent(doCliBTok)}`);
+
+  // 节点发带 requestDeviceId 的大帧回退结果，仅路由给 do-cli-a，不泄露给 do-cli-b
+  const beforeA = doCliAWs.sent.length;
+  const beforeB = doCliBWs.sent.length;
+  await doInst.webSocketMessage(doNodeWs, JSON.stringify({
+    type: "cmd_result",
+    cmdId: "do-fb-1",
+    action: "get_models",
+    requestDeviceId: "do-cli-a",
+    ok: true,
+    data: { marker: "only-a" }
+  }));
+  assert.equal(doCliAWs.sent.slice(beforeA).some((m) => m.cmdId === "do-fb-1" && m.data?.marker === "only-a"), true);
+  assert.equal(doCliBWs.sent.slice(beforeB).some((m) => m.cmdId === "do-fb-1"), false);
+
+  // 同节点离线队列载荷冲突拒收
+  accepted.delete(doNodeWs);
+  await doInst.webSocketMessage(doCliAWs, JSON.stringify({
+    type: "client_cmd",
+    cmdId: "do-oq-1",
+    nodeId: "do-node-1",
+    action: "dispatch_task",
+    payload: { prompt: "DO Task A", cwd: "/a" }
+  }));
+  const beforeDoDup = doCliAWs.sent.length;
+  await doInst.webSocketMessage(doCliAWs, JSON.stringify({
+    type: "client_cmd",
+    cmdId: "do-oq-1",
+    nodeId: "do-node-1",
+    action: "dispatch_task",
+    payload: { cwd: "/a", prompt: "DO Task A" }
+  }));
+  assert.equal(doCliAWs.sent.slice(beforeDoDup).find((m) => m.type === "cmd_result" && m.cmdId === "do-oq-1")?.ok, true);
+
+  const beforeDoConflict = doCliAWs.sent.length;
+  await doInst.webSocketMessage(doCliAWs, JSON.stringify({
+    type: "client_cmd",
+    cmdId: "do-oq-1",
+    nodeId: "do-node-1",
+    action: "dispatch_task",
+    payload: { prompt: "DO Task B CONFLICT", cwd: "/a" }
+  }));
+  const doConflictMsg = doCliAWs.sent.slice(beforeDoConflict).find((m) => m.type === "cmd_result" && m.cmdId === "do-oq-1");
+  assert.equal(doConflictMsg?.ok, false);
+  assert.equal(doConflictMsg?.error, "cmd_id_conflict");
+  assert.equal(doCliAWs.sent.slice(beforeDoConflict).some((m) => m.type === "dispatch_ack" && m.cmdId === "do-oq-1"), false);
+});

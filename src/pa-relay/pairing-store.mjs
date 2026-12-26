@@ -51,9 +51,14 @@ export function createLocalPairingStore({
     let changed = false;
     for (const p of pairings.values()) {
       const exp = Date.parse(p.expiresAt);
-      if ((p.status === "open" || p.status === "pending_approval") && Number.isFinite(exp) && nowMs > exp) {
+      if (
+        (p.status === "open" || p.status === "pending_approval" || p.status === "approved") &&
+        Number.isFinite(exp) &&
+        nowMs > exp
+      ) {
         p.status = "expired";
         delete p.pendingDeviceToken;
+        delete p.pendingApprovalSecret;
         changed = true;
       }
       if (nowMs - Date.parse(p.createdAt) > 24 * 3600_000) {
@@ -291,6 +296,7 @@ export function createLocalPairingStore({
     }
     target.status = "rejected";
     target.pendingDeviceToken = null;
+    target.pendingApprovalSecret = null;
     onChanged();
     return { ok: true, pairId: target.pairId, status: "rejected" };
   };
@@ -315,6 +321,14 @@ export function createLocalPairingStore({
     if (target.status === "approved" && target.pendingDeviceToken && target.claim) {
       if (!cleanDeviceId || cleanDeviceId !== target.claim.deviceId) {
         return { ok: false, statusCode: 403, error: "device_id_required" };
+      }
+      const existingDevice = devices.get(target.claim.deviceId);
+      if (existingDevice?.revokedAt) {
+        target.status = "rejected";
+        target.pendingDeviceToken = null;
+        target.pendingApprovalSecret = null;
+        onChanged();
+        return { ok: false, statusCode: 403, error: "device_revoked" };
       }
       const deviceToken = target.pendingDeviceToken;
       const approvalSecret = target.pendingApprovalSecret || null;
@@ -346,6 +360,16 @@ export function createLocalPairingStore({
     const rec = devices.get(cleanId);
     if (!rec) return { ok: false, statusCode: 404, error: "device_not_found" };
     rec.revokedAt = new Date().toISOString();
+    for (const p of pairings.values()) {
+      if (
+        p.claim?.deviceId === cleanId &&
+        (p.status === "approved" || p.status === "pending_approval")
+      ) {
+        p.status = "rejected";
+        p.pendingDeviceToken = null;
+        p.pendingApprovalSecret = null;
+      }
+    }
     onChanged();
     return { ok: true, deviceId: cleanId, revokedAt: rec.revokedAt };
   };

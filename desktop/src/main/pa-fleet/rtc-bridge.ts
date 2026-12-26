@@ -264,7 +264,7 @@ export class PaRtcBridge {
         frame.payload && typeof frame.payload === "object"
           ? (frame.payload as Record<string, unknown>)
           : {},
-      requestClientId: peerDeviceId
+      requestDeviceId: peerDeviceId
     });
     return { ok: true };
   }
