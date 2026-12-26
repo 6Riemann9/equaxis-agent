@@ -10,6 +10,7 @@ import { clearComposerUiState } from "../../lib/composer-ui-state";
 import { collectOpenSessionIds } from "../../lib/split-layout";
 import {
   computeTrimmedWindowMeta,
+  DEFAULT_MAX_CACHED_SESSIONS,
   DEFAULT_MAX_MESSAGES_PER_SESSION,
   DEFAULT_OLDER_MESSAGES_PAGE_SIZE,
   mergeOlderMessagesWindow,
@@ -19,6 +20,7 @@ import {
   trimSessionToolCards,
   type SessionMessageWindowMeta
 } from "../session-retention";
+import type { RecoveryStatus } from "../window-queue-recovery";
 import type { DesktopSliceCreator, DesktopStoreState, SessionSlice } from "./types";
 import { syncSessionReviewComments } from "./session/review-comments-actions";
 
@@ -52,13 +54,18 @@ function omitEvictedWindowMeta(
   return removed ? next : source;
 }
 
-/** 将单个缓冲增量合并到消息数组副本中 */
-export function applyDeltaOpToMessages(
-  prevMessages: readonly ChatMessage[],
-  op: BufferedDeltaOp
-): ChatMessage[] {
-  const nextMessages = [...prevMessages];
-  const idx = nextMessages.findIndex((m) => m.id === op.messageId);
+function findMessageIndexReverse(
+  messages: readonly ChatMessage[],
+  messageId: string
+): number {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].id === messageId) return i;
+  }
+  return -1;
+}
+
+function applyDeltaOpInPlace(nextMessages: ChatMessage[], op: BufferedDeltaOp): void {
+  const idx = findMessageIndexReverse(nextMessages, op.messageId);
 
   if (idx === -1) {
     if (op.textDelta || op.thinkingDelta) {
@@ -71,7 +78,7 @@ export function applyDeltaOpToMessages(
         streaming: true
       });
     }
-    return nextMessages;
+    return;
   }
 
   const target = nextMessages[idx];
@@ -96,8 +103,137 @@ export function applyDeltaOpToMessages(
     ...(nextTools !== target.tools ? { tools: nextTools } : {}),
     ...(op.textDelta || op.thinkingDelta ? { streaming: true } : {})
   };
+}
 
+/** 将单个缓冲增量合并到消息数组副本中（倒序查找流式尾部消息，避免 400 条会话 O(N) 扫描） */
+export function applyDeltaOpToMessages(
+  prevMessages: readonly ChatMessage[],
+  op: BufferedDeltaOp
+): ChatMessage[] {
+  const nextMessages = [...prevMessages];
+  applyDeltaOpInPlace(nextMessages, op);
   return nextMessages;
+}
+
+function buildExtraSessionCachesInput(
+  state: DesktopStoreState
+): Record<string, Record<string, unknown>> {
+  const extra: Record<string, Record<string, unknown>> = {};
+  if (state.composerAttachmentsBySession) {
+    extra.composerAttachmentsBySession = state.composerAttachmentsBySession;
+  }
+  if (state.reviewCommentsBySession) {
+    extra.reviewCommentsBySession = state.reviewCommentsBySession;
+  }
+  if (state.queueEditDraftsBySession) {
+    extra.queueEditDraftsBySession = state.queueEditDraftsBySession;
+  }
+  if (state.taskGraphsBySession) {
+    extra.taskGraphsBySession = state.taskGraphsBySession;
+  }
+  if (state.modelBySession) {
+    extra.modelBySession = state.modelBySession;
+  }
+  if (state.thinkingLevelBySession) {
+    extra.thinkingLevelBySession = state.thinkingLevelBySession;
+  }
+  if (state.queueRecoveryStatus) {
+    extra.queueRecoveryStatus = state.queueRecoveryStatus;
+  }
+  return extra;
+}
+
+function collectExtraCacheDiff(
+  state: DesktopStoreState,
+  pruned: ReturnType<typeof pruneSessionCaches>
+): Partial<
+  Pick<
+    CommittedSessionCacheResult,
+    | "composerDraftsBySession"
+    | "composerAttachmentsBySession"
+    | "reviewCommentsBySession"
+    | "queueEditDraftsBySession"
+    | "taskGraphsBySession"
+    | "modelBySession"
+    | "thinkingLevelBySession"
+    | "queueRecoveryStatus"
+  >
+> {
+  const nextDrafts = pruned.draftsBySession;
+  const nextAtts = pruned.extraCaches?.composerAttachmentsBySession as
+    | Record<string, ComposerAttachment[]>
+    | undefined;
+  const nextReviewComments = pruned.extraCaches?.reviewCommentsBySession as
+    | Record<string, InlineReviewComment[]>
+    | undefined;
+  const nextQueueEditDrafts = pruned.extraCaches?.queueEditDraftsBySession as
+    | Record<string, Record<string, string>>
+    | undefined;
+  const nextGraphs = pruned.extraCaches?.taskGraphsBySession as
+    | Record<string, SessionTaskGraph>
+    | undefined;
+  const nextModels = pruned.extraCaches?.modelBySession as
+    | Record<string, { provider: string; id: string }>
+    | undefined;
+  const nextThinking = pruned.extraCaches?.thinkingLevelBySession as
+    | Record<string, string>
+    | undefined;
+  const nextRecovery = pruned.extraCaches?.queueRecoveryStatus as
+    | Record<string, RecoveryStatus>
+    | undefined;
+
+  return {
+    ...(nextDrafts && nextDrafts !== state.composerDraftsBySession
+      ? { composerDraftsBySession: nextDrafts }
+      : {}),
+    ...(nextAtts && nextAtts !== state.composerAttachmentsBySession
+      ? { composerAttachmentsBySession: nextAtts }
+      : {}),
+    ...(nextReviewComments && nextReviewComments !== state.reviewCommentsBySession
+      ? { reviewCommentsBySession: nextReviewComments }
+      : {}),
+    ...(nextQueueEditDrafts && nextQueueEditDrafts !== state.queueEditDraftsBySession
+      ? { queueEditDraftsBySession: nextQueueEditDrafts }
+      : {}),
+    ...(nextGraphs && nextGraphs !== state.taskGraphsBySession
+      ? { taskGraphsBySession: nextGraphs }
+      : {}),
+    ...(nextModels && nextModels !== state.modelBySession
+      ? { modelBySession: nextModels }
+      : {}),
+    ...(nextThinking && nextThinking !== state.thinkingLevelBySession
+      ? { thinkingLevelBySession: nextThinking }
+      : {}),
+    ...(nextRecovery && nextRecovery !== state.queueRecoveryStatus
+      ? { queueRecoveryStatus: nextRecovery }
+      : {})
+  };
+}
+
+function exceedsSessionCacheCount(
+  messagesBySession: Record<string, ChatMessage[]>,
+  draftsBySession: Record<string, string> | undefined,
+  extraCaches: Record<string, Record<string, unknown>>,
+  maxSessions: number
+): boolean {
+  const seen = new Set<string>();
+  for (const key of Object.keys(messagesBySession)) {
+    seen.add(key);
+    if (seen.size > maxSessions) return true;
+  }
+  if (draftsBySession) {
+    for (const key of Object.keys(draftsBySession)) {
+      seen.add(key);
+      if (seen.size > maxSessions) return true;
+    }
+  }
+  for (const cacheMap of Object.values(extraCaches)) {
+    for (const key of Object.keys(cacheMap)) {
+      seen.add(key);
+      if (seen.size > maxSessions) return true;
+    }
+  }
+  return false;
 }
 
 /** 将会话 ID 幂等加入流式运行中集合 */
@@ -132,44 +268,75 @@ export function commitBufferedDeltaBatch(
   sessionAccessOrder: string[];
   streamingSessionIds: string[];
   messageWindowBySession: Record<string, SessionMessageWindowMeta>;
+  composerDraftsBySession?: Record<string, string>;
+  composerAttachmentsBySession?: Record<string, ComposerAttachment[]>;
+  reviewCommentsBySession?: Record<string, InlineReviewComment[]>;
+  queueEditDraftsBySession?: Record<string, Record<string, string>>;
+  taskGraphsBySession?: Record<string, SessionTaskGraph>;
+  modelBySession?: Record<string, { provider: string; id: string }>;
+  thinkingLevelBySession?: Record<string, string>;
+  queueRecoveryStatus?: Record<string, RecoveryStatus>;
 } {
   const nextMessagesBySession = { ...state.messagesBySession };
-  const nextMessageWindowBySession: Record<string, SessionMessageWindowMeta> = {
-    ...(state.messageWindowBySession ?? {})
-  };
+  const prevWindowBySession: Record<string, SessionMessageWindowMeta> =
+    state.messageWindowBySession ?? {};
+  let nextMessageWindowBySession: Record<string, SessionMessageWindowMeta> = prevWindowBySession;
+  let windowCloned = false;
   let nextAccessOrder = state.sessionAccessOrder;
   let nextStreamingIds = state.streamingSessionIds;
+  let introducedNewSession = false;
 
   for (const [sid, sessionOps] of opsBySession.entries()) {
-    let msgs: ChatMessage[] = nextMessagesBySession[sid] ?? [];
+    const hadPrev = Object.prototype.hasOwnProperty.call(state.messagesBySession, sid);
+    if (!hadPrev) introducedNewSession = true;
+    const msgs: ChatMessage[] = [...(nextMessagesBySession[sid] ?? [])];
     for (const op of sessionOps) {
-      msgs = applyDeltaOpToMessages(msgs, op);
+      applyDeltaOpInPlace(msgs, op);
     }
     const trimmed = trimSessionToolCards(trimSessionMessages(msgs));
     nextMessagesBySession[sid] = trimmed;
-    nextMessageWindowBySession[sid] = computeTrimmedWindowMeta({
+    const prevMeta = prevWindowBySession[sid];
+    const nextMeta = computeTrimmedWindowMeta({
       rawLength: msgs.length,
       keptLength: trimmed.length,
-      prevMeta: nextMessageWindowBySession[sid],
+      prevMeta,
       mode: "append"
     });
+    if (nextMeta !== prevMeta) {
+      if (!windowCloned) {
+        nextMessageWindowBySession = { ...prevWindowBySession };
+        windowCloned = true;
+      }
+      nextMessageWindowBySession[sid] = nextMeta;
+    }
     nextStreamingIds = addStreamingId(nextStreamingIds, sid);
     nextAccessOrder = touchSessionAccess(nextAccessOrder, sid);
   }
 
-  const extraCachesInput: Record<string, Record<string, unknown>> = {};
-  if (state.composerAttachmentsBySession) {
-    extraCachesInput.composerAttachmentsBySession = state.composerAttachmentsBySession;
+  const extraCachesInput = buildExtraSessionCachesInput(state);
+  // 流式增量快路径：若本次未引入新会话、缓存会话总数未超上限且其余会话未超单会话消息上限，
+  // 则无需每 24ms 全量重扫 11 个未改动会话的 400 条消息与 200 张工具卡片。
+  const needsFullPrune =
+    introducedNewSession ||
+    exceedsSessionCacheCount(
+      nextMessagesBySession,
+      state.composerDraftsBySession,
+      extraCachesInput,
+      DEFAULT_MAX_CACHED_SESSIONS
+    ) ||
+    Object.entries(nextMessagesBySession).some(
+      ([sid, list]) => !opsBySession.has(sid) && list.length > DEFAULT_MAX_MESSAGES_PER_SESSION
+    );
+
+  if (!needsFullPrune) {
+    return {
+      messagesBySession: nextMessagesBySession,
+      sessionAccessOrder: nextAccessOrder,
+      streamingSessionIds: nextStreamingIds,
+      messageWindowBySession: nextMessageWindowBySession
+    };
   }
-  if (state.reviewCommentsBySession) {
-    extraCachesInput.reviewCommentsBySession = state.reviewCommentsBySession;
-  }
-  if (state.queueEditDraftsBySession) {
-    extraCachesInput.queueEditDraftsBySession = state.queueEditDraftsBySession;
-  }
-  if (state.taskGraphsBySession) {
-    extraCachesInput.taskGraphsBySession = state.taskGraphsBySession;
-  }
+
   const openExemptIds = [
     ...collectOpenSessionIds(state.paneLayout),
     ...collectOpenSessionIds(state.chatPaneLayout),
@@ -187,19 +354,6 @@ export function commitBufferedDeltaBatch(
     ...(Object.keys(extraCachesInput).length > 0 ? { extraCaches: extraCachesInput } : {})
   });
 
-  const nextDrafts = pruned.draftsBySession;
-  const nextAtts = pruned.extraCaches?.composerAttachmentsBySession as
-    | Record<string, ComposerAttachment[]>
-    | undefined;
-  const nextReviewComments = pruned.extraCaches?.reviewCommentsBySession as
-    | Record<string, InlineReviewComment[]>
-    | undefined;
-  const nextQueueEditDrafts = pruned.extraCaches?.queueEditDraftsBySession as
-    | Record<string, Record<string, string>>
-    | undefined;
-  const nextGraphs = pruned.extraCaches?.taskGraphsBySession as
-    | Record<string, SessionTaskGraph>
-    | undefined;
   for (const evictedId of pruned.evictedSessionIds) {
     clearComposerUiState(evictedId);
   }
@@ -212,21 +366,7 @@ export function commitBufferedDeltaBatch(
       nextMessageWindowBySession,
       pruned.evictedSessionIds
     ),
-    ...(nextDrafts && nextDrafts !== state.composerDraftsBySession
-      ? { composerDraftsBySession: nextDrafts }
-      : {}),
-    ...(nextAtts && nextAtts !== state.composerAttachmentsBySession
-      ? { composerAttachmentsBySession: nextAtts }
-      : {}),
-    ...(nextReviewComments && nextReviewComments !== state.reviewCommentsBySession
-      ? { reviewCommentsBySession: nextReviewComments }
-      : {}),
-    ...(nextQueueEditDrafts && nextQueueEditDrafts !== state.queueEditDraftsBySession
-      ? { queueEditDraftsBySession: nextQueueEditDrafts }
-      : {}),
-    ...(nextGraphs && nextGraphs !== state.taskGraphsBySession
-      ? { taskGraphsBySession: nextGraphs }
-      : {})
+    ...collectExtraCacheDiff(state, pruned)
   };
 }
 
@@ -240,6 +380,9 @@ export interface CommittedSessionCacheResult {
   reviewCommentsBySession?: Record<string, InlineReviewComment[]>;
   queueEditDraftsBySession?: Record<string, Record<string, string>>;
   taskGraphsBySession?: Record<string, SessionTaskGraph>;
+  modelBySession?: Record<string, { provider: string; id: string }>;
+  thinkingLevelBySession?: Record<string, string>;
+  queueRecoveryStatus?: Record<string, RecoveryStatus>;
 }
 
 /** 提取 commitSessionCacheUpdate 中因 LRU 淘汰而发生变化的所有派生缓存字段 */
@@ -253,6 +396,9 @@ export function pickPrunedExtraCaches(
     | "reviewCommentsBySession"
     | "queueEditDraftsBySession"
     | "taskGraphsBySession"
+    | "modelBySession"
+    | "thinkingLevelBySession"
+    | "queueRecoveryStatus"
   >
 > {
   return {
@@ -266,7 +412,10 @@ export function pickPrunedExtraCaches(
     ...(cache.queueEditDraftsBySession
       ? { queueEditDraftsBySession: cache.queueEditDraftsBySession }
       : {}),
-    ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {})
+    ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {}),
+    ...(cache.modelBySession ? { modelBySession: cache.modelBySession } : {}),
+    ...(cache.thinkingLevelBySession ? { thinkingLevelBySession: cache.thinkingLevelBySession } : {}),
+    ...(cache.queueRecoveryStatus ? { queueRecoveryStatus: cache.queueRecoveryStatus } : {})
   };
 }
 
@@ -320,6 +469,9 @@ export function commitSessionSwitchWithComposerCaches(params: {
     reviewCommentsBySession: resolvedReviewComments,
     ...(cache.queueEditDraftsBySession ? { queueEditDraftsBySession: cache.queueEditDraftsBySession } : {}),
     ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {}),
+    ...(cache.modelBySession ? { modelBySession: cache.modelBySession } : {}),
+    ...(cache.thinkingLevelBySession ? { thinkingLevelBySession: cache.thinkingLevelBySession } : {}),
+    ...(cache.queueRecoveryStatus ? { queueRecoveryStatus: cache.queueRecoveryStatus } : {}),
     messagesBySession: cache.messagesBySession,
     sessionAccessOrder: cache.sessionAccessOrder,
     messageWindowBySession: cache.messageWindowBySession
@@ -380,10 +532,12 @@ export function commitSessionCacheUpdate(params: {
         prevMeta: nextMessageWindowBySession[params.sessionId],
         mode: params.windowMode ?? "replace"
       });
-      nextMessageWindowBySession = {
-        ...nextMessageWindowBySession,
-        [params.sessionId]: computedMeta
-      };
+      if (computedMeta !== nextMessageWindowBySession[params.sessionId]) {
+        nextMessageWindowBySession = {
+          ...nextMessageWindowBySession,
+          [params.sessionId]: computedMeta
+        };
+      }
     }
   } else if (params.messageWindowOverride !== undefined) {
     nextMessageWindowBySession = {
@@ -405,19 +559,7 @@ export function commitSessionCacheUpdate(params: {
     };
   }
 
-  const extraCachesInput: Record<string, Record<string, unknown>> = {};
-  if (params.state.composerAttachmentsBySession) {
-    extraCachesInput.composerAttachmentsBySession = params.state.composerAttachmentsBySession;
-  }
-  if (params.state.reviewCommentsBySession) {
-    extraCachesInput.reviewCommentsBySession = params.state.reviewCommentsBySession;
-  }
-  if (params.state.queueEditDraftsBySession) {
-    extraCachesInput.queueEditDraftsBySession = params.state.queueEditDraftsBySession;
-  }
-  if (params.state.taskGraphsBySession) {
-    extraCachesInput.taskGraphsBySession = params.state.taskGraphsBySession;
-  }
+  const extraCachesInput = buildExtraSessionCachesInput(params.state);
   const openExemptIds = [
     ...collectOpenSessionIds(params.state.paneLayout),
     ...collectOpenSessionIds(params.state.chatPaneLayout),
@@ -439,19 +581,6 @@ export function commitSessionCacheUpdate(params: {
     ...(Object.keys(extraCachesInput).length > 0 ? { extraCaches: extraCachesInput } : {})
   });
 
-  const nextDrafts = pruned.draftsBySession;
-  const nextAtts = pruned.extraCaches?.composerAttachmentsBySession as
-    | Record<string, ComposerAttachment[]>
-    | undefined;
-  const nextReviewComments = pruned.extraCaches?.reviewCommentsBySession as
-    | Record<string, InlineReviewComment[]>
-    | undefined;
-  const nextQueueEditDrafts = pruned.extraCaches?.queueEditDraftsBySession as
-    | Record<string, Record<string, string>>
-    | undefined;
-  const nextGraphs = pruned.extraCaches?.taskGraphsBySession as
-    | Record<string, SessionTaskGraph>
-    | undefined;
   for (const evictedId of pruned.evictedSessionIds) {
     clearComposerUiState(evictedId);
   }
@@ -463,21 +592,7 @@ export function commitSessionCacheUpdate(params: {
       nextMessageWindowBySession,
       pruned.evictedSessionIds
     ),
-    ...(nextDrafts && nextDrafts !== params.state.composerDraftsBySession
-      ? { composerDraftsBySession: nextDrafts }
-      : {}),
-    ...(nextAtts && nextAtts !== params.state.composerAttachmentsBySession
-      ? { composerAttachmentsBySession: nextAtts }
-      : {}),
-    ...(nextReviewComments && nextReviewComments !== params.state.reviewCommentsBySession
-      ? { reviewCommentsBySession: nextReviewComments }
-      : {}),
-    ...(nextQueueEditDrafts && nextQueueEditDrafts !== params.state.queueEditDraftsBySession
-      ? { queueEditDraftsBySession: nextQueueEditDrafts }
-      : {}),
-    ...(nextGraphs && nextGraphs !== params.state.taskGraphsBySession
-      ? { taskGraphsBySession: nextGraphs }
-      : {})
+    ...collectExtraCacheDiff(params.state, pruned)
   };
 }
 
