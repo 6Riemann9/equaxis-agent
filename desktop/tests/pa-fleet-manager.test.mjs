@@ -5069,4 +5069,45 @@ test("DesktopPrewarmManager Redline #18 与隔离环境：拒绝预热 zen/bypas
     permissionMode: "default"
   });
   assert.equal(dispAfterCfgChange.warmHit, false, "isolated paHomeDir config.json change must invalidate prewarm fingerprint");
+
+  // 4) 兄弟审计：PaFleetManager 脱敏器在深度 > 8 与循环引用对象下不得 fail-open 泄漏密钥或崩溃
+  const deepLeakSecret = "sk-ant-api03-deepsecret1234567890abcdefghijklmnop";
+  const circ = { label: `outer-${deepLeakSecret}` };
+  circ.self = circ;
+  const deepPayload = { l1: { l2: { l3: { l4: { l5: { l6: { l7: { l8: { l9: { l10: deepLeakSecret, circ } } } } } } } } } };
+  const deepHarnessSockets = [];
+  const deepHarness = makeStep2WsHarness({
+    workDir,
+    paHomeDir: paHome,
+    piAgentHomeDir: paHome,
+    sockets: deepHarnessSockets
+  });
+  const deepMgr = new PaFleetManager({
+    repoRoot,
+    host: deepHarness.host,
+    paHomeDir: paHome,
+    piAgentHomeDir: paHome,
+    coalesceMs: 10,
+    snapshotIntervalMs: 60_000,
+    wsFactory: (url) => new deepHarness.FakeStep2Ws(url)
+  });
+  t.after(() => deepMgr.dispose());
+  const deepConnP = deepMgr.connectNode({
+    relayUrl: "http://127.0.0.1:30198",
+    token: "eqdv_deep_tok_12345",
+    nodeName: "deep-node"
+  });
+  await waitFor(() => deepHarnessSockets.length > 0, 1000, "deep socket");
+  deepHarnessSockets[0].emitOpen();
+  await deepConnP;
+  deepHarness.getAgentListener()?.({
+    type: "tool_end",
+    sessionId: "s-deep",
+    toolCallId: "tc-deep",
+    result: deepPayload,
+    extraCircular: circ
+  });
+  await waitFor(() => deepHarnessSockets[0].sent.some((f) => f.type === "node_events"), 1500, "deep node_events");
+  const serializedDeep = JSON.stringify(deepHarnessSockets[0].sent);
+  assert.equal(serializedDeep.includes(deepLeakSecret), false, "scrubValueSecrets must not fail-open past depth 8 or crash on circular refs");
 });

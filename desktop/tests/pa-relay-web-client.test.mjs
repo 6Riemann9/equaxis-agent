@@ -689,7 +689,247 @@ test("PaRelayWebClient PA-08 断线重连自动 resume_session 补帧、snapshot
     });
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(events.some((e) => e.type === "state_changed"), true, "snapshotRequired must trigger state_changed refresh");
+
+    // 场景 2：客户端先于桌面节点重连（首帧 fleet_state 节点仍离线，次帧节点上线）+ WS 在线期间节点闪断复连
+    ws3.triggerFrame({
+      type: "node_events",
+      nodeId: "node-r1",
+      events: [{ type: "text_delta", sessionId: "s-delayed", streamId: "st-d1", seq: 5, delta: "before-node-drop" }]
+    });
+    ws3.triggerClose(1006, "Both dropped");
+    client.connectWs();
+    const ws4 = sockets[3];
+    ws4.triggerOpen();
+    events.length = 0;
+
+    // 重连首帧 fleet_state 中 node-r1 尚未上线
+    ws4.triggerFrame({
+      type: "fleet_state",
+      nodes: [
+        {
+          nodeId: "node-r1",
+          name: "Node R1",
+          platform: "win32",
+          online: false,
+          capabilities: ["stream_seq_v1"],
+          projects: [],
+          runningCount: 0,
+          pendingApprovalCount: 0,
+          warmPool: { ready: false, warming: false, hits: 0, misses: 0 },
+          sessions: [],
+          pendingApprovals: []
+        }
+      ],
+      offlineQueue: []
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      ws4.sentFrames.some((f) => f.action === "resume_session"),
+      false,
+      "must not send resume_session while target node is still offline"
+    );
+
+    // 次帧 fleet_state 节点上线后必须补发 resume_session
+    ws4.triggerFrame({
+      type: "fleet_state",
+      nodes: [
+        {
+          nodeId: "node-r1",
+          name: "Node R1",
+          platform: "win32",
+          online: true,
+          capabilities: ["stream_seq_v1"],
+          projects: [],
+          runningCount: 1,
+          pendingApprovalCount: 0,
+          warmPool: { ready: false, warming: false, hits: 0, misses: 0 },
+          sessions: [],
+          pendingApprovals: []
+        }
+      ],
+      offlineQueue: []
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const delayedResume = ws4.sentFrames.find(
+      (f) => f.action === "resume_session" && f.payload?.sessionId === "s-delayed"
+    );
+    assert.ok(delayedResume, "must send resume_session once delayed node comes back online");
+    assert.equal(delayedResume.payload.lastSeq, 5);
+    ws4.triggerFrame({
+      type: "cmd_result",
+      cmdId: delayedResume.cmdId,
+      nodeId: "node-r1",
+      action: "resume_session",
+      ok: true,
+      data: {
+        sessionId: "s-delayed",
+        streamId: "st-d1",
+        snapshotRequired: false,
+        lastSeq: 6,
+        events: [{ type: "text_delta", sessionId: "s-delayed", streamId: "st-d1", seq: 6, delta: "recovered-after-node-online" }]
+      }
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(
+      events.filter((e) => e.type === "node_events").flatMap((e) => e.events).map((e) => e.delta),
+      ["recovered-after-node-online"]
+    );
+
+    // WS 不断连但节点闪断 (online: true -> false -> true) 也必须触发 resume_session
+    const beforeFlapSent = ws4.sentFrames.length;
+    ws4.triggerFrame({
+      type: "fleet_state",
+      nodes: [{ nodeId: "node-r1", name: "Node R1", platform: "win32", online: false, capabilities: ["stream_seq_v1"], projects: [], runningCount: 0, pendingApprovalCount: 0, warmPool: { ready: false, warming: false, hits: 0, misses: 0 }, sessions: [], pendingApprovals: [] }],
+      offlineQueue: []
+    });
+    ws4.triggerFrame({
+      type: "fleet_state",
+      nodes: [{ nodeId: "node-r1", name: "Node R1", platform: "win32", online: true, capabilities: ["stream_seq_v1"], projects: [], runningCount: 1, pendingApprovalCount: 0, warmPool: { ready: false, warming: false, hits: 0, misses: 0 }, sessions: [], pendingApprovals: [] }],
+      offlineQueue: []
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    const flapResume = ws4.sentFrames
+      .slice(beforeFlapSent)
+      .find((f) => f.action === "resume_session" && f.payload?.sessionId === "s-delayed");
+    assert.ok(flapResume, "node offline -> online flap while client WS stays open must trigger resume_session");
+    assert.equal(flapResume.payload.lastSeq, 6);
   } finally {
     client.dispose();
   }
+});
+
+test("PaRelayWebClient 真实 Local Relay 端到端：客户端先于节点重连后在节点恢复上线时自动 resume_session 补齐遗漏帧", async (t) => {
+  const os = await import("node:os");
+  const { startLocalPaRelay } = await import(new URL("../../src/pa-relay/local-relay.mjs", import.meta.url).href);
+  const { generateRelayToken } = await import(new URL("../../src/pa-relay/protocol.mjs", import.meta.url).href);
+  const { PaRelayWebClient, PA_WEB_STORAGE_KEYS } = await loadPaRelayClientModule();
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-paweb-resume-real-"));
+  const masterToken = generateRelayToken();
+  const relay = await startLocalPaRelay({
+    host: "127.0.0.1",
+    port: 0,
+    token: masterToken,
+    stateFile: path.join(tmpDir, "relay.json")
+  });
+  const wsBase = relay.baseUrl.replace("http://", "ws://");
+
+  const connectRealNode = async (onResume) => {
+    const ws = new WebSocket(`${wsBase}/ws/node?nodeId=real-node-1&token=${encodeURIComponent(masterToken)}`);
+    ws.addEventListener("message", (evt) => {
+      const f = JSON.parse(String(evt.data));
+      if (f.type === "cmd_dispatch" && f.action === "resume_session") {
+        onResume(ws, f);
+      }
+    });
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve, { once: true });
+      ws.addEventListener("error", reject, { once: true });
+    });
+    ws.send(JSON.stringify({
+      type: "node_hello",
+      nodeId: "real-node-1",
+      name: "Real Node",
+      platform: "win32",
+      capabilities: ["stream_seq_v1"],
+      projects: []
+    }));
+    return ws;
+  };
+
+  let nodeWs = await connectRealNode(() => {});
+  const storage = createMemoryStorage({
+    [PA_WEB_STORAGE_KEYS.token]: masterToken,
+    [PA_WEB_STORAGE_KEYS.activeNodeId]: "real-node-1"
+  });
+  const events = [];
+  const client = new PaRelayWebClient({
+    storage,
+    origin: relay.baseUrl,
+    locationHref: `${relay.baseUrl}/`,
+    webSocketFactory: (url) => new WebSocket(url)
+  });
+  client.api.onPaEvent((ev) => events.push(ev));
+
+  t.after(async () => {
+    client.dispose();
+    try { nodeWs?.close(); } catch { /* catch-ok: 测试清理 */ }
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const waitCond = async (fn, msg, timeoutMs = 4000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const v = fn();
+      if (v) return v;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw new Error(`Timed out: ${msg}`);
+  };
+
+  client.connectWs();
+  await waitCond(
+    () => events.some((e) => e.type === "fleet_state" && e.fleet.nodes.some((n) => n.nodeId === "real-node-1" && n.online)),
+    "initial online fleet_state"
+  );
+
+  // 节点推送初始流式事件 seq=1, 2
+  nodeWs.send(JSON.stringify({
+    type: "node_events",
+    nodeId: "real-node-1",
+    events: [
+      { type: "text_delta", sessionId: "s-real-1", streamId: "st-r1", seq: 1, delta: "hello " },
+      { type: "text_delta", sessionId: "s-real-1", streamId: "st-r1", seq: 2, delta: "world" }
+    ]
+  }));
+  await waitCond(
+    () => events.filter((e) => e.type === "node_events").flatMap((e) => e.events).length >= 2,
+    "initial stream events"
+  );
+
+  // 节点先断开并确认离线，同时客户端也断开后抢先于节点重连
+  nodeWs.close(1000, "node restart");
+  await waitCond(
+    () => {
+      const lastFleet = [...events].reverse().find((e) => e.type === "fleet_state");
+      return lastFleet?.fleet.nodes.some((n) => n.nodeId === "real-node-1" && !n.online);
+    },
+    "node offline before client reconnect"
+  );
+  // 触发客户端异常断连后重连（此时节点仍离线）
+  events.length = 0;
+  client.connectWs();
+  await waitCond(
+    () => events.some((e) => e.type === "fleet_state" && e.fleet.nodes.some((n) => n.nodeId === "real-node-1" && !n.online)),
+    "client reconnected while node still offline"
+  );
+
+  // 现在节点恢复上线，客户端必须自动发 resume_session(lastSeq: 2) 并收到 seq=3 遗漏帧
+  const resumePayloads = [];
+  nodeWs = await connectRealNode((ws, cmd) => {
+    resumePayloads.push(cmd.payload);
+    ws.send(JSON.stringify({
+      type: "cmd_result",
+      cmdId: cmd.cmdId,
+      nodeId: "real-node-1",
+      action: "resume_session",
+      requestClientId: cmd.requestClientId,
+      ok: true,
+      data: {
+        sessionId: "s-real-1",
+        streamId: "st-r1",
+        snapshotRequired: false,
+        lastSeq: 3,
+        events: [{ type: "text_delta", sessionId: "s-real-1", streamId: "st-r1", seq: 3, delta: " recovered!" }]
+      }
+    }));
+  });
+
+  await waitCond(
+    () => events.filter((e) => e.type === "node_events").flatMap((e) => e.events).some((e) => e.delta === " recovered!"),
+    "recovered missed frame after delayed node reconnect"
+  );
+  assert.equal(resumePayloads.length, 1);
+  assert.deepEqual(resumePayloads[0], { sessionId: "s-real-1", streamId: "st-r1", lastSeq: 2 });
 });

@@ -95,7 +95,8 @@ export class PaRelayWebClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private missedPongs = 0;
-  private pendingStreamResume = false;
+  private readonly pendingResumeKeys = new Set<string>();
+  private readonly lastNodeOnline = new Map<string, boolean>();
   private readonly visibilityHandler: (() => void) | null = null;
   private disposed = false;
 
@@ -518,7 +519,8 @@ export class PaRelayWebClient {
 
       if (ev?.code === 1008) {
         this.token = "";
-        this.pendingStreamResume = false;
+        this.pendingResumeKeys.clear();
+        this.lastNodeOnline.clear();
         this.streamCursors.clear();
         this.writeStore(PA_WEB_STORAGE_KEYS.token, "");
         this.authError = "设备授权已失效或被撤销，请重新配对";
@@ -528,8 +530,8 @@ export class PaRelayWebClient {
         return;
       }
 
-      if (this.streamCursors.size > 0) {
-        this.pendingStreamResume = true;
+      for (const key of this.streamCursors.keys()) {
+        this.pendingResumeKeys.add(key);
       }
 
       this.emitUiState();
@@ -561,14 +563,26 @@ export class PaRelayWebClient {
     for (const n of nodes) {
       if (n.online) onlineNodes.set(n.nodeId, n);
     }
-    for (const [key, cursor] of [...this.streamCursors.entries()]) {
+    for (const key of [...this.pendingResumeKeys]) {
+      const cursor = this.streamCursors.get(key);
+      if (!cursor) {
+        this.pendingResumeKeys.delete(key);
+        continue;
+      }
       const sep = key.indexOf("\0");
-      if (sep <= 0) continue;
+      if (sep <= 0) {
+        this.pendingResumeKeys.delete(key);
+        continue;
+      }
       const nodeId = key.slice(0, sep);
       const sessionId = key.slice(sep + 1);
-      if (!sessionId || sessionId === "__node__") continue;
+      if (!sessionId || sessionId === "__node__") {
+        this.pendingResumeKeys.delete(key);
+        continue;
+      }
       const node = onlineNodes.get(nodeId);
       if (!node) continue;
+      this.pendingResumeKeys.delete(key);
       if (
         Array.isArray(node.capabilities) &&
         node.capabilities.length > 0 &&
@@ -649,14 +663,24 @@ export class PaRelayWebClient {
         localStatus: snapshot.localStatus
       });
 
+      for (const n of nodes) {
+        const prevOnline = this.lastNodeOnline.get(n.nodeId);
+        if (prevOnline === false && n.online) {
+          const prefix = `${n.nodeId}\0`;
+          for (const key of this.streamCursors.keys()) {
+            if (key.startsWith(prefix)) this.pendingResumeKeys.add(key);
+          }
+        }
+        this.lastNodeOnline.set(n.nodeId, Boolean(n.online));
+      }
+
       const savedId = this.getSavedNodeId();
       const targetNode =
         nodes.find((n) => n.nodeId === savedId && n.online) ??
         nodes.find((n) => n.online) ??
         null;
       void this.rtc.maybeStart(targetNode, this.connStatus === "open", this.rtcEnabled);
-      if (this.connStatus === "open" && this.pendingStreamResume) {
-        this.pendingStreamResume = false;
+      if (this.connStatus === "open" && this.pendingResumeKeys.size > 0) {
         this.resumeTrackedStreamsAfterReconnect(nodes);
       }
       this.emitUiState();
@@ -906,7 +930,8 @@ export class PaRelayWebClient {
         // catch-ok: 退出登录关闭 WebSocket 忽略异常
       }
     }
-    this.pendingStreamResume = false;
+    this.pendingResumeKeys.clear();
+    this.lastNodeOnline.clear();
     this.streamCursors.clear();
     this.rejectPendingCommands(new Error("Logged out"));
     this.token = "";
@@ -947,7 +972,8 @@ export class PaRelayWebClient {
 
   dispose(): void {
     this.disposed = true;
-    this.pendingStreamResume = false;
+    this.pendingResumeKeys.clear();
+    this.lastNodeOnline.clear();
     if (this.visibilityHandler && typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.visibilityHandler);
     }

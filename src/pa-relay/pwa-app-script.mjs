@@ -104,6 +104,7 @@ function loadIdentityStorage(){
   }
 }
 function clearIdentityState(){
+  closeRtc(true);
   connGen+=1;navGen+=1;
   for(const k of Object.keys(pCmds)){clearTimeout(pCmds[k]?.tmr);delete pCmds[k];}
   for(const bag of [ths,preBuf,diskS,models,synced,liveA,resA,busyA,askD,folds,cMap]){
@@ -458,7 +459,7 @@ async function maybeStartRtc(){
   };
   dc.onclose=()=>{if(rtc===slot)closeRtc(false);};
   dc.onerror=()=>{if(rtc===slot)closeRtc(false);};
-  dc.onmessage=e=>{let d=null;try{d=JSON.parse(e.data);}catch{return;}handleInboundFrame(d);};
+  dc.onmessage=e=>{if(rtc!==slot)return;let d=null;try{d=JSON.parse(e.data);}catch{return;}handleInboundFrame(d);};
   pc.onicecandidate=e=>{
     if(!e.candidate||rtc!==slot||ws?.readyState!==1)return;
     ws.send(JSON.stringify({type:"rtc_signal",connGen:gen,targetDeviceId:targetId,targetNodeId:c.nodeId,signalType:"candidate",payload:e.candidate.toJSON(),expiresAt:Date.now()+25000}));
@@ -754,6 +755,7 @@ function onNodeEv(n,ev){
   }
   if(tp==="message_end"){const m=(ev.messageId&&th.messages.find(x=>x.id===ev.messageId))||[...th.messages].reverse().find(x=>x.role==="assistant"&&x.streaming);if(m){m.streaming=false;m._kS=false;if(ev.aborted)m.aborted=true;if(ev.planPending)m.planPending=true;if(act)patchMsg(m);}return;}
   if(tp==="agent_end"){if(ev.willRetry===true)return;th.isRunning=false;for(const m of th.messages){if(m.streaming){m.streaming=false;m._kS=false;}for(const t of m.tools||[])if(t.status==="running")t.status="done";}if(act){rThread();rTop();rComp();}return;}
+  if(tp==="agent_settled"){th.isRunning=false;for(const m of th.messages){if(m.streaming){m.streaming=false;m._kS=false;}for(const t of m.tools||[])if(t.status==="running")t.status="done";}if(act){rThread();rTop();rComp();}return;}
   if(tp==="approval_requested"&&ev.approval){if(!liveA[n])liveA[n]={};const a={...ev.approval,sessionId:ev.approval.sessionId||sid,_ts:Date.now()};liveA[n][a.id]=a;rTop();rApps();return;}
   if(tp==="approval_resolved"&&ev.id){if(liveA[n])delete liveA[n][ev.id];delete busyA[ev.id];resA[ev.id]=Date.now();rTop();rApps();return;}
   if(tp==="system_notice"&&ev.message&&!String(ev.message).includes("Approval requested")&&!String(ev.message).includes("Sandbox escalation")){th.messages.push({id:"sys_"+Date.now()+"_"+(++seq),role:"system",text:String(ev.message),isError:ev.level==="error",timestamp:Date.now()});if(act)rThread();return;}
@@ -967,7 +969,7 @@ function connectWs(){
       fleet={nodes:f.nodes||[],offlineQueue:f.offlineQueue||[]};
       for(const n of fleet.nodes){
         const lv=liveA[n.nodeId];if(lv){const ids=new Set((n.pendingApprovals||[]).map(x=>x.id));for(const id of Object.keys(lv))if(ids.has(id)||Date.now()-lv[id]._ts>6e3)delete lv[id];}
-        for(const s of n.sessions||[]){const th=ths[n.nodeId+":"+s.sessionId];if(th){th.isRunning=Boolean(s.isRunning);if(!th.isRunning)for(const m of th.messages)if(m.streaming){m.streaming=false;m._kS=false;}}}
+        for(const s of n.sessions||[]){const th=ths[n.nodeId+":"+s.sessionId];if(th){th.isRunning=Boolean(s.isRunning);if(!th.isRunning)for(const m of th.messages){if(m.streaming){m.streaming=false;m._kS=false;}for(const t of m.tools||[])if(t.status==="running")t.status="done";}}}
       }
       rAll();const c=curN();if(c?.online&&!synced[c.nodeId]){synced[c.nodeId]=true;syncNode(c.nodeId);}void maybeStartRtc();return;
     }

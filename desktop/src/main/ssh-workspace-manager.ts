@@ -389,14 +389,15 @@ export class SshWorkspaceManager {
   ): Promise<SshWorkspaceStatus> {
     this.clearReconnectTimers();
     let baseParams = this.lastConnectParams;
+    let switchedTarget: ReturnType<typeof resolveSshConnectTarget> | null = null;
     if (options.host) {
       const validatedHost = validateSshHostAlias(options.host);
       if (!baseParams || baseParams.host !== validatedHost) {
-        const target = resolveSshConnectTarget(
+        // 跨主机切换重连时不得继承上一主机的 remoteDir，且仅在通过重连次数校验后才提交状态变更
+        switchedTarget = resolveSshConnectTarget(
           this.sshConfigFile,
           {
             host: validatedHost,
-            remoteDir: baseParams?.remoteDir,
             connectTimeoutSec: baseParams?.connectTimeoutSec,
             ports: baseParams?.ports,
             installMissing: baseParams?.installMissing,
@@ -404,12 +405,7 @@ export class SshWorkspaceManager {
           },
           this.defaultConnectTimeoutSec
         );
-        this.host = target.host;
-        this.user = target.user;
-        this.port = target.port;
-        this.remoteDir = target.remoteDir;
-        this.lastConnectParams = target.normalizedParams;
-        baseParams = target.normalizedParams;
+        baseParams = switchedTarget.normalizedParams;
       }
     }
     if (!baseParams?.host) {
@@ -425,6 +421,13 @@ export class SshWorkspaceManager {
       this.nextReconnectDelayMs = null;
       this.transitionTo("error", "reconnect_exhausted");
       return this.getStatusSnapshot();
+    }
+    if (switchedTarget) {
+      this.host = switchedTarget.host;
+      this.user = switchedTarget.user;
+      this.port = switchedTarget.port;
+      this.remoteDir = switchedTarget.remoteDir;
+      this.lastConnectParams = switchedTarget.normalizedParams;
     }
 
     const epoch = ++this.operationEpoch;

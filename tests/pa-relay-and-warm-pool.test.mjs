@@ -1210,6 +1210,16 @@ test("CLI uplink 出站全通道脱敏：node_events、node_snapshot 审批摘�
                     apiKey: apiKeyA
                   }
                 }
+              },
+              {
+                cursor: 13,
+                event: {
+                  type: "tool_end",
+                  sessionId: "s-scrub-1",
+                  toolCallId: "tc-deep-1",
+                  // 嵌套 10 层超过 depth 8，验证不会 fail-open 泄漏明文密钥
+                  result: { l1: { l2: { l3: { l4: { l5: { l6: { l7: { l8: { l9: { l10: `deep=${apiKeyA} tok=${nodeToken}` } } } } } } } } } }
+                }
               }
             ]
           })
@@ -1412,6 +1422,27 @@ test("Legacy PWA 真实脚本运行态回归（PA-02 身份隔离/迟到 cmd_res
   };
   const docListeners = new Map();
   const createdSockets = [];
+  const createdDataChannels = [];
+  class FakeRtcPc {
+    createDataChannel() {
+      const dc = {
+        readyState: "open",
+        closed: false,
+        sent: [],
+        onopen: null,
+        onclose: null,
+        onerror: null,
+        onmessage: null,
+        send(raw) { this.sent.push(JSON.parse(String(raw))); },
+        close() { this.readyState = "closed"; this.closed = true; }
+      };
+      createdDataChannels.push(dc);
+      return dc;
+    }
+    async createOffer() { return { type: "offer", sdp: "v=0" }; }
+    async setLocalDescription() {}
+    close() {}
+  }
   class FakeBrowserWs {
     constructor(url) {
       this.url = url;
@@ -1457,6 +1488,7 @@ test("Legacy PWA 真实脚本运行态回归（PA-02 身份隔离/迟到 cmd_res
     clearInterval,
     localStorage,
     WebSocket: FakeBrowserWs,
+    RTCPeerConnection: FakeRtcPc,
     navigator: { platform: "TestPlatform" },
     location: { origin: "http://127.0.0.1:18787", pathname: "/", search: "", hash: "" },
     history: { replaceState() {} },
@@ -1494,9 +1526,13 @@ test("Legacy PWA 真实脚本运行态回归（PA-02 身份隔离/迟到 cmd_res
   wsA.open();
   wsA.emit({
     type: "fleet_state",
-    nodes: [{ nodeId: "node-1", name: "PC1", platform: "win32", online: true, projects: [{ name: "p", path: "/p" }], sessions: [], pendingApprovals: [] }],
+    nodes: [{ nodeId: "node-1", deviceId: "node-1", name: "PC1", platform: "win32", online: true, capabilities: ["rtc_signal_v1"], projects: [{ name: "p", path: "/p" }], sessions: [], pendingApprovals: [] }],
     offlineQueue: [{ id: "oq-1", nodeId: "node-1", payload: { prompt: "hi" }, status: "queued" }]
   });
+  await new Promise((r) => setTimeout(r, 20));
+  const dcA = createdDataChannels[0];
+  assert.ok(dcA, "identity A should initiate WebRTC DataChannel");
+  dcA.onopen?.();
 
   // 2) PA-05: 连续离线排队 32 条消息，第 1 条不得被静默挤掉 (slice(-30) 缺陷)
   wsA.readyState = 3; // 模拟未联网
@@ -1541,10 +1577,28 @@ test("Legacy PWA 真实脚本运行态回归（PA-02 身份隔离/迟到 cmd_res
   }
   assert.equal(getEl("messagesList").innerHTML.includes("is-running"), false, "agent_end must settle running tool cards");
 
-  // 5) PA-02: 退出身份 A 并登录身份 B，不得看到身份 A 的待发/历史，且未知 cmdId 迟到 cmd_result 必须被拒收
-  getEl("btnLogout").onclick();
+  // 4b) agent_settled 也必须收敛 running 工具卡片，且 fleet_state isRunning=false 同样收敛
+  wsA.emit({
+    type: "node_events",
+    nodeId: "node-1",
+    events: [
+      { type: "status", sessionId: "s-settled-1", isRunning: true },
+      { type: "tool_start", sessionId: "s-settled-1", toolCallId: "tc-set-1", toolName: "bash", args: { command: "pwd" } },
+      { type: "agent_end", sessionId: "s-settled-1", willRetry: true },
+      { type: "agent_settled", sessionId: "s-settled-1" }
+    ]
+  });
+  const settledBtn = makeEl("settledSess");
+  settledBtn.dataset = { sid: "s-settled-1", sfile: "", scwd: "/p" };
+  for (const fn of clickHandlers) {
+    await fn({ target: { closest: () => settledBtn } });
+  }
+  assert.equal(getEl("messagesList").innerHTML.includes("is-running"), false, "agent_settled must settle running tool cards");
+
+  // 5) PA-02: 直接通过 btnConnect 切换身份 B（不经 btnLogout）必须关闭旧 RTC DataChannel 并拦截旧 DC 迟到消息
   getEl("tokenInput").value = "tok_identity_B";
   getEl("btnConnect").onclick();
+  assert.equal(dcA.closed, true, "identity switch via btnConnect must close previous identity WebRTC DataChannel");
   const wsB = createdSockets[createdSockets.length - 1];
   wsB.open();
   wsB.emit({
@@ -1553,6 +1607,21 @@ test("Legacy PWA 真实脚本运行态回归（PA-02 身份隔离/迟到 cmd_res
     offlineQueue: []
   });
   assert.equal(getEl("messagesList").innerHTML.includes("offline-msg-1"), false, "PA-02: identity B must not see identity A outbox");
+
+  // 模拟旧身份 A 的过期 DataChannel 延迟投递 node_events -> 必须被 rtc!==slot 拦截
+  dcA.onmessage?.({
+    data: JSON.stringify({
+      type: "node_events",
+      nodeId: "node-1",
+      events: [{ type: "text_delta", sessionId: "s-dc-leak", delta: "OLD_RTC_IDENTITY_A_LEAK" }]
+    })
+  });
+  const dcLeakBtn = makeEl("dcLeakSess");
+  dcLeakBtn.dataset = { sid: "s-dc-leak", sfile: "", scwd: "/p" };
+  for (const fn of clickHandlers) {
+    await fn({ target: { closest: () => dcLeakBtn } });
+  }
+  assert.equal(getEl("messagesList").innerHTML.includes("OLD_RTC_IDENTITY_A_LEAK"), false, "stale RTC DataChannel message must be dropped after identity switch");
 
   // 向身份 B 注入未在 pCmds 登记的迟到 get_session_history cmd_result -> 必须被丢弃
   wsB.emit({

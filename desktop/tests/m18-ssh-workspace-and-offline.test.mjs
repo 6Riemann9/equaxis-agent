@@ -948,7 +948,7 @@ test("SSH 远端工作区加固：reconnect 切换主机重解 ssh_config、跨�
   });
   t.after(() => mgr.dispose());
 
-  const snapA = await mgr.connect({ host: "box-a", autoReconnect: false });
+  const snapA = await mgr.connect({ host: "box-a", remoteDir: "/srv/box-a-only", autoReconnect: false });
   assert.equal(snapA.state, "connected");
   assert.equal(snapA.host, "box-a");
   assert.equal(snapA.user, "alice");
@@ -962,15 +962,51 @@ test("SSH 远端工作区加固：reconnect 切换主机重解 ssh_config、跨�
   assert.equal(lsCall?.user, undefined, "cross-host listRemoteFiles must not reuse currentHost user");
   assert.equal(lsCall?.port, undefined, "cross-host listRemoteFiles must not reuse currentHost port");
 
-  // 切换到 box-b 重连
+  // 切换到 box-b 重连：不得继承 box-a 的 remoteDir (/srv/box-a-only)
   const beforeRec = execCalls.length;
   const snapB = await mgr.reconnect({ host: "box-b", immediate: true, resetAttempts: true });
   assert.equal(snapB.state, "connected");
   assert.equal(snapB.host, "box-b", "reconnect({ host }) must update manager host");
   assert.equal(snapB.user, "bob", "reconnect({ host }) must resolve new host user from ssh_config");
   assert.equal(snapB.port, 2222, "reconnect({ host }) must resolve new host port from ssh_config");
+  assert.notEqual(snapB.remoteDir, "/srv/box-a-only", "cross-host reconnect must not inherit previous host remoteDir");
   const recCalls = execCalls.slice(beforeRec);
   assert.ok(recCalls.length > 0 && recCalls.every((c) => c.host === "box-b" && c.user === "bob" && c.port === 2222));
+  assert.equal(recCalls.some((c) => c.cmd.includes("/srv/box-a-only")), false, "cross-host reconnect bootstrap must not target old host remoteDir");
+
+  // 2b) 当 reconnectAttempts >= maxReconnectAttempts 时调用 reconnect({ host: "box-b" }) 必须先拒绝且绝不篡改当前 host-a 状态
+  let failExhExec = false;
+  const exhFake = createFakeSshTransport();
+  const exhMgr = new SshWorkspaceManager({
+    sshConfigFile: sshConfig,
+    transport: {
+      ...exhFake.transport,
+      async execSsh(params) {
+        if (failExhExec) throw new Error("network unreachable");
+        return await exhFake.transport.execSsh(params);
+      }
+    },
+    maxReconnectAttempts: 1,
+    baseReconnectDelayMs: 5,
+    maxReconnectDelayMs: 10,
+    tunnelReadyMaxAttempts: 2,
+    tunnelReadyIntervalMs: 5
+  });
+  t.after(() => exhMgr.dispose());
+  const exhInit = await exhMgr.connect({ host: "box-a", remoteDir: "/srv/box-a-only", autoReconnect: false });
+  assert.equal(exhInit.state, "connected");
+  failExhExec = true;
+  const firstFail = await exhMgr.reconnect({ immediate: true });
+  assert.equal(firstFail.state, "error");
+  assert.equal(firstFail.reconnectAttempts, 1);
+  // 此时已耗尽 1/1 次重连额度，再传 host: "box-b" (未 resetAttempts) 必须拒收且保留 box-a 元数据
+  const exhausted = await exhMgr.reconnect({ host: "box-b", immediate: true });
+  assert.equal(exhausted.state, "error");
+  assert.match(exhausted.lastError ?? "", /Max reconnect attempts/);
+  assert.equal(exhausted.host, "box-a", "exhausted reconnect({ host }) must not mutate host before attempt guard");
+  assert.equal(exhausted.user, "alice", "exhausted reconnect({ host }) must not mutate user before attempt guard");
+  assert.equal(exhausted.port, 2201, "exhausted reconnect({ host }) must not mutate port before attempt guard");
+  assert.equal(exhausted.remoteDir, exhInit.remoteDir, "exhausted reconnect({ host }) must not mutate remoteDir before attempt guard");
 
   // 3) 启动探测等待期间调用 disconnect() 必须立即中止，不得死等完整 tunnelReadyIntervalMs
   let probeAttempt = 0;

@@ -67,8 +67,14 @@ const PROVIDER_API_KEY_ENV = {
   "minimax-cn": "MINIMAX_API_KEY"
 };
 
-function scrubOutboundValue(value, extraSecrets = [], depth = 0, structuralKey = false) {
-  if (depth > 8 || value === null || value === undefined) return value;
+function scrubOutboundValue(
+  value,
+  extraSecrets = [],
+  depth = 0,
+  structuralKey = false,
+  seen = new WeakSet()
+) {
+  if (value === null || value === undefined) return value;
   const secrets = Array.isArray(extraSecrets)
     ? extraSecrets.filter((item) => typeof item === "string" && item.length >= 8)
     : [];
@@ -80,22 +86,29 @@ function scrubOutboundValue(value, extraSecrets = [], depth = 0, structuralKey =
     return out;
   }
   if (typeof value === "number" || typeof value === "boolean") return value;
-  if (Array.isArray(value)) {
-    return value
-      .slice(0, 200)
-      .map((item) => scrubOutboundValue(item, secrets, depth + 1, false));
-  }
   if (typeof value === "object") {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      const isStructural = STRUCTURAL_METADATA_KEYS.has(k);
-      if (!isStructural && !NON_SECRET_TOKEN_COUNT_KEY_RE.test(k) && SENSITIVE_KEY_RE.test(k)) {
-        out[k] = "[REDACTED]";
-      } else {
-        out[k] = scrubOutboundValue(v, secrets, depth + 1, isStructural);
+    // 超过最大嵌套深度或存在循环引用时强制 fail-closed 截断，绝不原样放行未脱敏对象
+    if (depth >= 8 || seen.has(value)) return "[TRUNCATED]";
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value
+          .slice(0, 200)
+          .map((item) => scrubOutboundValue(item, secrets, depth + 1, false, seen));
       }
+      const out = {};
+      for (const [k, v] of Object.entries(value)) {
+        const isStructural = STRUCTURAL_METADATA_KEYS.has(k);
+        if (!isStructural && !NON_SECRET_TOKEN_COUNT_KEY_RE.test(k) && SENSITIVE_KEY_RE.test(k)) {
+          out[k] = "[REDACTED]";
+        } else {
+          out[k] = scrubOutboundValue(v, secrets, depth + 1, isStructural, seen);
+        }
+      }
+      return out;
+    } finally {
+      seen.delete(value);
     }
-    return out;
   }
   return String(value);
 }
