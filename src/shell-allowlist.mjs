@@ -79,13 +79,31 @@ function isReadOnlyFindArgs(args) {
   return true;
 }
 
-/** `sort` 仅在无 `-o` / `--output` 写文件参数时视为只读。 */
+const SORT_LONG_OUTPUT_RE = /^--o(?:u(?:t(?:p(?:u(?:t)?)?)?)?)?(?:=|$)/i;
+const SORT_LONG_COMPRESS_RE =
+  /^--co(?:m(?:p(?:r(?:e(?:s(?:s(?:-p(?:r(?:o(?:g(?:r(?:a(?:m)?)?)?)?)?)?)?)?)?)?)?)?)?(?:=|$)/i;
+const SORT_LONG_FILES0_RE = /^--fil(?:e(?:s(?:0(?:-f(?:r(?:o(?:m)?)?)?)?)?)?)?(?:=|$)/i;
+const SORT_LONG_RANDOM_SRC_RE = /^--random-sou(?:r(?:c(?:e)?)?)?(?:=|$)/i;
+const SORT_LONG_TEMPDIR_RE =
+  /^--t(?:e(?:m(?:p(?:o(?:r(?:a(?:r(?:y(?:-d(?:i(?:r(?:e(?:c(?:t(?:o(?:r(?:y)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?(?:=|$)/i;
+
+/** `sort` 仅在无写文件/命令执行/临时目录覆盖参数时视为只读。 */
 function isReadOnlySortArgs(args) {
   for (const arg of args) {
     if (arg === "--") break;
     const low = arg.toLowerCase();
-    if (low === "--output" || low.startsWith("--output=")) return false;
-    if (!low.startsWith("--") && /^-[a-z]*o/i.test(arg)) return false;
+    if (
+      SORT_LONG_OUTPUT_RE.test(low) ||
+      SORT_LONG_COMPRESS_RE.test(low) ||
+      SORT_LONG_FILES0_RE.test(low) ||
+      SORT_LONG_RANDOM_SRC_RE.test(low) ||
+      SORT_LONG_TEMPDIR_RE.test(low)
+    ) {
+      return false;
+    }
+    if (!low.startsWith("--") && (/^-[a-zA-Z]*o/.test(arg) || /^-[a-zA-Z]*T/.test(arg))) {
+      return false;
+    }
   }
   return true;
 }

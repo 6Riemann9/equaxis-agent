@@ -71,3 +71,41 @@ test("rg --pre and mutating git branch/tag are rejected by allowlist while safe 
   assert.equal(isAllowlistedCommand("git tag v1.2.3"), false);
   assert.equal(isAllowlistedCommand("git tag -a v1.2.3 -m release"), false);
 });
+
+test("GNU sort --compress-program RCE and abbreviated --output/--files0-from/-T options are blocked while benign sort stays LOW", () => {
+  for (const safeSort of [
+    "sort README.md",
+    "sort -u README.md",
+    "sort -t, -k2 -n data.csv",
+    "sort --field-separator=, --reverse data.csv"
+  ]) {
+    assert.equal(isAllowlistedCommand(safeSort), true, `safe sort should be allowlisted: ${safeSort}`);
+    assert.equal(classifyBash(safeSort).risk, RISK.LOW, safeSort);
+  }
+
+  for (const rceSort of [
+    "sort --compress-program=sh input.txt",
+    "sort --compress-program sh input.txt",
+    "sort --com=sh input.txt",
+    "sort --co=sh input.txt"
+  ]) {
+    assert.equal(isAllowlistedCommand(rceSort), false, rceSort);
+    const cls = classifyBash(rceSort);
+    assert.equal(cls.risk, RISK.HIGH, `expected HIGH for ${rceSort}, got ${cls.risk}`);
+    assert.equal(cls.ruleId, "shell.compress_program_exec");
+  }
+
+  for (const writeOrUnsafeSort of [
+    "sort --out=.env input.txt",
+    "sort --out .env input.txt",
+    "sort --o=.env input.txt",
+    "sort -uo.env input.txt",
+    "sort --files0-from=list.txt",
+    "sort --random-source=/dev/urandom input.txt",
+    "sort -T /tmp input.txt",
+    "sort --temp=/tmp input.txt"
+  ]) {
+    assert.equal(isAllowlistedCommand(writeOrUnsafeSort), false, `unsafe sort must not be allowlisted: ${writeOrUnsafeSort}`);
+    assert.notEqual(classifyBash(writeOrUnsafeSort).risk, RISK.LOW, writeOrUnsafeSort);
+  }
+});

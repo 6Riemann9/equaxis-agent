@@ -806,3 +806,82 @@ test("Wave1 regression: symlink and dangling-parent realpath targets cannot bypa
   }
 });
 
+test("Campaign security regression: grep/rg flag bypasses, sort --out=.env, and real junction/symlink shell write & dangling credential link", () => {
+  const ws = makeTempDir("equaxis-sec-campaign-ws-");
+  const fakeHome = makeTempDir("equaxis-sec-campaign-home-");
+  const prevUserProfile = process.env.USERPROFILE;
+  const prevHome = process.env.HOME;
+  process.env.USERPROFILE = fakeHome;
+  process.env.HOME = fakeHome;
+
+  try {
+    fs.mkdirSync(path.join(ws, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, ".equaxis", "agent"), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, ".ssh"), { recursive: true });
+
+    // 1) grep / rg host credential path read bypass variants
+    for (const cmd of [
+      "grep -e. ~/.equaxis/agent/auth.json",
+      "grep --regexp=. ~/.equaxis/agent/auth.json",
+      "grep -f~/.equaxis/agent/auth.json a.txt",
+      "grep -if ~/.equaxis/agent/auth.json",
+      "grep -c . ~/.equaxis/agent/auth.json",
+      "grep -a . ~/.ssh/id_rsa",
+      "grep -- -e ~/.ssh/id_rsa",
+      "rg -e. ~/.equaxis/agent/auth.json",
+      "rg --regexp=. ~/.ssh/id_rsa",
+      "rg --ignore-file ~/.ssh/id_rsa foo src"
+    ]) {
+      const cls = classifyToolCall("bash", { command: cmd }, CONFIG, ws);
+      assert.equal(cls.risk, RISK.BLOCKED, `expected BLOCKED for ${cmd}, got ${cls.risk} (${cls.ruleId})`);
+      assert.equal(cls.ruleId, "policy.credential_path_blocked");
+    }
+    // Benign grep/rg searches remain LOW
+    assert.equal(classifyToolCall("bash", { command: 'grep -rn "id_rsa" src' }, CONFIG, ws).risk, RISK.LOW);
+    assert.equal(classifyToolCall("bash", { command: 'rg -- "auth.json" src' }, CONFIG, ws).risk, RISK.LOW);
+
+    // 2) GNU sort abbreviated --out= / --o writing protected paths -> BLOCKED
+    for (const cmd of ["sort --out=.env input.txt", "sort --out .env input.txt", "sort --o=.env input.txt"]) {
+      const cls = classifyToolCall("bash", { command: cmd }, CONFIG, ws);
+      assert.equal(cls.risk, RISK.BLOCKED, `expected BLOCKED for ${cmd}, got ${cls.risk} (${cls.ruleId})`);
+      assert.equal(cls.ruleId, "shell.protected_path_write");
+    }
+
+    // 3) Real NTFS junction (win32, no admin needed) / POSIX symlink bypass on shell protected write & dangling credential child
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    const gitAlias = path.join(ws, "safe_dir");
+    const credAlias = path.join(ws, "cred_dir");
+    fs.symlinkSync(path.join(ws, ".git"), gitAlias, linkType);
+    fs.symlinkSync(path.join(fakeHome, ".equaxis", "agent"), credAlias, linkType);
+
+    for (const [toolName, command] of [
+      ["bash", "echo pwn > safe_dir/config"],
+      ["bash", "cp a.txt safe_dir/hooks-new"],
+      ["powershell", "Set-Content safe_dir/config 'pwn'"]
+    ]) {
+      const cls = classifyToolCall(toolName, { command }, CONFIG, ws);
+      assert.equal(cls.risk, RISK.BLOCKED, `junction shell write must be BLOCKED: ${toolName} ${command}`);
+      assert.equal(cls.ruleId, "shell.protected_path_write");
+    }
+
+    // Non-existent child under junction pointing into ~/.equaxis/agent must still be blocked
+    for (const [toolName, input] of [
+      ["read", { path: "cred_dir/nonexistent-oauth.json" }],
+      ["bash", { command: "cat cred_dir/nonexistent-oauth.json" }],
+      ["bash", { command: "echo x > cred_dir/nonexistent-oauth.json" }]
+    ]) {
+      const cls = classifyToolCall(toolName, input, CONFIG, ws);
+      assert.equal(cls.risk, RISK.BLOCKED, `non-existent child under cred junction must be BLOCKED: ${toolName} ${JSON.stringify(input)}`);
+      assert.equal(cls.ruleId, "policy.credential_path_blocked");
+    }
+  } finally {
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+

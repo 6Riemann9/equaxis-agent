@@ -147,11 +147,15 @@ export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
     for (let i = 0; i < args.length; i += 1) {
       const a = argTexts[i];
       if (a === "--") break;
-      if (a === "--output" && i + 1 < args.length) {
+      const isSortLongOutput = cmdName === "sort" && /^--o(?:u(?:t(?:p(?:u(?:t)?)?)?)?)?$/i.test(a);
+      const sortLongOutputEq = cmdName === "sort" ? /^--o(?:u(?:t(?:p(?:u(?:t)?)?)?)?)?=(.+)$/i.exec(a) : null;
+      if ((a === "--output" || isSortLongOutput) && i + 1 < args.length) {
         pushTarget(args[i + 1], "command");
         i += 1;
       } else if (a.startsWith("--output=")) {
         pushTarget(a.slice("--output=".length), "command");
+      } else if (sortLongOutputEq) {
+        pushTarget(sortLongOutputEq[1], "command");
       } else if (cmdName === "sort" && a === "-o" && i + 1 < args.length) {
         pushTarget(args[i + 1], "command");
         i += 1;
@@ -227,43 +231,84 @@ export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
     return;
   }
 
+  const pushPowerShellTarget = (wordOrText, source) => {
+    pushTarget(wordOrText, source);
+    const raw = typeof wordOrText === "string" ? wordOrText : (wordOrText?.windowsText || wordOrText?.normalizedText || wordOrText?.text || "");
+    if (raw.includes(",")) {
+      for (const seg of raw.split(",")) {
+        const cleaned = seg.trim().replace(/^["']|["']$/g, "");
+        if (cleaned) pushTarget(cleaned, source);
+      }
+    }
+  };
+
   if (POWERSHELL_WRITE_CMDLETS.has(cmdName)) {
     const positionals = [];
     let hasExplicitPathFlag = false;
+    const explicitPathVals = [];
+    const explicitNameVals = [];
+    const consumePowerShellPathArgs = (startIdx) => {
+      let idx = startIdx;
+      while (idx < args.length) {
+        const curText = argTexts[idx];
+        pushPowerShellTarget(args[idx], "powershell-cmdlet");
+        explicitPathVals.push(curText.replace(/,+$/, "").trim());
+        if (curText.endsWith(",") && idx + 1 < args.length) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      return idx;
+    };
     for (let i = 0; i < args.length; i += 1) {
       const a = argTexts[i];
-      if (
-        (matchesPowerShellFlag(a, "Path") ||
-          matchesPowerShellFlag(a, "LiteralPath") ||
-          matchesPowerShellFlag(a, "FilePath") ||
-          matchesPowerShellFlag(a, "Destination")) &&
-        !a.includes(":") &&
-        !a.includes("=") &&
-        i + 1 < args.length
-      ) {
+      const isPathFlag =
+        matchesPowerShellFlag(a, "Path") ||
+        matchesPowerShellFlag(a, "LiteralPath") ||
+        matchesPowerShellFlag(a, "FilePath") ||
+        matchesPowerShellFlag(a, "Destination");
+      const isNameFlag = matchesPowerShellFlag(a, "Name") || matchesPowerShellFlag(a, "NewName");
+      if (isPathFlag && !a.includes(":") && !a.includes("=") && i + 1 < args.length) {
         hasExplicitPathFlag = true;
-        pushTarget(args[i + 1], "powershell-cmdlet");
+        i = consumePowerShellPathArgs(i + 1);
+        continue;
+      }
+      if (isNameFlag && !a.includes(":") && !a.includes("=") && i + 1 < args.length) {
+        pushPowerShellTarget(args[i + 1], "powershell-cmdlet");
+        explicitNameVals.push(argTexts[i + 1]);
         i += 1;
         continue;
       }
       if (a.startsWith("-") || a.startsWith("/")) {
         if (a.includes(":") || a.includes("=")) {
-          if (
-            matchesPowerShellFlag(a, "Path") ||
-            matchesPowerShellFlag(a, "LiteralPath") ||
-            matchesPowerShellFlag(a, "FilePath") ||
-            matchesPowerShellFlag(a, "Destination")
-          ) {
-            hasExplicitPathFlag = true;
-          }
+          if (isPathFlag) hasExplicitPathFlag = true;
           const val = a.slice(a.search(/[:=]/) + 1);
-          if (val) pushTarget(val, "powershell-cmdlet");
-        } else if (matchesPowerShellFlag(a, "Value") || matchesPowerShellFlag(a, "Encoding") || matchesPowerShellFlag(a, "InputObject")) {
+          if (val) {
+            pushPowerShellTarget(val, "powershell-cmdlet");
+            if (isPathFlag) explicitPathVals.push(val);
+            if (isNameFlag) explicitNameVals.push(val);
+          }
+        } else if (
+          matchesPowerShellFlag(a, "Value") ||
+          matchesPowerShellFlag(a, "Encoding") ||
+          matchesPowerShellFlag(a, "InputObject") ||
+          matchesPowerShellFlag(a, "ItemType")
+        ) {
           i += 1;
         }
         continue;
       }
       positionals.push(args[i]);
+    }
+    if (explicitPathVals.length > 0 && explicitNameVals.length > 0) {
+      for (const dirVal of explicitPathVals) {
+        if (!dirVal) continue;
+        for (const nameVal of explicitNameVals) {
+          if (!nameVal) continue;
+          pushPowerShellTarget(`${dirVal.replace(/[\\/]+$/, "")}/${nameVal.replace(/^[\\/]+/, "")}`, "powershell-cmdlet");
+        }
+      }
     }
     const multiPathCmdlet =
       cmdName === "copy-item" ||
@@ -276,20 +321,35 @@ export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
       cmdName === "ri" ||
       cmdName === "clear-content" ||
       cmdName === "clc";
-    const posTargets = multiPathCmdlet
-      ? positionals
-      : hasExplicitPathFlag
-        ? []
-        : positionals.slice(0, 1);
-    for (const p of posTargets) pushTarget(p, "powershell-cmdlet");
+    let posTargets;
+    if (multiPathCmdlet) {
+      posTargets = positionals;
+    } else if (hasExplicitPathFlag) {
+      posTargets = [];
+    } else {
+      posTargets = [];
+      for (let i = 0; i < positionals.length; i += 1) {
+        posTargets.push(positionals[i]);
+        const curText = positionals[i].normalizedText || positionals[i].text || "";
+        const nextText = positionals[i + 1] ? (positionals[i + 1].normalizedText || positionals[i + 1].text || "") : "";
+        if (!curText.endsWith(",") && !nextText.startsWith(",")) break;
+      }
+    }
+    for (const p of posTargets) pushPowerShellTarget(p, "powershell-cmdlet");
     return;
   }
 
   if (cmdName === "iwr" || cmdName === "invoke-webrequest" || cmdName === "irm" || cmdName === "invoke-restmethod") {
     for (let i = 0; i < args.length; i += 1) {
-      if (matchesPowerShellFlag(argTexts[i], "OutFile") && i + 1 < args.length) {
-        pushTarget(args[i + 1], "powershell-cmdlet");
-        i += 1;
+      const a = argTexts[i];
+      if (matchesPowerShellFlag(a, "OutFile")) {
+        if (a.includes(":") || a.includes("=")) {
+          const val = a.slice(a.search(/[:=]/) + 1);
+          if (val) pushPowerShellTarget(val, "powershell-cmdlet");
+        } else if (i + 1 < args.length) {
+          pushPowerShellTarget(args[i + 1], "powershell-cmdlet");
+          i += 1;
+        }
       }
     }
     return;
@@ -297,9 +357,15 @@ export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
 
   if (cmdName === "start-process" || cmdName === "saps") {
     for (let i = 0; i < args.length; i += 1) {
-      if ((matchesPowerShellFlag(argTexts[i], "RedirectStandardOutput") || matchesPowerShellFlag(argTexts[i], "RedirectStandardError")) && i + 1 < args.length) {
-        pushTarget(args[i + 1], "start-process");
-        i += 1;
+      const a = argTexts[i];
+      if (matchesPowerShellFlag(a, "RedirectStandardOutput") || matchesPowerShellFlag(a, "RedirectStandardError")) {
+        if (a.includes(":") || a.includes("=")) {
+          const val = a.slice(a.search(/[:=]/) + 1);
+          if (val) pushPowerShellTarget(val, "start-process");
+        } else if (i + 1 < args.length) {
+          pushPowerShellTarget(args[i + 1], "start-process");
+          i += 1;
+        }
       }
     }
     return;

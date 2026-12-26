@@ -134,6 +134,34 @@ export function analyzeShellAst(command, options = {}) {
           visitedSub = true;
           visitSubNode(sub, { ...ctx, inSubstitution: true });
         }
+      } else if (part.type === "PowerShellHashLiteral") {
+        if (part.hasScriptBlock || part.hasSubExpr) analysis.hasScriptBlock = true;
+        for (const inner of part.embeddedNodes ?? []) {
+          if (inner.type === "DoubleQuoted") {
+            for (const dqPart of inner.parts ?? []) {
+              if (dqPart.type === "CommandSubstitution" || dqPart.type === "PowerShellSubExpr") {
+                analysis.hasCommandSubstitution = true;
+                visitedSub = true;
+                visitSubNode(dqPart, { ...ctx, inSubstitution: true, inDoubleQuotes: true });
+              } else if (dqPart.type === "VarExpansion" && dqPart.nestedSubs) {
+                for (const ns of dqPart.nestedSubs) {
+                  analysis.hasCommandSubstitution = true;
+                  visitedSub = true;
+                  visitSubNode(ns, { ...ctx, inSubstitution: true, inDoubleQuotes: true });
+                }
+              }
+            }
+          } else if (inner.type === "CommandSubstitution" || inner.type === "PowerShellSubExpr") {
+            if (inner.type === "CommandSubstitution") analysis.hasCommandSubstitution = true;
+            else analysis.hasScriptBlock = true;
+            visitedSub = true;
+            visitSubNode(inner, { ...ctx, inSubstitution: true });
+          } else if (inner.type === "PowerShellScriptBlock" || inner.type === "Subshell") {
+            analysis.hasScriptBlock = true;
+            if (inner.body) visitNode(inner.body, { ...ctx, depth: ctx.depth + 1 });
+            visitPostfixEffects(inner, ctx);
+          }
+        }
       } else if (part.type === "VarExpansion" && part.nestedSubs) {
         for (const ns of part.nestedSubs) {
           analysis.hasCommandSubstitution = true;
@@ -192,7 +220,7 @@ export function analyzeShellAst(command, options = {}) {
         const a = argTexts[i];
         const isInlineFlag = cmdName.startsWith("cmd")
           ? /^\/[ckr]$/i.test(a)
-          : (a === "-c" || /^-[a-zA-Z]*c$/.test(a));
+          : (a === "-c" || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
         if (isInlineFlag && i + 1 < args.length) {
           const code = cmdName.startsWith("cmd") && args.length > i + 2 && !args[i + 1].quoted
             ? argTexts.slice(i + 1).join(" ")
@@ -211,9 +239,35 @@ export function analyzeShellAst(command, options = {}) {
     }
 
     if (SCRIPT_INTERPRETERS.has(cmdName)) {
+      const isPython = cmdName === "python" || cmdName === "python3" || cmdName === "python2";
+      const isPerl = cmdName === "perl";
+      const isRuby = cmdName === "ruby";
       for (let i = 0; i < args.length; i += 1) {
         const a = argTexts[i];
-        if (a === "-e" || a === "-c" || a === "-r" || a === "--eval" || a === "eval") {
+        if (a === "--") break;
+        const eqMatch = /^(--eval|--print|-[epcrE])=(.+)$/s.exec(a);
+        if (eqMatch) {
+          analysis.inlineInterpreters.push({
+            command: cmdName,
+            flag: eqMatch[1],
+            code: eqMatch[2],
+            isDynamic: Boolean(args[i]?.hasVariable),
+            kind: "script"
+          });
+          continue;
+        }
+        const isSeparateFlag =
+          a === "-e" ||
+          a === "-p" ||
+          a === "-c" ||
+          a === "-r" ||
+          a === "-E" ||
+          a === "--eval" ||
+          a === "--print" ||
+          a === "eval" ||
+          (isPerl && /^-[a-zA-Z]*[eE]$/.test(a)) ||
+          (isRuby && /^-[a-zA-Z]*e$/.test(a));
+        if (isSeparateFlag) {
           const code = argTexts[i + 1] ?? "";
           analysis.inlineInterpreters.push({
             command: cmdName,
@@ -222,7 +276,27 @@ export function analyzeShellAst(command, options = {}) {
             isDynamic: Boolean(args[i + 1]?.hasVariable),
             kind: "script"
           });
-          break;
+          i += 1;
+          continue;
+        }
+        if (isPython && /^-c(.+)$/s.test(a)) {
+          analysis.inlineInterpreters.push({
+            command: cmdName,
+            flag: "-c",
+            code: a.slice(2),
+            isDynamic: Boolean(args[i]?.hasVariable),
+            kind: "script"
+          });
+          continue;
+        }
+        if ((isPerl && /^-[eE](.+)$/s.test(a)) || (isRuby && /^-e(.+)$/s.test(a))) {
+          analysis.inlineInterpreters.push({
+            command: cmdName,
+            flag: a.slice(0, 2),
+            code: a.slice(2),
+            isDynamic: Boolean(args[i]?.hasVariable),
+            kind: "script"
+          });
         }
       }
     }

@@ -239,12 +239,10 @@ export function inspectHostCredentialPath(targetPath, cwd, envMap = null) {
             const abs = path.resolve(normalizeMsysDrivePath(cwd), normalizeMsysDrivePath(variant));
             const absHit = matchNormalizedCredentialCandidate(normalizeSymbolicHome(abs, homes, agentDir));
             if (absHit) return { pattern: absHit, target: candidate };
-            try {
-              const real = fs.realpathSync.native(abs);
+            const real = resolveNearestExistingRealPath(abs, cwd);
+            if (real) {
               const realHit = matchNormalizedCredentialCandidate(normalizeSymbolicHome(real, homes, agentDir));
               if (realHit) return { pattern: realHit, target: candidate };
-            } catch {
-              // catch-ok: 目标尚未存在或不可解析真实路径时沿用词法结果
             }
           } catch {
             // catch-ok: 非法路径字符忽略
@@ -301,28 +299,84 @@ function extractShellCommandPathCandidates(cmd) {
   }
 
   if (SKIP_PATTERN_ARG_COMMANDS.has(name)) {
+    let stopOpts = false;
     let hasExplicitPattern = false;
     let skipFirstPositional = true;
     for (let i = 0; i < argPairs.length; i += 1) {
       const a = argPairs[i].norm;
       const low = a.toLowerCase();
-      if (a === "--") {
+      if (!stopOpts && a === "--") {
+        stopOpts = true;
         skipFirstPositional = !hasExplicitPattern;
         continue;
       }
-      if (a.startsWith("-")) {
-        if (low === "-e" || low === "--regexp") {
-          hasExplicitPattern = true;
-          i += 1;
-        } else if (low === "-f" || low === "--file") {
-          hasExplicitPattern = true;
-          if (i + 1 < argPairs.length) pushArg(argPairs[++i]);
-        } else if (low === "-g" || low === "--glob") {
-          if (i + 1 < argPairs.length) pushArg(argPairs[++i]);
-        } else if (low.startsWith("--file=") || low.startsWith("--glob=") || low.startsWith("-g=")) {
-          targets.push(argPairs[i].win.slice(argPairs[i].win.indexOf("=") + 1));
-        } else if (low === "-m" || low === "--max-count" || low === "-a" || low === "-b" || low === "-c" || low === "-t" || low === "--type") {
-          i += 1;
+      if (!stopOpts && a.startsWith("-") && a.length > 1) {
+        if (a.startsWith("--")) {
+          if (low === "--regexp") {
+            hasExplicitPattern = true;
+            i += 1;
+          } else if (low.startsWith("--regexp=")) {
+            hasExplicitPattern = true;
+          } else if (low === "--file") {
+            hasExplicitPattern = true;
+            if (i + 1 < argPairs.length) pushArg(argPairs[++i]);
+          } else if (low.startsWith("--file=")) {
+            hasExplicitPattern = true;
+            targets.push(argPairs[i].win.slice(argPairs[i].win.indexOf("=") + 1));
+          } else if (low === "--glob" || low === "--iglob" || low === "--ignore-file") {
+            if (i + 1 < argPairs.length) pushArg(argPairs[++i]);
+          } else if (low.startsWith("--glob=") || low.startsWith("--iglob=") || low.startsWith("--ignore-file=")) {
+            targets.push(argPairs[i].win.slice(argPairs[i].win.indexOf("=") + 1));
+          } else if (
+            low === "--max-count" ||
+            low === "--type" ||
+            low === "--type-not" ||
+            low === "--context" ||
+            low === "--before-context" ||
+            low === "--after-context"
+          ) {
+            i += 1;
+          }
+          continue;
+        }
+        const rawWin = argPairs[i].win;
+        const flags = a.slice(1);
+        for (let j = 0; j < flags.length; j += 1) {
+          const ch = flags[j];
+          if (ch === "e") {
+            hasExplicitPattern = true;
+            if (j === flags.length - 1) i += 1;
+            break;
+          }
+          if (ch === "f") {
+            hasExplicitPattern = true;
+            if (j < flags.length - 1) {
+              const attached = rawWin.slice(1 + j + 1);
+              if (attached) {
+                targets.push(attached);
+                if (attached.startsWith("=")) targets.push(attached.slice(1));
+              }
+            } else if (i + 1 < argPairs.length) {
+              pushArg(argPairs[++i]);
+            }
+            break;
+          }
+          if (ch === "g") {
+            if (j < flags.length - 1) {
+              const attached = rawWin.slice(1 + j + 1);
+              if (attached) {
+                targets.push(attached);
+                if (attached.startsWith("=")) targets.push(attached.slice(1));
+              }
+            } else if (i + 1 < argPairs.length) {
+              pushArg(argPairs[++i]);
+            }
+            break;
+          }
+          if (ch === "m" || ch === "A" || ch === "B" || ch === "C" || (name === "rg" && (ch === "t" || ch === "T"))) {
+            if (j === flags.length - 1) i += 1;
+            break;
+          }
         }
         continue;
       }
@@ -437,7 +491,7 @@ function classifyRegisteredShellCall(dialect, input, config, cwd) {
   if (credHit) {
     return credentialBlockVerdict(credHit);
   }
-  const targetHit = inspectProtectedShellTarget(command, config?.protectPaths, { dialect, analysis });
+  const targetHit = inspectProtectedShellTarget(command, config?.protectPaths, { dialect, analysis, cwd });
   if (targetHit && targetHit.kind !== "inline-read") {
     return {
       risk: RISK.BLOCKED,
@@ -483,7 +537,7 @@ function classifyUnregisteredShellCall(toolName, input, config, cwd) {
     if (credHit) {
       return credentialBlockVerdict(credHit);
     }
-    const protectedPattern = protectedShellWriteTarget(rawCmd, config?.protectPaths, { dialect: "auto" });
+    const protectedPattern = protectedShellWriteTarget(rawCmd, config?.protectPaths, { dialect: "auto", cwd });
     if (protectedPattern) {
       return {
         risk: RISK.BLOCKED,

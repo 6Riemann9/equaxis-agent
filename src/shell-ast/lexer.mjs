@@ -1,5 +1,6 @@
 import {
   KNOWN_POWERSHELL_DEOBFUSCATED_WORDS,
+  MAX_AST_DEPTH,
   computeLineColumn,
   deobfuscatePowerShellText,
   isPowerShellVerbNoun,
@@ -18,6 +19,7 @@ import {
 } from "./substitutions.mjs";
 
 const PS_DOUBLE_QUOTE_ESCAPE_CHARS = new Set(["0", "a", "b", "e", "f", "n", "r", "t", "v", '"', "`", "$"]);
+const SAFE_PS_HASH_SCALAR_RE = /^(?:-?\d+(?:\.\d+)?|\$(?:true|false|null)|'[^']*'|"[^"$`]*")$/i;
 const RISKY_INNER_BACKTICK_START_RE =
   /^(?:rm|sh|ash|dash|ksh|mksh|zsh|bash|sudo|su|doas|pkexec|cat|curl|wget|del|erase|rd|rmdir|chmod|chown|eval|exec|env|kill|pkill|killall|dd|cp|mv|mkfs|node|nodejs|python|python2|python3|perl|ruby|php|ssh|scp|nc|ncat|tee|awk|sed|xargs|git|tar|reg|diskpart|format|shutdown|reboot)\b/i;
 
@@ -329,6 +331,18 @@ export class ShellAstLexer {
           continue;
         }
       }
+      if (
+        ch === "{" &&
+        !stopTokens.has("{") &&
+        this.dialect === "powershell" &&
+        (this.pos === wordStart || /^-[A-Za-z_][A-Za-z0-9_]*:$/.test(text))
+      ) {
+        const block = this.parseBraceBlock();
+        parts.push(block);
+        text += block.raw;
+        windowsText += block.raw;
+        continue;
+      }
       if (ch === "{" && !stopTokens.has("{") && !(this.pos === wordStart && isWordBoundaryTerminator(this.peek(1)) && this.peek(1) !== "}")) {
         const braceSpan = this.consumeWordBrace();
         parts.push({ type: "Literal", value: braceSpan.raw });
@@ -366,6 +380,8 @@ export class ShellAstLexer {
         this.dialect = "powershell";
         const hashNode = this.parsePowerShellHashLiteral();
         parts.push(hashNode);
+        text += hashNode.value;
+        windowsText += hashNode.value;
         if (hashNode.hasSubExpr) hasSubExpr = true;
         continue;
       }
@@ -814,31 +830,128 @@ export class ShellAstLexer {
   parsePowerShellHashLiteral() {
     const start = this.pos;
     this.pos += 2;
-    let depth = 1;
+    let closed = false;
     let hasSubExpr = false;
-    while (this.pos < this.len && depth > 0) {
-      const ch = this.input[this.pos];
-      if (ch === "'") this.parseSingleQuoted();
-      else if (ch === '"') {
-        const dq = this.parseDoubleQuoted();
-        if (dq.hasSubExpr || dq.hasCommandSubstitution) hasSubExpr = true;
-      } else if (ch === "$" && this.peek(1) === "(") {
-        this.parseDollarParen();
+    let hasScriptBlock = false;
+    const embeddedNodes = [];
+    let entryStart = this.pos;
+    let entryHasParsedNode = false;
+    let entryHasNestedHash = false;
+    let entryTrailingNonWsAfterNode = false;
+
+    const finalizeEntry = (entryEnd) => {
+      const rawEntry = this.input.slice(entryStart, entryEnd).trim();
+      if (!rawEntry) return;
+      const eqIdx = rawEntry.indexOf("=");
+      if (eqIdx === -1) {
+        if (!entryHasParsedNode && this.depth < MAX_AST_DEPTH) {
+          const subAst = this.parseSubScript(rawEntry, { dialect: "powershell", depth: this.depth + 1 });
+          if (subAst.parseError) this.errors.push(subAst.parseError);
+          embeddedNodes.push({ type: "PowerShellSubExpr", raw: rawEntry, body: subAst.body, parseError: subAst.parseError });
+          hasSubExpr = true;
+        }
+        return;
+      }
+      const rhs = rawEntry.slice(eqIdx + 1).trim();
+      if (!rhs || SAFE_PS_HASH_SCALAR_RE.test(rhs)) return;
+      const isPureSingleNode =
+        (entryHasParsedNode || entryHasNestedHash) &&
+        !entryTrailingNonWsAfterNode &&
+        /^(?:\{|@\{|\(|\$\(|@\(|")/.test(rhs);
+      if (isPureSingleNode) return;
+      if (this.depth < MAX_AST_DEPTH) {
+        const subAst = this.parseSubScript(rhs, { dialect: "powershell", depth: this.depth + 1 });
+        if (subAst.parseError) this.errors.push(subAst.parseError);
+        embeddedNodes.push({ type: "PowerShellSubExpr", raw: rhs, body: subAst.body, parseError: subAst.parseError });
         hasSubExpr = true;
+      }
+    };
+
+    while (this.pos < this.len) {
+      const ch = this.input[this.pos];
+      if (ch === "}") {
+        finalizeEntry(this.pos);
+        this.pos += 1;
+        closed = true;
+        break;
+      }
+      if (ch === ";" || ch === "\n" || ch === "\r") {
+        finalizeEntry(this.pos);
+        this.pos += 1;
+        entryStart = this.pos;
+        entryHasParsedNode = false;
+        entryHasNestedHash = false;
+        entryTrailingNonWsAfterNode = false;
+        continue;
+      }
+      if (ch === "#") {
+        finalizeEntry(this.pos);
+        while (this.pos < this.len && this.input[this.pos] !== "\n" && this.input[this.pos] !== "\r") {
+          this.pos += 1;
+        }
+        entryStart = this.pos;
+        entryHasParsedNode = false;
+        entryHasNestedHash = false;
+        entryTrailingNonWsAfterNode = false;
+        continue;
+      }
+      if (ch === "'") {
+        this.parseSingleQuoted();
+        if (entryHasParsedNode || entryHasNestedHash) entryTrailingNonWsAfterNode = true;
+      } else if (ch === '"') {
+        const dq = this.parseDoubleQuoted();
+        if (dq.hasSubExpr || dq.hasCommandSubstitution) {
+          hasSubExpr = true;
+          embeddedNodes.push(dq);
+          entryHasParsedNode = true;
+        } else if (entryHasParsedNode || entryHasNestedHash) {
+          entryTrailingNonWsAfterNode = true;
+        }
+      } else if (ch === "$" && this.peek(1) === "(") {
+        const sub = this.parseDollarParen();
+        hasSubExpr = true;
+        embeddedNodes.push(sub);
+        entryHasParsedNode = true;
+      } else if (ch === "@" && this.peek(1) === "(") {
+        const sub = this.parseParenExpr("@()");
+        hasSubExpr = true;
+        embeddedNodes.push(sub);
+        entryHasParsedNode = true;
+      } else if (ch === "@" && this.peek(1) === "{") {
+        const nested = this.parsePowerShellHashLiteral();
+        if (nested.hasSubExpr) hasSubExpr = true;
+        if (nested.hasScriptBlock) hasScriptBlock = true;
+        if (Array.isArray(nested.embeddedNodes) && nested.embeddedNodes.length > 0) {
+          embeddedNodes.push(...nested.embeddedNodes);
+        }
+        entryHasNestedHash = true;
       } else if (ch === "{") {
-        depth += 1;
-        this.pos += 1;
-      } else if (ch === "}") {
-        depth -= 1;
-        this.pos += 1;
+        const block = this.parseBraceBlock();
+        hasScriptBlock = true;
+        embeddedNodes.push(block);
+        entryHasParsedNode = true;
+      } else if (ch === "(") {
+        const paren = this.parseParenExpr("()");
+        hasSubExpr = true;
+        embeddedNodes.push(paren);
+        entryHasParsedNode = true;
       } else {
+        if ((entryHasParsedNode || entryHasNestedHash) && ch !== " " && ch !== "\t") {
+          entryTrailingNonWsAfterNode = true;
+        }
         this.pos += 1;
       }
     }
-    if (depth > 0) {
+    if (!closed) {
       this.addError("UNCLOSED_BRACE", "Unclosed PowerShell hash literal '@{'", start);
     }
-    return { type: "Literal", value: this.input.slice(start, this.pos), hasSubExpr };
+    return {
+      type: "PowerShellHashLiteral",
+      value: this.input.slice(start, this.pos),
+      hasSubExpr,
+      hasScriptBlock,
+      embeddedNodes
+    };
   }
 
   parseParamExpansion() {

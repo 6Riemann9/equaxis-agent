@@ -260,6 +260,15 @@ function isHighRiskCommandAst(cmd, dialect = "auto") {
     }
   }
 
+  if (name === "sort") {
+    for (const arg of args) {
+      if (arg === "--") break;
+      if (/^--co(?:m(?:p(?:r(?:e(?:s(?:s(?:-p(?:r(?:o(?:g(?:r(?:a(?:m)?)?)?)?)?)?)?)?)?)?)?)?)?(?:=|$)/i.test(arg)) {
+        return { risk: RISK.HIGH, reason: "arbitrary command execution", ruleId: "shell.compress_program_exec" };
+      }
+    }
+  }
+
   if ((name === "chmod" || name === "chown") && args.some((arg) => /(?:^|[^0-9])0?777(?=$|[^0-9])/.test(arg))) {
     return { risk: RISK.HIGH, reason: "unsafe permissions", ruleId: "shell.unsafe_permissions" };
   }

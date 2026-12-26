@@ -54,15 +54,34 @@ export function handlePowerShellEvalSemantics(cmdName, args, argTexts, ctx, { an
   }
 
   if (cmdName === "start-process" || cmdName === "saps") {
-    const targetExe = normalizeCommandBasename(argTexts[0] ?? "");
+    let rawExe = "";
+    for (let i = 0; i < args.length; i += 1) {
+      const a = argTexts[i];
+      if (matchesPowerShellFlag(a, "FilePath")) {
+        rawExe = a.includes(":") || a.includes("=") ? a.slice(a.search(/[:=]/) + 1) : (argTexts[i + 1] ?? "");
+        break;
+      }
+    }
+    if (!rawExe) {
+      rawExe = argTexts.find((a) => !a.startsWith("-") && !a.startsWith("/")) ?? "";
+    }
+    const targetExe = normalizeCommandBasename(rawExe);
     const isShellTarget = POWERSHELL_HOSTS.has(targetExe) || BASH_SHELL_HOSTS.has(targetExe) || targetExe === "cmd" || targetExe === "cmd.exe";
     for (let i = 0; i < args.length; i += 1) {
-      if (matchesPowerShellFlag(argTexts[i], "ArgumentList") && i + 1 < args.length && isShellTarget) {
-        const argStr = argTexts[i + 1];
-        const stripped = argStr.replace(/^\s*(?:[-/](?:c|co|com|comm|comma|comman|command|k)\s+)/i, "");
+      const a = argTexts[i];
+      if (matchesPowerShellFlag(a, "ArgumentList") && isShellTarget) {
+        const hasInline = a.includes(":") || a.includes("=");
+        const argStr = hasInline ? a.slice(a.search(/[:=]/) + 1) : (argTexts[i + 1] ?? "");
+        const argWord = hasInline ? args[i] : args[i + 1];
+        if (!hasInline && i + 1 < args.length) i += 1;
+        if (!argStr) continue;
         const innerDialect = POWERSHELL_HOSTS.has(targetExe) ? "powershell" : "bash";
-        mergeInnerScript(stripped, innerDialect, ctx.depth, Boolean(args[i + 1]?.hasDoubleQuotes));
-        i += 1;
+        if (POWERSHELL_HOSTS.has(targetExe) && /^\s*[-/](?:e|en|enc|enco|encod|encode|encoded)/i.test(argStr)) {
+          mergeInnerScript(`${targetExe} ${argStr}`, "powershell", ctx.depth, Boolean(argWord?.hasDoubleQuotes));
+        } else {
+          const stripped = argStr.replace(/^\s*(?:[-/](?:c|co|com|comm|comma|comman|command|k)\s+)/i, "");
+          mergeInnerScript(stripped, innerDialect, ctx.depth, Boolean(argWord?.hasDoubleQuotes));
+        }
       }
     }
   }

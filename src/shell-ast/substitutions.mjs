@@ -69,6 +69,22 @@ function scanArithmeticOrSubshell(input, startPos) {
         i += 2;
         continue;
       }
+      if (ch === "$" && input[i + 1] === "(") {
+        hasSub = true;
+        const inner = extractBalancedParen(input, i + 2);
+        if (inner.closed) {
+          i = inner.endPos;
+          continue;
+        }
+      }
+      if (ch === "`") {
+        hasSub = true;
+        const endBt = findClosingBacktick(input, i + 1);
+        if (endBt !== -1) {
+          i = endBt + 1;
+          continue;
+        }
+      }
       if (ch === quote) quote = null;
       i += 1;
       continue;
@@ -289,7 +305,8 @@ export function parseDollarParenNode(parser) {
         const raw = parser.input.slice(start, arith.endPos);
         parser.pos = arith.endPos;
         if (arith.hasSub) {
-          const innerSubs = scanEmbeddedSubstitutions(parser, raw.slice(3, -2), { respectSingleQuotes: true });
+          // Bash 对 `$((...))` 算术展开内部的 `$(...)` 与反引号在单/双引号内均会先执行替换
+          const innerSubs = scanEmbeddedSubstitutions(parser, raw.slice(3, -2), { respectSingleQuotes: false });
           return {
             type: "CommandSubstitution",
             style: "$()",
