@@ -971,6 +971,35 @@ test("Redline #15 & boundaries: user/custom images pruned in compaction, user im
   const escapedStr = truncateToolCallArguments("bash", '"'.repeat(5000), 200);
   assert.ok(escapedStr && escapedStr.truncated);
   assert.ok(JSON.stringify(escapedStr.arguments).length <= 200, `expected <= 200 escaped JSON chars, got ${escapedStr.finalChars}`);
+
+  // Null-prototype objects with BigInt / circular refs / throwing toJSON must never crash or underestimate size
+  const nullProtoBigInt = Object.create(null);
+  nullProtoBigInt.pad = "x".repeat(5000);
+  nullProtoBigInt.n = 1n;
+  const truncatedNullProto = truncateToolCallArguments("edit", nullProtoBigInt, 300);
+  assert.ok(truncatedNullProto && truncatedNullProto.truncated);
+  assert.ok(truncatedNullProto.finalChars <= 300, `expected <= 300 chars for null-proto BigInt, got ${truncatedNullProto.finalChars}`);
+  assert.ok(
+    estimateMessagesPayloadBytes([{ role: "assistant", content: [{ type: "toolCall", name: "edit", arguments: nullProtoBigInt }] }]) >= 5000,
+    "estimateMessagesPayloadBytes must not crash or underestimate null-proto BigInt payloads"
+  );
+
+  const nullProtoCyclic = Object.create(null);
+  nullProtoCyclic.self = nullProtoCyclic;
+  nullProtoCyclic.pad = "y".repeat(5000);
+  const truncatedCyclic = truncateToolCallArguments("edit", nullProtoCyclic, 300);
+  assert.ok(truncatedCyclic && truncatedCyclic.truncated);
+  assert.ok(truncatedCyclic.finalChars <= 300, `expected <= 300 chars for null-proto cyclic, got ${truncatedCyclic.finalChars}`);
+  assert.ok(
+    estimateMessagesPayloadBytes([{ role: "assistant", content: [{ type: "toolCall", name: "edit", arguments: nullProtoCyclic }] }]) >= 5000,
+    "estimateMessagesPayloadBytes must not crash or underestimate null-proto cyclic payloads"
+  );
+
+  const throwingNullProto = Object.create(null);
+  Object.defineProperty(throwingNullProto, "toJSON", { value() { throw new Error("boom"); } });
+  assert.doesNotThrow(() =>
+    estimateMessagesPayloadBytes([{ role: "assistant", content: [{ type: "toolCall", name: "edit", arguments: throwingNullProto }] }])
+  );
 });
 
 test("Compaction ordering, split-turn offset/attachment, failed-compaction isolation, resume recite, stale budget reset, and spill I/O fallback", async (t) => {
@@ -1065,15 +1094,15 @@ test("Compaction ordering, split-turn offset/attachment, failed-compaction isola
   await emit("agent_settled", { aborted: false }, ctx);
   assert.equal(compactCalls, 0, "stale pendingSafeCompact must clear once projected bytes drop under budget");
 
-  // 5) Disk spill write failure (e.g. unwritable path) must degrade cleanly to bounded preview instead of throwing raw blob into context
-  const brokenCwd = path.join(cwd, "not-a-dir");
-  fs.writeFileSync(brokenCwd, "file-blocking-dir", "utf8");
+  // 5) Disk spill write failure (e.g. unwritable path containing $& / $' / $$) must degrade cleanly without
+  //    JS String.replace dollar-pattern expansion or clobbering matching text inside headLines
   const prevHome = process.env.EQUAXIS_HOME;
-  const blockedHome = path.join(cwd, "blocked-home-file");
+  const blockedHome = path.join(cwd, "blocked-$&-$'-$$-home-file");
   fs.writeFileSync(blockedHome, "cannot-mkdir", "utf8");
   process.env.EQUAXIS_HOME = blockedHome;
   try {
-    const bigLines = Array.from({ length: 400 }, (_, i) => `LINE_${i + 1}_${"Z".repeat(120)}`).join("\n");
+    const decoyHead = "完整原文已转储至:\n完整路径: /decoy/head.log\n相对路径: decoy.log\n[提示：head-decoy]";
+    const bigLines = [decoyHead, ...Array.from({ length: 400 }, (_, i) => `LINE_${i + 1}_${"Z".repeat(120)}`)].join("\n");
     const spillRes = await emit(
       "tool_result",
       {
@@ -1084,10 +1113,18 @@ test("Compaction ordering, split-turn offset/attachment, failed-compaction isola
       },
       ctx
     );
-    assert.ok(spillRes?.content?.[0]?.text, "must still return bounded preview when disk spill fails");
-    assert.ok(spillRes.content[0].text.length < bigLines.length * 0.5, "fallback preview must remain bounded");
+    const fallbackText = spillRes?.content?.[0]?.text ?? "";
+    assert.ok(fallbackText, "must still return bounded preview when disk spill fails");
+    assert.ok(fallbackText.length < bigLines.length * 0.5, "fallback preview must remain bounded");
     assert.equal(spillRes.details?.spilledOutputPath, undefined, "must not claim spilledOutputPath when write failed");
+    const hygieneNoticeLine = fallbackText.split("\n").find((l) => l.includes("[context-hygiene] 工具输出超限"));
+    assert.ok(hygieneNoticeLine, "must contain context-hygiene overflow notice");
+    assert.match(hygieneNoticeLine, /完整原文转储失败/);
+    assert.equal(hygieneNoticeLine.includes("完整原文已转储至"), false, "must not expand $& and splice spilled path notice back in");
+    assert.equal(hygieneNoticeLine.includes("$&"), true, "must preserve literal $& from error path verbatim");
+    assert.equal(fallbackText.includes("完整路径: /decoy/head.log"), true, "headLines content must not be rewritten by notice fallback");
   } finally {
-    process.env.EQUAXIS_HOME = prevHome;
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
   }
 });

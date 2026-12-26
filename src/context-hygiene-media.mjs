@@ -43,9 +43,34 @@ const PRESERVED_ARG_KEYS = new Set([
 function safeJsonStringify(value) {
   try {
     const out = JSON.stringify(value);
-    return typeof out === "string" ? out : String(value ?? "");
+    if (typeof out === "string") return out;
   } catch {
+    // catch-ok: 含 BigInt 或循环引用时改用安全 replacer 序列化，避免体积低估或空原型抛错
+    try {
+      const seen = new WeakSet();
+      const out = JSON.stringify(value, (_key, val) => {
+        if (typeof val === "bigint") return `${val.toString()}n`;
+        if (val && typeof val === "object") {
+          if (seen.has(val)) return "[Circular]";
+          seen.add(val);
+        }
+        return val;
+      });
+      if (typeof out === "string") return out;
+    } catch {
+      // catch-ok: 自定义 toJSON 或 getter 抛错时回退安全字符串化
+    }
+  }
+  try {
     return String(value ?? "");
+  } catch {
+    // catch-ok: Object.create(null) 或自定义 toString/toPrimitive 抛错时回退原型标识
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      // catch-ok: Symbol.toStringTag getter 抛错时回退空串，绝不中断裁剪与预算估算
+      return "";
+    }
   }
 }
 
@@ -300,7 +325,7 @@ export function buildSpilledSectionIndex(rawLines, toolName, omitStartLine = 1, 
   return capIndexEntries(anchors).map((entry) => entry.formatted);
 }
 
-export function buildSpilledPreview(text, absPath, relPath, headCount, tailCount, toolName) {
+export function buildSpilledPreview(text, absPath, relPath, headCount, tailCount, toolName, spillWriteError = "") {
   const startedAt = performance.now();
   const totalBytes = Buffer.byteLength(text, "utf8");
   const rawLines = text.split(/\r?\n/);
@@ -349,9 +374,10 @@ export function buildSpilledPreview(text, absPath, relPath, headCount, tailCount
   const omitEndLine = omittedLines > 0 && middleEnd > middleStart && middleEnd - 1 < originalLines.length ? originalLines[middleEnd - 1] + 1 : 0;
   const sectionIndex = buildSpilledSectionIndex(rawLines, toolName, omitStartLine, omitEndLine);
 
-  const notice =
-    `${HYGIENE_MARKER} 工具输出超限（共 ${totalLines} 行 / ${totalBytes} 字节，已省略中间 ${omittedLines} 行），完整原文已转储至:\n` +
-    `完整路径: ${absPath}\n相对路径: ${relPath}\n${readContinuationHint}`;
+  const notice = spillWriteError
+    ? `${HYGIENE_MARKER} 工具输出超限（共 ${totalLines} 行 / ${totalBytes} 字节，已省略中间 ${omittedLines} 行），完整原文转储失败（${spillWriteError}），已回退为受限头尾预览以保护上下文预算。`
+    : `${HYGIENE_MARKER} 工具输出超限（共 ${totalLines} 行 / ${totalBytes} 字节，已省略中间 ${omittedLines} 行），完整原文已转储至:\n` +
+      `完整路径: ${absPath}\n相对路径: ${relPath}\n${readContinuationHint}`;
 
   const sections = [headLines.join("\n")];
   if (errorHighlights.length > 0) {

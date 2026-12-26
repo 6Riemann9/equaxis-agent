@@ -17,9 +17,33 @@ function stringifyForEstimate(value) {
     const serialized = JSON.stringify(value);
     if (typeof serialized === "string") return serialized;
   } catch {
-    // catch-ok: 循环引用或 BigInt 回退为 String(value) 估算，绝不抛错阻断预算计算
+    // catch-ok: 含 BigInt 或循环引用时改用安全 replacer 序列化，避免空原型对象回退 String() 抛错或低估体积
+    try {
+      const seen = new WeakSet();
+      const serialized = JSON.stringify(value, (_key, val) => {
+        if (typeof val === "bigint") return `${val.toString()}n`;
+        if (val && typeof val === "object") {
+          if (seen.has(val)) return "[Circular]";
+          seen.add(val);
+        }
+        return val;
+      });
+      if (typeof serialized === "string") return serialized;
+    } catch {
+      // catch-ok: 自定义 toJSON 或 getter 抛错时回退安全字符串化
+    }
   }
-  return String(value);
+  try {
+    return String(value);
+  } catch {
+    // catch-ok: Object.create(null) 或自定义 toString/toPrimitive 抛错时回退原型标识
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      // catch-ok: Symbol.toStringTag getter 抛错时回退空串，绝不阻断预算计算
+      return "";
+    }
+  }
 }
 
 /**

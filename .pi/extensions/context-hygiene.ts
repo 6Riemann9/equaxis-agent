@@ -235,13 +235,15 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
       }
     }
 
-    const { preview: rawPreview, previewBytes, indexEntries } = buildSpilledPreview(extracted.text, absPath, relPath, headLines, tailLines, toolName);
-    const preview = spillWriteError
-      ? rawPreview.replace(
-          /完整原文已转储至:\n完整路径:[^\n]*\n相对路径:[^\n]*\n[^\n]*/,
-          `完整原文转储失败（${spillWriteError}），已回退为受限头尾预览以保护上下文预算。`
-        )
-      : rawPreview;
+    const { preview, previewBytes, indexEntries } = buildSpilledPreview(
+      extracted.text,
+      absPath,
+      relPath,
+      headLines,
+      tailLines,
+      toolName,
+      spillWriteError
+    );
     const traceCtx = ctx ?? context;
     if (traceCtx) {
       services.trace.record(traceCtx, spillWriteError ? "tool_output_spill_failed" : "tool_output_spilled", {
