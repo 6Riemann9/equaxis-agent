@@ -98,3 +98,27 @@ export function forgetPendingQueues(settingsFile: string, ids: string[]) {
   const remaining = rows.filter(r => !ids.includes(r.snapshot.id));
   if (remaining.length !== rows.length) writeQueues(settingsFile, remaining);
 }
+
+/**
+ * 会话文件迁移到新项目编码目录后，同步更新持久化待发队列的 `path`（保留原 `cwd` 以在重启恢复时触发 `hold="moved"` 人工确认）。
+ */
+export function updatePendingQueuePathOnReassign(
+  settingsFile: string,
+  params: { id: string; newPath: string }
+): void {
+  const id = String(params?.id ?? "").trim();
+  const newPath = String(params?.newPath ?? "").trim();
+  if (!id || !newPath || !path.isAbsolute(newPath) || !newPath.endsWith(".jsonl")) return;
+  const rows = getPendingQueues(settingsFile);
+  let changed = false;
+  const nextRows = rows.map((row) => {
+    if (row.snapshot.id !== id) return row;
+    changed = true;
+    return {
+      ...row,
+      snapshot: { ...row.snapshot, path: newPath },
+      revision: randomUUID()
+    };
+  });
+  if (changed) writeQueues(settingsFile, nextRows);
+}

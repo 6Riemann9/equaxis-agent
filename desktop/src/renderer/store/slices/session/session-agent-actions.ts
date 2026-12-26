@@ -133,6 +133,8 @@ export function createSessionAgentActions(deps: {
   const abortEpochBySession = new Map<string, number>();
   const inFlightSends = new Set<string>();
   const awaitingBackendStartForSend = new Map<string, number>();
+  const modelSeqBySession = new Map<string, number>();
+  const thinkingLevelSeqBySession = new Map<string, number>();
   let nextSendAttemptSeq = 0;
   let approvalFetchSeq = 0;
 
@@ -401,6 +403,8 @@ export function createSessionAgentActions(deps: {
     manuallyAbortedSessions.delete(sessionId);
     inFlightAborts.delete(sessionId);
     pendingGuardedAborts.delete(sessionId);
+    modelSeqBySession.delete(sessionId);
+    thinkingLevelSeqBySession.delete(sessionId);
   };
 
   return {
@@ -1089,15 +1093,19 @@ export function createSessionAgentActions(deps: {
           : {})
       }));
       if (targetSessionId) {
+        const reqSeq = (modelSeqBySession.get(targetSessionId) ?? 0) + 1;
+        modelSeqBySession.set(targetSessionId, reqSeq);
         try {
           await getDesktopClient().agentSetModel({ sessionId: targetSessionId, provider, modelId });
         } catch (err) {
           const curLiveModel = isPrimaryTarget
             ? get().activeModel
             : get().modelBySession?.[targetSessionId];
-          if ((isPrimaryTarget && get().activeSessionId !== targetSessionId) || curLiveModel !== requested) {
-            return;
-          }
+          if (
+            modelSeqBySession.get(targetSessionId) !== reqSeq ||
+            (isPrimaryTarget && get().activeSessionId !== targetSessionId) ||
+            curLiveModel !== requested
+          ) return;
           const reason = sanitizeUserFacingError(err);
           const fallbackLabel = prevModel ? `${prevModel.provider}/${prevModel.id}` : "previous model";
           const notice = `Failed to switch model to ${provider}/${modelId}: ${reason} (reverted to ${fallbackLabel})`;
@@ -1131,10 +1139,12 @@ export function createSessionAgentActions(deps: {
           : {})
       }));
       if (targetSessionId) {
+        const reqSeq = (thinkingLevelSeqBySession.get(targetSessionId) ?? 0) + 1;
+        thinkingLevelSeqBySession.set(targetSessionId, reqSeq);
         try {
           await getDesktopClient().agentSetThinkingLevel({ sessionId: targetSessionId, level });
         } catch (err) {
-          if (isPrimaryTarget && get().activeSessionId !== targetSessionId) return;
+          if (thinkingLevelSeqBySession.get(targetSessionId) !== reqSeq || (isPrimaryTarget && get().activeSessionId !== targetSessionId)) return;
           const reason = sanitizeUserFacingError(err);
           const notice = `Failed to set thinking level to ${level}: ${reason} (reverted to ${prevThinkingLevel})`;
           if (!isPrimaryTarget) {

@@ -38,7 +38,7 @@ import type { SessionIndexService } from "../session-index-service.js";
 import { normalizeIndexPathKey } from "../session-index.js";
 import type { WorkspaceAuthManager } from "./workspace-auth.js";
 import type { QueueOwner } from "../../shared/pending-queues.js";
-import { forgetPendingQueues } from "./pending-queues.js";
+import { forgetPendingQueues, updatePendingQueuePathOnReassign } from "./pending-queues.js";
 
 export interface ProjectSessionHandlerContext {
   repoRoot: string;
@@ -387,7 +387,16 @@ export async function sessionsDeleteOperation(
 
   if (deletedIds.length > 0) {
     removeSessionMetaEntries(deletedIds, ctx.uiStateFile);
-    if (ctx.settingsFile) forgetPendingQueues(ctx.settingsFile, deletedIds);
+    if (ctx.settingsFile) {
+      try {
+        forgetPendingQueues(ctx.settingsFile, deletedIds);
+      } catch (err) {
+        console.warn(
+          "[project-session-handlers] skipping corrupt pending-queues cleanup after session delete:",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
   }
 
   return {
@@ -452,6 +461,16 @@ export async function sessionsReassignOperation(
   if (existing.path) ctx.sessionIndexService.getStore().removePath(existing.path);
   ctx.sessionIndexService.getStore().syncSessionFile(newPath);
   ctx.workspaceAuth.recordWorkspace(newCwd);
+  if (ctx.settingsFile) {
+    try {
+      updatePendingQueuePathOnReassign(ctx.settingsFile, { id: sessionId, newPath });
+    } catch (err) {
+      console.warn(
+        "[project-session-handlers] skipping pending-queues path sync after session reassign:",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
 
   const refreshed = await sessionsListAllOperation(ctx);
   const updated = refreshed.find((item) => item.id === sessionId);
