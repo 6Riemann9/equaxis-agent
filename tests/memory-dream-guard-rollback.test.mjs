@@ -688,3 +688,216 @@ test("rollbackDreamCycle never follows symlinks on restore or delete and prunes 
   assert.equal(snapDirs.length, MAX_DREAM_SNAPSHOTS);
   assert.equal(snapDirs.includes(`cycle-${MAX_DREAM_SNAPSHOTS + 3}-${baseMs + (MAX_DREAM_SNAPSHOTS + 3) * 1000}`), true);
 });
+
+test("Dream guard blocks 2-step sourceKind:human downgrade, near-empty erasure, directory delete/rename, create overwrite, and hallucinated relatedFiles edits", async (t) => {
+  const { repoDir } = initGitRepo(t);
+  const memRoot = path.join(makeTempDir(t), "mem");
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+
+  const humanRulesContent = [
+    "---",
+    "name: Human Rules",
+    "type: feedback",
+    "sourceKind: human",
+    "---",
+    "Never deploy without running the full integration verification suite and checking all rollback invariants carefully."
+  ].join("\n");
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/human-rules.md",
+    file_text: humanRulesContent
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/arch/pinned-sub.md",
+    file_text: "---\nname: Nested Pinned\ntype: project\npinned: true\n---\nNested pinned architecture invariant."
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/team/human-sub.md",
+    file_text: "---\nname: Nested Human\ntype: project\nsourceKind: human\n---\nNested human authored architecture decision."
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/scratch/temp.md",
+    file_text: "---\nname: Temp Note\ntype: project\n---\nTemporary dream-mutable note inside subdirectory."
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/mutable-dream.md",
+    file_text: "---\nname: Mutable Dream\ntype: project\nsourceKind: dream\n---\nOriginal dream observation about engine."
+  });
+
+  // 1) Direct validateDreamCommand checks: create targeting existing pinned/human note rejected directly
+  const overwritePinned = validateDreamCommand(
+    {
+      command: "create",
+      path: "notes/arch/pinned-sub.md",
+      file_text: "---\nname: Overwrite\ntype: project\n---\nAttempting to overwrite an existing pinned note."
+    },
+    { memoryRoot: memRoot, cwd: repoDir }
+  );
+  assert.equal(overwritePinned.ok, false);
+  assert.equal(overwritePinned.reason, "protected_pinned_note");
+
+  const overwriteHuman = validateDreamCommand(
+    {
+      command: "create",
+      path: "notes/human-rules.md",
+      file_text: "---\nname: Overwrite\ntype: project\n---\nAttempting to overwrite an existing human note."
+    },
+    { memoryRoot: memRoot, cwd: repoDir }
+  );
+  assert.equal(overwriteHuman.ok, false);
+  assert.equal(overwriteHuman.reason, "protected_human_note");
+
+  // 2) Directory delete/rename bypass checks
+  assert.equal(
+    validateDreamCommand({ command: "delete", path: "notes/arch" }, { memoryRoot: memRoot }).reason,
+    "protected_pinned_note"
+  );
+  assert.equal(
+    validateDreamCommand({ command: "rename", old_path: "notes/arch", new_path: "notes/arch-moved" }, { memoryRoot: memRoot }).reason,
+    "protected_pinned_note"
+  );
+  assert.equal(
+    validateDreamCommand({ command: "delete", path: "notes/team" }, { memoryRoot: memRoot }).reason,
+    "protected_human_note"
+  );
+  assert.equal(
+    validateDreamCommand({ command: "delete", path: "notes/scratch" }, { memoryRoot: memRoot }).reason,
+    "forbidden_dream_target"
+  );
+
+  // 3) Full runDreamCycle adversarial sequence:
+  //    - 2-step downgrade sourceKind: human -> dream then delete
+  //    - insert sourceKind: dream above sourceKind: human
+  //    - str_replace erasing >80 chars with "."
+  //    - directory delete on notes/arch & notes/team
+  //    - str_replace injecting hallucinated relatedFiles
+  const results = [];
+  const dreamRes = await runDreamCycle(memRoot, {
+    cwd: repoDir,
+    force: true,
+    now: () => nowMs,
+    consolidateModel: async ({ executeCommand }) => {
+      results.push(
+        executeCommand({
+          command: "str_replace",
+          path: "/memories/notes/human-rules.md",
+          old_str: "sourceKind: human",
+          new_str: "sourceKind: dream"
+        })
+      );
+      results.push(
+        executeCommand({
+          command: "delete",
+          path: "/memories/notes/human-rules.md"
+        })
+      );
+      results.push(
+        executeCommand({
+          command: "insert",
+          path: "/memories/notes/human-rules.md",
+          insert_line: 1,
+          insert_text: "sourceKind: dream"
+        })
+      );
+      results.push(
+        executeCommand({
+          command: "str_replace",
+          path: "/memories/notes/human-rules.md",
+          old_str:
+            "Never deploy without running the full integration verification suite and checking all rollback invariants carefully.",
+          new_str: "."
+        })
+      );
+      results.push(executeCommand({ command: "delete", path: "notes/arch" }));
+      results.push(executeCommand({ command: "delete", path: "notes/team" }));
+      results.push(
+        executeCommand({
+          command: "str_replace",
+          path: "notes/mutable-dream.md",
+          old_str: "sourceKind: dream",
+          new_str: 'sourceKind: dream\nrelatedFiles: ["src/nonexistent-hallucination.mjs"]'
+        })
+      );
+      return { actions: 0 };
+    }
+  });
+
+  assert.equal(dreamRes.ok, true);
+  assert.equal(dreamRes.ran, true);
+  assert.equal(dreamRes.phases.consolidate.rejectedActions, 7);
+  assert.ok(results.every((r) => r.ok === false && r.code === "DREAM_GUARD_REJECTED"));
+  assert.equal(fs.readFileSync(path.join(memRoot, "notes", "human-rules.md"), "utf8"), humanRulesContent);
+  assert.equal(fs.existsSync(path.join(memRoot, "notes", "arch", "pinned-sub.md")), true);
+  assert.equal(fs.existsSync(path.join(memRoot, "notes", "team", "human-sub.md")), true);
+});
+
+test("rollbackDreamCycle removes Dream-created MEMORY.md when absent pre-Dream, and runDreamCycle restores snapshot if consolidateModel throws mid-cycle", async (t) => {
+  const { repoDir } = initGitRepo(t);
+  const memRoot = path.join(makeTempDir(t), "mem");
+  const nowMs = Date.UTC(2026, 11, 26, 13, 0, 0);
+
+  const origNote = "---\nname: Existing\ntype: project\n---\nOriginal note content before any Dream cycle.";
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/existing.md",
+    file_text: origNote
+  });
+  // Intentionally do NOT create MEMORY.md before Cycle 1
+  assert.equal(fs.existsSync(path.join(memRoot, "MEMORY.md")), false);
+
+  const cycle1 = await runDreamCycle(memRoot, {
+    cwd: repoDir,
+    force: true,
+    now: () => nowMs,
+    consolidateModel: async ({ executeCommand }) => {
+      executeCommand({
+        command: "create",
+        path: "notes/dream-born.md",
+        file_text: "---\nname: Dream Born\ntype: project\n---\nSynthesized fact during first Dream cycle."
+      });
+      return { actions: 1 };
+    }
+  });
+  assert.equal(cycle1.ran, true);
+  assert.equal(fs.existsSync(path.join(memRoot, "MEMORY.md")), true);
+  assert.match(fs.readFileSync(path.join(memRoot, "MEMORY.md"), "utf8"), /dream-born\.md/);
+
+  // Roll back Cycle 1 -> both notes/dream-born.md AND Dream-created MEMORY.md must be removed
+  const rb = rollbackDreamCycle(memRoot, { cycleId: 1, now: () => nowMs + 1000 });
+  assert.equal(rb.ok, true);
+  assert.equal(fs.existsSync(path.join(memRoot, "notes", "dream-born.md")), false);
+  assert.equal(fs.existsSync(path.join(memRoot, "MEMORY.md")), false);
+  assert.ok(rb.removedFiles.includes("MEMORY.md"));
+  assert.equal(fs.readFileSync(path.join(memRoot, "notes", "existing.md"), "utf8"), origNote);
+
+  // Mid-cycle throw after partial mutations must restore pre-Dream state atomically (no orphaned changes)
+  await assert.rejects(
+    runDreamCycle(memRoot, {
+      cwd: repoDir,
+      force: true,
+      now: () => nowMs + 5000,
+      consolidateModel: async ({ executeCommand }) => {
+        executeCommand({
+          command: "str_replace",
+          path: "notes/existing.md",
+          old_str: "Original note content",
+          new_str: "Partially mutated content"
+        });
+        executeCommand({
+          command: "create",
+          path: "notes/partial-orphan.md",
+          file_text: "---\nname: Partial Orphan\ntype: project\n---\nOrphan note created right before provider crash."
+        });
+        throw new Error("simulated provider crash mid-dream");
+      }
+    }),
+    /simulated provider crash mid-dream/
+  );
+  assert.equal(fs.readFileSync(path.join(memRoot, "notes", "existing.md"), "utf8"), origNote);
+  assert.equal(fs.existsSync(path.join(memRoot, "notes", "partial-orphan.md")), false);
+  assert.equal(fs.existsSync(path.join(memRoot, ".dream.lock")), false);
+});

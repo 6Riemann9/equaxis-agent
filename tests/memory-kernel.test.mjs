@@ -691,6 +691,32 @@ test("memory regression: .dream.lock token ownership, transcript JWT/PAT/URI red
   assert.equal(fs.existsSync(lockPath), true, "mismatching lock token must not be unlinked");
   assert.equal(JSON.parse(fs.readFileSync(lockPath, "utf8")).token, "foreign-active-token");
   fs.unlinkSync(lockPath);
+
+  // 4. 空/损坏 .dream.lock（新鲜 mtime）与悬空符号链接 .dream.lock 不得导致 1 小时或永久死锁
+  fs.writeFileSync(lockPath, "", "utf8");
+  const emptyGate = checkDreamGates(memRoot, { force: true, now: nowMs });
+  assert.equal(emptyGate.lockOk, true, "empty corrupt .dream.lock must be recoverable immediately");
+  assert.equal(emptyGate.staleLock, true);
+  const afterEmpty = await runDreamCycle(memRoot, { force: true, now: () => nowMs });
+  assert.equal(afterEmpty.ran, true);
+  assert.equal(fs.existsSync(lockPath), false);
+
+  fs.writeFileSync(lockPath, "{truncated-json", "utf8");
+  const corruptGate = checkDreamGates(memRoot, { force: true, now: nowMs + 100 });
+  assert.equal(corruptGate.lockOk, true, "corrupt JSON .dream.lock must be recoverable immediately");
+  const afterCorrupt = await runDreamCycle(memRoot, { force: true, now: () => nowMs + 100 });
+  assert.equal(afterCorrupt.ran, true);
+  assert.equal(fs.existsSync(lockPath), false);
+
+  // 悬空符号链接/junction 位于 .dream.lock（Windows 用 junction 无需管理员权限）
+  const danglingTarget = path.join(root, "never-existing-lock-target");
+  fs.symlinkSync(danglingTarget, lockPath, process.platform === "win32" ? "junction" : "file");
+  const symlinkGate = checkDreamGates(memRoot, { force: true, now: nowMs + 200 });
+  assert.equal(symlinkGate.lockOk, true, "dangling symlink at .dream.lock must not permanently deadlock Dream");
+  assert.equal(symlinkGate.staleLock, true);
+  const afterSymlink = await runDreamCycle(memRoot, { force: true, now: () => nowMs + 200 });
+  assert.equal(afterSymlink.ran, true);
+  assert.equal(fs.lstatSync(lockPath, { throwIfNoEntry: false }), undefined);
 });
 
 test("memory regression: searchMemories and findRelevantMemories surpass 200-file mtime truncation with stopwords/IDF", async (t) => {

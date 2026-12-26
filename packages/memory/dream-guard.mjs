@@ -173,6 +173,24 @@ function inspectRawNoteMeta(raw) {
   };
 }
 
+function readExistingNoteRaw(resolvedRoot, relPath, existingFilesByPath) {
+  const cached = existingFilesByPath instanceof Map ? existingFilesByPath.get(relPath) : null;
+  if (cached && typeof cached === "object" && typeof cached.raw === "string") {
+    return cached.raw;
+  }
+  try {
+    const target = assertMemoryPathInside(resolvedRoot, relPath);
+    const leafStat = fs.lstatSync(target.absPath, { throwIfNoEntry: false });
+    if (!leafStat || leafStat.isSymbolicLink() || !leafStat.isFile()) {
+      return null;
+    }
+    return fs.readFileSync(target.absPath, "utf8");
+  } catch {
+    // catch-ok: unreadable or missing target yields null; store layer handles ENOENT/FORBIDDEN
+    return null;
+  }
+}
+
 function readExistingNoteMeta(resolvedRoot, relPath, existingFilesByPath) {
   const cached = existingFilesByPath instanceof Map ? existingFilesByPath.get(relPath) : null;
   if (cached && typeof cached === "object") {
@@ -186,18 +204,210 @@ function readExistingNoteMeta(resolvedRoot, relPath, existingFilesByPath) {
     }
   }
 
-  try {
-    const target = assertMemoryPathInside(resolvedRoot, relPath);
-    const leafStat = fs.lstatSync(target.absPath, { throwIfNoEntry: false });
-    if (!leafStat || leafStat.isSymbolicLink() || !leafStat.isFile()) {
-      return { pinned: false, sourceKind: "", sourceSessionsProvided: false, sourceSessions: [], rawRelatedFiles: [] };
-    }
-    const raw = fs.readFileSync(target.absPath, "utf8");
+  const raw = readExistingNoteRaw(resolvedRoot, relPath, existingFilesByPath);
+  if (typeof raw === "string") {
     return inspectRawNoteMeta(raw);
-  } catch {
-    // catch-ok: unreadable or missing target yields empty metadata; store layer handles ENOENT/FORBIDDEN
-    return { pinned: false, sourceKind: "", sourceSessionsProvided: false, sourceSessions: [], rawRelatedFiles: [] };
   }
+  return { pinned: false, sourceKind: "", sourceSessionsProvided: false, sourceSessions: [], rawRelatedFiles: [] };
+}
+
+function inspectDirectoryTarget(resolvedRoot, target, existingFilesByPath) {
+  const leafStat = fs.lstatSync(target.absPath, { throwIfNoEntry: false });
+  const prefix = `${target.relPath.replaceAll("\\", "/").toLowerCase()}/`;
+  let isDirectory = Boolean(leafStat?.isDirectory());
+  let hasPinned = false;
+  let hasHuman = false;
+
+  const noteMetaCheck = (meta) => {
+    if (meta.pinned) hasPinned = true;
+    if (meta.sourceKind === "human") hasHuman = true;
+  };
+
+  if (existingFilesByPath instanceof Map) {
+    for (const [key, entry] of existingFilesByPath.entries()) {
+      const normKey = String(key ?? "").replaceAll("\\", "/").toLowerCase();
+      if (!normKey.startsWith(prefix)) continue;
+      isDirectory = true;
+      if (entry && typeof entry === "object") {
+        if (typeof entry.raw === "string") {
+          noteMetaCheck(inspectRawNoteMeta(entry.raw));
+        } else {
+          if (entry.pinned) hasPinned = true;
+          if (typeof entry.sourceKind === "string" && entry.sourceKind.trim().toLowerCase() === "human") {
+            hasHuman = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (leafStat?.isDirectory()) {
+    const walk = (absDir) => {
+      let entries;
+      try {
+        entries = fs.readdirSync(absDir, { withFileTypes: true });
+      } catch {
+        // catch-ok: unreadable subdirectory during guard check fails closed via isDirectory
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const absEntry = path.join(absDir, entry.name);
+        if (entry.isDirectory()) {
+          walk(absEntry);
+        } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
+          try {
+            noteMetaCheck(inspectRawNoteMeta(fs.readFileSync(absEntry, "utf8")));
+          } catch {
+            // catch-ok: unreadable descendant file skipped while directory itself stays blocked
+          }
+        }
+      }
+    };
+    walk(target.absPath);
+  }
+
+  if (!isDirectory) return { isDirectory: false, reason: null };
+  if (hasPinned) return { isDirectory: true, reason: "protected_pinned_note" };
+  if (hasHuman) return { isDirectory: true, reason: "protected_human_note" };
+  return { isDirectory: true, reason: "forbidden_dream_target" };
+}
+
+function simulateEditText(raw, cmd) {
+  if (typeof raw !== "string") return null;
+  if (cmd.command === "str_replace") {
+    if (typeof cmd.old_str !== "string" || typeof cmd.new_str !== "string" || !cmd.old_str) return null;
+    if (!raw.includes(cmd.old_str)) return null;
+    return raw.replace(cmd.old_str, () => cmd.new_str);
+  }
+  if (cmd.command === "insert") {
+    if (!Number.isInteger(cmd.insert_line) || cmd.insert_line < 0 || typeof cmd.insert_text !== "string") {
+      return null;
+    }
+    const hasTrailingNewline = raw.endsWith("\n");
+    const lines = raw === "" ? [] : raw.replace(/\r?\n$/, "").split(/\r?\n/);
+    if (cmd.insert_line > lines.length) return null;
+    const insertedLines = cmd.insert_text.replace(/\r?\n$/, "").split(/\r?\n/);
+    lines.splice(cmd.insert_line, 0, ...insertedLines);
+    return lines.length ? `${lines.join("\n")}${hasTrailingNewline || raw === "" ? "\n" : ""}` : "";
+  }
+  return null;
+}
+
+function validateDreamEditCommand(cmd, target, resolvedRoot, normalizedCwd, existingFilesByPath) {
+  const meta = readExistingNoteMeta(resolvedRoot, target.relPath, existingFilesByPath);
+  if (meta.pinned) {
+    return {
+      ok: false,
+      reason: "protected_pinned_note",
+      path: target.relPath,
+      error: `Refused to ${cmd.command === "insert" ? "insert into" : "modify"} pinned note ${target.relPath}.`
+    };
+  }
+
+  const raw = readExistingNoteRaw(resolvedRoot, target.relPath, existingFilesByPath);
+  const simulated = simulateEditText(raw, cmd);
+
+  if (meta.sourceKind === "human") {
+    if (simulated !== null) {
+      const nextRawMeta = inspectRawNoteMeta(simulated);
+      const nextParsed = parseFrontmatter(simulated, target.relPath);
+      if (nextRawMeta.sourceKind !== "human" || nextParsed.sourceKind !== "human") {
+        return {
+          ok: false,
+          reason: "protected_human_note",
+          path: target.relPath,
+          error: `Refused to alter or strip sourceKind: human protection on ${target.relPath}.`
+        };
+      }
+    } else if (
+      (cmd.command === "str_replace" &&
+        typeof cmd.old_str === "string" &&
+        /^\s*sourceKind\s*:/im.test(cmd.old_str)) ||
+      (cmd.command === "insert" &&
+        typeof cmd.insert_text === "string" &&
+        /^\s*sourceKind\s*:/im.test(cmd.insert_text))
+    ) {
+      return {
+        ok: false,
+        reason: "protected_human_note",
+        path: target.relPath,
+        error: `Refused to alter or shadow sourceKind: human protection on ${target.relPath}.`
+      };
+    }
+
+    if (cmd.command === "str_replace" && typeof cmd.old_str === "string" && typeof cmd.new_str === "string") {
+      const oldTrimLen = cmd.old_str.trim().length;
+      const newTrimLen = cmd.new_str.trim().length;
+      const massShrink =
+        oldTrimLen > 80 &&
+        (newTrimLen === 0 ||
+          (oldTrimLen - newTrimLen > 80 && newTrimLen < Math.min(20, Math.floor(oldTrimLen * 0.2))));
+      if (massShrink) {
+        return {
+          ok: false,
+          reason: "protected_human_note_erasure",
+          path: target.relPath,
+          error: `Refused mass erasure (>80 chars) on human-authored note ${target.relPath}.`
+        };
+      }
+      if (simulated !== null && raw !== null) {
+        const prevBodyLen = parseFrontmatter(raw, target.relPath).body.replace(/\s+/g, "").length;
+        const nextBodyLen = parseFrontmatter(simulated, target.relPath).body.replace(/\s+/g, "").length;
+        if (prevBodyLen >= MIN_DREAM_NOTE_BODY_CHARS && nextBodyLen < MIN_DREAM_NOTE_BODY_CHARS) {
+          return {
+            ok: false,
+            reason: "protected_human_note_erasure",
+            path: target.relPath,
+            error: `Refused body erasure below ${MIN_DREAM_NOTE_BODY_CHARS} chars on human-authored note ${target.relPath}.`
+          };
+        }
+      }
+    }
+  }
+
+  if (simulated !== null && raw !== null) {
+    const prevRawMeta = inspectRawNoteMeta(raw);
+    const prevParsed = parseFrontmatter(raw, target.relPath);
+    const nextRawMeta = inspectRawNoteMeta(simulated);
+    const nextParsed = parseFrontmatter(simulated, target.relPath);
+
+    const prevRelated = new Set(
+      [...prevRawMeta.rawRelatedFiles, ...(prevParsed.relatedFiles ?? [])].map((item) => item.trim())
+    );
+    const nextRelated = [...new Set([...nextRawMeta.rawRelatedFiles, ...(nextParsed.relatedFiles ?? [])])];
+    const addedRelated = nextRelated.filter((item) => !prevRelated.has(item.trim()));
+
+    if (normalizedCwd && addedRelated.length > 0) {
+      const missingFiles = verifyRelatedFilesInCwd(addedRelated, normalizedCwd);
+      if (missingFiles.length > 0) {
+        return {
+          ok: false,
+          reason: "hallucinated_related_file",
+          path: target.relPath,
+          missingFiles,
+          error: `Dream edit introduces missing or invalid relatedFiles: ${missingFiles.join(", ")}.`
+        };
+      }
+    }
+
+    if (nextParsed.dreamVerified === true && prevParsed.dreamVerified !== true) {
+      const validAnchored =
+        Boolean(normalizedCwd) &&
+        nextRelated.length > 0 &&
+        verifyRelatedFilesInCwd(nextRelated, normalizedCwd).length === 0;
+      if (!validAnchored) {
+        return {
+          ok: false,
+          reason: "hallucinated_related_file",
+          path: target.relPath,
+          error: `Refused to set dreamVerified: true without verified relatedFiles on ${target.relPath}.`
+        };
+      }
+    }
+  }
+
+  return { ok: true, command: { ...cmd }, relPath: target.relPath, dreamVerified: false };
 }
 
 function isForbiddenDreamRelPath(relPath) {
@@ -519,12 +729,38 @@ export function validateDreamCommand(
         error: "Dream cannot rename protected targets, dot-paths, transcripts, or MEMORY.md."
       };
     }
+    const sourceLeafStat = fs.lstatSync(source.absPath, { throwIfNoEntry: false });
+    const destLeafStat = fs.lstatSync(dest.absPath, { throwIfNoEntry: false });
+    if (sourceLeafStat?.isSymbolicLink() || destLeafStat?.isSymbolicLink()) {
+      return {
+        ok: false,
+        reason: "forbidden_dream_target",
+        path: sourceLeafStat?.isSymbolicLink() ? source.relPath : dest.relPath,
+        error: "Dream cannot rename through a symlink."
+      };
+    }
+    const dirCheck = inspectDirectoryTarget(resolvedRoot, source, existingFilesByPath);
+    if (dirCheck.isDirectory) {
+      return {
+        ok: false,
+        reason: dirCheck.reason,
+        path: source.relPath,
+        error: `Refused to rename directory /memories/${source.relPath} during Dreaming.`
+      };
+    }
     const sourceMeta = readExistingNoteMeta(resolvedRoot, source.relPath, existingFilesByPath);
     if (sourceMeta.pinned) {
       return { ok: false, reason: "protected_pinned_note", path: source.relPath, error: `Refused to rename pinned note ${source.relPath}.` };
     }
     if (sourceMeta.sourceKind === "human") {
       return { ok: false, reason: "protected_human_note", path: source.relPath, error: `Refused to rename human-authored note ${source.relPath}.` };
+    }
+    const destMeta = readExistingNoteMeta(resolvedRoot, dest.relPath, existingFilesByPath);
+    if (destMeta.pinned) {
+      return { ok: false, reason: "protected_pinned_note", path: dest.relPath, error: `Refused to overwrite pinned note ${dest.relPath}.` };
+    }
+    if (destMeta.sourceKind === "human") {
+      return { ok: false, reason: "protected_human_note", path: dest.relPath, error: `Refused to overwrite human-authored note ${dest.relPath}.` };
     }
     return {
       ok: true,
@@ -563,6 +799,15 @@ export function validateDreamCommand(
   }
 
   if (cmd.command === "delete") {
+    const dirCheck = inspectDirectoryTarget(resolvedRoot, target, existingFilesByPath);
+    if (dirCheck.isDirectory) {
+      return {
+        ok: false,
+        reason: dirCheck.reason,
+        path: target.relPath,
+        error: `Refused to delete directory /memories/${target.relPath} during Dreaming.`
+      };
+    }
     const meta = readExistingNoteMeta(resolvedRoot, target.relPath, existingFilesByPath);
     if (meta.pinned) {
       return { ok: false, reason: "protected_pinned_note", path: target.relPath, error: `Refused to delete pinned note ${target.relPath}.` };
@@ -573,39 +818,21 @@ export function validateDreamCommand(
     return { ok: true, command: { ...cmd }, relPath: target.relPath, dreamVerified: false };
   }
 
-  if (cmd.command === "str_replace") {
-    const meta = readExistingNoteMeta(resolvedRoot, target.relPath, existingFilesByPath);
-    if (meta.pinned) {
-      return { ok: false, reason: "protected_pinned_note", path: target.relPath, error: `Refused to modify pinned note ${target.relPath}.` };
-    }
-    if (
-      meta.sourceKind === "human" &&
-      typeof cmd.new_str === "string" &&
-      typeof cmd.old_str === "string" &&
-      cmd.new_str.trim().length === 0 &&
-      cmd.old_str.trim().length > 80
-    ) {
-      return {
-        ok: false,
-        reason: "protected_human_note_erasure",
-        path: target.relPath,
-        error: `Refused mass erasure (>80 chars) on human-authored note ${target.relPath}.`
-      };
-    }
-    return { ok: true, command: { ...cmd }, relPath: target.relPath, dreamVerified: false };
-  }
-
-  if (cmd.command === "insert") {
-    const meta = readExistingNoteMeta(resolvedRoot, target.relPath, existingFilesByPath);
-    if (meta.pinned) {
-      return { ok: false, reason: "protected_pinned_note", path: target.relPath, error: `Refused to insert into pinned note ${target.relPath}.` };
-    }
-    return { ok: true, command: { ...cmd }, relPath: target.relPath, dreamVerified: false };
+  if (cmd.command === "str_replace" || cmd.command === "insert") {
+    return validateDreamEditCommand(cmd, target, resolvedRoot, normalizedCwd, existingFilesByPath);
   }
 
   // cmd.command === "create"
   if (typeof cmd.file_text !== "string") {
     return { ok: false, reason: "invalid_command", path: target.relPath, error: "Dream create requires string file_text." };
+  }
+
+  const existingCreateMeta = readExistingNoteMeta(resolvedRoot, target.relPath, existingFilesByPath);
+  if (existingCreateMeta.pinned) {
+    return { ok: false, reason: "protected_pinned_note", path: target.relPath, error: `Refused to overwrite pinned note ${target.relPath}.` };
+  }
+  if (existingCreateMeta.sourceKind === "human") {
+    return { ok: false, reason: "protected_human_note", path: target.relPath, error: `Refused to overwrite human-authored note ${target.relPath}.` };
   }
 
   const parsed = parseFrontmatter(cmd.file_text, target.relPath);
@@ -770,6 +997,7 @@ export function capturePreDreamSnapshot(memoryRoot, cycleId, { nowMs = Date.now(
       snapshotId,
       createdAt: new Date(ts).toISOString(),
       createdMs: ts,
+      indexExisted: manifestFiles.some((f) => f.relPath === "MEMORY.md"),
       files: manifestFiles
     };
     atomicWriteBuffer(
@@ -942,76 +1170,9 @@ export function rollbackDreamCycle(memoryRoot, { cycleId = null, now = () => Dat
     }
 
     // Two-phase verify: ensure every backup file and target jail check passes before mutating disk
-    const filesBackupRoot = path.join(snapshotDir, "files");
-    const restorePlan = [];
-    const manifestPaths = new Set();
-    for (const item of manifest.files) {
-      if (typeof item?.relPath !== "string" || !item.relPath.trim()) {
-        return { ok: false, code: "ENOENT", error: "Snapshot manifest contains an invalid file entry." };
-      }
-      let target;
-      try {
-        target = assertMemoryPathInside(resolvedRoot, item.relPath);
-      } catch (err) {
-        return { ok: false, code: "FORBIDDEN", error: err instanceof Error ? err.message : String(err) };
-      }
-      const lower = target.relPath.toLowerCase();
-      if (isProtectedMemoryTarget(target.relPath) || lower.startsWith("transcripts/")) {
-        return { ok: false, code: "FORBIDDEN", error: `Snapshot entry targets forbidden path ${target.relPath}.` };
-      }
-      const backupPath = path.join(filesBackupRoot, ...target.relPath.split("/"));
-      if (!isSameOrInside(filesBackupRoot, backupPath)) {
-        return { ok: false, code: "FORBIDDEN", error: `Snapshot backup escapes snapshot directory for ${target.relPath}.` };
-      }
-      const backupStat = fs.lstatSync(backupPath, { throwIfNoEntry: false });
-      if (!backupStat || backupStat.isSymbolicLink() || !backupStat.isFile()) {
-        return { ok: false, code: "ENOENT", error: `Snapshot backup file missing for ${target.relPath}.` };
-      }
-      const buf = fs.readFileSync(backupPath);
-      if (typeof item.sha256 === "string" && item.sha256) {
-        const digest = crypto.createHash("sha256").update(buf).digest("hex");
-        if (digest !== item.sha256) {
-          return { ok: false, code: "INTEGRITY_ERROR", error: `Snapshot checksum mismatch for ${target.relPath}.` };
-        }
-      }
-      restorePlan.push({ relPath: target.relPath, absPath: target.absPath, buf });
-      manifestPaths.add(target.relPath);
-    }
-
-    const restoredFiles = [];
-    for (const item of restorePlan) {
-      const leafStat = fs.lstatSync(item.absPath, { throwIfNoEntry: false });
-      if (leafStat?.isSymbolicLink()) {
-        fs.unlinkSync(item.absPath);
-      }
-      atomicWriteBuffer(item.absPath, item.buf);
-      restoredFiles.push(item.relPath);
-    }
-
-    const removedFiles = [];
-    const createdList = Array.isArray(pick.entry.createdPaths) ? pick.entry.createdPaths : [];
-    for (const createdRel of createdList) {
-      if (typeof createdRel !== "string" || !createdRel.trim()) continue;
-      let target;
-      try {
-        target = assertMemoryPathInside(resolvedRoot, createdRel);
-      } catch {
-        // catch-ok: skip unsafe or escaped createdPaths entries instead of escaping memoryRoot
-        continue;
-      }
-      if (manifestPaths.has(target.relPath) || isForbiddenDreamRelPath(target.relPath)) {
-        continue;
-      }
-      const leafStat = fs.lstatSync(target.absPath, { throwIfNoEntry: false });
-      if (!leafStat) continue;
-      if (leafStat.isSymbolicLink()) {
-        fs.unlinkSync(target.absPath);
-        removedFiles.push(target.relPath);
-      } else if (leafStat.isFile()) {
-        fs.rmSync(target.absPath, { force: false });
-        removedFiles.push(target.relPath);
-      }
-    }
+    const restored = restoreSnapshotFilesUnlocked(resolvedRoot, snapshotDir, manifest, pick.entry.createdPaths);
+    if (!restored.ok) return restored;
+    const { restoredFiles, removedFiles } = restored;
 
     const rolledBackCycleId = Number(pick.entry.cycleId);
     const timestamp = new Date(resolveNowMs(now)).toISOString();
@@ -1029,5 +1190,114 @@ export function rollbackDreamCycle(memoryRoot, { cycleId = null, now = () => Dat
       restoredFiles,
       removedFiles
     };
+  });
+}
+
+function restoreSnapshotFilesUnlocked(resolvedRoot, snapshotDir, manifest, createdPaths) {
+  const filesBackupRoot = path.join(snapshotDir, "files");
+  const restorePlan = [];
+  const manifestPaths = new Set();
+  for (const item of manifest.files) {
+    if (typeof item?.relPath !== "string" || !item.relPath.trim()) {
+      return { ok: false, code: "ENOENT", error: "Snapshot manifest contains an invalid file entry." };
+    }
+    let target;
+    try {
+      target = assertMemoryPathInside(resolvedRoot, item.relPath);
+    } catch (err) {
+      return { ok: false, code: "FORBIDDEN", error: err instanceof Error ? err.message : String(err) };
+    }
+    const lower = target.relPath.toLowerCase();
+    if (isProtectedMemoryTarget(target.relPath) || lower.startsWith("transcripts/")) {
+      return { ok: false, code: "FORBIDDEN", error: `Snapshot entry targets forbidden path ${target.relPath}.` };
+    }
+    const backupPath = path.join(filesBackupRoot, ...target.relPath.split("/"));
+    if (!isSameOrInside(filesBackupRoot, backupPath)) {
+      return { ok: false, code: "FORBIDDEN", error: `Snapshot backup escapes snapshot directory for ${target.relPath}.` };
+    }
+    const backupStat = fs.lstatSync(backupPath, { throwIfNoEntry: false });
+    if (!backupStat || backupStat.isSymbolicLink() || !backupStat.isFile()) {
+      return { ok: false, code: "ENOENT", error: `Snapshot backup file missing for ${target.relPath}.` };
+    }
+    const buf = fs.readFileSync(backupPath);
+    if (typeof item.sha256 === "string" && item.sha256) {
+      const digest = crypto.createHash("sha256").update(buf).digest("hex");
+      if (digest !== item.sha256) {
+        return { ok: false, code: "INTEGRITY_ERROR", error: `Snapshot checksum mismatch for ${target.relPath}.` };
+      }
+    }
+    restorePlan.push({ relPath: target.relPath, absPath: target.absPath, buf });
+    manifestPaths.add(target.relPath);
+  }
+
+  const restoredFiles = [];
+  for (const item of restorePlan) {
+    const leafStat = fs.lstatSync(item.absPath, { throwIfNoEntry: false });
+    if (leafStat?.isSymbolicLink()) {
+      fs.unlinkSync(item.absPath);
+    }
+    atomicWriteBuffer(item.absPath, item.buf);
+    restoredFiles.push(item.relPath);
+  }
+
+  const removedFiles = [];
+  const createdList = Array.isArray(createdPaths) ? createdPaths : [];
+  for (const createdRel of createdList) {
+    if (typeof createdRel !== "string" || !createdRel.trim()) continue;
+    let target;
+    try {
+      target = assertMemoryPathInside(resolvedRoot, createdRel);
+    } catch {
+      // catch-ok: skip unsafe or escaped createdPaths entries instead of escaping memoryRoot
+      continue;
+    }
+    if (manifestPaths.has(target.relPath) || isForbiddenDreamRelPath(target.relPath)) {
+      continue;
+    }
+    const leafStat = fs.lstatSync(target.absPath, { throwIfNoEntry: false });
+    if (!leafStat) continue;
+    if (leafStat.isSymbolicLink()) {
+      fs.unlinkSync(target.absPath);
+      removedFiles.push(target.relPath);
+    } else if (leafStat.isFile()) {
+      fs.rmSync(target.absPath, { force: false });
+      removedFiles.push(target.relPath);
+    }
+  }
+
+  // 若 Dream 运行前 MEMORY.md 不存在，则回滚时清理本轮 Phase 4 生成的 MEMORY.md，防止残留指向已删除笔记的幽灵索引
+  const indexWasAbsent =
+    manifest.indexExisted === false ||
+    (!Object.prototype.hasOwnProperty.call(manifest, "indexExisted") && !manifestPaths.has("MEMORY.md"));
+  if (indexWasAbsent) {
+    const indexAbs = path.join(resolvedRoot, "MEMORY.md");
+    const indexStat = fs.lstatSync(indexAbs, { throwIfNoEntry: false });
+    if (indexStat) {
+      if (indexStat.isSymbolicLink()) {
+        fs.unlinkSync(indexAbs);
+        removedFiles.push("MEMORY.md");
+      } else if (indexStat.isFile()) {
+        fs.rmSync(indexAbs, { force: false });
+        removedFiles.push("MEMORY.md");
+      }
+    }
+  }
+
+  return { ok: true, restoredFiles, removedFiles };
+}
+
+/**
+ * Restores a pre-Dream snapshot directly without recording a rollback history entry
+ * (used for atomic recovery if a Dream cycle throws mid-consolidation).
+ */
+export function restorePreDreamSnapshot(memoryRoot, snapshotId, createdPaths = []) {
+  const resolvedRoot = path.resolve(String(memoryRoot || ""));
+  return withMemoryWriteLock(resolvedRoot, () => {
+    const snapshotDir = resolveSnapshotDirSafely(resolvedRoot, { snapshotId });
+    const manifest = snapshotDir ? readSnapshotManifest(snapshotDir) : null;
+    if (!snapshotDir || !manifest) {
+      return { ok: false, code: "ENOENT", error: `Snapshot ${String(snapshotId ?? "")} is missing or invalid.` };
+    }
+    return restoreSnapshotFilesUnlocked(resolvedRoot, snapshotDir, manifest, createdPaths);
   });
 }
