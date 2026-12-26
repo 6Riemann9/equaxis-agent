@@ -223,6 +223,10 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
       .then((fresh) => {
         if (storeEpochs.sessionsRefresh !== listEpoch) return;
         if (!Array.isArray(fresh) || fresh.length === 0) return;
+        storeEpochs.sessionsRefreshApplied = Math.max(
+          storeEpochs.sessionsRefreshApplied,
+          listEpoch
+        );
         set((state) => {
           const baseMerged = mergeServerSessionsWithLocal(fresh, state);
           const prevById = new Map(state.sessions.map((s) => [s.id, s]));

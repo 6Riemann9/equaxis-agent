@@ -102,6 +102,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const trimmed = nextCwd.trim();
     if (!trimmed) return;
     const epoch = ++storeEpochs.workspace;
+    storeEpochs.workspaceRefresh += 1;
     storeEpochs.gitRefresh += 1;
     storeEpochs.fileTreeRefresh += 1;
     storeEpochs.governanceRefresh += 1;
@@ -324,6 +325,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const cwd = targetCwd ?? get().cwd;
     if (!cwd) return;
     const epoch = storeEpochs.workspace;
+    const workspaceRefreshEpoch = ++storeEpochs.workspaceRefresh;
+    const initialSessionSelectEpoch = storeEpochs.sessionSelect;
     const sessionsEpoch = ++storeEpochs.sessionsRefresh;
     const api = getDesktopClient();
 
@@ -337,30 +340,39 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
         .then(async (sessions) => {
           if (
             storeEpochs.workspace !== epoch ||
-            storeEpochs.sessionsRefresh !== sessionsEpoch ||
+            storeEpochs.workspaceRefresh !== workspaceRefreshEpoch ||
             normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
           ) {
             return;
           }
           const allSessions = Array.isArray(sessions) ? sessions : [];
-          set((state) => ({ sessions: mergeServerSessionsWithLocal(allSessions, state) }));
+          // 仅当本轮 sessionsList 仍为最新会话列表世代时才写入 state.sessions 与执行自动归档，
+          // 防止过期响应覆盖并发 refreshSessions / agent_end 写入的新列表；
+          // 但绝不因 sessionsRefresh 递增而提前 return，避免在 reload 后中断启动会话恢复。
+          if (storeEpochs.sessionsRefresh === sessionsEpoch) {
+            storeEpochs.sessionsRefreshApplied = Math.max(
+              storeEpochs.sessionsRefreshApplied,
+              sessionsEpoch
+            );
+            set((state) => ({ sessions: mergeServerSessionsWithLocal(allSessions, state) }));
 
-          // 根据设置自动归档超时非活跃、未运行、非置顶会话
-          const archivePolicy = get().settings.code.archiveInactiveSessions;
-          const daysLimit =
-            archivePolicy === "7d" ? 7 : archivePolicy === "14d" ? 14 : archivePolicy === "30d" ? 30 : 0;
-          if (daysLimit > 0) {
-            const cutoffMs = Date.now() - daysLimit * 86_400_000;
-            const metaMap = get().sessionMeta;
-            const stale = allSessions.filter((s) => {
-              if (s.isRunning) return false;
-              const meta = metaMap[s.id];
-              if (meta?.pinned || meta?.archived) return false;
-              const ts = Date.parse(s.updatedAt);
-              return Number.isFinite(ts) && ts < cutoffMs;
-            });
-            for (const s of stale.slice(0, 12)) {
-              void get().archiveSession(s.id, true);
+            // 根据设置自动归档超时非活跃、未运行、非置顶会话
+            const archivePolicy = get().settings.code.archiveInactiveSessions;
+            const daysLimit =
+              archivePolicy === "7d" ? 7 : archivePolicy === "14d" ? 14 : archivePolicy === "30d" ? 30 : 0;
+            if (daysLimit > 0) {
+              const cutoffMs = Date.now() - daysLimit * 86_400_000;
+              const metaMap = get().sessionMeta;
+              const stale = allSessions.filter((s) => {
+                if (s.isRunning) return false;
+                const meta = metaMap[s.id];
+                if (meta?.pinned || meta?.archived) return false;
+                const ts = Date.parse(s.updatedAt);
+                return Number.isFinite(ts) && ts < cutoffMs;
+              });
+              for (const s of stale.slice(0, 12)) {
+                void get().archiveSession(s.id, true);
+              }
             }
           }
 
@@ -368,11 +380,20 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
           await gitRefreshPromise;
           if (
             storeEpochs.workspace !== epoch ||
-            storeEpochs.sessionsRefresh !== sessionsEpoch ||
+            storeEpochs.workspaceRefresh !== workspaceRefreshEpoch ||
+            storeEpochs.sessionSelect !== initialSessionSelectEpoch ||
             normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
           ) {
             return;
           }
+
+          const latestStoreSessions = get().sessions;
+          const effectiveSessions =
+            storeEpochs.sessionsRefreshApplied >= sessionsEpoch
+              ? latestStoreSessions
+              : allSessions.length > 0
+                ? allSessions
+                : latestStoreSessions;
 
           // 过滤属于当前工作区（精确匹配、canonicalPath 别名或子目录 Worktree）的未归档主会话，排除 Swarm 与 Companion 队友内部会话
           const latestMetaMap = get().sessionMeta;
@@ -391,7 +412,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
               matchedProject?.canonicalPath &&
                 isSameOrSubClientPath(matchedProject.canonicalPath, sessionCwd)
             );
-          const workspaceSessions = allSessions.filter(
+          const workspaceSessions = effectiveSessions.filter(
             (s) =>
               isVisible(s.cwd) &&
               resolveSessionMode(s.id, latestMetaMap) === "code" &&
@@ -402,7 +423,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
           );
           const currentActive = get().activeSessionId;
           const currentActiveSession = currentActive
-            ? allSessions.find((s) => s.id === currentActive)
+            ? effectiveSessions.find((s) => s.id === currentActive)
             : undefined;
           const activeValidInWorkspace = Boolean(
             currentActiveSession && matchesTargetWorkspace(currentActiveSession.cwd)
@@ -447,7 +468,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             !currentActive
           ) {
             const chatTarget = pickStartupChatSession({
-              allSessions,
+              allSessions: effectiveSessions,
               sessionMeta: latestMetaMap,
               preferredSessionIds: [
                 options.preferredSessionId,

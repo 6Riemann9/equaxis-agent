@@ -460,3 +460,444 @@ test("Bug 6 & 7: deleteSession 清理审批/规则/恢复状态/模型/通知定
   await upsertP;
   assert.deepEqual(useDesktopStore.getState().scheduledTasks, []);
 });
+
+test("Fix #5: refreshWorkspace 在 gitRefreshPromise 挂起期间遭遇并发 refreshSessions / agent_end 仍从最新会话列表恢复 preferredSessionId", async (t) => {
+  const { useDesktopStore } = await loadStoreModule();
+  const cwd = "C:\\work\\reload-race";
+  const sess1Old = {
+    id: "sess-1",
+    path: "C:\\sessions\\sess-1.jsonl",
+    cwd,
+    name: "Old Title",
+    createdAt: "2026-12-26T01:00:00.000Z",
+    updatedAt: "2026-12-26T01:10:00.000Z",
+    messageCount: 1,
+    firstMessage: "first prompt",
+    isRunning: true
+  };
+  const sess1Fresh = {
+    ...sess1Old,
+    name: "Fresh After Agent End",
+    updatedAt: "2026-12-26T01:11:00.000Z",
+    isRunning: false
+  };
+  const sess2 = {
+    id: "sess-2",
+    path: "C:\\sessions\\sess-2.jsonl",
+    cwd,
+    name: "Second Session",
+    createdAt: "2026-12-26T01:05:00.000Z",
+    updatedAt: "2026-12-26T01:12:00.000Z",
+    messageCount: 0,
+    firstMessage: "",
+    isRunning: false
+  };
+
+  let resolveWorktrees;
+  const worktreesDeferred = new Promise((resolve) => {
+    resolveWorktrees = resolve;
+  });
+  let listCalls = 0;
+  const readPaths = [];
+  installFakeWindow(
+    t,
+    createStubClient({
+      gitWorktrees: async () => await worktreesDeferred,
+      sessionsList: async () => {
+        listCalls += 1;
+        return listCalls === 1 ? [sess1Old, sess2] : [sess1Fresh, sess2];
+      },
+      sessionsRead: async ({ sessionPath }) => {
+        readPaths.push(sessionPath);
+        const matched = sessionPath === sess1Fresh.path ? sess1Fresh : sess2;
+        return {
+          session: matched,
+          messages: [],
+          model: null,
+          thinkingLevel: "off",
+          permissionMode: "auto"
+        };
+      }
+    })
+  );
+
+  useDesktopStore.setState({
+    cwd,
+    topMode: "code",
+    registeredProjects: [
+      {
+        id: "proj-reload",
+        name: "reload-race",
+        path: cwd,
+        exists: true,
+        pinned: false,
+        lastOpenedAt: Date.now(),
+        sessionCount: 2,
+        hasEquaxisConfig: false,
+        hasPiSettings: false
+      }
+    ],
+    worktrees: [],
+    sessions: [],
+    sessionMeta: {},
+    activeSessionId: null,
+    activeSessionPath: null,
+    activeSessionCwd: cwd,
+    lastActiveSessionByMode: { chat: null, code: "sess-1" }
+  });
+
+  const refreshPromise = useDesktopStore.getState().refreshWorkspace(cwd, {
+    restoreSavedSession: true,
+    preferredSessionId: "sess-1"
+  });
+
+  // 等待 refreshWorkspace 的 sessionsList() 落盘并停在 await gitRefreshPromise
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(listCalls, 1);
+
+  // 并发触发 refreshSessions() 递增 storeEpochs.sessionsRefresh 并写入最新会话列表
+  await useDesktopStore.getState().refreshSessions();
+  assert.equal(listCalls, 2);
+  assert.equal(
+    useDesktopStore.getState().sessions.find((s) => s.id === "sess-1")?.name,
+    "Fresh After Agent End"
+  );
+
+  resolveWorktrees([{ path: cwd, branch: "main", head: "abc", isMain: true }]);
+  await refreshPromise;
+
+  const after = useDesktopStore.getState();
+  assert.equal(after.activeSessionId, "sess-1", "并发 refreshSessions 不得中断启动会话恢复");
+  assert.equal(after.sessions.find((s) => s.id === "sess-1")?.name, "Fresh After Agent End");
+  assert.deepEqual(readPaths, [sess1Fresh.path], "应基于最新会话列表精确恢复一次目标会话");
+});
+
+test("Fix #5: 过期 refreshWorkspace.sessionsList 不覆盖更新的 state.sessions，且仍按最新列表完成启动恢复", async (t) => {
+  const { useDesktopStore } = await loadStoreModule();
+  const cwd = "C:\\work\\stale-list-race";
+  const staleSession = {
+    id: "sess-stale",
+    path: "C:\\sessions\\sess-stale.jsonl",
+    cwd,
+    name: "Stale Session",
+    createdAt: "2026-12-26T01:00:00.000Z",
+    updatedAt: "2026-12-26T01:01:00.000Z",
+    messageCount: 1,
+    firstMessage: "stale",
+    isRunning: false
+  };
+  const freshSession = {
+    id: "sess-fresh",
+    path: "C:\\sessions\\sess-fresh.jsonl",
+    cwd,
+    name: "Fresh Session",
+    createdAt: "2026-12-26T01:02:00.000Z",
+    updatedAt: "2026-12-26T01:05:00.000Z",
+    messageCount: 2,
+    firstMessage: "fresh",
+    isRunning: false
+  };
+
+  let resolveStaleList;
+  const staleListDeferred = new Promise((resolve) => {
+    resolveStaleList = resolve;
+  });
+  let resolveWorktrees;
+  const worktreesDeferred = new Promise((resolve) => {
+    resolveWorktrees = resolve;
+  });
+  let listCalls = 0;
+
+  installFakeWindow(
+    t,
+    createStubClient({
+      gitWorktrees: async () => await worktreesDeferred,
+      sessionsList: async () => {
+        listCalls += 1;
+        return listCalls === 1 ? await staleListDeferred : [freshSession];
+      },
+      sessionsRead: async ({ sessionPath }) => ({
+        session: sessionPath === freshSession.path ? freshSession : staleSession,
+        messages: [],
+        model: null,
+        thinkingLevel: "off",
+        permissionMode: "auto"
+      })
+    })
+  );
+
+  useDesktopStore.setState({
+    cwd,
+    topMode: "code",
+    registeredProjects: [
+      {
+        id: "proj-stale",
+        name: "stale-list-race",
+        path: cwd,
+        exists: true,
+        pinned: false,
+        lastOpenedAt: Date.now(),
+        sessionCount: 1,
+        hasEquaxisConfig: false,
+        hasPiSettings: false
+      }
+    ],
+    worktrees: [],
+    sessions: [],
+    sessionMeta: {},
+    activeSessionId: null,
+    activeSessionPath: null,
+    activeSessionCwd: cwd,
+    lastActiveSessionByMode: { chat: null, code: "sess-fresh" }
+  });
+
+  const refreshPromise = useDesktopStore.getState().refreshWorkspace(cwd, {
+    restoreSavedSession: true,
+    preferredSessionId: "sess-fresh"
+  });
+
+  // 并发 refreshSessions 抢先完成并写入 [freshSession]
+  await useDesktopStore.getState().refreshSessions();
+  assert.deepEqual(useDesktopStore.getState().sessions.map((s) => s.id), ["sess-fresh"]);
+
+  // 较早发出的 refreshWorkspace.sessionsList 随后携过期结果返回
+  resolveStaleList([staleSession]);
+  resolveWorktrees([{ path: cwd, branch: "main", head: "abc", isMain: true }]);
+  await refreshPromise;
+
+  const after = useDesktopStore.getState();
+  assert.deepEqual(
+    after.sessions.map((s) => s.id),
+    ["sess-fresh"],
+    "过期 sessionsList 绝不能覆盖更新世代的 state.sessions"
+  );
+  assert.equal(after.activeSessionId, "sess-fresh", "启动恢复必须读取最新 state.sessions 并选中 sess-fresh");
+});
+
+test("Fix #5: gitRefreshPromise 挂起期间用户显式 selectSession 或切换工作区时不得被 refreshWorkspace 覆写", async (t) => {
+  const { useDesktopStore } = await loadStoreModule();
+  const cwdA = "C:\\work\\proj-a-guard";
+  const cwdB = "C:\\work\\proj-b-guard";
+  const sessA1 = {
+    id: "sess-a1",
+    path: "C:\\sessions\\sess-a1.jsonl",
+    cwd: cwdA,
+    name: "A1 Saved",
+    createdAt: "2026-12-26T01:00:00.000Z",
+    updatedAt: "2026-12-26T01:05:00.000Z",
+    messageCount: 1,
+    firstMessage: "a1",
+    isRunning: false
+  };
+  const sessA2 = {
+    id: "sess-a2",
+    path: "C:\\sessions\\sess-a2.jsonl",
+    cwd: cwdA,
+    name: "A2 User Picked",
+    createdAt: "2026-12-26T01:01:00.000Z",
+    updatedAt: "2026-12-26T01:06:00.000Z",
+    messageCount: 1,
+    firstMessage: "a2",
+    isRunning: false
+  };
+  const sessB1 = {
+    id: "sess-b1",
+    path: "C:\\sessions\\sess-b1.jsonl",
+    cwd: cwdB,
+    name: "B1 Target",
+    createdAt: "2026-12-26T01:02:00.000Z",
+    updatedAt: "2026-12-26T01:07:00.000Z",
+    messageCount: 1,
+    firstMessage: "b1",
+    isRunning: false
+  };
+
+  // 子场景 1: 用户在 gitRefreshPromise 挂起期间显式 selectSession(sessA2)
+  let resolveWorktrees1;
+  const worktrees1 = new Promise((resolve) => {
+    resolveWorktrees1 = resolve;
+  });
+  const readPaths1 = [];
+  installFakeWindow(
+    t,
+    createStubClient({
+      gitWorktrees: async () => await worktrees1,
+      sessionsList: async () => [sessA1, sessA2, sessB1],
+      sessionsRead: async ({ sessionPath }) => {
+        readPaths1.push(sessionPath);
+        const match = [sessA1, sessA2, sessB1].find((s) => s.path === sessionPath) ?? sessA2;
+        return { session: match, messages: [], model: null, thinkingLevel: "off", permissionMode: "auto" };
+      }
+    })
+  );
+
+  useDesktopStore.setState({
+    cwd: cwdA,
+    topMode: "code",
+    registeredProjects: [
+      { id: "pa", name: "a", path: cwdA, exists: true, pinned: false, lastOpenedAt: Date.now(), sessionCount: 2, hasEquaxisConfig: false, hasPiSettings: false },
+      { id: "pb", name: "b", path: cwdB, exists: true, pinned: false, lastOpenedAt: Date.now(), sessionCount: 1, hasEquaxisConfig: false, hasPiSettings: false }
+    ],
+    worktrees: [],
+    sessions: [],
+    sessionMeta: {},
+    activeSessionId: null,
+    activeSessionPath: null,
+    activeSessionCwd: cwdA,
+    lastActiveSessionByMode: { chat: null, code: "sess-a1" }
+  });
+
+  const refresh1 = useDesktopStore.getState().refreshWorkspace(cwdA, {
+    restoreSavedSession: true,
+    preferredSessionId: "sess-a1"
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  await useDesktopStore.getState().selectSession(sessA2, { keepWorkspace: true });
+  resolveWorktrees1([{ path: cwdA, branch: "main", head: "abc", isMain: true }]);
+  await refresh1;
+
+  assert.equal(useDesktopStore.getState().activeSessionId, "sess-a2", "用户显式选中的会话不得被挂起的启动恢复覆盖");
+  assert.deepEqual(readPaths1, [sessA2.path], "不得重复加载或误切回 sess-a1");
+
+  // 子场景 2: 在 cwdA 的 gitRefreshPromise 挂起期间切换到 cwdB
+  let resolveWorktreesA;
+  const worktreesA = new Promise((resolve) => {
+    resolveWorktreesA = resolve;
+  });
+  installFakeWindow(
+    t,
+    createStubClient({
+      gitWorktrees: async ({ cwd }) => {
+        if (cwd === cwdA) return await worktreesA;
+        return [{ path: cwdB, branch: "main", head: "def", isMain: true }];
+      },
+      projectsList: async () => [
+        { id: "pa", name: "a", path: cwdA, exists: true, pinned: false, lastOpenedAt: Date.now(), sessionCount: 2, hasEquaxisConfig: false, hasPiSettings: false },
+        { id: "pb", name: "b", path: cwdB, exists: true, pinned: false, lastOpenedAt: Date.now(), sessionCount: 1, hasEquaxisConfig: false, hasPiSettings: false }
+      ],
+      sessionsList: async () => [sessA1, sessA2, sessB1],
+      sessionsRead: async ({ sessionPath }) => {
+        const match = [sessA1, sessA2, sessB1].find((s) => s.path === sessionPath) ?? sessB1;
+        return { session: match, messages: [], model: null, thinkingLevel: "off", permissionMode: "auto" };
+      }
+    })
+  );
+
+  useDesktopStore.setState({
+    cwd: cwdA,
+    topMode: "code",
+    activeSessionId: null,
+    activeSessionPath: null,
+    activeSessionCwd: cwdA
+  });
+
+  const refreshA = useDesktopStore.getState().refreshWorkspace(cwdA, {
+    restoreSavedSession: true,
+    preferredSessionId: "sess-a1"
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  await useDesktopStore.getState().switchWorkspace(cwdB);
+  resolveWorktreesA([{ path: cwdA, branch: "main", head: "abc", isMain: true }]);
+  await refreshA;
+
+  assert.equal(useDesktopStore.getState().cwd, cwdB);
+  assert.equal(useDesktopStore.getState().activeSessionId, "sess-b1", "真正切换工作区后旧 refreshWorkspace 不得覆盖新工作区会话");
+});
+
+test("Fix #5: trailing agent_end 在 gitRefreshPromise 挂起期间触发会话刷新时仍恢复目标会话", async (t) => {
+  const { useDesktopStore } = await loadStoreModule();
+  const cwd = "C:\\work\\agent-end-reload";
+  const sess1 = {
+    id: "sess-m2-1",
+    path: "C:\\sessions\\sess-m2-1.jsonl",
+    cwd,
+    name: "Session M2",
+    createdAt: "2026-12-26T01:00:00.000Z",
+    updatedAt: "2026-12-26T01:10:00.000Z",
+    messageCount: 1,
+    firstMessage: "write sample.txt",
+    isRunning: false
+  };
+  const sess2 = {
+    id: "sess-m2-2",
+    path: "C:\\sessions\\sess-m2-2.jsonl",
+    cwd,
+    name: "New Empty Session",
+    createdAt: "2026-12-26T01:05:00.000Z",
+    updatedAt: "2026-12-26T01:11:00.000Z",
+    messageCount: 0,
+    firstMessage: "",
+    isRunning: false
+  };
+
+  let resolveWorktrees;
+  const worktreesDeferred = new Promise((resolve) => {
+    resolveWorktrees = resolve;
+  });
+  let listCalls = 0;
+  installFakeWindow(
+    t,
+    createStubClient({
+      gitWorktrees: async () => await worktreesDeferred,
+      sessionsList: async () => {
+        listCalls += 1;
+        return [sess1, sess2];
+      },
+      sessionsRead: async ({ sessionPath }) => ({
+        session: sessionPath === sess1.path ? sess1 : sess2,
+        messages: [],
+        model: null,
+        thinkingLevel: "off",
+        permissionMode: "auto"
+      })
+    })
+  );
+
+  useDesktopStore.setState({
+    cwd,
+    topMode: "code",
+    registeredProjects: [
+      {
+        id: "proj-m2",
+        name: "agent-end-reload",
+        path: cwd,
+        exists: true,
+        pinned: false,
+        lastOpenedAt: Date.now(),
+        sessionCount: 2,
+        hasEquaxisConfig: false,
+        hasPiSettings: false
+      }
+    ],
+    worktrees: [],
+    sessions: [],
+    sessionMeta: {},
+    activeSessionId: null,
+    activeSessionPath: null,
+    activeSessionCwd: cwd,
+    lastActiveSessionByMode: { chat: null, code: sess1.id }
+  });
+
+  const refreshPromise = useDesktopStore.getState().refreshWorkspace(cwd, {
+    restoreSavedSession: true,
+    preferredSessionId: sess1.id
+  });
+
+  // 立即模拟 reload 后到达的尾随 agent_end（对应 session-slice.ts:220 触发的 sessionsList）
+  await new Promise((r) => setTimeout(r, 10));
+  useDesktopStore.getState().handleAgentEvent({
+    sessionId: sess1.id,
+    type: "agent_end"
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(listCalls, 2);
+
+  resolveWorktrees([{ path: cwd, branch: "main", head: "abc", isMain: true }]);
+  await refreshPromise;
+
+  assert.equal(
+    useDesktopStore.getState().activeSessionId,
+    sess1.id,
+    "尾随 agent_end 刷新会话列表时绝不能让启动恢复静默放弃 activeSessionId"
+  );
+});
