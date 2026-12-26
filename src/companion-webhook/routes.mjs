@@ -451,15 +451,29 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
     } catch {
       return sendJson(res, 404, { error: "artifact is gone" });
     }
+    if (!stat.isFile()) {
+      return sendJson(res, 404, { error: "artifact is not a regular file" });
+    }
     if (stat.size > 4 * 1024 * 1024) {
       return sendJson(res, 413, { error: `artifact is too large to download here (${stat.size} bytes)` });
     }
     const body = fs.readFileSync(absolute);
-    const safeDispositionName = path.basename(relPath).replace(/[\r\n\0"\\]/g, "_");
+    const rawBase = path.basename(String(relPath ?? "")).replace(/[\r\n\0/\\]/g, "").trim();
+    const ext = path.extname(rawBase).replace(/[^\x20-\x7E]/g, "").replace(/["\\;]/g, "");
+    const stem = ext && rawBase.endsWith(ext) ? rawBase.slice(0, -ext.length) : rawBase;
+    const asciiStem = stem.replace(/[^\x20-\x7E]/g, "_").replace(/["\\;]/g, "_").trim();
+    const safeStem = /[A-Za-z0-9]/.test(asciiStem) ? asciiStem : "artifact";
+    const safeExt = ext && ext.length > 1 && /^[.][A-Za-z0-9_-]+$/.test(ext) ? ext : "";
+    const asciiFallback = `${safeStem}${safeExt}` || "artifact";
+    const utf8SafeName = Buffer.from(rawBase || asciiFallback, "utf8").toString("utf8");
+    const rfc5987Name = encodeURIComponent(utf8SafeName).replace(
+      /[!'()*]/g,
+      (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+    );
     res.writeHead(200, {
       "content-type": "application/octet-stream",
       "content-length": body.length,
-      "content-disposition": `attachment; filename="${safeDispositionName}"`,
+      "content-disposition": `attachment; filename="${asciiFallback}"; filename*=UTF-8''${rfc5987Name}`,
       "x-content-type-options": "nosniff"
     });
     return res.end(body);

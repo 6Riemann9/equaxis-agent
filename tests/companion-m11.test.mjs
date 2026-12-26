@@ -224,8 +224,8 @@ test("m11 logs: task logs are appended, tailed and bounded", () => {
   assert.equal(missing.exists, false);
   assert.deepEqual(missing.lines, []);
 
-  // The task id is sanitized into the filename: no traversal from a queue id.
-  assert.ok(!store.taskLogFile("../../etc/passwd").includes(".."));
+  // Traversal / disallowed task IDs are strictly rejected fail-closed (no path escape or taskId aliasing).
+  assert.throws(() => store.taskLogFile("../../etc/passwd"), /invalid taskId/i);
 });
 
 test("m11 usage: completion counters survive a restart too (they used to reset to 0)", () => {

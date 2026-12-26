@@ -140,9 +140,11 @@ test("campaign-1 store: same-ms equal-length update is detected by sync(), empty
   assert.throws(() => writer.revokeCredential(""), /required|matches|empty/i);
   assert.equal(writer.listCredentials()[0].revokedAt, null);
 
-  // Empty sanitized task IDs must not collapse to directory or .log
-  assert.throws(() => writer.taskLogFile("..."), /invalid taskId/i);
-  assert.throws(() => artifactDir(root, "..."), /invalid taskId/i);
+  // Invalid / traversal / dirty task IDs must be strictly rejected (never stripped into an alias of a real task)
+  for (const badId of ["", "...", "../task-1", "a/../b", "../../etc/passwd", "task 1", "task-1\0", "task_1", 123, null]) {
+    assert.throws(() => writer.taskLogFile(badId), /invalid taskId/i, `taskLogFile must reject ${JSON.stringify(badId)}`);
+    assert.throws(() => artifactDir(root, badId), /invalid taskId/i, `artifactDir must reject ${JSON.stringify(badId)}`);
+  }
 });
 
 // ---- 2. Live worker protection & zombie cancelling crash recovery ----
@@ -600,6 +602,35 @@ test("campaign-6 webhook: POST /reset/:name works, oversized body returns 413, r
     const winner = a.status === 200 ? await a.json() : await b.json();
     const stored = readApprovalDecision(root, ".equaxis/runtime", "req-atomic-1");
     assert.equal(stored.decision, winner.decision, "stored decision must match the single 200 winner");
+
+    // 5) Downloading non-ASCII / CJK & RFC 5987 special-char artifacts via GET /artifact/:id/raw must return 200 (not 500 ERR_INVALID_CHAR)
+    const artTask = store.enqueue("scout", "write cjk report");
+    const scoutWs = store.teammateDirectory(store.getTeammate("scout"), root);
+    fs.mkdirSync(scoutWs, { recursive: true });
+    captureBaseline(store.rootDir, artTask.id, scoutWs);
+    writeFile(scoutWs, "报告.txt", "中文内容 123\n");
+    writeFile(scoutWs, "报告(v1)'s!.txt", "special chars ok\n");
+    captureResult(store.rootDir, artTask.id, scoutWs);
+    store.complete(artTask.id, "done");
+
+    const cjkRes = await fetch(`${base}/artifact/${artTask.id}/raw?path=${encodeURIComponent("报告.txt")}`, {
+      headers: authHeaders()
+    });
+    assert.equal(cjkRes.status, 200, "downloading CJK artifact must return 200 instead of 500 ERR_INVALID_CHAR");
+    assert.equal(await cjkRes.text(), "中文内容 123\n");
+    const cjkDisp = cjkRes.headers.get("content-disposition") ?? "";
+    assert.match(cjkDisp, /^attachment; filename="[ -~]+"; filename\*=UTF-8''%E6%8A%A5%E5%91%8A\.txt$/);
+
+    const specRes = await fetch(`${base}/artifact/${artTask.id}/raw?path=${encodeURIComponent("报告(v1)'s!.txt")}`, {
+      headers: authHeaders()
+    });
+    assert.equal(specRes.status, 200);
+    assert.equal(await specRes.text(), "special chars ok\n");
+    const specDisp = specRes.headers.get("content-disposition") ?? "";
+    assert.ok(
+      specDisp.includes("filename*=UTF-8''%E6%8A%A5%E5%91%8A%28v1%29%27s%21.txt"),
+      `RFC 5987 filename* must encode ( ) ' ! : ${specDisp}`
+    );
   } finally {
     await webhook.close();
   }

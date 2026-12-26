@@ -82,10 +82,13 @@ export function cleanStaleWorkerPidFile(rootDir) {
   }
 }
 
+const VALID_TASK_ID_RE = /^[A-Za-z0-9-]+$/;
+
 export function assertValidTaskId(taskId) {
-  const clean = String(taskId ?? "").replace(/[^A-Za-z0-9-]/g, "");
-  if (!clean) throw new Error(`invalid taskId: "${String(taskId ?? "")}"`);
-  return clean;
+  if (typeof taskId !== "string" || !VALID_TASK_ID_RE.test(taskId)) {
+    throw new Error(`invalid taskId: "${String(taskId ?? "")}"`);
+  }
+  return taskId;
 }
 
 export function nowIso() {
