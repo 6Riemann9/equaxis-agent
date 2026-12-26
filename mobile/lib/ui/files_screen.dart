@@ -270,24 +270,30 @@ class _FilesScreenState extends State<FilesScreen> {
                     onPressed: () => setState(() => _viewingFile = false),
                   )
                 : null,
-            title: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  _viewingFile
-                      ? (_basename(selectedPath).isNotEmpty ? _basename(selectedPath) : '文件预览')
-                      : '工作区文件',
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-                ),
-                Text(
-                  _viewingFile
-                      ? (selectedPath.isNotEmpty ? selectedPath : (cwdName.isEmpty ? '默认工作区' : cwdName))
-                      : (cwdName.isEmpty ? '默认工作区' : cwdName),
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11, color: p.textMuted),
-                ),
-              ],
+            title: MediaQuery.withClampedTextScaling(
+              maxScaleFactor: 1.25,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _viewingFile
+                        ? (_basename(selectedPath).isNotEmpty ? _basename(selectedPath) : '文件预览')
+                        : '工作区文件',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                  ),
+                  Text(
+                    _viewingFile
+                        ? (selectedPath.isNotEmpty ? selectedPath : (cwdName.isEmpty ? '默认工作区' : cwdName))
+                        : (cwdName.isEmpty ? '默认工作区' : cwdName),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11, color: p.textMuted),
+                  ),
+                ],
+              ),
             ),
             actions: [
               if (_viewingFile && _openedDirectlyToFile)
