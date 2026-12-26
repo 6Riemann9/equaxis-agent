@@ -303,6 +303,13 @@ export class WorkspaceAuthManager {
       process.platform === "win32"
         ? rawNorm.replace(/^\\\\[?.]\\unc\\/i, "\\\\").replace(/^\\\\[?.]\\/, "")
         : rawNorm;
+    if (
+      process.platform === "win32" &&
+      (/^\\\\[?.]\\(?!unc\\|[a-z]:\\)/i.test(rawNorm) ||
+        /^\\\\[^\\]+\\(?:[a-z]\$|admin\$|ipc\$)(?:\\|$)/i.test(norm))
+    ) {
+      return true;
+    }
     if (isRootFilesystemPath(norm) || path.dirname(norm) === norm) {
       return true;
     }

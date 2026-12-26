@@ -823,6 +823,9 @@ test("C5 (P0 Security): Read-only preview blocks ~/.equaxis/.pi credentials and 
   if (process.platform === "win32") {
     for (const winSys of [
       "\\\\?\\C:\\Windows\\System32\\win.ini",
+      "\\\\?\\UNC\\127.0.0.1\\C$\\Windows\\System32\\win.ini",
+      "\\\\.\\Pipe\\equaxis-test",
+      "\\\\?\\GlobalRoot\\Device\\HarddiskVolume1\\Windows\\win.ini",
       "D:\\Windows\\System32\\drivers\\etc\\hosts",
       "C:\\ProgramData\\Microsoft\\Crypto\\RSA\\key"
     ]) {
