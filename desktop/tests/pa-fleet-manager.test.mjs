@@ -4928,3 +4928,145 @@ test("PA Relay 安全与回退闭环：真实 Relay 下 WebRTC 超 200 KiB 回�
   assert.equal(doConflictMsg?.error, "cmd_id_conflict");
   assert.equal(doCliAWs.sent.slice(beforeDoConflict).some((m) => m.type === "dispatch_ack" && m.cmdId === "do-oq-1"), false);
 });
+
+test("DesktopPrewarmManager Redline #18 与隔离环境：拒绝预热 zen/bypass、自动补温锁定 default 且指纹跟随隔离 paHomeDir", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-prewarm-r18-"));
+  const workDir = path.join(tmpDir, "work");
+  const paHome = path.join(tmpDir, "isolated-pa-home");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(path.join(paHome, ".equaxis"), { recursive: true });
+  fs.writeFileSync(path.join(paHome, ".equaxis", "config.json"), JSON.stringify({ profile: "v1" }), "utf8");
+
+  const masterToken = generateRelayToken();
+  const relay = await startLocalPaRelay({
+    host: "127.0.0.1",
+    port: 0,
+    token: masterToken,
+    stateFile: path.join(tmpDir, "relay.json")
+  });
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+
+  let seq = 0;
+  const createdModes = [];
+  const createdSessions = [];
+
+  const mgr = new PaFleetManager({
+    repoRoot,
+    paHomeDir: paHome,
+    piAgentHomeDir: paHome,
+    snapshotIntervalMs: 60_000,
+    host: {
+      defaultCwd: workDir,
+      repoRoot,
+      paHomeDir: paHome,
+      piAgentHomeDir: paHome,
+      assertAuthorizedWorkspace: (cwd) => path.resolve(cwd || workDir),
+      getAuthorizedWorkspaceRoots: () => [workDir],
+      projectsList: async () => [{ id: "p1", name: "work", path: workDir, exists: true }],
+      sessionsList: async () => [],
+      sessionsListAll: async () => [],
+      sessionsRead: async () => { throw new Error("not found"); },
+      sessionsReadRange: async () => ({ sessionId: "", sessionPath: "", totalMessages: 0, startIndex: 0, endIndex: 0, hasMoreBefore: false, messages: [] }),
+      sessionsCreate: async ({ cwd, permissionMode }) => {
+        seq += 1;
+        const id = `r18-s-${seq}`;
+        createdModes.push(permissionMode ?? "default");
+        const session = {
+          id,
+          cwd,
+          path: path.join(paHome, `${id}.jsonl`),
+          name: `Session ${seq}`,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          messageCount: 0,
+          permissionMode: permissionMode ?? "default"
+        };
+        createdSessions.push(session);
+        return { session, messages: [] };
+      },
+      agentSend: async () => ({ accepted: true }),
+      agentAbort: async () => {},
+      agentSetModel: async () => {},
+      agentSetThinkingLevel: async () => {},
+      setPermissionMode: async ({ mode }) => ({ ok: true, mode, requestedMode: mode }),
+      modelsList: async () => [],
+      approvalsList: async () => [],
+      approvalsResolve: async () => ({ ok: true }),
+      backgroundTasksSnapshot: async () => ({ managedByHub: false, sessions: [], pendingApprovals: [], pendingApprovalCount: 0, totalRunning: 0, totalPendingApprovals: 0, latestCursor: 0, updatedAt: new Date().toISOString() }),
+      onAgentEvent: () => () => {}
+    }
+  });
+
+  const clientWs = new WebSocket(`${relay.baseUrl.replace("http://", "ws://")}/ws/client?token=${encodeURIComponent(masterToken)}`);
+  const clientMsgs = [];
+  clientWs.addEventListener("message", (evt) => clientMsgs.push(JSON.parse(String(evt.data))));
+  await new Promise((resolve, reject) => {
+    clientWs.addEventListener("open", resolve, { once: true });
+    clientWs.addEventListener("error", reject, { once: true });
+  });
+
+  t.after(async () => {
+    try { clientWs.close(); } catch { /* catch-ok: 测试清理 */ }
+    await mgr.dispose();
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await mgr.updateConfig({
+    relayUrl: relay.baseUrl,
+    token: masterToken,
+    nodeId: "r18-warm-pc",
+    nodeName: "R18 Warm PC",
+    autoConnectNode: true,
+    autoConnectClient: true,
+    reconnect: true
+  });
+  await waitFor(async () => {
+    const st = await mgr.getState();
+    return st.localStatus.nodeConnected && st.localStatus.clientConnected && st.fleet.nodes.some((n) => n.nodeId === "r18-warm-pc" && n.online);
+  }, 4000, "r18 node ready");
+
+  const sendPrewarm = async (cmdId, permissionMode) => {
+    clientWs.send(JSON.stringify({
+      type: "client_cmd",
+      cmdId,
+      nodeId: "r18-warm-pc",
+      action: "prewarm",
+      payload: { cwd: workDir, ...(permissionMode ? { permissionMode } : {}) }
+    }));
+    return await waitFor(() => clientMsgs.find((m) => m.type === "cmd_result" && m.cmdId === cmdId) ?? null, 3000, cmdId);
+  };
+
+  // 1) Redline #18: 严禁预热 zen 与 bypass 宽松模式
+  const zenRes = await sendPrewarm("pw-zen", "zen");
+  assert.equal(zenRes.ok, false, "prewarm must reject zen mode");
+  const bypassRes = await sendPrewarm("pw-bypass", "bypass");
+  assert.equal(bypassRes.ok, false, "prewarm must reject bypass mode");
+  assert.equal(createdSessions.length, 0, "rejected zen/bypass prewarm must not spawn sessions");
+
+  // 2) 非 default 模式 (acceptEdits) 认领后，后台自动补温必须强制回落为安全 default 模式
+  const aeRes = await sendPrewarm("pw-ae", "acceptEdits");
+  assert.equal(aeRes.ok, true);
+  assert.equal(createdModes[0], "acceptEdits");
+
+  const dispAe = await mgr.remoteDispatch({
+    nodeId: "r18-warm-pc",
+    prompt: "claim acceptEdits warm slot",
+    cwd: workDir,
+    permissionMode: "acceptEdits"
+  });
+  assert.equal(dispAe.warmHit, true);
+
+  await waitFor(() => createdModes.length >= 2, 2000, "background refill session created");
+  assert.equal(createdModes[1], "default", "background refill must always use safe default permissionMode");
+
+  // 3) 变更隔离目录 paHome/.equaxis/config.json 后，扩展指纹必须随之变化，自动失效旧槽位 (warmHit === false)
+  fs.writeFileSync(path.join(paHome, ".equaxis", "config.json"), JSON.stringify({ profile: "v2-changed" }), "utf8");
+  const dispAfterCfgChange = await mgr.remoteDispatch({
+    nodeId: "r18-warm-pc",
+    prompt: "must miss stale warm slot after isolated config change",
+    cwd: workDir,
+    permissionMode: "default"
+  });
+  assert.equal(dispAfterCfgChange.warmHit, false, "isolated paHomeDir config.json change must invalidate prewarm fingerprint");
+});

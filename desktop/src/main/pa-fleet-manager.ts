@@ -188,6 +188,7 @@ export class PaFleetManager {
     this.wsFactory = options.wsFactory;
     this.desktopPrewarm = new DesktopPrewarmManager({
       host: this.host,
+      env: this.buildEffectiveEnv(),
       onStatusChange: () => {
         void this.pushSnapshotNow();
       }

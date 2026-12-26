@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { assertPathInsideBase, isSameOrInside } from "#protocol/path-safety";
-import { redactSecretText } from "#protocol/secrets";
+import {
+  NON_SECRET_TOKEN_COUNT_KEY_RE,
+  SENSITIVE_KEY_RE,
+  STRUCTURAL_METADATA_KEYS,
+  redactSecretText
+} from "#protocol/secrets";
 import { hasCredentials, loadModelCatalog, resolveDefaultMainModel } from "../model-slots.mjs";
 import {
   collectReadableAgentDirs,
@@ -61,6 +66,44 @@ const PROVIDER_API_KEY_ENV = {
   minimax: "MINIMAX_API_KEY",
   "minimax-cn": "MINIMAX_API_KEY"
 };
+
+function scrubOutboundValue(value, extraSecrets = [], depth = 0, structuralKey = false) {
+  if (depth > 8 || value === null || value === undefined) return value;
+  const secrets = Array.isArray(extraSecrets)
+    ? extraSecrets.filter((item) => typeof item === "string" && item.length >= 8)
+    : [];
+  if (typeof value === "string") {
+    let out = redactSecretText(value, { mode: "full", structuralKey });
+    for (const secret of secrets) {
+      out = out.split(secret).join("[REDACTED:pa_token]");
+    }
+    return out;
+  }
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, 200)
+      .map((item) => scrubOutboundValue(item, secrets, depth + 1, false));
+  }
+  if (typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      const isStructural = STRUCTURAL_METADATA_KEYS.has(k);
+      if (!isStructural && !NON_SECRET_TOKEN_COUNT_KEY_RE.test(k) && SENSITIVE_KEY_RE.test(k)) {
+        out[k] = "[REDACTED]";
+      } else {
+        out[k] = scrubOutboundValue(v, secrets, depth + 1, isStructural);
+      }
+    }
+    return out;
+  }
+  return String(value);
+}
+
+function sanitizeOutboundError(err, extraSecrets = []) {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  return String(scrubOutboundValue(raw, extraSecrets)).slice(0, 600);
+}
 
 function resolveRealBestEffort(targetPath) {
   const resolved = path.resolve(String(targetPath ?? ""));
@@ -478,6 +521,9 @@ export function createNodeUplink({
   let pollingEvents = false;
 
   const activeEnv = () => env ?? process.env;
+  const outboundSecrets = [token, approvalSecret, hubToken].filter(
+    (s) => typeof s === "string" && s.length >= 8
+  );
   const resolvedProjects = () =>
     Array.isArray(projects) && projects.length > 0
       ? projects
@@ -556,10 +602,11 @@ export function createNodeUplink({
         callLocalHub(hubUrl, hubToken, "/approvals").catch(() => ({ approvals: [] }))
       ]);
       const sessionsList = statusRes?.managedSessions ?? statusRes?.sessions ?? [];
+      const scrubbedApprovals = scrubOutboundValue(approvalsRes?.approvals ?? [], outboundSecrets);
       const snapshot = normalizeNodeSnapshot({
         nodeId,
         sessions: sessionsList,
-        pendingApprovals: approvalsRes?.approvals ?? [],
+        pendingApprovals: Array.isArray(scrubbedApprovals) ? scrubbedApprovals : [],
         warmPool: statusRes?.warmPool
       });
       const digest = JSON.stringify({
@@ -603,7 +650,9 @@ export function createNodeUplink({
         }
         const ev = item?.event ?? item;
         if (!ev || typeof ev !== "object") continue;
-        coalescer.push({ ...ev, cursor: item?.cursor ?? ev.cursor });
+        coalescer.push(
+          scrubOutboundValue({ ...ev, cursor: item?.cursor ?? ev.cursor }, outboundSecrets)
+        );
         if (
           ev.type === "status" ||
           ev.type === "approval_requested" ||
@@ -762,7 +811,7 @@ export function createNodeUplink({
         ...(requestClientId ? { requestClientId } : {}),
         ok,
         ...(data !== undefined ? { data } : {}),
-        ...(error ? { error: String(error) } : {})
+        ...(error ? { error: sanitizeOutboundError(error, outboundSecrets) } : {})
       });
       sendFrame(resultFrame);
     };
@@ -965,7 +1014,7 @@ export function createNodeUplink({
           if (cmdId && dispatchLedger.has(cmdId)) {
             const rec = dispatchLedger.get(cmdId);
             rec.status = "failed";
-            rec.error = dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr);
+            rec.error = sanitizeOutboundError(dispatchErr, outboundSecrets);
             rec.updatedAtMs = Date.now();
           }
           throw dispatchErr;

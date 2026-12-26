@@ -1160,3 +1160,182 @@ test("Wave 2 回归：PWA 脚本 dStat 强转、streamId 轮换重置、willRetr
   assert.ok(js.includes('if(!ws||ws.readyState!==1){toast("WebSocket 未就绪，请重连后重试");return;}'));
   assert.ok(js.includes('if(ac==="resolve_approval")'));
 });
+
+test("CLI uplink 出站全通道脱敏：node_events、node_snapshot 审批摘要与 cmd_result 错误零明文凭据泄露", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-uplink-scrub-"));
+  const projDir = path.join(tmpDir, "proj");
+  fs.mkdirSync(projDir, { recursive: true });
+
+  const nodeToken = "eqdv_node_secret_token_999999";
+  const approvalSecret = "eqdv_approval_secret_888888";
+  const hubToken = "hub_internal_token_777777";
+  const apiKeyA = "sk-ant-api03-1234567890abcdefghijklmnop1234567890";
+  const apiKeyB = "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890";
+  const bearerJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0In0.sig123456789";
+
+  let cursorPolls = 0;
+  const hubServer = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url?.startsWith("/events?since=0&limit=1")) {
+      res.end(JSON.stringify({ ok: true, latestCursor: 10, events: [] }));
+      return;
+    }
+    if (req.url?.startsWith("/events?since=")) {
+      cursorPolls += 1;
+      if (cursorPolls === 1) {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            latestCursor: 12,
+            events: [
+              {
+                cursor: 11,
+                event: {
+                  type: "text_delta",
+                  sessionId: "s-scrub-1",
+                  delta: `Leaked: ${apiKeyA} Bearer ${bearerJwt} tok=${nodeToken} hub=${hubToken}`
+                }
+              },
+              {
+                cursor: 12,
+                event: {
+                  type: "approval_requested",
+                  sessionId: "s-scrub-1",
+                  approval: {
+                    id: "ap-scrub-1",
+                    sessionId: "s-scrub-1",
+                    toolName: "bash",
+                    risk: "high",
+                    summary: `curl -H "Authorization: Bearer ${bearerJwt}" ${apiKeyB} ${approvalSecret}`,
+                    apiKey: apiKeyA
+                  }
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, latestCursor: 12, events: [] }));
+      return;
+    }
+    if (req.url === "/status") {
+      res.end(JSON.stringify({ ok: true, managedSessions: [], warmPool: { ready: false, warming: false, hits: 0, misses: 0 } }));
+      return;
+    }
+    if (req.url === "/approvals") {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          approvals: [
+            {
+              id: "ap-snap-1",
+              sessionId: "s-scrub-1",
+              cwd: projDir,
+              toolName: "bash",
+              risk: "high",
+              summary: `export ANTHROPIC_API_KEY=${apiKeyA} && echo ${nodeToken} ${approvalSecret}`,
+              createdAt: new Date().toISOString()
+            }
+          ]
+        })
+      );
+      return;
+    }
+    if (req.url === "/sessions/ensure") {
+      res.statusCode = 500;
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: `Upstream failed with ${apiKeyB}, token=${nodeToken}, hub=${hubToken}, secret=${approvalSecret}`
+        })
+      );
+      return;
+    }
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((resolve) => hubServer.listen(0, "127.0.0.1", resolve));
+  const hubPort = hubServer.address().port;
+
+  const relay = await startLocalPaRelay({
+    host: "127.0.0.1",
+    port: 0,
+    token: nodeToken,
+    stateFile: path.join(tmpDir, "relay.json")
+  });
+  const uplink = createNodeUplink({
+    relayUrl: relay.baseUrl,
+    token: nodeToken,
+    approvalSecret,
+    nodeId: "uplink-scrub-node",
+    hubUrl: `http://127.0.0.1:${hubPort}`,
+    hubToken,
+    cwd: projDir,
+    projects: [{ name: "proj", path: projDir }],
+    eventPollMs: 30,
+    coalesceMs: 10
+  });
+
+  const clientWs = new WebSocket(`${relay.baseUrl.replace("http://", "ws://")}/ws/client?token=${encodeURIComponent(nodeToken)}`);
+  const clientMsgs = [];
+  clientWs.addEventListener("message", (evt) => clientMsgs.push(JSON.parse(String(evt.data))));
+  await new Promise((resolve, reject) => {
+    clientWs.addEventListener("open", resolve, { once: true });
+    clientWs.addEventListener("error", reject, { once: true });
+  });
+
+  t.after(async () => {
+    try { clientWs.close(); } catch { /* catch-ok: 测试清理 */ }
+    await uplink.stop();
+    await relay.close();
+    await new Promise((resolve) => hubServer.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  uplink.start();
+
+  // 等待流式事件与快照均送达真实客户端
+  await new Promise((resolve, reject) => {
+    const start = Date.now();
+    const tmr = setInterval(() => {
+      const hasEv = clientMsgs.some((m) => m.type === "node_events" && m.events?.some((e) => e.type === "text_delta"));
+      const hasSnap = clientMsgs.some((m) => m.type === "fleet_state" && m.nodes?.some((n) => n.nodeId === "uplink-scrub-node" && n.pendingApprovals?.length > 0));
+      if (hasEv && hasSnap) {
+        clearInterval(tmr);
+        resolve();
+      } else if (Date.now() - start > 4000) {
+        clearInterval(tmr);
+        reject(new Error("Timed out waiting for node_events and node_snapshot"));
+      }
+    }, 25);
+  });
+
+  // 触发一条会返回带密钥报错的 dispatch_task
+  clientWs.send(
+    JSON.stringify({
+      type: "client_cmd",
+      cmdId: "cmd-err-scrub-1",
+      nodeId: "uplink-scrub-node",
+      action: "dispatch_task",
+      payload: { prompt: "trigger error", cwd: projDir }
+    })
+  );
+  await new Promise((resolve, reject) => {
+    const start = Date.now();
+    const tmr = setInterval(() => {
+      if (clientMsgs.some((m) => m.type === "cmd_result" && m.cmdId === "cmd-err-scrub-1")) {
+        clearInterval(tmr);
+        resolve();
+      } else if (Date.now() - start > 4000) {
+        clearInterval(tmr);
+        reject(new Error("Timed out waiting for cmd_result"));
+      }
+    }, 25);
+  });
+
+  // 校验整个客户端收到的所有帧中不得出现任何明文敏感值
+  const serializedAll = JSON.stringify(clientMsgs);
+  for (const secret of [nodeToken, approvalSecret, hubToken, apiKeyA, apiKeyB, bearerJwt]) {
+    assert.equal(serializedAll.includes(secret), false, `Outbound relay frame leaked secret: ${secret.slice(0, 12)}...`);
+  }
+});
