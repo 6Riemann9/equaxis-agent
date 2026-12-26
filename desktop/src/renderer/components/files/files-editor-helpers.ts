@@ -115,3 +115,32 @@ export function computeFallbackLineCount(content: string): number {
 export function computeDraftSizeKb(content: string): string {
   return (new TextEncoder().encode(content).length / 1024).toFixed(1);
 }
+
+export interface EditorDraftFlushLiveState {
+  cwd: string;
+  activeEditorPath: string | null;
+  previewFile: { relPath: string } | null;
+  previewFileLoading: boolean;
+  editorDrafts: Record<string, string>;
+  editorDirty: Record<string, boolean>;
+}
+
+/** 判定编辑器防抖/卸载草稿回写是否应生效，拦截跨工作区串写与 discardGitFile 后的脏稿复活 */
+export function shouldAcceptEditorDraftFlush(params: {
+  boundPath: string;
+  boundCwd?: string | null;
+  liveState: EditorDraftFlushLiveState;
+}): boolean {
+  const { boundPath, boundCwd, liveState } = params;
+  if (!boundPath) return false;
+  if (boundCwd && liveState.cwd !== boundCwd) return false;
+  const normBound = boundPath.replace(/\\/g, "/");
+  const normActive = liveState.activeEditorPath?.replace(/\\/g, "/") ?? "";
+  const isDiscardedActiveFile =
+    normActive === normBound &&
+    liveState.previewFile === null &&
+    !liveState.previewFileLoading &&
+    liveState.editorDrafts[boundPath] === undefined &&
+    !liveState.editorDirty[boundPath];
+  return !isDiscardedActiveFile;
+}

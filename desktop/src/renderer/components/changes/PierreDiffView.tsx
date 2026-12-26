@@ -273,7 +273,7 @@ const PierreHunkDiffViewImpl: React.FC<PierreHunkDiffViewProps> = ({
                       onClick={() => onOpenDraftForLine(filePath, side, targetLine, line.content)}
                       aria-label={addCommentLabel}
                       title={addCommentLabel}
-                      className="flex w-6 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
+                      className="flex w-6 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                     >
                       <Plus className="h-3 w-3" />
                     </button>

@@ -12,6 +12,7 @@ import {
 import { listPickerModels, modelDisplayName, readPinnedModels, writePinnedModels } from "../../lib/model-identity";
 import { selectByLocale, useT } from "../../lib/i18n";
 import { filterModelsForNetworkProfile, normalizeNetworkProfile } from "../../lib/network-profile";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ProviderIcon } from "../ProviderIcon";
 
@@ -352,7 +353,7 @@ export const ComposerModelMenu: React.FC<{
               data-testid="model-picker-search"
               aria-label={t("ccs.composer.filterModelsPlaceholder")}
               onKeyDown={e => {
-                if (e.nativeEvent.isComposing) return;
+                if (isImeComposingKeyEvent(e)) return;
                 if (e.key !== "ArrowDown" && e.key !== "Enter") return;
                 e.preventDefault();
                 e.stopPropagation();

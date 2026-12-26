@@ -10,7 +10,7 @@ import { isAskUserApprovalItem } from "../lib/approval-display";
 import { useT } from "../lib/i18n";
 import { collectActiveSwarmInfoBySession, isSwarmWorkerSession } from "../lib/swarm-sessions";
 import { contextMenuTrigger, useMenuNavigation } from "../lib/useMenuNavigation";
-import { useImeSafeEnter } from "../lib/useImeSafeEnter";
+import { isImeComposingKeyEvent, useImeSafeEnter } from "../lib/useImeSafeEnter";
 import { orderQuickSwitchSessions, readManualSessionOrder, readSessionSortBy, SESSION_SORT_STORAGE_KEY, sortSessionList, writeManualSessionOrder, type SessionSortBy } from "../lib/session-order";
 import { buildSidebarProjectGroups, listSidebarSessions, formatCompactRelativeAge, partitionPinnedSessions, readCollapsedGroups, resolveGroupVisibleItems, resolveSessionProjectLabel, resolveSidebarHeaderLabel, SIDEBAR_DEFAULT_VISIBLE_SESSIONS, writeCollapsedGroups, type SidebarProjectGroup } from "../lib/sidebar-projects";
 import { useSpringIndicator } from "../lib/spring";
@@ -170,7 +170,10 @@ export const SessionSidebar: React.FC = () => {
         setActiveMenu(null);
       }
     };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setActiveMenu(null); };
+    const onKey = (e: KeyboardEvent) => {
+      if (isImeComposingKeyEvent(e)) return;
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setActiveMenu(null); }
+    };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
     return () => { document.removeEventListener("mousedown", onDown); document.removeEventListener("keydown", onKey); };
@@ -577,7 +580,7 @@ export const SessionSidebar: React.FC = () => {
             <input
               value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("filterSessionsPlaceholder")} ref={sessionSearchRef} aria-label={t("filterSessionsPlaceholder")}
               onKeyDown={(e) => {
-                if (e.key === "Escape" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                if (e.key === "Escape" && !isImeComposingKeyEvent(e)) {
                   e.preventDefault(); e.stopPropagation(); setQuery(""); setShowSearch(false);
                 }
               }}

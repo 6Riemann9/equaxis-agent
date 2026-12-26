@@ -12,6 +12,7 @@ import {
   formatTerminalReplayForWrite,
   getXtermSearchDecorations,
   hasTerminalReplaySnapshot,
+  isXtermRendererAlive,
   readTerminalReplaySnapshot,
   recordSyncedPtySize,
   registerMountedPtyConsumer,
@@ -51,25 +52,40 @@ export function attachTerminalInputAndClipboard(params: {
   let pasteInFlight = false;
   let suppressNativePasteUntil = 0;
 
+  const canTouchTerm = () =>
+    isXtermRendererAlive(
+      term as unknown as Parameters<typeof isXtermRendererAlive>[0],
+      isDisposed()
+    );
+
   const copySelectionToClipboard = async (overrideText?: string): Promise<boolean> => {
-    const selected = overrideText !== undefined ? overrideText : term.getSelection();
+    if (isDisposed()) return false;
+    const selected = overrideText !== undefined ? overrideText : (canTouchTerm() ? term.getSelection() : "");
     if (!selected) return false;
     const ok = await writeTerminalClipboardText(selected, api);
-    if (!isDisposed() && ok) {
-      term.clearSelection();
+    if (canTouchTerm() && ok) {
+      try {
+        term.clearSelection();
+      } catch {
+        // catch-ok: 复制完成恰逢终端销毁过渡态时安全跳过清选区
+      }
       onCopiedRef.current();
     }
     return ok;
   };
 
   const pasteFromClipboard = async (): Promise<void> => {
-    if (isDisposed() || pasteInFlight) return;
+    if (!canTouchTerm() || pasteInFlight) return;
     pasteInFlight = true;
     suppressNativePasteUntil = Date.now() + 400;
     try {
       const text = await readTerminalClipboardText(api);
-      if (!isDisposed() && text) {
-        term.paste(text);
+      if (canTouchTerm() && text) {
+        try {
+          term.paste(text);
+        } catch {
+          // catch-ok: 剪贴板粘贴恰逢终端销毁或未就绪时安全跳过
+        }
       }
     } finally {
       pasteInFlight = false;
@@ -219,6 +235,12 @@ export function attachTerminalPtyBridge(params: {
     }
   };
 
+  const canTouchRenderer = () =>
+    isXtermRendererAlive(
+      term as unknown as Parameters<typeof isXtermRendererAlive>[0],
+      isDisposed()
+    );
+
   const clearTerminalAndCache = () => {
     pendingOutput = "";
     pendingPtyId = null;
@@ -226,8 +248,14 @@ export function attachTerminalPtyBridge(params: {
       window.clearTimeout(outputFlushTimer);
       outputFlushTimer = null;
     }
-    term.write("\u001b[2J\u001b[3J\u001b[H");
-    term.clear();
+    if (canTouchRenderer()) {
+      try {
+        term.write("\u001b[2J\u001b[3J\u001b[H");
+        term.clear();
+      } catch {
+        // catch-ok: 清屏恰逢终端未 open 或销毁过渡态时仍继续清理回放缓存
+      }
+    }
     clearTerminalReplaySnapshot(tab.id);
     useDesktopStore.setState((state) => ({
       terminalTabs: state.terminalTabs.map((item) =>
@@ -261,24 +289,57 @@ export function attachTerminalPtyBridge(params: {
 
   const surfaceHandlers: TerminalSurfaceHandlers = {
     clear: clearTerminalAndCache,
-    selectAll: () => term.selectAll(),
+    selectAll: () => {
+      if (!canTouchRenderer()) return;
+      try {
+        term.selectAll();
+      } catch {
+        // catch-ok: 全选恰逢终端未就绪或销毁过渡态时安全跳过
+      }
+    },
     copySelection: clipboard.copySelectionToClipboard,
     paste: clipboard.pasteFromClipboard,
-    focus: () => term.focus(),
+    focus: () => {
+      if (!canTouchRenderer()) return;
+      try {
+        term.focus();
+      } catch {
+        // catch-ok: 聚焦恰逢终端未就绪或销毁过渡态时安全跳过
+      }
+    },
     findNext: (query, opts) => {
-      if (!query) {
-        searchAddon.clearDecorations?.();
+      if (!canTouchRenderer()) {
         onSearchResultsChangeRef.current(tab.id, { resultIndex: -1, resultCount: 0 });
         return;
       }
-      searchAddon.findNext(query, buildSearchOpts(opts?.caseSensitive, opts?.incremental));
+      try {
+        if (!query) {
+          searchAddon.clearDecorations?.();
+          onSearchResultsChangeRef.current(tab.id, { resultIndex: -1, resultCount: 0 });
+          return;
+        }
+        searchAddon.findNext(query, buildSearchOpts(opts?.caseSensitive, opts?.incremental));
+      } catch {
+        // catch-ok: 搜索恰逢终端渲染器未就绪或销毁过渡态时安全归零结果
+        onSearchResultsChangeRef.current(tab.id, { resultIndex: -1, resultCount: 0 });
+      }
     },
     findPrevious: (query, opts) => {
-      if (!query) return;
-      searchAddon.findPrevious(query, buildSearchOpts(opts?.caseSensitive));
+      if (!query || !canTouchRenderer()) return;
+      try {
+        searchAddon.findPrevious(query, buildSearchOpts(opts?.caseSensitive));
+      } catch {
+        // catch-ok: 向上搜索恰逢终端渲染器未就绪或销毁过渡态时安全跳过
+      }
     },
     clearSearch: () => {
-      searchAddon.clearDecorations?.();
+      if (canTouchRenderer()) {
+        try {
+          searchAddon.clearDecorations?.();
+        } catch {
+          // catch-ok: 清理搜索装饰恰逢终端渲染器销毁过渡态时安全跳过
+        }
+      }
       onSearchResultsChangeRef.current(tab.id, { resultIndex: -1, resultCount: 0 });
     }
   };

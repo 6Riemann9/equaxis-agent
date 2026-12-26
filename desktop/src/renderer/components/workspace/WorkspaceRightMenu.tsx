@@ -4,6 +4,7 @@ import type { WorkspacePaneId } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { BUILTIN_LAYOUT_PRESETS, getPresetPaneSummary, normalizeProjectPathKey } from "../../lib/layout-presets";
 import { createTranslator, selectByLocale, useT, type Locale } from "../../lib/i18n";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import { useDesktopStore, type SecondaryPaneId } from "../../store/useDesktopStore";
 import { EqIcon } from "../EquaxisIcons";
 import { RightPanesToggleIcon } from "../icons/ChromeMotionIcons";
@@ -85,7 +86,10 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingKeyEvent(e)) return;
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setMenuOpen(false);
         setRenamingPresetId(null);
       }

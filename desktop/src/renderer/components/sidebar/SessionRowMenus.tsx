@@ -17,6 +17,7 @@ import {
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import { useT, type Locale } from "../../lib/i18n";
+import { useFocusTrap } from "../../lib/useFocusTrap";
 import type { SessionSortBy } from "../../lib/session-order";
 import { normalizeProjectPathKey, type SessionGroupBy } from "../../lib/sidebar-projects";
 import { EqIcon } from "../EquaxisIcons";
@@ -829,6 +830,11 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
     }
   };
 
+  useFocusTrap(menuRef, {
+    active: typeof document !== "undefined",
+    onEscape: onClose
+  });
+
   if (typeof document === "undefined") {
     return null;
   }
@@ -838,6 +844,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
       ref={menuRef}
       data-testid="session-teleport-panel"
       role="dialog"
+      aria-modal="true"
       aria-label={t("sx.sidebar.teleportPanelAria")}
       style={{
         top: pos.top,

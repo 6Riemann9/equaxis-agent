@@ -1,4 +1,5 @@
 import type { KeyboardEvent, PointerEvent } from "react";
+import { isImeComposingKeyEvent } from "./useImeSafeEnter";
 
 interface ResizeOptions {
   min?: number;
@@ -48,7 +49,7 @@ export function resizeHandle(
       if (!hidden) resize(reset);
     },
     onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
-      if (hidden || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.nativeEvent.isComposing) return;
+      if (hidden || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || isImeComposingKeyEvent(e)) return;
       const increment = e.shiftKey ? 1 : step;
       let next: number;
       if (e.key === (vertical ? "ArrowLeft" : "ArrowUp")) next = value - increment;

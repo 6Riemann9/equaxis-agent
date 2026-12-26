@@ -3,8 +3,10 @@ import { createPortal } from "react-dom";
 import { AlertTriangle } from "lucide-react";
 import { getDesktopClient } from "../lib/client";
 import { contextMenuTrigger } from "../lib/useMenuNavigation";
+import { useDesktopStore } from "../store/useDesktopStore";
 import { EditorContextMenu, EditorSelectionPopover } from "./files/EditorSelectionActions";
 import { EquaxisCodeEditor } from "./files/EquaxisCodeEditor";
+import { shouldAcceptEditorDraftFlush } from "./files/files-editor-helpers";
 import { FileRichPreview } from "./files/FileRichPreview";
 import {
   FilesEditorBinaryState,
@@ -235,17 +237,29 @@ export const FilesEditorPane: React.FC = () => {
                       ref={ctrl.cmEditorRef}
                       docKey={ctrl.editorDocKey}
                       filePath={currentRelPath}
+                      workspaceCwd={ctrl.cwd}
                       displayPath={ctrl.mentionTarget || currentRelPath}
                       lang={ctrl.currentLang}
                       value={ctrl.currentDraft}
+                      syncEpoch={ctrl.reloadEpoch}
                       brandTheme={ctrl.brandTheme}
                       wordWrap={ctrl.wordWrap}
                       tabSize={ctrl.tabSize}
                       readOnly={ctrl.isTruncated || ctrl.isReadOnlyExternal}
                       targetLine={ctrl.activeEditorTargetLine}
                       jumpEpoch={ctrl.activeEditorJumpEpoch}
-                      onDraftChange={(boundPath, nextValue) => {
-                        // 只读校验已由 EquaxisCodeEditor 按文档世代锁定在 activeReadOnlyRef，此处避免用切换后新文件状态误拦截旧文件 flush
+                      onDraftChange={(boundPath, nextValue, boundCwd) => {
+                        // 只读校验已由 EquaxisCodeEditor 按文档世代锁定在 activeReadOnlyRef；
+                        // 同时拦截切换工作区后的跨项目串写与 discardGitFile 后的脏稿复活
+                        if (
+                          !shouldAcceptEditorDraftFlush({
+                            boundPath,
+                            boundCwd,
+                            liveState: useDesktopStore.getState()
+                          })
+                        ) {
+                          return;
+                        }
                         ctrl.setEditorDraft(boundPath, nextValue);
                       }}
                       onDirtyTransition={() => {

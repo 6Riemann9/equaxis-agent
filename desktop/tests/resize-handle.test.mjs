@@ -39,8 +39,15 @@ test("horizontal splitter ignores shortcuts and IME, supports Home, End and Ente
   const values = [];
   const handle = resizeHandle("horizontal", "Chat", 40, n => values.push(n));
   assert.equal(handle["aria-valuetext"], "40%");
-  for (const mod of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }, { nativeEvent: { isComposing: true } }]) {
-    assert.equal(press(handle, "ArrowUp", mod), false);
+  for (const mod of [
+    { altKey: true },
+    { ctrlKey: true },
+    { metaKey: true },
+    { nativeEvent: { isComposing: true } },
+    { keyCode: 229, nativeEvent: { keyCode: 229 } },
+    { key: "Process" }
+  ]) {
+    assert.equal(press(handle, mod.key ?? "ArrowUp", mod), false);
   }
   for (const key of ["ArrowUp", "ArrowDown", "Home", "End", "Enter"]) assert.equal(press(handle, key), true);
   assert.deepEqual(values, [35, 45, 12, 88, 50]);

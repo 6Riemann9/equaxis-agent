@@ -19,6 +19,7 @@ import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { openTargetInExternalIde } from "../lib/external-ide";
 import { selectByLocale, useT } from "../lib/i18n";
+import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import {
   formatZoomPercent,
   getCurrentAppZoomFactor,
@@ -104,7 +105,10 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposingKeyEvent(event)) return;
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setOpen(false);
       }
     };

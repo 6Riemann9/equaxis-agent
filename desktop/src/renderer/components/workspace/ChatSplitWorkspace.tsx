@@ -11,7 +11,14 @@ import {
   type PaneDragState,
   type ResizeDragState
 } from "../../lib/pane-drop-target";
-import { clampRatio, collectPanes, extractSessionPaneId, type SplitLayoutNode } from "../../lib/split-layout";
+import {
+  clampSplitRatioForSize,
+  collectPanes,
+  computeSplitAriaBounds,
+  extractSessionPaneId,
+  minAxisPxForSubtree,
+  type SplitLayoutNode
+} from "../../lib/split-layout";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ChatThreadPane } from "../ChatThreadPane";
 import { NerdChatStreamIcon } from "../NerdIcons";
@@ -34,11 +41,28 @@ export const ChatSplitWorkspace: React.FC = () => {
 
   const t = useT(locale);
   const containerRef = useRef<HTMLDivElement>(null);
+  const [containerSize, setContainerSize] = useState({ width: 0, height: 0 });
   const paneElementRefs = useRef<Map<WorkspacePaneId, HTMLElement>>(new Map());
   const [resizeDrag, setResizeDrag] = useState<ResizeDragState | null>(null);
   const resizeDragRef = useRef(resizeDrag);
   resizeDragRef.current = resizeDrag;
   const hasResize = Boolean(resizeDrag);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const sync = () => {
+      setContainerSize((prev) =>
+        prev.width === el.clientWidth && prev.height === el.clientHeight
+          ? prev
+          : { width: el.clientWidth, height: el.clientHeight }
+      );
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const [paneDrag, setPaneDrag] = useState<PaneDragState | null>(null);
   const paneDragRef = useRef(paneDrag);
@@ -56,11 +80,17 @@ export const ChatSplitWorkspace: React.FC = () => {
           : Math.abs(e.clientY - current.startClientY);
       if (!current.active && delta < 2) return;
       const rect = current.containerEl.getBoundingClientRect();
+      const axisPx = current.direction === "horizontal" ? rect.width : rect.height;
       const raw =
         current.direction === "horizontal"
           ? (e.clientX - rect.left) / Math.max(1, rect.width)
           : (e.clientY - rect.top) / Math.max(1, rect.height);
-      const nextRatio = clampRatio(raw);
+      const nextRatio = clampSplitRatioForSize(
+        raw,
+        axisPx,
+        current.minFirstPx ?? 240,
+        current.minSecondPx ?? 240
+      );
       const updated = { ...current, active: true, currentRatio: nextRatio };
       resizeDragRef.current = updated;
       setResizeDrag(updated);
@@ -244,11 +274,20 @@ export const ChatSplitWorkspace: React.FC = () => {
     );
   };
 
-  const renderNode = (node: SplitLayoutNode): React.ReactNode => {
+  const renderNode = (node: SplitLayoutNode, availW: number, availH: number): React.ReactNode => {
     if (node.type === "leaf") return renderLeaf(node.pane);
     const isHorizontal = node.direction === "horizontal";
     const isResizing = Boolean(resizeDrag?.active && resizeDrag.splitId === node.id);
     const pct = Math.round((isResizing && resizeDrag ? resizeDrag.currentRatio : node.ratio) * 100);
+    const minFirstPx = minAxisPxForSubtree(node.first, node.direction);
+    const minSecondPx = minAxisPxForSubtree(node.second, node.direction);
+    const axisPx = isHorizontal ? availW : availH;
+    const availAfterGap = Math.max(0, axisPx - 6);
+    const firstChildAxis = availAfterGap * node.ratio;
+    const secondChildAxis = availAfterGap - firstChildAxis;
+    const minRatio = availAfterGap > 0 ? clampSplitRatioForSize(0.01, axisPx, minFirstPx, minSecondPx) : 0.12;
+    const maxRatio = availAfterGap > 0 ? clampSplitRatioForSize(0.99, axisPx, minFirstPx, minSecondPx) : 0.88;
+    const ariaBounds = computeSplitAriaBounds(minRatio, maxRatio);
     return (
       <div
         key={node.id}
@@ -265,11 +304,25 @@ export const ChatSplitWorkspace: React.FC = () => {
           }}
           className="flex min-h-0 min-w-0 overflow-hidden"
         >
-          {renderNode(node.first)}
+          {renderNode(
+            node.first,
+            isHorizontal ? firstChildAxis : availW,
+            isHorizontal ? availH : firstChildAxis
+          )}
         </div>
         <div
-          {...resizeHandle(isHorizontal ? "vertical" : "horizontal",
-            t("vm.workspace.resizePanels"), pct, n => setChatSplitRatio(node.id, n / 100), {
+          {...resizeHandle(
+            isHorizontal ? "vertical" : "horizontal",
+            t("vm.workspace.resizePanels"),
+            pct,
+            (n) =>
+              setChatSplitRatio(
+                node.id,
+                clampSplitRatioForSize(n / 100, axisPx, minFirstPx, minSecondPx)
+              ),
+            {
+              min: ariaBounds.min,
+              max: ariaBounds.max,
               onDragStart: (e, parentEl) => {
                 setResizeDrag({
                   kind: "tree",
@@ -279,10 +332,13 @@ export const ChatSplitWorkspace: React.FC = () => {
                   currentRatio: node.ratio,
                   startClientX: e.clientX,
                   startClientY: e.clientY,
-                  active: false
+                  active: false,
+                  minFirstPx,
+                  minSecondPx
                 });
               }
-            })}
+            }
+          )}
           aria-controls={`chat-primary-${node.id}`}
           title={t("vm.workspace.splitterResizeTitle")}
           className={`group relative z-10 shrink-0 touch-none select-none bg-transparent focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] ${
@@ -319,7 +375,11 @@ export const ChatSplitWorkspace: React.FC = () => {
           }}
           className="flex min-h-0 min-w-0 overflow-hidden"
         >
-          {renderNode(node.second)}
+          {renderNode(
+            node.second,
+            isHorizontal ? secondChildAxis : availW,
+            isHorizontal ? availH : secondChildAxis
+          )}
         </div>
       </div>
     );
@@ -349,7 +409,9 @@ export const ChatSplitWorkspace: React.FC = () => {
       data-workspace-drop-root="true"
       className="relative flex min-h-0 flex-1 overflow-hidden bg-[var(--bg-canvas)] p-1.5"
     >
-      {validMaximizedPane ? renderLeaf(validMaximizedPane) : renderNode(chatPaneLayout)}
+      {validMaximizedPane
+        ? renderLeaf(validMaximizedPane)
+        : renderNode(chatPaneLayout, Math.max(0, containerSize.width - 12), Math.max(0, containerSize.height - 12))}
       {dropTarget && (
         <div
           style={{

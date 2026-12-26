@@ -449,7 +449,7 @@ export const ComposerEnvPopovers: React.FC<{
                         onClick={() => void removeWorktree(wt.path, wt.dirty)}
                         aria-label={t("removeWorktree")}
                         title={t("removeWorktree")}
-                        className="rounded p-1 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] group-hover:opacity-100"
+                        className="rounded p-1 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>

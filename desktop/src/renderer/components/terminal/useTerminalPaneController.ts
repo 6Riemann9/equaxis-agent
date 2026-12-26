@@ -11,6 +11,7 @@ import {
   type TerminalPrefs
 } from "../../lib/terminal-helpers";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import { useDesktopStore, type TerminalTabItem } from "../../store/useDesktopStore";
 import { ensureBackgroundPtyListener } from "./terminal-bg-listener";
 import type {
@@ -190,7 +191,10 @@ export function useTerminalPaneController(compact: boolean) {
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingKeyEvent(e)) return;
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setContextMenu(null);
       }
     };
@@ -247,8 +251,12 @@ export function useTerminalPaneController(compact: boolean) {
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingKeyEvent(e)) return;
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setMenuOpen(false);
+        moreBtnRef.current?.focus({ preventScroll: true });
       }
     };
     const onResize = () => {
