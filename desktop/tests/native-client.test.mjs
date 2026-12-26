@@ -463,3 +463,221 @@ rl.on("line", () => {
 
   await assert.rejects(() => client.request("ping", {}, 3000), /buffer limit exceeded/i);
 });
+
+test("NativeClient per-frame stdout cap accepts multi-line chunks under 16MiB and cleanly drains oversized tail before subsequent RPC", async (t) => {
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-native-frame-cap-"));
+  const dummyBin = path.join(tempDir, "mock-frame.bin");
+  fs.writeFileSync(dummyBin, "mock", "utf8");
+
+  const fakeChild = new EventEmitter();
+  fakeChild.pid = 0;
+  fakeChild.exitCode = null;
+  fakeChild.signalCode = null;
+  fakeChild.stdin = new PassThrough();
+  fakeChild.stdout = new PassThrough();
+  fakeChild.stderr = new PassThrough();
+
+  const client = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: dummyBin,
+    spawnImpl: () => {
+      setTimeout(() => fakeChild.emit("spawn"), 1);
+      return fakeChild;
+    }
+  });
+  t.after(async () => {
+    fakeChild.exitCode = 0;
+    await client.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  // 1. 单个 data chunk 内同时携带两个各 10 MiB 的合法帧（总计 20 MiB > 16 MiB，但单帧均未超限）必须双双成功
+  const p1 = client.request("big1", {}, 3000);
+  const p2 = client.request("big2", {}, 3000);
+  await new Promise((r) => setTimeout(r, 35));
+  const payload10m = "a".repeat(10 * 1024 * 1024);
+  fakeChild.stdout.emit(
+    "data",
+    JSON.stringify({ id: "rpc_1", ok: true, result: { n: payload10m.length, s: payload10m } }) +
+      "\n" +
+      JSON.stringify({ id: "rpc_2", ok: true, result: { n: payload10m.length, s: payload10m } }) +
+      "\n"
+  );
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.n, 10 * 1024 * 1024);
+  assert.equal(r2.n, 10 * 1024 * 1024);
+
+  // 2. 超过 16 MiB 的单条脏帧分片到达时，在首触上限拒绝在途请求后，余下 18 MiB 尾片必须被丢弃直到换行符，绝不误杀后续新请求 rpc_4
+  const p3 = client.request("big3", {}, 3000);
+  await new Promise((r) => setTimeout(r, 10));
+  fakeChild.stdout.emit("data", "A".repeat(10 * 1024 * 1024));
+  fakeChild.stdout.emit("data", "B".repeat(10 * 1024 * 1024));
+  await assert.rejects(() => p3, /buffer limit exceeded/i);
+
+  const p4 = client.request("after_oversize", {}, 3000);
+  await new Promise((r) => setTimeout(r, 10));
+  fakeChild.stdout.emit("data", "C".repeat(9 * 1024 * 1024));
+  fakeChild.stdout.emit(
+    "data",
+    "D".repeat(9 * 1024 * 1024) +
+      "\n" +
+      JSON.stringify({ id: "rpc_4", ok: true, result: { recovered: true } }) +
+      "\n"
+  );
+  const r4 = await p4;
+  assert.deepEqual(r4, { recovered: true });
+});
+
+test("NativeClient dispose() during async ensureStarted() never spawns an orphan child process", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-native-dispose-race-"));
+  const dummyBin = path.join(tempDir, "mock-dispose.bin");
+  fs.writeFileSync(dummyBin, "mock", "utf8");
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  let spawnCount = 0;
+  let spawnedChild = null;
+  const client = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: dummyBin,
+    spawnImpl: (_cmd, _args, opts) => {
+      spawnCount += 1;
+      spawnedChild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], opts);
+      return spawnedChild;
+    }
+  });
+  t.after(() => {
+    if (spawnedChild && spawnedChild.exitCode === null) {
+      try {
+        spawnedChild.kill("SIGKILL");
+      } catch {
+        // catch-ok: 测试兜底清理可能残留的孤儿进程
+      }
+    }
+  });
+
+  const healthPromise = client.health();
+  await client.dispose();
+  const health = await healthPromise;
+  assert.equal(health.ok, false);
+  assert.equal(spawnCount, 0, "dispose() during async startup must prevent spawning an orphan child");
+  assert.equal(client.isRunning(), false);
+});
+
+test("NativeClient does not leak activePtyIds or emit duplicate pty.exit when pty.exit arrives in same chunk as pty.spawn", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-native-pty-samechunk-"));
+  const mockScript = path.join(tempDir, "mock-pty-fast.mjs");
+  fs.writeFileSync(
+    mockScript,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "pty.spawn") {
+    process.stdout.write(
+      JSON.stringify({ id: req.id, ok: true, result: { id: "pty-fast-1", shell: "mock", cwd: req.params.cwd, cols: 80, rows: 24 } }) + "\\n" +
+      JSON.stringify({ event: "pty.exit", payload: { id: "pty-fast-1", code: 0 } }) + "\\n"
+    );
+  } else if (req.method === "crash.now") {
+    process.exit(1);
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+  const dummyBin = path.join(tempDir, "mock-pty-fast.bin");
+  fs.writeFileSync(dummyBin, "mock", "utf8");
+
+  const client = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: dummyBin,
+    spawnImpl: (_cmd, _args, opts) => spawn(process.execPath, [mockScript], opts)
+  });
+  t.after(async () => {
+    await client.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const exits = [];
+  const offExit = client.onPtyExit((ev) => exits.push(ev));
+  const spawned = await client.ptySpawn({ cwd: repoRoot, cols: 80, rows: 24 });
+  assert.equal(spawned.id, "pty-fast-1");
+
+  await assert.rejects(() => client.request("crash.now", {}, 2000), /exited unexpectedly/i);
+  offExit();
+
+  assert.equal(exits.length, 1, `expected exactly 1 pty.exit, got: ${JSON.stringify(exits)}`);
+  assert.deepEqual(exits[0], { id: "pty-fast-1", code: 0 });
+});
+
+test("NativeClient awaited RPC timeout keeps event loop alive and rejects instead of exiting code 13", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  const { pathToFileURL } = await import("node:url");
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-native-timeout-ref-"));
+  const runnerScript = path.join(tempDir, "timeout-ref-check.mjs");
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const loadMainUrl = pathToFileURL(path.join(desktopRoot, "tests", "load-main.mjs")).href;
+  fs.writeFileSync(
+    runnerScript,
+    `
+import fs from "node:fs";
+import path from "node:path";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { loadMainModule } from ${JSON.stringify(loadMainUrl)};
+
+const { NativeClient } = await loadMainModule("native-client");
+const dummyBin = path.join(${JSON.stringify(tempDir)}, "silent.bin");
+fs.writeFileSync(dummyBin, "mock", "utf8");
+const fakeChild = new EventEmitter();
+fakeChild.pid = 0;
+fakeChild.exitCode = null;
+fakeChild.signalCode = null;
+fakeChild.stdin = new PassThrough();
+fakeChild.stdout = new PassThrough();
+fakeChild.stderr = new PassThrough();
+fakeChild.stdin.unref?.();
+fakeChild.stdout.unref?.();
+fakeChild.stderr.unref?.();
+
+const client = new NativeClient({
+  desktopRoot: ${JSON.stringify(desktopRoot)},
+  repoRoot: ${JSON.stringify(repoRoot)},
+  binaryPath: dummyBin,
+  spawnImpl: () => {
+    setTimeout(() => fakeChild.emit("spawn"), 1);
+    return fakeChild;
+  }
+});
+
+let outcome = "NONE";
+try {
+  await client.request("silent.hang", {}, 150);
+  outcome = "RESOLVED";
+} catch (err) {
+  outcome = "REJECTED:" + (err instanceof Error ? err.message : String(err));
+} finally {
+  fakeChild.exitCode = 0;
+  await client.dispose();
+}
+console.log("OUTCOME=" + outcome);
+    `.trim(),
+    "utf8"
+  );
+
+  const run = spawnSync(process.execPath, [runnerScript], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    timeout: 15_000,
+    windowsHide: true
+  });
+  assert.equal(run.status, 0, `expected clean exit 0 (not 13 unsettled top-level await); stdout=${run.stdout} stderr=${run.stderr}`);
+  assert.match(run.stdout, /OUTCOME=REJECTED:Native RPC "silent\.hang" timed out after 150ms/);
+});

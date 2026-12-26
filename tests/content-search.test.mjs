@@ -853,7 +853,7 @@ test(
   }
 );
 
-test("Wave1 regression: validateBatchQueryGovernance blocks symlinks pointing to protected paths and fake .env.example aliases", (t) => {
+test("Wave1 regression: validateBatchQueryGovernance blocks symlinks/junctions pointing to protected paths and fake .env.example aliases", (t) => {
   const { ws } = createTempWorkspace(t);
   writeFiles(ws, {
     ".env": "TOKEN=1\n",
@@ -861,19 +861,130 @@ test("Wave1 regression: validateBatchQueryGovernance blocks symlinks pointing to
     "src/app.mjs": "export const ok = true;\n"
   });
   fs.mkdirSync(path.join(ws, ".git"), { recursive: true });
+  const protectPaths = [".env", ".git/"];
+  assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: ".env.example" }, { cwd: ws, protectPaths }).allowed, true);
+
+  // Windows 非管理员支持 directory junction，优先独立验证 .git 目录链接拦截
+  let dirLinkOk = false;
+  try {
+    fs.symlinkSync(path.join(ws, ".git"), path.join(ws, "git-link"), process.platform === "win32" ? "junction" : "dir");
+    dirLinkOk = true;
+  } catch {
+    // catch-ok: 若受限环境禁建目录链接则降级跳过该项
+  }
+  if (dirLinkOk) {
+    assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: "git-link/config" }, { cwd: ws, protectPaths }).allowed, false);
+  }
+
+  let fileLinkOk = false;
   try {
     fs.symlinkSync(path.join(ws, ".env"), path.join(ws, "alias.txt"));
     fs.symlinkSync(path.join(ws, ".env"), path.join(ws, "alias.env.example"));
-    fs.symlinkSync(path.join(ws, ".git"), path.join(ws, "git-link"), "dir");
+    fileLinkOk = true;
   } catch {
-    t.skip("symlink creation unavailable in current environment");
-    return;
+    // catch-ok: Windows 非提权/非开发者模式下文件符号链接报 EPERM，保留目录 junction 断言不整测跳过
   }
-  const protectPaths = [".env", ".git/"];
-  assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: ".env.example" }, { cwd: ws, protectPaths }).allowed, true);
-  assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: "alias.txt" }, { cwd: ws, protectPaths }).allowed, false);
-  assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: "alias.txt" }, { cwd: ws, protectPaths }).ruleId, "fs.protected_path");
-  assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: "alias.env.example" }, { cwd: ws, protectPaths }).allowed, false);
-  assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: "git-link/config" }, { cwd: ws, protectPaths }).allowed, false);
+  if (fileLinkOk) {
+    assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: "alias.txt" }, { cwd: ws, protectPaths }).allowed, false);
+    assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: "alias.txt" }, { cwd: ws, protectPaths }).ruleId, "fs.protected_path");
+    assert.equal(validateBatchQueryGovernance({ pattern: "TOKEN", path: "alias.env.example" }, { cwd: ws, protectPaths }).allowed, false);
+  }
+  assert.ok(dirLinkOk || fileLinkOk, "expected at least directory junction or file symlink check to run");
 });
+
+test("ResidentNativeSearchClient handles child.stdin EPIPE errors safely without crashing host process", async (t) => {
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+
+  const fakeChild = new EventEmitter();
+  fakeChild.pid = 0;
+  fakeChild.exitCode = null;
+  fakeChild.signalCode = null;
+  fakeChild.killed = false;
+  fakeChild.stdin = new PassThrough();
+  fakeChild.stdout = new PassThrough();
+  fakeChild.stderr = new PassThrough();
+
+  const client = new ResidentNativeSearchClient({
+    binaryPath: process.execPath,
+    spawnImpl: () => fakeChild
+  });
+  t.after(async () => {
+    await client.dispose();
+  });
+
+  client.ensureStarted();
+  assert.ok(
+    fakeChild.stdin.listenerCount("error") >= 1,
+    "ResidentNativeSearchClient must attach an error listener to child.stdin to prevent unhandled EPIPE crashes"
+  );
+
+  const pending = client.request("fs.grep", { root: REPO_ROOT, pattern: "x" }, { timeoutMs: 2000 });
+  fakeChild.stdin.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+  await assert.rejects(() => pending, /EPIPE|exited/i);
+});
+
+test(
+  "Native 与 rg 严格对齐 maxLineChars（含 emoji 代理对不截断）与小数/边界数值参数（不整批 Invalid params 崩坏）",
+  { skip: SKIP_ANY_ENGINE },
+  async (t) => {
+    withIsolatedHome(t, "equaxis-cs-opt-parity-");
+    const { ws } = createTempWorkspace(t);
+    const emojiLine = `TOKEN_${"😀".repeat(40)}`;
+    writeFiles(ws, {
+      "long.txt": `TOKEN_${"X".repeat(200)}\nTOKEN_SECOND\n`,
+      "emoji.txt": `${emojiLine}\n`
+    });
+
+    const queries = [
+      { id: "line-cap", pattern: "TOKEN_", path: "long.txt", literal: true, maxLineChars: 60 },
+      { id: "float-limit", pattern: "TOKEN_", path: "long.txt", literal: true, limit: 1.8, context: -1 },
+      { id: "emoji-trunc", pattern: "TOKEN_", path: "emoji.txt", literal: true, maxLineChars: 41 },
+      { id: "emoji-fit", pattern: "TOKEN_", path: "emoji.txt", literal: true, maxLineChars: 50 }
+    ];
+
+    const runs = availableSearchRuns();
+    const results = await Promise.all(
+      runs.map((r) => executeContentSearchBatch({ cwd: ws, engine: r.engine, queries }, r.opts))
+    );
+
+    const hasLoneSurrogate = (text) => {
+      for (let i = 0; i < text.length; i += 1) {
+        const code = text.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff) {
+          const next = text.charCodeAt(i + 1);
+          if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+          i += 1;
+        } else if (code >= 0xdc00 && code <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    for (const res of results) {
+      assert.equal(res.summary.succeededCount, 4, `${res.engine} expected all 4 queries ok`);
+      assert.equal(res.results[0].linesTruncated, true, `${res.engine} must respect maxLineChars=60`);
+      assert.equal(res.results[0].matches[0].text.length, 60 + "... [truncated]".length);
+      assert.equal(res.results[1].matchCount, 1, `${res.engine} must clamp float limit=1.8 -> 1`);
+
+      // emojiLine 有 46 个 Unicode 码点（86 个 UTF-16 码元）：maxLineChars=41 按码点截断且无孤立代理对；maxLineChars=50 不应截断
+      const emojiTrunc = res.results[2];
+      assert.equal(emojiTrunc.linesTruncated, true, `${res.engine} must truncate 46-codepoint line at maxLineChars=41`);
+      assert.equal(hasLoneSurrogate(emojiTrunc.matches[0].text), false, `${res.engine} must not emit lone UTF-16 surrogates`);
+      assert.equal(emojiTrunc.matches[0].text, `TOKEN_${"😀".repeat(35)}... [truncated]`);
+
+      const emojiFit = res.results[3];
+      assert.equal(emojiFit.linesTruncated, false, `${res.engine} must count Unicode code points (46 <= 50), not UTF-16 code units`);
+      assert.equal(emojiFit.matches[0].text, emojiLine);
+    }
+
+    if (results.length === 2) {
+      assert.deepEqual(
+        results[0].results.map((r) => ({ id: r.id, ok: r.ok, matchCount: r.matchCount, linesTruncated: r.linesTruncated, matches: r.matches })),
+        results[1].results.map((r) => ({ id: r.id, ok: r.ok, matchCount: r.matchCount, linesTruncated: r.linesTruncated, matches: r.matches }))
+      );
+    }
+  }
+);
 

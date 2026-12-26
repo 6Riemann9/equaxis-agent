@@ -32,7 +32,17 @@ function escapeRegExp(raw) {
 function truncateLineText(line, maxChars = DEFAULT_MAX_LINE_CHARS) {
   const str = String(line ?? "").replace(/\r?\n?$/, "");
   if (str.length <= maxChars) return { text: str, truncated: false };
-  return { text: `${str.slice(0, maxChars)}... [truncated]`, truncated: true };
+  // 按 Unicode 码点截断，与 Rust `decoded.chars().take(max_line_chars)` 保持严格一致且绝不拆分 UTF-16 代理对
+  let codePoints = 0;
+  let utf16End = 0;
+  for (const ch of str) {
+    if (codePoints >= maxChars) {
+      return { text: `${str.slice(0, utf16End)}... [truncated]`, truncated: true };
+    }
+    codePoints += 1;
+    utf16End += ch.length;
+  }
+  return { text: str, truncated: false };
 }
 
 const RUST_SAFE_PUNCT_ESCAPES = new Set([
@@ -432,7 +442,7 @@ export class ResidentNativeSearchClient {
   }
 
   isRunning() {
-    return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
+    return Boolean(this.child && this.child.exitCode === null && this.child.signalCode === null && !this.child.killed);
   }
 
   clearIdleTimer() {
@@ -580,6 +590,7 @@ export class ResidentNativeSearchClient {
       this.rejectAllPending(err);
     };
 
+    child.stdin?.on?.("error", (err) => handleExit(err?.message ?? "stdin error"));
     child.once("error", (err) => handleExit(err?.message ?? "spawn error"));
     child.once("exit", (code, sig) => handleExit(`code=${code ?? "null"}, signal=${sig ?? "null"}`));
     return child;
@@ -685,11 +696,18 @@ export async function disposeResidentSearchClient() {
   }
 }
 
+function normalizeOptionalBoundedInt(raw, min, max) {
+  if (raw === undefined || raw === null) return undefined;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return undefined;
+  return Math.max(min, Math.min(max, Math.floor(num)));
+}
+
 function finalizeRgMatchedLines(rawLines, query, resolvedId = query.id) {
-  const limit = Math.max(1, Math.floor(query.limit ?? DEFAULT_LIMIT));
-  const maxBytes = Math.max(512, Math.floor(query.maxBytes ?? DEFAULT_MAX_BYTES));
-  const maxLineChars = Math.max(40, Math.floor(query.maxLineChars ?? DEFAULT_MAX_LINE_CHARS));
-  const context = Math.max(0, Math.floor(query.context ?? 0));
+  const limit = normalizeOptionalBoundedInt(query.limit, 1, 2000) ?? DEFAULT_LIMIT;
+  const maxBytes = normalizeOptionalBoundedInt(query.maxBytes, 512, 1024 * 1024) ?? DEFAULT_MAX_BYTES;
+  const maxLineChars = normalizeOptionalBoundedInt(query.maxLineChars, 40, 4000) ?? DEFAULT_MAX_LINE_CHARS;
+  const context = normalizeOptionalBoundedInt(query.context, 0, 20) ?? 0;
 
   const matches = [];
   const matchedFiles = new Set();
@@ -894,6 +912,12 @@ async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = []
 export async function runSingleProcessRgBatch(params, options = {}) {
   const start = performance.now();
   const cwd = path.resolve(params?.root ?? params?.cwd ?? process.cwd());
+  let realRoot = cwd;
+  try {
+    realRoot = fs.realpathSync.native(cwd);
+  } catch {
+    // catch-ok: 工作区根目录不可解析 realpath 时回退到 path.resolve
+  }
   const queries = Array.isArray(params?.queries) ? params.queries : [];
   const rgBin = await ensureRgBinary(options);
   if (!rgBin) {
@@ -920,7 +944,7 @@ export async function runSingleProcessRgBatch(params, options = {}) {
     }
     const isDir = fs.statSync(resolvedTarget.realPath).isDirectory();
     if (!isDir) {
-      const relFromRoot = normalizeSlashes(path.relative(cwd, resolvedTarget.realPath));
+      const relFromRoot = normalizeSlashes(path.relative(realRoot, resolvedTarget.realPath));
       if (isProtectedRelPath(relFromRoot, protectPaths)) {
         ordered[i] = { id: qId, ok: false, error: `Path excluded by protectPaths: '${relOrSub}'`, matches: [], matchCount: 0, filesMatched: 0, filesScanned: 0, truncated: false, matchLimitReached: false, linesTruncated: false, cancelled: false, elapsedMs: 0 };
         continue;
@@ -928,7 +952,7 @@ export async function runSingleProcessRgBatch(params, options = {}) {
     }
     const ignoreCase = Boolean(q.ignoreCase);
     const literal = Boolean(q.literal);
-    const context = Math.max(0, Math.min(20, Math.floor(q.context ?? 0)));
+    const context = normalizeOptionalBoundedInt(q.context, 0, 20) ?? 0;
     const respectGitignore = q.respectGitignore !== false;
     const hidden = q.hidden !== false;
     const glob = typeof q.glob === "string" && q.glob.trim() ? q.glob.trim() : "";
@@ -948,7 +972,7 @@ export async function runSingleProcessRgBatch(params, options = {}) {
   async function worker() {
     while (cursor < groupList.length) {
       const grp = groupList[cursor++];
-      const resItems = await runRgGroup(grp, rgBin, cwd, protectGlobs, protectPaths, options.signal, options.spawnImpl);
+      const resItems = await runRgGroup(grp, rgBin, realRoot, protectGlobs, protectPaths, options.signal, options.spawnImpl);
       grp.items.forEach((item, idx) => {
         ordered[item.index] = resItems[idx];
       });
@@ -1034,6 +1058,10 @@ export async function executeContentSearchBatch(params = {}, options = {}) {
       const client = options.client ?? getSharedResidentSearchClient({ repoRoot: options.repoRoot ?? DEFAULT_REPO_ROOT, ...(options.nativeOptions ?? {}) });
       const wireQueries = allowedQueries.map(({ id, rawQ }) => {
         const relPath = toRelativeTargetForNative(cwd, rawQ.path);
+        const context = normalizeOptionalBoundedInt(rawQ.context, 0, 20);
+        const limit = normalizeOptionalBoundedInt(rawQ.limit, 1, 2000);
+        const maxBytes = normalizeOptionalBoundedInt(rawQ.maxBytes, 512, 1024 * 1024);
+        const maxLineChars = normalizeOptionalBoundedInt(rawQ.maxLineChars, 40, 4000);
         return {
           id,
           pattern: String(rawQ.pattern),
@@ -1041,9 +1069,10 @@ export async function executeContentSearchBatch(params = {}, options = {}) {
           ...(rawQ.glob !== undefined ? { glob: rawQ.glob } : {}),
           ...(rawQ.ignoreCase !== undefined ? { ignoreCase: Boolean(rawQ.ignoreCase) } : {}),
           ...(rawQ.literal !== undefined ? { literal: Boolean(rawQ.literal) } : {}),
-          ...(rawQ.context !== undefined ? { context: rawQ.context } : {}),
-          ...(rawQ.limit !== undefined ? { limit: rawQ.limit } : {}),
-          ...(rawQ.maxBytes !== undefined ? { maxBytes: rawQ.maxBytes } : {}),
+          ...(context !== undefined ? { context } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+          ...(maxLineChars !== undefined ? { maxLineChars } : {}),
           ...(protectPaths.length > 0 ? { excludePaths: protectPaths } : {}),
           ...(rawQ.respectGitignore !== undefined ? { respectGitignore: Boolean(rawQ.respectGitignore) } : {}),
           ...(rawQ.hidden !== undefined ? { hidden: Boolean(rawQ.hidden) } : {})

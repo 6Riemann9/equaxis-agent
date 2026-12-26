@@ -272,6 +272,7 @@ export class NativeClient {
   private nextRequestId = 0;
   private stdoutChunks: string[] = [];
   private stdoutBufferedLength = 0;
+  private discardingOversizedStdoutLine = false;
   private stderrBuffer = "";
   private lastMalformedStdoutWarnAt = 0;
   private suppressedMalformedStdoutCount = 0;
@@ -313,50 +314,70 @@ export class NativeClient {
 
   private handleStdoutChunk(chunk: string): void {
     const maxStdoutBytes = 16 * 1024 * 1024;
-    if (this.stdoutBufferedLength + chunk.length > maxStdoutBytes) {
-      this.warnMalformedStdoutLine(
-        chunk.slice(0, 200),
-        `stdout frame exceeded ${maxStdoutBytes} bytes limit`
-      );
-      this.stdoutChunks = [];
-      this.stdoutBufferedLength = 0;
-      this.rejectAllPending(new Error("Native stdout buffer limit exceeded"));
-      return;
-    }
     let searchFrom = 0;
-    let newlineIndex = chunk.indexOf("\n", searchFrom);
-    if (newlineIndex === -1) {
-      if (chunk.length > 0) {
-        this.stdoutChunks.push(chunk);
-        this.stdoutBufferedLength += chunk.length;
-      }
-      return;
-    }
 
-    const firstRaw =
-      this.stdoutChunks.length > 0
-        ? [...this.stdoutChunks, chunk.slice(0, newlineIndex)].join("")
-        : chunk.slice(0, newlineIndex);
-    this.stdoutChunks = [];
-    this.stdoutBufferedLength = 0;
-    const firstLine = firstRaw.replace(/\r$/, "").trim();
-    if (firstLine) {
-      this.handleLine(firstLine);
-    }
-    searchFrom = newlineIndex + 1;
-
-    while (searchFrom < chunk.length) {
-      newlineIndex = chunk.indexOf("\n", searchFrom);
-      if (newlineIndex === -1) {
-        const tail = chunk.slice(searchFrom);
-        this.stdoutChunks.push(tail);
-        this.stdoutBufferedLength = tail.length;
+    if (this.discardingOversizedStdoutLine) {
+      const nlIdx = chunk.indexOf("\n", searchFrom);
+      if (nlIdx === -1) {
         return;
       }
-      const rawLine = chunk.slice(searchFrom, newlineIndex).replace(/\r$/, "").trim();
-      searchFrom = newlineIndex + 1;
-      if (!rawLine) continue;
-      this.handleLine(rawLine);
+      this.discardingOversizedStdoutLine = false;
+      searchFrom = nlIdx + 1;
+    }
+
+    while (searchFrom < chunk.length) {
+      const nlIdx = chunk.indexOf("\n", searchFrom);
+      if (nlIdx === -1) {
+        const tail = searchFrom === 0 ? chunk : chunk.slice(searchFrom);
+        if (this.stdoutBufferedLength + tail.length > maxStdoutBytes) {
+          const preview =
+            this.stdoutChunks.length > 0 ? this.stdoutChunks[0].slice(0, 200) : tail.slice(0, 200);
+          this.warnMalformedStdoutLine(
+            preview,
+            `stdout frame exceeded ${maxStdoutBytes} bytes limit`
+          );
+          this.stdoutChunks = [];
+          this.stdoutBufferedLength = 0;
+          this.discardingOversizedStdoutLine = true;
+          this.rejectAllPending(new Error("Native stdout buffer limit exceeded"));
+          return;
+        }
+        if (tail.length > 0) {
+          this.stdoutChunks.push(tail);
+          this.stdoutBufferedLength += tail.length;
+        }
+        return;
+      }
+
+      const segmentLen = nlIdx - searchFrom;
+      if (this.stdoutBufferedLength + segmentLen > maxStdoutBytes) {
+        const preview =
+          this.stdoutChunks.length > 0
+            ? this.stdoutChunks[0].slice(0, 200)
+            : chunk.slice(searchFrom, Math.min(nlIdx, searchFrom + 200));
+        this.warnMalformedStdoutLine(
+          preview,
+          `stdout frame exceeded ${maxStdoutBytes} bytes limit`
+        );
+        this.stdoutChunks = [];
+        this.stdoutBufferedLength = 0;
+        this.rejectAllPending(new Error("Native stdout buffer limit exceeded"));
+        searchFrom = nlIdx + 1;
+        continue;
+      }
+
+      const rawLine =
+        this.stdoutChunks.length > 0
+          ? [...this.stdoutChunks, chunk.slice(searchFrom, nlIdx)].join("")
+          : chunk.slice(searchFrom, nlIdx);
+      this.stdoutChunks = [];
+      this.stdoutBufferedLength = 0;
+      searchFrom = nlIdx + 1;
+
+      const trimmed = rawLine.replace(/\r$/, "").trim();
+      if (trimmed) {
+        this.handleLine(trimmed);
+      }
     }
   }
 
@@ -375,7 +396,8 @@ export class NativeClient {
     const suppressedNote = suppressed > 0 ? ` (+${suppressed} suppressed)` : "";
     const preview = formatMalformedStdoutPreview(line);
     console.warn(
-      `[NativeClient] Ignoring malformed stdout line (${reason})${suppressedNote}: ${preview}`
+      "[NativeClient] Ignoring malformed stdout line",
+      `(${reason})${suppressedNote}: ${preview}`
     );
   }
 
@@ -401,6 +423,14 @@ export class NativeClient {
       clearTimeout(pending.timer);
 
       if (message.ok === true) {
+        if (
+          pending.method === "pty.spawn" &&
+          message.result &&
+          typeof message.result === "object" &&
+          typeof (message.result as { id?: unknown }).id === "string"
+        ) {
+          this.activePtyIds.add((message.result as { id: string }).id);
+        }
         pending.resolve(message.result);
       } else {
         const errText =
@@ -470,12 +500,16 @@ export class NativeClient {
       const binaryPath = resolution.path;
       this.stdoutChunks = [];
       this.stdoutBufferedLength = 0;
+      this.discardingOversizedStdoutLine = false;
       this.stderrBuffer = "";
       this.lastMalformedStdoutWarnAt = 0;
       this.suppressedMalformedStdoutCount = 0;
       this.activeBinaryPath = binaryPath;
 
       const nativeEnv = await sanitizeNativeChildEnv(process.env, this.repoRoot);
+      if (this.disposed) {
+        throw new Error("NativeClient has been disposed");
+      }
       const child = this.spawnImpl(binaryPath, [], {
         cwd: this.desktopRoot,
         env: nativeEnv,
@@ -545,6 +579,22 @@ export class NativeClient {
       if (startupResult) {
         throw startupResult;
       }
+      if (this.disposed) {
+        if (this.child === child) {
+          this.child = null;
+        }
+        try {
+          if (!child.stdin.destroyed) {
+            child.stdin.end();
+          }
+        } catch {
+          // catch-ok: 启动竞态销毁时 stdin 可能已关闭
+        }
+        if (child.exitCode === null && child.signalCode === null && child.pid) {
+          await killProcessTreeSafe(child.pid, { repoRoot: this.repoRoot });
+        }
+        throw new Error("NativeClient has been disposed");
+      }
     })();
 
     try {
@@ -560,6 +610,9 @@ export class NativeClient {
     timeoutMs: number = this.requestTimeoutMs
   ): Promise<T> {
     await this.ensureStarted();
+    if (this.disposed) {
+      throw new Error("NativeClient has been disposed");
+    }
     const child = this.child;
     if (!child || !child.stdin.writable || child.stdin.destroyed) {
       throw new Error("equaxis-native process is not available");
@@ -575,7 +628,6 @@ export class NativeClient {
         const stderrNote = this.stderrBuffer.trim() ? ` (stderr: ${this.stderrBuffer.trim()})` : "";
         reject(new Error(`Native RPC "${method}" timed out after ${timeoutMs}ms${stderrNote}`));
       }, timeoutMs);
-      timer.unref?.();
 
       this.pending.set(id, {
         method,
@@ -715,9 +767,7 @@ export class NativeClient {
   }
 
   async ptySpawn(params: { cwd: string; cols: number; rows: number; shell?: string }): Promise<PtySpawnResult> {
-    const res = await this.request<PtySpawnResult>("pty.spawn", params);
-    this.activePtyIds.add(res.id);
-    return res;
+    return await this.request<PtySpawnResult>("pty.spawn", params);
   }
 
   async ptyWrite(params: { id: string; dataBase64: string }): Promise<void> {
@@ -752,6 +802,7 @@ export class NativeClient {
     this.disposed = true;
     this.stdoutChunks = [];
     this.stdoutBufferedLength = 0;
+    this.discardingOversizedStdoutLine = false;
     this.activePtyIds.clear();
     this.rejectAllPending(new Error("NativeClient disposed"));
 
