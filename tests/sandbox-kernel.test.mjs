@@ -1485,6 +1485,7 @@ test("Windows AppContainer protocol, metadata, RPC marshaling, fallback honesty,
   assert.equal(acExecRes.engine, "windows-appcontainer");
   assert.equal(acExecRes.networkEnforcedByKernel, true);
   assert.equal(acExecRes.networkIsolationMode, "kernel-none");
+  assert.equal(acExecRes.fallbackReason, null);
 
   const rtFallbackExecRes = await execInWindowsNativeSandbox(acSpec, "node.exe", ["-v"], {
     binaryPath: path.join(root, "fake-equaxis-native.exe"),
@@ -1500,12 +1501,71 @@ test("Windows AppContainer protocol, metadata, RPC marshaling, fallback honesty,
       kernelIsolated: true,
       networkEnforcedByKernel: false,
       networkIsolationMode: "unrestricted",
+      fallbackReason: "CreateFileW(C:\\Program Files\\nodejs\\node.exe) for security update failed (win32=5)",
       aclCleaned: true
     }))
   });
   assert.equal(rtFallbackExecRes.engine, "windows-restricted-token");
   assert.equal(rtFallbackExecRes.networkEnforcedByKernel, false);
   assert.equal(rtFallbackExecRes.networkIsolationMode, "unrestricted");
+  assert.equal(
+    rtFallbackExecRes.fallbackReason,
+    "CreateFileW(C:\\Program Files\\nodejs\\node.exe) for security update failed (win32=5)"
+  );
+
+  // Also tolerate snake_case fallback_reason from raw/legacy payloads and normalize blank strings to null
+  const rtSnakeFallbackRes = await execInWindowsNativeSandbox(acSpec, "node.exe", ["-v"], {
+    binaryPath: path.join(root, "fake-equaxis-native.exe"),
+    spawnImpl: makeMockNativeSpawn((req) => ({
+      runId: req.params.runId,
+      exitCode: 0,
+      stdout: "v24\n",
+      stderr: "",
+      timedOut: false,
+      aborted: false,
+      durationMs: 5,
+      engine: "windows-restricted-token",
+      kernelIsolated: true,
+      networkEnforcedByKernel: false,
+      networkIsolationMode: "unrestricted",
+      fallbackReason: "   ",
+      fallback_reason: "AppContainer executable ACL missing ALL APPLICATION PACKAGES:(RX)",
+      aclCleaned: true
+    }))
+  });
+  assert.equal(
+    rtSnakeFallbackRes.fallbackReason,
+    "AppContainer executable ACL missing ALL APPLICATION PACKAGES:(RX)"
+  );
+
+  const blankFallbackRes = await execInWindowsNativeSandbox(acSpec, "cmd.exe", ["/C", "echo ok"], {
+    binaryPath: path.join(root, "fake-equaxis-native.exe"),
+    spawnImpl: makeMockNativeSpawn((req) => ({
+      runId: req.params.runId,
+      exitCode: 0,
+      stdout: "ok\n",
+      stderr: "",
+      timedOut: false,
+      aborted: false,
+      durationMs: 4,
+      engine: "windows-appcontainer",
+      kernelIsolated: true,
+      networkEnforcedByKernel: true,
+      networkIsolationMode: "kernel-none",
+      fallbackReason: "   ",
+      aclCleaned: true
+    }))
+  });
+  assert.equal(blankFallbackRes.fallbackReason, null);
+
+  const abortedCtrl = new AbortController();
+  abortedCtrl.abort();
+  const abortedNativeRes = await execInWindowsNativeSandbox(acSpec, "cmd.exe", ["/C", "echo ok"], {
+    binaryPath: path.join(root, "fake-equaxis-native.exe"),
+    signal: abortedCtrl.signal
+  });
+  assert.equal(abortedNativeRes.aborted, true);
+  assert.equal(abortedNativeRes.fallbackReason, null);
 
   // 4. executeInSandbox 使用自定义 spawnImpl 时未走原生内核隔离，不得虚标 networkEnforcedByKernel
   const customSpawn = () => {
@@ -1723,6 +1783,28 @@ test(
     assert.equal(fullRes.networkEnforcedByKernel, false);
     assert.equal(fullRes.networkIsolationMode, "unrestricted");
     assert.ok(acceptedCount >= 1);
+
+    // 5. AUTH-06: execInWindowsNativeSandbox 实机透传 fallbackReason（直连 AppContainer 为 null；回退 restricted-token 时保留非空原因）
+    const directAcNative = await execInWindowsNativeSandbox(noneSpec, "cmd.exe", ["/C", "echo ac-direct"], {
+      binaryPath: osTier.binary
+    });
+    assert.equal(directAcNative.exitCode, 0);
+    assert.equal(directAcNative.engine, "windows-appcontainer");
+    assert.equal(directAcNative.fallbackReason, null);
+
+    const nodeAcNative = await execInWindowsNativeSandbox(noneSpec, process.execPath, ["-v"], {
+      binaryPath: osTier.binary
+    });
+    assert.equal(nodeAcNative.exitCode, 0);
+    if (nodeAcNative.engine === "windows-restricted-token") {
+      assert.equal(
+        typeof nodeAcNative.fallbackReason === "string" && nodeAcNative.fallbackReason.length > 0,
+        true,
+        `AppContainer fallback must preserve non-empty fallbackReason, got: ${JSON.stringify(nodeAcNative.fallbackReason)}`
+      );
+    } else {
+      assert.equal(nodeAcNative.fallbackReason, null);
+    }
   }
 );
 
