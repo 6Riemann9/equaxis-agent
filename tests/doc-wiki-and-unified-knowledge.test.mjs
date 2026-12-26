@@ -96,7 +96,24 @@ test("doc-wiki.ts blocks junction/symlink escape on wiki_ingest, detects sub-sec
   const swapSearch = await wikiSearch.execute("tc-3", { query: "sentinel_beta_unique" }, undefined, undefined, ctx);
   assert.match(swapSearch.content[0].text, /sentinel_beta_unique/, "path swap with older mtime must invalidate stale wiki cache");
 
-  // 5) External workspace zero pollution
+  // 5) wiki_ingest with "./docs/beta.md" normalizes path so wiki_search reuses cached index without false stale rebuild,
+  //    and rejects non-file (directory) paths
+  await assert.rejects(
+    () => wikiIngest.execute("tc-dir", { paths: ["docs"] }, undefined, undefined, ctx),
+    /not a markdown|regular file|directory/i
+  );
+  const ingestedExplicit = await wikiIngest.execute("tc-norm", { paths: ["./docs/beta.md"] }, undefined, undefined, ctx);
+  const builtAtAfterIngest = ingestedExplicit.details.builtAt;
+  assert.ok(builtAtAfterIngest);
+  const searchAfterIngest = await wikiSearch.execute("tc-norm-search", { query: "sentinel_beta_unique" }, undefined, undefined, ctx);
+  assert.match(searchAfterIngest.content[0].text, /sentinel_beta_unique/);
+  assert.equal(
+    searchAfterIngest.details.builtAt,
+    builtAtAfterIngest,
+    "wiki_ingest with ./docs/beta.md must normalize stored path so wiki_search reuses the fresh index"
+  );
+
+  // 6) External workspace zero pollution
   assert.equal(fs.existsSync(path.join(ws, ".equaxis")), false);
   assert.equal(fs.existsSync(path.join(ws, ".pi")), false);
 

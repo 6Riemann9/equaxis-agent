@@ -210,6 +210,20 @@ test("splitDocPages and extractWikiLinks ignore headings and [[...]] inside fenc
   const idx = buildDocIndex([{ path: "docs/deploy.md", text: md }]);
   assert.equal(idx.stats.pages, 2);
   assert.equal(idx.stats.dangling, 0);
+
+  // CommonMark §4.5: inline triple-backtick code span at start of line must NOT open a fenced code block
+  const inlineTriple = [
+    "# Intro",
+    "",
+    "```foo``` mentions [[Target]] inline.",
+    "",
+    "## Target",
+    "",
+    "Body after inline triple-backtick."
+  ].join("\n");
+  const inlinePages = splitDocPages(inlineTriple, "fallback");
+  assert.deepEqual(inlinePages.map((p) => p.title), ["Intro", "Target"]);
+  assert.deepEqual(extractWikiLinks(inlinePages[0].body), ["Target"]);
 });
 
 test("collectDocFiles blocks traversal includeDirs and symlink/junction escapes outside cwd", (t) => {

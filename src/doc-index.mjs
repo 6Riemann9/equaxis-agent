@@ -108,7 +108,15 @@ export function parseDocFrontmatter(text) {
   return { meta, body: (match[2] ?? "").trim() };
 }
 
-const FENCE_OPEN_RE = /^\s{0,3}(`{3,}|~{3,})/;
+// CommonMark §4.5: backtick code fences cannot contain backticks in their info string (prevents inline ```foo``` opening a fence)
+const FENCE_OPEN_RE = /^\s{0,3}(?:(`{3,})[^`]*|(~{3,}).*)$/;
+
+function matchFenceOpen(line) {
+  const match = FENCE_OPEN_RE.exec(line);
+  if (!match) return null;
+  const token = match[1] || match[2];
+  return { char: token[0], len: token.length };
+}
 
 function matchFenceClose(line, fenceChar, fenceLen) {
   const match = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
@@ -136,10 +144,10 @@ export function splitDocPages(body, fallbackTitle) {
       current.body.push(line);
       continue;
     }
-    const fenceOpen = FENCE_OPEN_RE.exec(line);
+    const fenceOpen = matchFenceOpen(line);
     if (fenceOpen) {
-      fenceChar = fenceOpen[1][0];
-      fenceLen = fenceOpen[1].length;
+      fenceChar = fenceOpen.char;
+      fenceLen = fenceOpen.len;
       if (!current) current = { title: fallbackTitle, level: 0, body: [] };
       current.body.push(line);
       continue;
@@ -173,10 +181,10 @@ export function extractWikiLinks(body) {
       }
       continue;
     }
-    const fenceOpen = FENCE_OPEN_RE.exec(line);
+    const fenceOpen = matchFenceOpen(line);
     if (fenceOpen) {
-      fenceChar = fenceOpen[1][0];
-      fenceLen = fenceOpen[1].length;
+      fenceChar = fenceOpen.char;
+      fenceLen = fenceOpen.len;
       continue;
     }
     LINK_RE.lastIndex = 0;

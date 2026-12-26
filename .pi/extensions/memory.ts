@@ -278,8 +278,13 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
 
   let memoryPort = buildPort();
 
+  function normalizeCwdKey(cwd: string): string {
+    const resolved = path.resolve(cwd);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  }
+
   function syncWorkspacePort(ctx?: Pick<ExtensionContext, "cwd"> | null): void {
-    if (ctx?.cwd && path.resolve(ctx.cwd) !== services.cwd) {
+    if (ctx?.cwd && normalizeCwdKey(ctx.cwd) !== normalizeCwdKey(services.cwd)) {
       memoryPort = buildPort(ctx.cwd);
     }
   }
@@ -323,6 +328,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     parameters: MEMORY_TOOL_PARAMETERS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       latestCtx = ctx;
+      syncWorkspacePort(ctx);
       const cfg = memoryConfig();
       if (cfg.enabled === false || cfg.backend === "unconfigured") {
         return {
@@ -330,7 +336,6 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
           details: { ok: false, disabled: true }
         };
       }
-      syncWorkspacePort(ctx);
       const sessionId = ctx?.sessionManager?.getSessionId?.() ?? "";
       const sourceEntryId =
         (ctx?.sessionManager as { getLeafId?: () => string | null } | undefined)?.getLeafId?.() ?? "";
@@ -450,6 +455,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     latestCtx = ctx;
     pendingMidTurnCompactReinject = false;
     midTurnCompactMemoryText = null;
+    syncWorkspacePort(ctx);
     const cfg = memoryConfig();
     if (!isBeforeAgentStartUserRun(event)) {
       lastRunWasUser = false;
@@ -462,10 +468,6 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     const cleanPrompt = stripEquaxisControlBlocks(promptText);
     activePrompt = cleanPrompt;
     if (cfg.enabled === false || cfg.autoRecall === false || cfg.backend === "unconfigured") return;
-
-    if (ctx?.cwd && ctx.cwd !== services.cwd) {
-      memoryPort = buildPort(ctx.cwd);
-    }
 
     let crossProjectText = "";
     try {
@@ -513,6 +515,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
   pi.on("agent_end", async (event, ctx) => {
     latestCtx = ctx;
     if ((event as { willRetry?: boolean } | undefined)?.willRetry === true) return;
+    syncWorkspacePort(ctx);
     const cfg = memoryConfig();
     if (cfg.enabled === false || cfg.backend === "unconfigured" || !lastRunWasUser) {
       activePrompt = "";

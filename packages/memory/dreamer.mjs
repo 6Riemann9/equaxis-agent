@@ -618,8 +618,31 @@ export async function runDreamCycle(
     const allowedSessionIds = transcripts
       .map((t) => t.sessionId)
       .filter((id) => typeof id === "string" && id.trim().length > 0);
+    const normalizeRelKey = (rel) => {
+      const clean = String(rel ?? "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+      return process.platform === "win32" ? clean.toLowerCase() : clean;
+    };
+    const deleteFileMapKey = (map, rel) => {
+      if (map.delete(rel) || process.platform !== "win32") return;
+      const targetKey = normalizeRelKey(rel);
+      for (const k of map.keys()) {
+        if (normalizeRelKey(k) === targetKey) {
+          map.delete(k);
+          break;
+        }
+      }
+    };
+    const getFileMapEntry = (map, rel) => {
+      const direct = map.get(rel);
+      if (direct !== undefined || process.platform !== "win32") return direct;
+      const targetKey = normalizeRelKey(rel);
+      for (const [k, v] of map.entries()) {
+        if (normalizeRelKey(k) === targetKey) return v;
+      }
+      return undefined;
+    };
     const existingFilesByPath = new Map(initialFiles.map((f) => [f.relPath, f]));
-    const preExistingPaths = new Set(initialFiles.map((f) => f.relPath));
+    const preExistingPaths = new Set(initialFiles.map((f) => normalizeRelKey(f.relPath)));
     const appliedCommands = [];
     const rejectedCommands = [];
     const createdPathsSet = new Set();
@@ -654,12 +677,13 @@ export async function runDreamCycle(
         if (res.ok) {
           if (verdict.command.command === "create") {
             const parsed = parseFrontmatter(verdict.command.file_text, verdict.relPath);
+            deleteFileMapKey(existingFilesByPath, verdict.relPath);
             existingFilesByPath.set(verdict.relPath, {
               ...parsed,
               relPath: verdict.relPath,
               raw: verdict.command.file_text
             });
-            if (!preExistingPaths.has(verdict.relPath)) {
+            if (!preExistingPaths.has(normalizeRelKey(verdict.relPath))) {
               createdPathsSet.add(verdict.relPath);
             }
             appliedCommands.push({
@@ -668,15 +692,16 @@ export async function runDreamCycle(
               dreamVerified: verdict.dreamVerified
             });
           } else if (verdict.command.command === "delete") {
-            existingFilesByPath.delete(verdict.relPath);
+            deleteFileMapKey(existingFilesByPath, verdict.relPath);
             appliedCommands.push({ command: "delete", path: verdict.relPath });
           } else if (verdict.command.command === "rename") {
-            const prevEntry = existingFilesByPath.get(verdict.oldRelPath);
-            existingFilesByPath.delete(verdict.oldRelPath);
+            const prevEntry = getFileMapEntry(existingFilesByPath, verdict.oldRelPath);
+            deleteFileMapKey(existingFilesByPath, verdict.oldRelPath);
+            deleteFileMapKey(existingFilesByPath, verdict.relPath);
             if (prevEntry) {
               existingFilesByPath.set(verdict.relPath, { ...prevEntry, relPath: verdict.relPath });
             }
-            if (!preExistingPaths.has(verdict.relPath)) {
+            if (!preExistingPaths.has(normalizeRelKey(verdict.relPath))) {
               createdPathsSet.add(verdict.relPath);
             }
             appliedCommands.push({
@@ -689,6 +714,7 @@ export async function runDreamCycle(
               const target = assertMemoryPathInside(resolvedRoot, verdict.relPath);
               const freshRaw = fs.readFileSync(target.realPath, "utf8");
               const parsed = parseFrontmatter(freshRaw, verdict.relPath);
+              deleteFileMapKey(existingFilesByPath, verdict.relPath);
               existingFilesByPath.set(verdict.relPath, {
                 ...parsed,
                 relPath: verdict.relPath,

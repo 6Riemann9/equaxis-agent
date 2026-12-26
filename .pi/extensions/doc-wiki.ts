@@ -36,13 +36,22 @@ function isMarkdown(filePath: string, extensions: string[]): boolean {
   return extensions.some((ext) => filePath.toLowerCase().endsWith(ext.toLowerCase()));
 }
 
-function resolveWorkspaceDocPath(projectRoot: string, relativePath: string, label: string): string {
+function normalizeCwdKey(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function resolveWorkspaceDocPath(
+  projectRoot: string,
+  relativePath: string,
+  label: string
+): { absPath: string; realPath: string } {
   const checked = assertPathInsideBase(relativePath, projectRoot);
   const leafStat = fs.lstatSync(checked.absPath, { throwIfNoEntry: false });
   if (leafStat?.isSymbolicLink()) {
     throw new Error(`${label} cannot follow symlink outside or inside workspace: ${relativePath}`);
   }
-  return checked.realPath;
+  return { absPath: checked.absPath, realPath: checked.realPath };
 }
 
 /**
@@ -62,7 +71,7 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
   });
 
   function syncWorkspace(ctx?: Pick<ExtensionContext, "cwd">): void {
-    if (ctx?.cwd && path.resolve(ctx.cwd) !== services.cwd) {
+    if (ctx?.cwd && normalizeCwdKey(ctx.cwd) !== normalizeCwdKey(services.cwd)) {
       services.configure(ctx.cwd);
       config = services.config.wiki as WikiConfig;
     }
@@ -138,11 +147,13 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
   function buildFromPaths(mod: DocIndexModule, paths: string[]): DocIndex {
     const docs: Array<{ text: string; path: string; size?: number; mtimeMs?: number }> = [];
     for (const relativePath of paths) {
-      const absolute = resolveWorkspaceDocPath(services.paths.workspace, relativePath, "wiki ingest path");
-      if (!isMarkdown(absolute, config.extensions)) throw new Error(`not a markdown file: ${relativePath}`);
-      const st = fs.statSync(absolute);
-      const text = fs.readFileSync(absolute, "utf8");
-      docs.push({ text, path: relativePath.replaceAll("\\", "/"), size: st.size, mtimeMs: st.mtimeMs });
+      const resolved = resolveWorkspaceDocPath(services.paths.workspace, relativePath, "wiki ingest path");
+      const st = fs.statSync(resolved.realPath);
+      if (!st.isFile()) throw new Error(`not a regular file: ${relativePath}`);
+      if (!isMarkdown(resolved.realPath, config.extensions)) throw new Error(`not a markdown file: ${relativePath}`);
+      const text = fs.readFileSync(resolved.realPath, "utf8");
+      const normalizedRel = path.relative(services.paths.workspace, resolved.absPath).replaceAll("\\", "/");
+      docs.push({ text, path: normalizedRel, size: st.size, mtimeMs: st.mtimeMs });
     }
     const index = mod.buildDocIndex(docs) as DocIndex;
     mod.saveDocIndex(index, mod.docIndexPath(services.paths.workspace, config.rootDir));

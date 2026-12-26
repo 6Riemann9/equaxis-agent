@@ -29,6 +29,23 @@ const ARRAY_FRONTMATTER_KEYS = new Set(["tags", "links", "relatedFiles", "relate
 const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
 const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
 
+function normalizeMemoryRelKey(relPath) {
+  const clean = String(relPath ?? "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+  return process.platform === "win32" ? clean.toLowerCase() : clean;
+}
+
+function findInFilesMap(existingFilesByPath, relPath) {
+  if (!(existingFilesByPath instanceof Map)) return null;
+  const direct = existingFilesByPath.get(relPath);
+  if (direct !== undefined) return direct;
+  if (process.platform !== "win32") return null;
+  const targetKey = normalizeMemoryRelKey(relPath);
+  for (const [key, value] of existingFilesByPath.entries()) {
+    if (normalizeMemoryRelKey(key) === targetKey) return value;
+  }
+  return null;
+}
+
 function pauseSyncMs(ms) {
   try {
     Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
@@ -174,7 +191,7 @@ function inspectRawNoteMeta(raw) {
 }
 
 function readExistingNoteRaw(resolvedRoot, relPath, existingFilesByPath) {
-  const cached = existingFilesByPath instanceof Map ? existingFilesByPath.get(relPath) : null;
+  const cached = findInFilesMap(existingFilesByPath, relPath);
   if (cached && typeof cached === "object" && typeof cached.raw === "string") {
     return cached.raw;
   }
@@ -192,7 +209,7 @@ function readExistingNoteRaw(resolvedRoot, relPath, existingFilesByPath) {
 }
 
 function readExistingNoteMeta(resolvedRoot, relPath, existingFilesByPath) {
-  const cached = existingFilesByPath instanceof Map ? existingFilesByPath.get(relPath) : null;
+  const cached = findInFilesMap(existingFilesByPath, relPath);
   if (cached && typeof cached === "object") {
     if (typeof cached.raw === "string") {
       return inspectRawNoteMeta(cached.raw);
@@ -341,8 +358,7 @@ function validateDreamEditCommand(cmd, target, resolvedRoot, normalizedCwd, exis
       const newTrimLen = cmd.new_str.trim().length;
       const massShrink =
         oldTrimLen > 80 &&
-        (newTrimLen === 0 ||
-          (oldTrimLen - newTrimLen > 80 && newTrimLen < Math.min(20, Math.floor(oldTrimLen * 0.2))));
+        (newTrimLen === 0 || newTrimLen < Math.min(20, Math.floor(oldTrimLen * 0.2)));
       if (massShrink) {
         return {
           ok: false,
@@ -997,7 +1013,7 @@ export function capturePreDreamSnapshot(memoryRoot, cycleId, { nowMs = Date.now(
       snapshotId,
       createdAt: new Date(ts).toISOString(),
       createdMs: ts,
-      indexExisted: manifestFiles.some((f) => f.relPath === "MEMORY.md"),
+      indexExisted: manifestFiles.some((f) => normalizeMemoryRelKey(f.relPath) === normalizeMemoryRelKey("MEMORY.md")),
       files: manifestFiles
     };
     atomicWriteBuffer(
@@ -1227,7 +1243,7 @@ function restoreSnapshotFilesUnlocked(resolvedRoot, snapshotDir, manifest, creat
       }
     }
     restorePlan.push({ relPath: target.relPath, absPath: target.absPath, buf });
-    manifestPaths.add(target.relPath);
+    manifestPaths.add(normalizeMemoryRelKey(target.relPath));
   }
 
   const restoredFiles = [];
@@ -1251,7 +1267,7 @@ function restoreSnapshotFilesUnlocked(resolvedRoot, snapshotDir, manifest, creat
       // catch-ok: skip unsafe or escaped createdPaths entries instead of escaping memoryRoot
       continue;
     }
-    if (manifestPaths.has(target.relPath) || isForbiddenDreamRelPath(target.relPath)) {
+    if (manifestPaths.has(normalizeMemoryRelKey(target.relPath)) || isForbiddenDreamRelPath(target.relPath)) {
       continue;
     }
     const leafStat = fs.lstatSync(target.absPath, { throwIfNoEntry: false });
@@ -1268,7 +1284,8 @@ function restoreSnapshotFilesUnlocked(resolvedRoot, snapshotDir, manifest, creat
   // 若 Dream 运行前 MEMORY.md 不存在，则回滚时清理本轮 Phase 4 生成的 MEMORY.md，防止残留指向已删除笔记的幽灵索引
   const indexWasAbsent =
     manifest.indexExisted === false ||
-    (!Object.prototype.hasOwnProperty.call(manifest, "indexExisted") && !manifestPaths.has("MEMORY.md"));
+    (!Object.prototype.hasOwnProperty.call(manifest, "indexExisted") &&
+      !manifestPaths.has(normalizeMemoryRelKey("MEMORY.md")));
   if (indexWasAbsent) {
     const indexAbs = path.join(resolvedRoot, "MEMORY.md");
     const indexStat = fs.lstatSync(indexAbs, { throwIfNoEntry: false });

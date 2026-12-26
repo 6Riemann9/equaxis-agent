@@ -901,3 +901,81 @@ test("rollbackDreamCycle removes Dream-created MEMORY.md when absent pre-Dream, 
   assert.equal(fs.existsSync(path.join(memRoot, "notes", "partial-orphan.md")), false);
   assert.equal(fs.existsSync(path.join(memRoot, ".dream.lock")), false);
 });
+
+test("Dream guard closes 81-char massShrink off-by-1 bypass and preserves case-variant pre-Dream notes on rollback", async (t) => {
+  const { repoDir } = initGitRepo(t);
+  const memRoot = path.join(makeTempDir(t), "mem");
+  const nowMs = Date.UTC(2026, 11, 26, 15, 0, 0);
+
+  // 1) Human note with an 81-char paragraph + trailing 30-char paragraph (so remaining body stays >= 20 chars)
+  const exact81 = "H".repeat(81);
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/human-81.md",
+    file_text: [
+      "---",
+      "name: Human 81",
+      "type: feedback",
+      "sourceKind: human",
+      "---",
+      exact81,
+      "Keep this trailing sentence intact."
+    ].join("\n")
+  });
+  const shrink81 = validateDreamCommand(
+    {
+      command: "str_replace",
+      path: "notes/human-81.md",
+      old_str: exact81,
+      new_str: "."
+    },
+    { memoryRoot: memRoot, cwd: repoDir }
+  );
+  assert.equal(shrink81.ok, false, "replacing 81-char human text with '.' must be rejected by massShrink guard");
+  assert.equal(shrink81.reason, "protected_human_note_erasure");
+
+  // 2) Case-variant replacement during Dream on Windows (notes/Guide.md -> delete -> create notes/guide.md)
+  //    Rollback must restore notes/Guide.md and MUST NOT delete it via createdPaths case mismatch
+  const origGuide = "---\nname: Guide\ntype: project\n---\nOriginal uppercase Guide.md content before Dream.";
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/Guide.md",
+    file_text: origGuide
+  });
+  const res = await runDreamCycle(memRoot, {
+    cwd: repoDir,
+    force: true,
+    now: () => nowMs,
+    consolidateModel: async ({ executeCommand }) => {
+      assert.equal(executeCommand({ command: "delete", path: "notes/Guide.md" }).ok, true);
+      assert.equal(
+        executeCommand({
+          command: "create",
+          path: "notes/guide.md",
+          file_text: "---\nname: guide\ntype: project\n---\nReplacement lowercase guide.md content from Dream."
+        }).ok,
+        true
+      );
+      return { actions: 2 };
+    }
+  });
+  assert.equal(res.ran, true);
+  // Also simulate a legacy history entry that recorded the lowercase variant in createdPaths
+  const historyPath = path.join(memRoot, DREAM_HISTORY_FILE);
+  const rawHistory = fs.readFileSync(historyPath, "utf8").trim().split(/\r?\n/);
+  const lastEntry = JSON.parse(rawHistory[rawHistory.length - 1]);
+  if (!lastEntry.createdPaths.includes("notes/guide.md")) {
+    lastEntry.createdPaths.push("notes/guide.md");
+    rawHistory[rawHistory.length - 1] = JSON.stringify(lastEntry);
+    fs.writeFileSync(historyPath, `${rawHistory.join("\n")}\n`, "utf8");
+  }
+
+  const rb = rollbackDreamCycle(memRoot, { cycleId: res.stats.cycleId, now: () => nowMs + 1000 });
+  assert.equal(rb.ok, true);
+  assert.equal(
+    fs.existsSync(path.join(memRoot, "notes", "Guide.md")),
+    true,
+    "pre-Dream notes/Guide.md must survive rollback even if Dream created case-variant notes/guide.md"
+  );
+  assert.equal(fs.readFileSync(path.join(memRoot, "notes", "Guide.md"), "utf8"), origGuide);
+});
