@@ -20,6 +20,37 @@ import {
 
 const PS_DOUBLE_QUOTE_ESCAPE_CHARS = new Set(["0", "a", "b", "e", "f", "n", "r", "t", "v", '"', "`", "$"]);
 const SAFE_PS_HASH_SCALAR_RE = /^(?:-?\d+(?:\.\d+)?|\$(?:true|false|null)|'[^']*'|"[^"$`]*")$/i;
+
+function findTopLevelEquals(text) {
+  let quote = null;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (quote === '"' && ch === "`" && i + 1 < text.length) {
+        i += 1;
+        continue;
+      }
+      if (quote === "'" && ch === "'" && text[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") { parenDepth += 1; continue; }
+    if (ch === ")" && parenDepth > 0) { parenDepth -= 1; continue; }
+    if (ch === "{") { braceDepth += 1; continue; }
+    if (ch === "}" && braceDepth > 0) { braceDepth -= 1; continue; }
+    if (ch === "=" && parenDepth === 0 && braceDepth === 0) return i;
+  }
+  return -1;
+}
 const RISKY_INNER_BACKTICK_START_RE =
   /^(?:rm|sh|ash|dash|ksh|mksh|zsh|bash|sudo|su|doas|pkexec|cat|curl|wget|del|erase|rd|rmdir|chmod|chown|eval|exec|env|kill|pkill|killall|dd|cp|mv|mkfs|node|nodejs|python|python2|python3|perl|ruby|php|ssh|scp|nc|ncat|tee|awk|sed|xargs|git|tar|reg|diskpart|format|shutdown|reboot)\b/i;
 
@@ -842,7 +873,7 @@ export class ShellAstLexer {
     const finalizeEntry = (entryEnd) => {
       const rawEntry = this.input.slice(entryStart, entryEnd).trim();
       if (!rawEntry) return;
-      const eqIdx = rawEntry.indexOf("=");
+      const eqIdx = findTopLevelEquals(rawEntry);
       if (eqIdx === -1) {
         if (!entryHasParsedNode && this.depth < MAX_AST_DEPTH) {
           const subAst = this.parseSubScript(rawEntry, { dialect: "powershell", depth: this.depth + 1 });

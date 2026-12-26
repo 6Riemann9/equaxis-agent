@@ -175,13 +175,12 @@ export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
       const a = argTexts[i];
       const isSeparateOutFlag =
         a === "-o" ||
-        a === "-O" ||
         a === "--output" ||
         a === "--output-document" ||
         a === "-T" ||
         a === "--upload-file" ||
         (cmdName === "curl" && !a.startsWith("--") && /^-[a-zA-Z]*[oT]$/.test(a)) ||
-        (cmdName === "wget" && !a.startsWith("--") && (/^-[a-zA-Z]*[OP]$/.test(a) || a === "--directory-prefix"));
+        (cmdName === "wget" && (a === "-O" || a === "--directory-prefix" || (!a.startsWith("--") && /^-[a-zA-Z]*[OP]$/.test(a))));
       if (isSeparateOutFlag && i + 1 < args.length) {
         pushTarget(args[i + 1], "command");
         i += 1;
@@ -193,7 +192,10 @@ export function extractCommandWriteTargets(cmdName, args, envMap, analysis) {
       } else if (cmdName === "wget" && !a.startsWith("--") && /^-[a-zA-Z]*[OP](.+)$/.test(a)) {
         const m = /^-[a-zA-Z]*[OP](.+)$/.exec(a);
         if (m) pushTarget(m[1], "command");
-      } else if (cmdName === "curl" && (a === "-O" || a === "--remote-name" || (!a.startsWith("--") && /^-[a-zA-Z]*O$/.test(a)))) {
+      } else if (
+        cmdName === "curl" &&
+        (a === "-O" || a === "--remote-name" || (!a.startsWith("--") && /^-[a-zA-Z]*O[a-zA-Z]*$/.test(a)))
+      ) {
         for (const u of argTexts) {
           if (/^https?:\/\//i.test(u)) {
             const base = u.split("?")[0].split("/").pop();

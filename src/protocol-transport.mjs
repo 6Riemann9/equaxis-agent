@@ -184,6 +184,11 @@ function createFrameParser(onMessage, onError) {
         }
         return;
       }
+      if (headerEnd > MAX_HEADER_BYTES) {
+        onError(new Error(`protocol frame header exceeds ${MAX_HEADER_BYTES} bytes`));
+        buffer = Buffer.alloc(0);
+        return;
+      }
       const headers = parseHeaders(buffer.subarray(0, headerEnd).toString("utf8"));
       const length = Number(headers.get("content-length"));
       if (!Number.isInteger(length) || length < 0) {
@@ -351,8 +356,32 @@ export function spawnProtocolProcess(command, args = [], options = {}) {
           }
         }
       } else {
-        void killProcessTree(child.pid, { signal: options.signal ?? "SIGKILL" });
-        if (!child.killed) child.kill(options.signal ?? "SIGTERM");
+        // POSIX: detached 子进程为进程组长；先同步信号整组 -pid（及 killProcessTree），
+        // 再在 finally 中兜底 child.kill()，防止先杀父进程引发子进程脱组逃逸。
+        const signal = options.signal ?? "SIGTERM";
+        let groupSignaled = false;
+        try {
+          process.kill(-child.pid, signal);
+          groupSignaled = true;
+        } catch {
+          // catch-ok: 进程尚未建组或已退出时交由 killProcessTree 与 child.kill 兜底
+        }
+        void killProcessTree(child.pid, { signal: options.signal ?? "SIGKILL" }).finally(() => {
+          if (!child.killed) {
+            try {
+              child.kill(signal);
+            } catch {
+              // catch-ok: 进程组终止后 child.kill 可能返回 ESRCH
+            }
+          }
+        });
+        if (groupSignaled && !child.killed) {
+          try {
+            Object.defineProperty(child, "killed", { value: true, configurable: true, writable: true });
+          } catch {
+            // catch-ok: 无法覆盖 killed 属性时忽略
+          }
+        }
       }
     }
   };

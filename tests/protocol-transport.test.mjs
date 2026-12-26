@@ -151,6 +151,12 @@ test("frame parser handles mixed LF (\\n\\n) followed by CRLF (\\r\\n\\r\\n) fra
   output.write("X".repeat(70 * 1024));
   assert.ok(errors.some((msg) => /header exceeds/i.test(msg)));
   assert.equal(transport.bufferedBytes, 0);
+
+  // Oversize header terminated by \r\n\r\n in the same chunk also enforces MAX_HEADER_BYTES
+  errors.length = 0;
+  output.write("X".repeat(70 * 1024) + "\r\n\r\n{}");
+  assert.ok(errors.some((msg) => /header exceeds/i.test(msg)));
+  assert.equal(transport.bufferedBytes, 0);
   transport.close();
 });
 

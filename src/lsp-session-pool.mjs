@@ -147,6 +147,10 @@ function createStdioTransport(serverSpec, { workspaceRoot, language, onClose, sp
         }
         return;
       }
+      if (headerEnd > MAX_HEADER_BYTES) {
+        buffer = Buffer.alloc(0);
+        return;
+      }
 
       const match = /content-length:\s*(\d+)/i.exec(buffer.subarray(0, headerEnd).toString("ascii"));
       if (!match) { buffer = buffer.subarray(headerEnd + sepLen); continue; }

