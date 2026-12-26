@@ -934,6 +934,76 @@ test("Dream guard closes 81-char massShrink off-by-1 bypass and preserves case-v
   assert.equal(shrink81.ok, false, "replacing 81-char human text with '.' must be rejected by massShrink guard");
   assert.equal(shrink81.reason, "protected_human_note_erasure");
 
+  // 1b) 1-step 99.8% human note erasure (10,500 chars -> 20 dots or whitespace-padded dummy) must be rejected
+  const hugeHumanBody = "Important human architecture rule. ".repeat(300).trim();
+  const hugeHumanRaw = [
+    "---",
+    "name: Huge Human Rules",
+    "type: feedback",
+    "sourceKind: human",
+    "---",
+    hugeHumanBody
+  ].join("\n");
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/human-huge.md",
+    file_text: hugeHumanRaw
+  });
+  const hugeCycle = await runDreamCycle(memRoot, {
+    cwd: repoDir,
+    force: true,
+    now: () => nowMs - 5000,
+    consolidateModel: async ({ executeCommand }) => {
+      const rDots = executeCommand({
+        command: "str_replace",
+        path: "notes/human-huge.md",
+        old_str: hugeHumanBody,
+        new_str: ".".repeat(20)
+      });
+      assert.equal(rDots.ok, false, "20 dots must not bypass mass erasure on 10KB human note");
+      assert.equal(rDots.reason, "protected_human_note_erasure");
+
+      const rSpaces = executeCommand({
+        command: "str_replace",
+        path: "notes/human-huge.md",
+        old_str: hugeHumanBody,
+        new_str: `a${" ".repeat(6000)}b`
+      });
+      assert.equal(rSpaces.ok, false, "whitespace-padded dummy replacement must not bypass mass erasure");
+      assert.equal(rSpaces.reason, "protected_human_note_erasure");
+
+      // Multi-step cumulative erasure (halving cascade >50% cumulative loss) must also be rejected
+      const half1 = hugeHumanBody.slice(0, Math.floor(hugeHumanBody.length * 0.6));
+      const half2 = half1.slice(0, Math.floor(half1.length * 0.6));
+      const rStep1 = executeCommand({
+        command: "str_replace",
+        path: "notes/human-huge.md",
+        old_str: hugeHumanBody,
+        new_str: half1
+      });
+      assert.equal(rStep1.ok, true, "single moderate trim retaining 60% is allowed");
+      const rStep2 = executeCommand({
+        command: "str_replace",
+        path: "notes/human-huge.md",
+        old_str: half1,
+        new_str: half2
+      });
+      assert.equal(rStep2.ok, false, "second cumulative trim dropping below 50% of pre-Dream baseline must be rejected");
+      assert.equal(rStep2.reason, "protected_human_note_erasure");
+      // Restore step 1 cleanly so subsequent assertions see intact note
+      executeCommand({
+        command: "str_replace",
+        path: "notes/human-huge.md",
+        old_str: half1,
+        new_str: hugeHumanBody
+      });
+      return { actions: 0 };
+    }
+  });
+  assert.equal(hugeCycle.ran, true);
+  assert.equal(hugeCycle.phases.consolidate.rejectedActions, 3);
+  assert.equal(fs.readFileSync(path.join(memRoot, "notes", "human-huge.md"), "utf8"), hugeHumanRaw);
+
   // 2) Case-variant replacement during Dream on Windows (notes/Guide.md -> delete -> create notes/guide.md)
   //    Rollback must restore notes/Guide.md and MUST NOT delete it via createdPaths case mismatch
   const origGuide = "---\nname: Guide\ntype: project\n---\nOriginal uppercase Guide.md content before Dream.";

@@ -7,7 +7,9 @@ import { withIsolatedHome } from "./helpers/isolated-home.mjs";
 import {
   BRANCH_LINEAGE_FILE,
   REWIND_QUARANTINE_DIR,
+  clearNoteProvenance,
   computeBranchVisibility,
+  moveNoteProvenance,
   promoteNoteToProject,
   readBranchLineage,
   recordNoteProvenance,
@@ -725,4 +727,48 @@ test("recreating a rewind-quarantined path clears stale quarantine, and rename/d
   const deleted = port.executeToolCommand({ command: "delete", path: "notes/fork-secret-renamed.md" });
   assert.equal(deleted.ok, true);
   assert.equal(readBranchLineage(memRoot).notes["notes/fork-secret-renamed.md"], undefined);
+
+  // 4) Windows case-variant provenance clear/move/record must not leave stale case-variant entries
+  if (process.platform === "win32") {
+    recordNoteProvenance(memRoot, "notes/Auth.md", { sourceSession: "sess-win", sourceEntryId: "e-win1" });
+    const cleared = clearNoteProvenance(memRoot, "notes/auth.md");
+    assert.equal(cleared.skipped, false, "clearNoteProvenance must match case-insensitively on win32");
+    assert.equal(
+      Object.keys(readBranchLineage(memRoot).notes).some((k) => k.toLowerCase() === "notes/auth.md"),
+      false,
+      "stale notes/Auth.md key must be removed on win32"
+    );
+
+    recordNoteProvenance(memRoot, "notes/SubDir/CaseNote.md", { sourceSession: "sess-win", sourceEntryId: "e-win2" });
+    const moved = moveNoteProvenance(memRoot, "notes/subdir/casenote.md", "notes/subdir/renamed.md");
+    assert.equal(moved.skipped, false, "moveNoteProvenance must match case-insensitively on win32");
+    const afterMove = readBranchLineage(memRoot).notes;
+    assert.equal(
+      Object.keys(afterMove).some((k) => k.toLowerCase() === "notes/subdir/casenote.md"),
+      false
+    );
+    assert.equal(afterMove["notes/subdir/renamed.md"]?.sourceSession, "sess-win");
+
+    // Promoted note recorded with uppercase key must NOT be rolled back when disk casing is lowercase
+    const casePromotedPath = writeNote(
+      memRoot,
+      "notes/case-promoted.md",
+      "---\nname: Case Promoted\ntype: project\nsourceSession: sess-win-rb\nsourceEntryId: e-rb\n---\nImportant promoted content.",
+      nowMs
+    );
+    recordNoteProvenance(memRoot, "notes/Case-Promoted.md", {
+      sourceSession: "sess-win-rb",
+      sourceEntryId: "e-rb",
+      createdAtMs: nowMs,
+      promoted: true
+    });
+    const rbWin = rollbackSessionMemoryTail(memRoot, {
+      sessionId: "sess-win-rb",
+      removedEntryIds: ["e-rb"],
+      now: () => nowMs + 500
+    });
+    assert.equal(rbWin.ok, true);
+    assert.equal(fs.existsSync(casePromotedPath), true, "promoted note with case-variant lineage key must survive rewind");
+    assert.deepEqual(rbWin.notesRolledBack, []);
+  }
 });

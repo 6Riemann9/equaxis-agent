@@ -641,6 +641,7 @@ export async function runDreamCycle(
       }
       return undefined;
     };
+    const baselineFilesByPath = new Map(initialFiles.map((f) => [f.relPath, f]));
     const existingFilesByPath = new Map(initialFiles.map((f) => [f.relPath, f]));
     const preExistingPaths = new Set(initialFiles.map((f) => normalizeRelKey(f.relPath)));
     const appliedCommands = [];
@@ -657,6 +658,7 @@ export async function runDreamCycle(
           cycleId,
           allowedSessionIds,
           existingFilesByPath,
+          baselineFilesByPath,
           nowMs
         });
         if (!verdict.ok) {

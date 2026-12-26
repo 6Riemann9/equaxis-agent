@@ -311,7 +311,14 @@ function simulateEditText(raw, cmd) {
   return null;
 }
 
-function validateDreamEditCommand(cmd, target, resolvedRoot, normalizedCwd, existingFilesByPath) {
+function validateDreamEditCommand(
+  cmd,
+  target,
+  resolvedRoot,
+  normalizedCwd,
+  existingFilesByPath,
+  baselineFilesByPath = null
+) {
   const meta = readExistingNoteMeta(resolvedRoot, target.relPath, existingFilesByPath);
   if (meta.pinned) {
     return {
@@ -356,9 +363,13 @@ function validateDreamEditCommand(cmd, target, resolvedRoot, normalizedCwd, exis
     if (cmd.command === "str_replace" && typeof cmd.old_str === "string" && typeof cmd.new_str === "string") {
       const oldTrimLen = cmd.old_str.trim().length;
       const newTrimLen = cmd.new_str.trim().length;
+      const oldCompactLen = cmd.old_str.replace(/\s+/g, "").length;
+      const newCompactLen = cmd.new_str.replace(/\s+/g, "").length;
       const massShrink =
-        oldTrimLen > 80 &&
-        (newTrimLen === 0 || newTrimLen < Math.min(20, Math.floor(oldTrimLen * 0.2)));
+        (oldTrimLen > 80 &&
+          (newTrimLen === 0 || newTrimLen < Math.max(20, Math.floor(oldTrimLen * 0.5)))) ||
+        (oldCompactLen > 80 &&
+          (newCompactLen === 0 || newCompactLen < Math.max(20, Math.floor(oldCompactLen * 0.5))));
       if (massShrink) {
         return {
           ok: false,
@@ -368,14 +379,27 @@ function validateDreamEditCommand(cmd, target, resolvedRoot, normalizedCwd, exis
         };
       }
       if (simulated !== null && raw !== null) {
+        const baselineRaw =
+          (baselineFilesByPath ? readExistingNoteRaw(resolvedRoot, target.relPath, baselineFilesByPath) : null) ??
+          raw;
         const prevBodyLen = parseFrontmatter(raw, target.relPath).body.replace(/\s+/g, "").length;
+        const baselineBodyLen = parseFrontmatter(baselineRaw, target.relPath).body.replace(/\s+/g, "").length;
+        const refBodyLen = Math.max(prevBodyLen, baselineBodyLen);
         const nextBodyLen = parseFrontmatter(simulated, target.relPath).body.replace(/\s+/g, "").length;
-        if (prevBodyLen >= MIN_DREAM_NOTE_BODY_CHARS && nextBodyLen < MIN_DREAM_NOTE_BODY_CHARS) {
+        if (refBodyLen >= MIN_DREAM_NOTE_BODY_CHARS && nextBodyLen < MIN_DREAM_NOTE_BODY_CHARS) {
           return {
             ok: false,
             reason: "protected_human_note_erasure",
             path: target.relPath,
             error: `Refused body erasure below ${MIN_DREAM_NOTE_BODY_CHARS} chars on human-authored note ${target.relPath}.`
+          };
+        }
+        if (refBodyLen > 80 && nextBodyLen < Math.max(20, Math.floor(refBodyLen * 0.5))) {
+          return {
+            ok: false,
+            reason: "protected_human_note_erasure",
+            path: target.relPath,
+            error: `Refused cumulative erasure (>50% body loss) on human-authored note ${target.relPath}.`
           };
         }
       }
@@ -708,6 +732,7 @@ export function validateDreamCommand(
     cycleId = 1,
     allowedSessionIds = [],
     existingFilesByPath = new Map(),
+    baselineFilesByPath = null,
     nowMs = Date.now()
   } = {}
 ) {
@@ -835,7 +860,14 @@ export function validateDreamCommand(
   }
 
   if (cmd.command === "str_replace" || cmd.command === "insert") {
-    return validateDreamEditCommand(cmd, target, resolvedRoot, normalizedCwd, existingFilesByPath);
+    return validateDreamEditCommand(
+      cmd,
+      target,
+      resolvedRoot,
+      normalizedCwd,
+      existingFilesByPath,
+      baselineFilesByPath
+    );
   }
 
   // cmd.command === "create"
