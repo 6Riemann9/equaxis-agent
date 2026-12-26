@@ -218,14 +218,32 @@ const SAFE_GIT_CONFIG_DISPLAY_KEY_RE =
 const GIT_OPTIONAL_COMMIT_VALUE_FLAGS = new Set([
   "--contains", "--no-contains", "--merged", "--no-merged", "--points-at"
 ]);
-const GIT_BRANCH_VALUE_FLAGS = new Set([
-  "--contains", "--no-contains", "--merged", "--no-merged",
-  "--points-at", "--sort", "--format"
+const GIT_BRANCH_RO_BOOL_FLAGS = new Set([
+  "--list", "--all", "--remotes", "--verbose", "--quiet", "--show-current",
+  "--ignore-case", "--omit-empty", "--no-abbrev", "--no-color", "--no-column"
 ]);
-const GIT_TAG_VALUE_FLAGS = new Set([
-  "--contains", "--no-contains", "--merged", "--no-merged",
-  "--points-at", "--sort", "--format"
+const GIT_BRANCH_RO_INLINE_FLAGS = new Set(["--color", "--column", "--abbrev"]);
+const GIT_TAG_RO_BOOL_FLAGS = new Set([
+  "--list", "--verify", "--ignore-case", "--omit-empty", "--no-color", "--no-column"
 ]);
+const GIT_TAG_RO_INLINE_FLAGS = new Set(["--color", "--column"]);
+const GIT_BRANCH_TAG_REQ_VALUE_FLAGS = new Set(["--sort", "--format"]);
+const PLAN_SORT_RO_LONG_FLAGS = new Set([
+  "--ignore-leading-blanks", "--dictionary-order", "--ignore-case",
+  "--general-numeric-sort", "--ignore-nonprinting", "--month-sort",
+  "--human-numeric-sort", "--numeric-sort", "--random-sort",
+  "--reverse", "--sort", "--version-sort", "--batch-size",
+  "--buffer-size", "--check", "--debug", "--field-separator",
+  "--key", "--merge", "--parallel", "--stable", "--unique",
+  "--zero-terminated", "--help", "--version"
+]);
+
+function isLongFlagPrefix(rawFlag, fullOption, minLen) {
+  const low = String(rawFlag ?? "").toLowerCase();
+  const eqIdx = low.indexOf("=");
+  const flag = eqIdx === -1 ? low : low.slice(0, eqIdx);
+  return flag.startsWith("--") && flag.length >= minLen && fullOption.startsWith(flag);
+}
 const GIT_CONFIG_LIST_FLAGS = new Set(["--list", "-l"]);
 const GIT_CONFIG_GET_FLAGS = new Set(["--get", "--get-all", "--get-regexp"]);
 const GIT_CONFIG_READONLY_MODIFIER_FLAGS = new Set([
@@ -326,37 +344,55 @@ function isReadOnlyGitRemoteArgs(rest) {
 
 function isReadOnlyGitBranchOrTagArgs(sub, rest) {
   let hasList = false;
-  const mutShort = sub === "branch" ? /^-[a-zA-Z]*[dDmMfCu]/ : /^-[a-zA-Z]*[dDasufmFe]/;
-  const mutLong = sub === "branch"
-    ? new Set(["--delete", "--move", "--copy", "--force", "--create-reflog", "--edit-description", "--set-upstream-to", "--unset-upstream", "--track", "--no-track"])
-    : new Set(["--delete", "--annotate", "--sign", "--local-user", "--force", "--file", "--edit", "--cleanup", "--create-reflog"]);
-  const valueFlags = sub === "branch" ? GIT_BRANCH_VALUE_FLAGS : GIT_TAG_VALUE_FLAGS;
+  const roBoolFlags = sub === "branch" ? GIT_BRANCH_RO_BOOL_FLAGS : GIT_TAG_RO_BOOL_FLAGS;
+  const roInlineFlags = sub === "branch" ? GIT_BRANCH_RO_INLINE_FLAGS : GIT_TAG_RO_INLINE_FLAGS;
+  const roShortRe = sub === "branch" ? /^[larviq]+$/ : /^[lvi]+$/;
   for (let i = 0; i < rest.length; i += 1) {
     const a = String(rest[i] ?? "").replace(/^["']|["']$/g, "");
     if (!a) continue;
     if (a === "--") return false;
-    if (a.startsWith("-")) {
-      const flag = a.split("=")[0];
-      if (mutLong.has(flag)) return false;
-      if (flag.startsWith("--")) {
-        if (flag === "--list" || (sub === "tag" && flag === "--verify")) hasList = true;
-        if (!a.includes("=")) {
-          if (GIT_OPTIONAL_COMMIT_VALUE_FLAGS.has(flag)) {
-            const nextRaw = String(rest[i + 1] ?? "").replace(/^["']|["']$/g, "");
-            if (i + 1 < rest.length && !nextRaw.startsWith("-")) {
-              i += 1;
-            }
-          } else if (valueFlags.has(flag)) {
-            i += 1;
-          }
+    if (a.startsWith("--")) {
+      const hasEq = a.includes("=");
+      const flag = hasEq ? a.slice(0, a.indexOf("=")) : a;
+      if (flag === "--list" || (sub === "tag" && flag === "--verify")) {
+        if (hasEq) return false;
+        hasList = true;
+        continue;
+      }
+      if (roBoolFlags.has(flag)) {
+        if (hasEq) return false;
+        continue;
+      }
+      if (roInlineFlags.has(flag)) {
+        continue;
+      }
+      if (GIT_OPTIONAL_COMMIT_VALUE_FLAGS.has(flag)) {
+        if (!hasEq && i + 1 < rest.length) {
+          const nextRaw = String(rest[i + 1] ?? "").replace(/^["']|["']$/g, "");
+          if (!nextRaw.startsWith("-")) i += 1;
         }
         continue;
       }
-      if (mutShort.test(flag)) return false;
-      if (flag.includes("l") || (sub === "tag" && flag.includes("v"))) hasList = true;
-      if (sub === "tag" && flag === "-n" && i + 1 < rest.length && /^\d+$/.test(String(rest[i + 1] ?? ""))) {
-        i += 1;
+      if (GIT_BRANCH_TAG_REQ_VALUE_FLAGS.has(flag)) {
+        if (!hasEq) {
+          if (i + 1 >= rest.length) return false;
+          i += 1;
+        }
+        continue;
       }
+      // Fail-closed：严禁任何非只读长选项及其缩写前缀（如 --unset-u / --edit-d / --cr / --for）
+      return false;
+    }
+    if (a.startsWith("-")) {
+      if (sub === "tag" && /^-n\d*$/.test(a)) {
+        if (a === "-n" && i + 1 < rest.length && /^\d+$/.test(String(rest[i + 1] ?? ""))) {
+          i += 1;
+        }
+        continue;
+      }
+      const shortChars = a.slice(1);
+      if (!shortChars || !roShortRe.test(shortChars)) return false;
+      if (shortChars.includes("l") || (sub === "tag" && shortChars.includes("v"))) hasList = true;
       continue;
     }
     if (!hasList) return false;
@@ -368,8 +404,7 @@ function hasUnsafeGitGrepArgs(rest) {
   for (let i = 0; i < rest.length; i += 1) {
     const arg = String(rest[i] ?? "");
     if (arg === "--") break;
-    const low = arg.toLowerCase();
-    if (low === "--open-files-in-pager" || low.startsWith("--open-files-in-pager=")) {
+    if (isLongFlagPrefix(arg, "--open-files-in-pager", 4)) {
       return true;
     }
     if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
@@ -435,8 +470,7 @@ export function isReadOnlyGitArgs(args) {
   const rest = args.slice(idx + 1).map((item) => String(item ?? ""));
   for (const arg of rest) {
     if (arg === "--") break;
-    const low = arg.toLowerCase();
-    if (low === "--output" || low.startsWith("--output=") || low === "--ext-diff") return false;
+    if (isLongFlagPrefix(arg, "--output", 5) || isLongFlagPrefix(arg, "--ext-diff", 5)) return false;
   }
   if (sub === "grep" && hasUnsafeGitGrepArgs(rest)) return false;
   if (PLAN_SAFE_GIT_SUBCOMMANDS.has(sub)) return true;
@@ -456,10 +490,10 @@ function inspectUnsafeGitArgs(args) {
   while (idx < args.length) {
     const arg = String(args[idx] ?? "");
     if (arg === "--") return null;
-    if (arg === "--config-env" || arg.startsWith("--config-env=")) {
+    if (isLongFlagPrefix(arg, "--config-env", 8)) {
       return "git --config-env can inject arbitrary execution config";
     }
-    if (arg === "--exec-path" || arg.startsWith("--exec-path=")) {
+    if (isLongFlagPrefix(arg, "--exec-path", 6)) {
       return "git --exec-path can execute arbitrary binaries";
     }
     if (arg === "-c") {
@@ -495,7 +529,7 @@ function inspectUnsafeGitArgs(args) {
   const rest = args.slice(idx + 1).map((item) => String(item ?? ""));
   for (const arg of rest) {
     if (arg === "--") break;
-    if (arg.toLowerCase() === "--ext-diff") {
+    if (isLongFlagPrefix(arg, "--ext-diff", 5)) {
       return "git --ext-diff can invoke external executables";
     }
   }
@@ -632,7 +666,12 @@ function isPlanSegmentMutating(tokens, options = {}) {
     for (const a of args) {
       if (a === "--") break;
       const low = a.toLowerCase();
-      if (low === "--output" || low.startsWith("--output=") || (!low.startsWith("--") && /^-[a-z]*o/i.test(a))) return true;
+      if (low.startsWith("--")) {
+        const flag = low.includes("=") ? low.slice(0, low.indexOf("=")) : low;
+        if (!PLAN_SORT_RO_LONG_FLAGS.has(flag)) return true;
+        continue;
+      }
+      if (/^-[a-z]*o/i.test(a)) return true;
     }
     return false;
   }
@@ -900,7 +939,7 @@ function tokenizeShellSegmentsForPermission(command, options = {}) {
         if (!closed) return { mutating: true, segments };
         continue;
       }
-      if (c === "$" && text[i + 1] === "(" && text[i + 2] !== "(") {
+      if (c === "$" && text[i + 1] === "(") {
         if (failOnMutating) return { mutating: true, segments };
         wordText += "$(";
         i += 2;
