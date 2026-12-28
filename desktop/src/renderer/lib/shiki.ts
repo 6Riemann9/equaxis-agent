@@ -301,16 +301,12 @@ export const MAX_SHIKI_HIGHLIGHT_LINE_LENGTH = 500;
 /** 超过该长度的稠密长行计入累计字符预算，防止多行折叠压缩代码绕过单行阈值引发多秒主线程阻塞 */
 const LONG_LINE_BUDGET_THRESHOLD = 200;
 const MAX_SHIKI_LONG_LINE_TOTAL_CHARS = 4_000;
-/** 稠密语法行判定阈值与累计字符预算：拦截按 80~199 列折行的压缩/混淆代码，同时保持常规源码完整着色 */
-const DENSE_LINE_MIN_NON_WS_CHARS = 80;
-const DENSE_LONG_LINE_MIN_NON_WS_CHARS = 120;
-export const MAX_SHIKI_DENSE_LINE_TOTAL_CHARS = 10_000;
-/** 全块 ASCII 运算符/分隔符字符预算：拦截按短行折行的高密度表达式/混淆载荷，防止 JS 正则引擎阻塞主线程 */
-export const MAX_SHIKI_SYNTAX_PUNCT_CHARS = 7_000;
-const DENSE_SCAN_MIN_CHARS = Math.min(
-  MAX_SHIKI_DENSE_LINE_TOTAL_CHARS,
-  MAX_SHIKI_SYNTAX_PUNCT_CHARS
-);
+/**
+ * 非字符串/非注释代码结构运算预算：按行累计 `ops * (1 + (unquotedNonWs / 60)^2)`，
+ * 连续平滑拦截各类折行压缩代码、长参数/链式表达式与模板插值攻击，同时对 Tailwind JSX、Markdown 表格与常规源码零误伤。
+ */
+export const MAX_SHIKI_SYNTAX_WORK_BUDGET = 15_000;
+const SYNTAX_WORK_LINE_SCALE = 60;
 
 interface HighlightCacheEntry {
   html: string;
@@ -320,25 +316,58 @@ interface HighlightCacheEntry {
 const highlightHtmlCache = new Map<string, HighlightCacheEntry>();
 let highlightHtmlCacheChars = 0;
 
-/** 判定 ASCII 运算符/分隔符字符（排除 `_` 与 `$` 标识符字符），用于识别压缩/高密语法块 */
-function isSyntaxPunctCharCode(code: number): boolean {
+function isAsciiAlnum(code: number): boolean {
   return (
-    (code >= 33 && code <= 47 && code !== 36) ||
-    (code >= 58 && code <= 64) ||
-    (code >= 91 && code <= 96 && code !== 95) ||
-    (code >= 123 && code <= 126)
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
   );
 }
 
-/** 判断代码文本是否超过安全高亮预算（总长、单行超长、累计超长行或高密度语法预算超限时跳过正则分词，直接走纯文本安全渲染） */
+/** 判定高代价代码结构运算符/分隔符（排除 kebab-case 连字符、Markdown 单竖线与小数点） */
+function isCodeStructuralOpCharCode(code: number, prev: number, next: number): boolean {
+  if (
+    code === 59 || code === 44 || code === 40 || code === 41 || // ; , ( )
+    code === 123 || code === 125 || code === 91 || code === 93 || // { } [ ]
+    code === 61 || code === 43 || code === 42 || code === 63 || // = + * ?
+    code === 58 || code === 33 || code === 38 || code === 94 || // : ! & ^
+    code === 37 || code === 126 || code === 47 || code === 60 || code === 62 // % ~ / < >
+  ) {
+    return true;
+  }
+  if (code === 46) {
+    // 成员访问 `.`（排除 `..` 省略号与数字小数点）
+    if (prev === 46 || next === 46) return false;
+    if (prev >= 48 && prev <= 57 && next >= 48 && next <= 57) return false;
+    return (
+      (prev >= 65 && prev <= 90) ||
+      (prev >= 97 && prev <= 122) ||
+      prev === 95 ||
+      prev === 36 ||
+      prev === 41 ||
+      prev === 93
+    );
+  }
+  if (code === 124) {
+    // 仅计入逻辑/按位组合 `||`、`|=`, 不误伤 Markdown 表格 `|`
+    return prev === 124 || next === 124 || next === 61;
+  }
+  if (code === 45) {
+    // 排除 Markdown 分割线 `---` 与 kebab-case 连字符 `text-xs`
+    if (prev === 45 && next === 45) return false;
+    if (isAsciiAlnum(prev) && isAsciiAlnum(next)) return false;
+    return prev === 45 || next === 62 || next === 61 || prev === 32 || next === 32;
+  }
+  return false;
+}
+
+/** 判断代码文本是否超过安全高亮预算（总长、单行超长、累计超长行或平滑语法运算预算超限时跳过正则分词，直接走纯文本安全渲染） */
 export function shouldFallbackToPlainHighlight(code: string): boolean {
   if (code.length > MAX_SHIKI_HIGHLIGHT_CHARS) return true;
   if (code.length <= LONG_LINE_BUDGET_THRESHOLD) return false;
-  const checkDensity = code.length > DENSE_SCAN_MIN_CHARS;
   let lineStart = 0;
   let longLineTotalChars = 0;
-  let denseLineTotalChars = 0;
-  let syntaxPunctTotal = 0;
+  let syntaxWorkTotal = 0;
   while (lineStart < code.length) {
     const nl = code.indexOf("\n", lineStart);
     let lineEnd = nl === -1 ? code.length : nl;
@@ -355,28 +384,52 @@ export function shouldFallbackToPlainHighlight(code: string): boolean {
         return true;
       }
     }
-    if (checkDensity && lineLen > 0) {
-      let nonWs = 0;
-      let punct = 0;
+    if (lineLen > 0) {
+      let quote = 0; // 34=" 39=' 96=`
+      let templateExprDepth = 0;
+      let lineOps = 0;
+      let unquotedNonWs = 0;
       for (let i = lineStart; i < lineEnd; i += 1) {
         const ch = code.charCodeAt(i);
-        if (ch > 32) {
-          nonWs += 1;
-          if (isSyntaxPunctCharCode(ch)) {
-            punct += 1;
+        if (quote !== 0) {
+          if (ch === 92) {
+            i += 1;
+            continue;
           }
+          if (quote === 96 && ch === 36 && i + 1 < lineEnd && code.charCodeAt(i + 1) === 123) {
+            // 模板字面量内 `${...}` 仍会进入 JS 表达式分词，照实计入预算
+            quote = 0;
+            templateExprDepth += 1;
+            i += 1;
+            continue;
+          }
+          if (ch === quote) quote = 0;
+          continue;
+        }
+        if (ch === 47 && i + 1 < lineEnd && code.charCodeAt(i + 1) === 47) {
+          break;
+        }
+        if (ch === 34 || ch === 39 || ch === 96) {
+          quote = ch;
+          continue;
+        }
+        if (ch === 125 && templateExprDepth > 0) {
+          templateExprDepth -= 1;
+          quote = 96;
+          continue;
+        }
+        if (ch <= 32) continue;
+        unquotedNonWs += 1;
+        const prev = i > lineStart ? code.charCodeAt(i - 1) : 0;
+        const next = i + 1 < lineEnd ? code.charCodeAt(i + 1) : 0;
+        if (isCodeStructuralOpCharCode(ch, prev, next)) {
+          lineOps += 1;
         }
       }
-      syntaxPunctTotal += punct;
-      if (syntaxPunctTotal > MAX_SHIKI_SYNTAX_PUNCT_CHARS) {
-        return true;
-      }
-      if (
-        (nonWs >= DENSE_LINE_MIN_NON_WS_CHARS && punct * 5 >= nonWs) ||
-        (nonWs >= DENSE_LONG_LINE_MIN_NON_WS_CHARS && punct * 8 >= nonWs)
-      ) {
-        denseLineTotalChars += nonWs;
-        if (denseLineTotalChars > MAX_SHIKI_DENSE_LINE_TOTAL_CHARS) {
+      if (lineOps >= 2) {
+        const lineRatio = unquotedNonWs / SYNTAX_WORK_LINE_SCALE;
+        syntaxWorkTotal += lineOps * (1 + lineRatio * lineRatio);
+        if (syntaxWorkTotal > MAX_SHIKI_SYNTAX_WORK_BUDGET) {
           return true;
         }
       }
