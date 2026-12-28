@@ -92,7 +92,7 @@
 
 | 组 | 命令或操作 | 实际覆盖和遗漏 |
 |---|---|---|
-| G1 | `npm.cmd run check` → `npm.cmd test` → `npm.cmd run test:protocols` → `npm.cmd --prefix .pi/extensions/vendor/my-pi-setup test` | 静态约束、根仓 Node、协议、独立扩展。分别看跳过和失败 |
+| G1 | `npm.cmd run check` → `npm.cmd test` → `npm.cmd run test:protocols` | 静态约束、根仓 Node 与协议。分别看跳过和失败 |
 | G2 | `npm.cmd run test:coverage` → `npm.cmd run eval:bench -- --baseline --json` | 根仓覆盖率与离线样本。不能据此推算 Agent 成功率 |
 | G3 | 下方 Rust 命令和强制原生测试 | Equaxis Native。先核对实际二进制路径和构建时间 |
 | G4 | `npm.cmd --prefix desktop run typecheck` → `npm.cmd --prefix desktop run lint` → `npm.cmd --prefix desktop test` → `npm.cmd --prefix desktop run build` | 桌面静态、单测及构建。Docker 用例另开测试终端设置 `$env:EQUAXIS_TEST_LOCAL_DOCKER='1'`，预备所需本地镜像后重跑 |
