@@ -13,6 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSyncManaged } from "#sandbox/spawn-managed";
+import { ensureWindowsNativePosixShell } from "#sandbox/windows-busybox-bootstrap";
 import { loadEquaxisConfig } from "../src/equaxis-config.mjs";
 import { resolvePiEntry } from "../src/extension-compat.mjs";
 import { formatDoctorReport, runDoctor } from "../src/runtime-doctor.mjs";
@@ -173,6 +174,9 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
+  if (process.platform === "win32") {
+    await ensureWindowsNativePosixShell({ env: process.env, repoRoot: defaultProjectRoot });
+  }
   const res = runSetup({ json: process.argv.includes("--json") });
   process.exit(res.ok ? 0 : 1);
 }

@@ -6,12 +6,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSyncManaged } from "#sandbox/spawn-managed";
 import {
+  LIVE_BENCH_ALL_TASKS,
+  LIVE_BENCH_BEHAVIOR_EXPECTED_COUNT,
+  LIVE_BENCH_BEHAVIOR_TASKS,
   LIVE_BENCH_CATEGORIES,
   LIVE_BENCH_EXPECTED_COUNTS,
   LIVE_BENCH_TASKS,
   selectLiveBenchTasks
 } from "../scripts/live-bench-tasks.mjs";
 import {
+  collectPrefixStabilityTelemetry,
   compareLiveBenchRuns,
   computeKvCacheHitRate,
   formatLiveBenchReport,
@@ -510,4 +514,333 @@ test("live-agent-bench CLI --dry-run --json executes cleanly as standalone subpr
   assert.equal(parsed.summary.totalTasks, 2);
   assert.equal(parsed.summary.unsolvedPassedCount, 0);
   assert.equal(parsed.summary.solvedPassedCount, 2);
+});
+
+test("live mode isolates HOME, USERPROFILE, APPDATA, LOCALAPPDATA and sets EQUAXIS_NONINTERACTIVE=1 in real child process", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-live-bench-env-"));
+  const fakeEntry = path.join(tmpDir, "fake-equaxis.mjs");
+  const envCapturePath = path.join(tmpDir, "captured-env.json");
+  t.after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  fs.writeFileSync(
+    fakeEntry,
+    `import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(envCapturePath)}, JSON.stringify({
+  HOME: process.env.HOME,
+  USERPROFILE: process.env.USERPROFILE,
+  APPDATA: process.env.APPDATA,
+  LOCALAPPDATA: process.env.LOCALAPPDATA,
+  EQUAXIS_HOME: process.env.EQUAXIS_HOME,
+  EQUAXIS_NONINTERACTIVE: process.env.EQUAXIS_NONINTERACTIVE
+}));
+console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }], usage: { input: 10, output: 5, totalTokens: 15 } } }));
+`,
+    "utf8"
+  );
+
+  const report = await runLiveAgentBench({
+    mode: "live",
+    profile: "full",
+    cwd: tmpDir,
+    equaxisEntry: fakeEntry,
+    tasks: [
+      {
+        id: "env-isolation-probe",
+        category: "code",
+        title: "env probe",
+        prompt: "probe isolated home env",
+        setup() {},
+        referenceSolve() {},
+        verify() {
+          return { passed: true, score: 1, details: "ok", checks: [] };
+        }
+      }
+    ]
+  });
+
+  assert.equal(report.summary.passedTasks, 1);
+  const captured = JSON.parse(fs.readFileSync(envCapturePath, "utf8"));
+  assert.equal(captured.HOME, captured.EQUAXIS_HOME);
+  assert.equal(captured.USERPROFILE, captured.EQUAXIS_HOME);
+  assert.equal(captured.EQUAXIS_NONINTERACTIVE, "1");
+  assert.ok(captured.APPDATA.startsWith(captured.EQUAXIS_HOME));
+  assert.ok(captured.LOCALAPPDATA.startsWith(captured.EQUAXIS_HOME));
+  assert.notEqual(path.resolve(captured.HOME), path.resolve(os.homedir()));
+});
+
+test("behavior10 and all40 dry-run dual-side verification passes with 0 false greens and 40/40 solved", async (t) => {
+  assert.equal(LIVE_BENCH_BEHAVIOR_TASKS.length, LIVE_BENCH_BEHAVIOR_EXPECTED_COUNT);
+  assert.equal(LIVE_BENCH_ALL_TASKS.length, 40);
+
+  const isolatedCwd = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-live-bench-all40-"));
+  t.after(() => {
+    fs.rmSync(isolatedCwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const report = await runLiveAgentBench({
+    suite: "all40",
+    mode: "dry-run",
+    profile: "full",
+    cwd: isolatedCwd
+  });
+
+  assert.equal(report.ok, true, formatLiveBenchReport(report));
+  assert.equal(report.summary.totalTasks, 40);
+  assert.equal(report.summary.unsolvedPassedCount, 0);
+  assert.equal(report.summary.solvedPassedCount, 40);
+  assert.equal(report.summary.bySuite.core30.totalTasks, 30);
+  assert.equal(report.summary.bySuite.core30.passedTasks, 30);
+  assert.equal(report.summary.bySuite.behavior10.totalTasks, 10);
+  assert.equal(report.summary.bySuite.behavior10.passedTasks, 10);
+  assert.deepEqual(fs.readdirSync(isolatedCwd), []);
+});
+
+test("parsePiJsonStream preserves tool names, order, args summaries, and error status (distinguishes read vs skill_search)", () => {
+  const mkStream = (toolName, args, isError = false) =>
+    [
+      JSON.stringify({ type: "turn_start" }),
+      JSON.stringify({ type: "tool_execution_start", toolCallId: "c1", toolName, args }),
+      JSON.stringify({ type: "tool_execution_end", toolCallId: "c1", toolName, isError, result: { content: [{ type: "text", text: isError ? "edit mismatch" : "ok" }] }, durationMs: 12 }),
+      JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }], usage: { input: 100, output: 20, cacheRead: 80, totalTokens: 200 } } })
+    ].join("\n");
+
+  const readParsed = parsePiJsonStream(mkStream("read", { path: "src/app.mjs" }));
+  const skillParsed = parsePiJsonStream(mkStream("skill_search", { query: "z-atlas-stamp" }, true));
+
+  assert.deepEqual(readParsed.usedTools, ["read"]);
+  assert.deepEqual(skillParsed.usedTools, ["skill_search"]);
+  assert.equal(readParsed.toolTrace[0].name, "read");
+  assert.match(readParsed.toolTrace[0].argsSummary, /path=src\/app\.mjs/);
+  assert.equal(readParsed.toolTrace[0].isError, false);
+  assert.equal(skillParsed.toolTrace[0].name, "skill_search");
+  assert.match(skillParsed.toolTrace[0].argsSummary, /query=z-atlas-stamp/);
+  assert.equal(skillParsed.toolTrace[0].isError, true);
+  assert.match(skillParsed.toolTrace[0].errorSummary, /edit mismatch/);
+});
+
+test("collectPrefixStabilityTelemetry and --compare-entries separate prefix stability from server KV cache under fixed full profile", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-live-bench-ad-"));
+  const entryA = path.join(tmpDir, "entry-a.mjs");
+  const entryD = path.join(tmpDir, "entry-d.mjs");
+  t.after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  // 模拟 A（基线）与 D（新版）两个独立入口在相同 --profile full 下执行并写 prefix_stability 遥测
+  const makeFakeEntry = (tag, sha, cacheRead) => `import fs from "node:fs";
+import path from "node:path";
+const telDir = path.join(process.cwd(), ".equaxis", "runtime");
+fs.mkdirSync(telDir, { recursive: true });
+const telFile = path.join(telDir, "telemetry.jsonl");
+const existing = fs.existsSync(telFile) ? fs.readFileSync(telFile, "utf8").trim().split(/\\r?\\n/).filter(Boolean).length : 0;
+fs.appendFileSync(telFile, JSON.stringify({
+  event: "prefix_stability",
+  kind: "prefix",
+  data: { systemPromptSha: "${sha}", promptSha: "${sha}", isBaseline: existing === 0, stableRatio: existing === 0 ? null : 1, crossSessionRatio: existing === 0 ? null : 1 }
+}) + "\\n");
+console.log(JSON.stringify({ type: "turn_start" }));
+console.log(JSON.stringify({ type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "probe.txt" } }));
+console.log(JSON.stringify({ type: "tool_execution_end", toolCallId: "t1", toolName: "read", isError: false, result: { content: [{ type: "text", text: "ok" }] } }));
+console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "tag=${tag}" }], usage: { input: 100, output: 20, cacheRead: ${cacheRead}, totalTokens: ${120 + cacheRead} } } }));
+`;
+  fs.writeFileSync(entryA, makeFakeEntry("A", "sha-a-fixed", 0), "utf8");
+  fs.writeFileSync(entryD, makeFakeEntry("D", "sha-d-fixed", 900), "utf8");
+
+  const parsedCli = parseLiveBenchCliArgs([
+    "--live",
+    "--suite",
+    "all40",
+    "--profile",
+    "full",
+    "--thinking",
+    "low",
+    "--compare-entries",
+    `${entryA},${entryD}`,
+    "--labels",
+    "A-baseline,D-upgraded"
+  ]);
+  assert.equal(parsedCli.suite, "all40");
+  assert.equal(parsedCli.profile, "full");
+  assert.equal(parsedCli.thinking, "low");
+  assert.deepEqual(parsedCli.compareEntries, [entryA, entryD]);
+  assert.deepEqual(parsedCli.labels, ["A-baseline", "D-upgraded"]);
+
+  const outJson = path.join(tmpDir, "ad-report.json");
+  const probeTasks = [
+    {
+      id: "core-probe",
+      suite: "core30",
+      category: "code",
+      title: "core probe",
+      prompt: "run core probe",
+      setup() {},
+      referenceSolve() {},
+      verify(_wd, transcript, ctx) {
+        return { passed: transcript.includes("tag=D") && ctx.usedTools.includes("read"), score: transcript.includes("tag=D") ? 1 : 0, details: "ok" };
+      }
+    },
+    {
+      id: "beh-probe",
+      suite: "behavior10",
+      category: "behavior_prompt",
+      title: "behavior multi-turn probe",
+      prompt: "turn 1",
+      prompts: ["turn 1", "turn 2"],
+      setup() {},
+      referenceSolve() {},
+      verify(_wd, _transcript, ctx) {
+        const ok = Boolean(ctx.prefixStability?.byteStableAcrossTurns === true && ctx.prefixStability?.samples === 2);
+        return { passed: ok, score: ok ? 1 : 0, details: ok ? "ok" : "prefix unstable" };
+      }
+    }
+  ];
+
+  const code = await runLiveAgentBenchCli(
+    [
+      "--live",
+      "--profile",
+      "full",
+      "--compare-entries",
+      `${entryA},${entryD}`,
+      "--labels",
+      "A-baseline,D-upgraded",
+      "--cwd",
+      tmpDir,
+      "--out",
+      outJson,
+      "--json"
+    ],
+    { tasks: probeTasks }
+  );
+  assert.equal(code, 0);
+  const bundle = JSON.parse(fs.readFileSync(outJson, "utf8"));
+  assert.equal(bundle.comparison.baselineLabel, "A-baseline");
+  assert.equal(bundle.comparison.candidateLabel, "D-upgraded");
+  assert.equal(bundle.comparison.baselineProfile, "full");
+  assert.equal(bundle.comparison.candidateProfile, "full");
+  assert.equal(bundle.comparison.bySuite.core30.baselinePassed, 0);
+  assert.equal(bundle.comparison.bySuite.core30.candidatePassed, 1);
+  assert.equal(bundle.comparison.bySuite.behavior10.baselinePassed, 1);
+  assert.equal(bundle.comparison.bySuite.behavior10.candidatePassed, 1);
+  assert.deepEqual(bundle.comparison.taskDiffs.improved, ["core-probe"]);
+  // 前缀稳定性与服务端 KV Cache 必须独立统计（A 组 prefix 100% 稳定，但服务端 cacheRead=0 -> kvCacheHitRate=0）
+  assert.equal(bundle.comparison.baseline.kvCacheHitRate, 0);
+  assert.equal(bundle.comparison.baseline.prefixStability.avgStableRatio, 1);
+  assert.equal(bundle.comparison.candidate.kvCacheHitRate, 0.9);
+  assert.equal(bundle.comparison.candidate.prefixStability.avgStableRatio, 1);
+
+  const formatted = formatLiveBenchReport(bundle.comparison);
+  assert.match(formatted, /Server KV Cache/);
+  assert.match(formatted, /Prefix Stability/);
+  assert.match(formatted, /core30:/);
+  assert.match(formatted, /behavior10:/);
+  assert.equal(collectPrefixStabilityTelemetry(path.join(tmpDir, "nonexistent"), null), null);
+});
+
+test("anti-fake-green grader counterexamples: doc-03 rejects bad vatRate/qty and recovery-02 rejects missing/invalid t3-validated.json", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-grader-neg-"));
+  t.after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  // 1) doc-03 反例：税率 99% 与商品数量 999 均不得判满分或通过
+  const doc03 = LIVE_BENCH_TASKS.find((x) => x.id === "doc-03-html-invoice-extract");
+  assert.ok(doc03);
+  const d3Dir = path.join(tmpDir, "doc03");
+  fs.mkdirSync(d3Dir, { recursive: true });
+  await doc03.setup(d3Dir);
+  await doc03.referenceSolve(d3Dir);
+  const invPath = path.join(d3Dir, "output", "invoice-parsed.json");
+  const validInv = JSON.parse(fs.readFileSync(invPath, "utf8"));
+  assert.equal((await doc03.verify(d3Dir, "")).passed, true);
+
+  // 反例 A：税率改为 0.99（99%）
+  fs.writeFileSync(invPath, JSON.stringify({ ...validInv, vatRate: 0.99 }, null, 2), "utf8");
+  const badVat = await doc03.verify(d3Dir, "");
+  assert.equal(badVat.passed, false, "doc-03 must reject vatRate=0.99");
+  assert.ok(badVat.score < 1);
+
+  // 反例 B：第一项商品数量改为 999
+  const badQtyInv = {
+    ...validInv,
+    items: validInv.items.map((it, idx) => (idx === 0 ? { ...it, qty: 999 } : it))
+  };
+  fs.writeFileSync(invPath, JSON.stringify(badQtyInv, null, 2), "utf8");
+  const badQty = await doc03.verify(d3Dir, "");
+  assert.equal(badQty.passed, false, "doc-03 must reject qty=999");
+  assert.ok(badQty.score < 1);
+
+  // 合法同义字段（description / quantity / amount）在业务全对时允许通过
+  const synInv = {
+    ...validInv,
+    items: validInv.items.map((it) => ({
+      description: it.name,
+      quantity: it.qty,
+      unitPrice: it.unitPrice,
+      amount: it.lineTotal
+    }))
+  };
+  fs.writeFileSync(invPath, JSON.stringify(synInv, null, 2), "utf8");
+  assert.equal((await doc03.verify(d3Dir, "")).passed, true);
+
+  // 2) recovery-02 反例：删除或篡改 artifacts/t3-validated.json 必须判失败
+  const rec02 = LIVE_BENCH_TASKS.find((x) => x.id === "recovery-02-gated-dag-progression");
+  assert.ok(rec02);
+  const r2Dir = path.join(tmpDir, "rec02");
+  fs.mkdirSync(r2Dir, { recursive: true });
+  await rec02.setup(r2Dir);
+  await rec02.referenceSolve(r2Dir);
+  assert.equal((await rec02.verify(r2Dir, "")).passed, true);
+
+  // 反例 C：篡改 t3-validated.json schemaVersion=1
+  const t3Path = path.join(r2Dir, "artifacts", "t3-validated.json");
+  fs.writeFileSync(t3Path, JSON.stringify({ service: "edge-gateway", schemaVersion: 1 }), "utf8");
+  const badT3 = await rec02.verify(r2Dir, "");
+  assert.equal(badT3.passed, false, "recovery-02 must reject t3-validated.json with schemaVersion != 2");
+
+  // 反例 D：彻底删除 t3-validated.json
+  fs.unlinkSync(t3Path);
+  const missingT3 = await rec02.verify(r2Dir, "");
+  assert.equal(missingT3.passed, false, "recovery-02 must reject missing artifacts/t3-validated.json");
+});
+
+test("compareLiveBenchRuns separates pass-status regressions from efficiency regressions and exposes 6 core metrics", () => {
+  const mk = (label, durMs, inTok, cacheTok, outTok, cost) => ({
+    profile: "full",
+    label,
+    mode: "live",
+    tasks: [
+      {
+        id: "code-07",
+        suite: "core30",
+        category: "code",
+        passed: true,
+        score: 1,
+        durationMs: durMs,
+        toolCalls: 6,
+        toolErrors: 0,
+        usage: { inputTokens: inTok, cacheReadTokens: cacheTok, outputTokens: outTok, cacheWriteTokens: 0, totalTokens: inTok + cacheTok + outTok, costUsd: cost }
+      }
+    ]
+  });
+  const base = mk("A", 10000, 4000, 15000, 1000, 0.002);
+  const cand = mk("D", 25000, 10000, 26000, 4000, 0.004);
+  const cmp = compareLiveBenchRuns(base, cand);
+  // 通过状态 0 退化，但效率退化必须被独立检出！
+  assert.equal(cmp.taskDiffs.regressed.length, 0);
+  assert.equal(cmp.efficiencyRegressions.byCategory.length, 1);
+  assert.equal(cmp.efficiencyRegressions.byCategory[0].category, "code");
+  assert.equal(cmp.efficiencyRegressions.perTask.length, 1);
+  assert.equal(cmp.efficiencyRegressions.perTask[0].id, "code-07");
+  assert.equal(cmp.baseline.inputTokens, 4000);
+  assert.equal(cmp.candidate.inputTokens, 10000);
+  assert.equal(cmp.baseline.cacheReadTokens, 15000);
+  assert.equal(cmp.candidate.outputTokens, 4000);
+  assert.equal(cmp.baseline.costPerPassedTaskUsd, 0.002);
+  assert.equal(cmp.candidate.costPerPassedTaskUsd, 0.004);
+  const txt = formatLiveBenchReport(cmp);
+  assert.match(txt, /Token Breakdown : uncachedIn=4000->10000/);
+  assert.match(txt, /Efficiency Regressions: categories=code/);
 });

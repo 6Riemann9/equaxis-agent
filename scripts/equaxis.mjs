@@ -639,13 +639,6 @@ if (!extensionContracts.ok) {
   process.exit(1);
 }
 
-const profileSelection = resolveEffectiveExtensionSelection(runtimeProfile, unifiedConfig.extensions, process.env);
-const required = resolveRequiredExtensionsFromEnv(process.env);
-const extensionArgs = profileSelection === null
-  ? []
-  : extensionPaths(runtimeRoot, extensionContracts.manifest, { ...profileSelection, required })
-      .flatMap((extPath) => ["--extension", extPath]);
-
 const hasOption = (name) => {
   for (const arg of cliArgsWithoutProfile) {
     if (arg === "--") break;
@@ -657,9 +650,19 @@ const modeFlagIdx = cliArgsWithoutProfile.indexOf("--mode");
 const modeValue = hasOption("--mode")
   ? (cliArgsWithoutProfile.find((a) => a.startsWith("--mode="))?.slice(7) ?? (modeFlagIdx !== -1 ? cliArgsWithoutProfile[modeFlagIdx + 1] : ""))
   : "";
+const normalizedModeValue = String(modeValue).toLowerCase();
+const isHeadlessBatchLaunch =
+  ["json", "print"].includes(normalizedModeValue) ||
+  cliArgsWithoutProfile.some((a) => ["-p", "--print"].includes(a));
 const isStructuredLaunch =
-  ["json", "rpc", "acp", "print"].includes(String(modeValue).toLowerCase()) ||
+  ["json", "rpc", "acp", "print"].includes(normalizedModeValue) ||
   cliArgsWithoutProfile.some((a) => ["-p", "--print", "--doctor", "--diagnostics", "--list-models", "--json"].includes(a));
+const profileSelection = resolveEffectiveExtensionSelection(runtimeProfile, unifiedConfig.extensions, process.env, { headless: isHeadlessBatchLaunch });
+const required = resolveRequiredExtensionsFromEnv(process.env);
+const extensionArgs = profileSelection === null
+  ? []
+  : extensionPaths(runtimeRoot, extensionContracts.manifest, { ...profileSelection, required })
+      .flatMap((extPath) => ["--extension", extPath]);
 const loadsEquaxisTui = extensionArgs.some((p) => p.includes("equaxis-tui"));
 
 if (!(loadsEquaxisTui && !isStructuredLaunch)) {
@@ -785,7 +788,8 @@ if (!cliArgsWithoutProfile.includes("--pi-help") && !cliArgsWithoutProfile.inclu
   ensureGitInfoExcludeRules(process.cwd(), { ownPackageRoot: packageRoot });
   ensureGitInfoExcludeRules(projectRoot, { ownPackageRoot: packageRoot });
 }
-const piChildArgs = [...titlePreloadArgs, resolvedPiEntry, "--no-extensions", ...extensionArgs, ...externalUiArgs, ...themeArgs, ...defaultToolArgs, ...modelArgs, ...forwardedCliArgs];
+const builtinMcpArgs = profileSelection === null || hasOption("--no-mcp") ? [] : ["--extension", "builtin:mcp", "--extension", "builtin:codemode"];
+const piChildArgs = [...titlePreloadArgs, resolvedPiEntry, "--no-extensions", ...builtinMcpArgs, ...extensionArgs, ...externalUiArgs, ...themeArgs, ...defaultToolArgs, ...modelArgs, ...forwardedCliArgs];
 const { launchPiChild } = await import("../src/cli-json-exit.mjs");
 process.exit(await launchPiChild(piChildArgs, {
   jsonMode: String(modeValue).toLowerCase() === "json",

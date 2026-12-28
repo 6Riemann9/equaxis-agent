@@ -146,7 +146,9 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     const name = tool.name;
     if (name === "schedule_manage" || name === "notify_user") return "automation";
     if (name === "context_pin") return "context";
-    if (name === "cross_project_memory") return "memory";
+    if (name === "memory" || name === "cross_project_memory") return "memory";
+    if (name === "todo_write" || name === "task_update" || name === "task_list") return "tasks";
+    if (name === "settings_panel") return "settings";
     if (name === "refine_propose") return "refine";
     if (name.startsWith("checkpoint_")) return "checkpoint";
     if (name.startsWith("browser_")) return "browser";
@@ -365,10 +367,10 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     name: "tool_search",
     label: "Tool Search",
     description:
-      "Search and auto-activate deferred Equaxis & MCP tools (browser_action, swarm, subagent_*, wiki_*, lsp_query, skill_*, ast_*, code_graph_*, MCP).",
-    promptSnippet: "Find and activate deferred Equaxis/MCP tools by task or capability",
+      "Search and activate deferred Equaxis & MCP tools on demand.",
+    promptSnippet: "Find and activate deferred tools by capability",
     promptGuidelines: [
-      "Deferred specialty tools (browser_action, swarm, subagent_*, wiki_*, lsp_query, skill_*, ast_*, code_graph_*, MCP) start hidden; call tool_search to activate them before use."
+      "Deferred tools via tool_search: web(web_search/web_crawl), browser, docs(xlsx/docx/pptx/pdf/large csv), tasks(todo_write/task_update/task_list), memory, swarm/subagents, lsp/ast/code_graph, wiki, skills, settings_panel, MCP. Activate only when task complexity needs them."
     ],
     parameters: ToolSearchSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {

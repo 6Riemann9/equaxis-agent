@@ -65,6 +65,15 @@ export const SLIM_ENGINEERING_DISABLED_EXTENSIONS = Object.freeze([
   "automation-tools"
 ]);
 
+/** 非交互批处理模式（--mode json / print）下可安全跳过的纯终端界面、命令面板与交互弹窗扩展，显著压低冷启动与无效提问轮次。 */
+export const HEADLESS_UI_ONLY_EXTENSIONS = Object.freeze([
+  "equaxis-tui",
+  "dashboard-command",
+  "desktop-command",
+  "harness-panel",
+  "ask-user"
+]);
+
 const SLIM_ENV_TRUE = new Set(["1", "true", "yes", "on"]);
 const SLIM_ENV_FALSE = new Set(["0", "false", "no", "off"]);
 
@@ -103,8 +112,13 @@ export function isSlimExtensionsEnabled(env = process.env, selection = undefined
 /**
  * 结合运行时 Profile、用户显式 extensions 配置（含 `extensions.slim`）与 `EQUAXIS_SLIM_EXTENSIONS` 环境变量解析最终扩展选择。
  */
-export function resolveEffectiveExtensionSelection(profile, selection = {}, env = process.env) {
-  if (!resolveSlimExtensionsState(selection, env).enabled || profile === "raw") {
+export function resolveEffectiveExtensionSelection(profile, selection = {}, env = process.env, options = {}) {
+  if (profile === "raw") {
+    return profileExtensionSelection(profile, selection);
+  }
+  const slimEnabled = resolveSlimExtensionsState(selection, env).enabled;
+  const headless = Boolean(options?.headless);
+  if (!slimEnabled && !headless) {
     return profileExtensionSelection(profile, selection);
   }
   const safeSelection = selection && typeof selection === "object" ? selection : {};
@@ -118,9 +132,18 @@ export function resolveEffectiveExtensionSelection(profile, selection = {}, env 
       ? safeSelection.disabled.filter((id) => typeof id === "string" && id.trim().length > 0)
       : []
   );
-  for (const slimId of SLIM_ENGINEERING_DISABLED_EXTENSIONS) {
-    if (!explicitEnabled.has(slimId)) {
-      mergedDisabled.add(slimId);
+  if (slimEnabled) {
+    for (const slimId of SLIM_ENGINEERING_DISABLED_EXTENSIONS) {
+      if (!explicitEnabled.has(slimId)) {
+        mergedDisabled.add(slimId);
+      }
+    }
+  }
+  if (headless) {
+    for (const uiId of HEADLESS_UI_ONLY_EXTENSIONS) {
+      if (!explicitEnabled.has(uiId)) {
+        mergedDisabled.add(uiId);
+      }
     }
   }
   return profileExtensionSelection(profile, {

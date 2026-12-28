@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -6,6 +7,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
+import zlib from "node:zlib";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
 import { getWorkspaceTelemetryHub, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
@@ -14,14 +16,19 @@ import {
   POWERSHELL_PARSER_ERROR_RE,
   POWERSHELL_SYNTAX_DIAGNOSTIC_HINT,
   WINDOWS_POWERSHELL_SANDBOX_NOTE,
+  buildWindowsSandboxBashToolMetadata,
   describeWindowsSandboxShell,
-  shouldEmitWindowsPowerShellHint
+  resolveWindowsNativePosixShell,
+  shouldEmitWindowsPowerShellHint,
+  wrapCommandForWindowsBusyBox
 } from "#sandbox/windows-shell-hints";
 import {
   adaptCommandForWindowsPowerShell,
   analyzeEscalationFromResult,
   classifySandboxDenial,
   createSandboxSession,
+  ensureWindowsNativePosixShell,
+  extractZipEntryBuffer,
   resolveDefaultBashShell,
   resolveDefaultPowerShell,
   resolveNativeAccelerator,
@@ -32,6 +39,8 @@ test("UTF-8 file guidance only applies to commands routed to Windows PowerShell 
   const legacy = describeWindowsSandboxShell({ platform: "win32" });
   assert.match(legacy, /-Encoding UTF8/);
   assert.match(legacy, /read\/edit\/write/);
+  assert.match(legacy, /do not short-circuit/);
+  assert.match(legacy, /\$LASTEXITCODE/);
   const modern = describeWindowsSandboxShell({ platform: "win32", shellKind: "pwsh" });
   assert.match(modern, /PowerShell 7/);
   assert.doesNotMatch(modern, /-Encoding|read\/edit\/write/);
@@ -693,4 +702,242 @@ test("P0-9: sandbox.ts sandbox_exec 遥测记录 Windows os-sandbox 路由后的
   assert.ok(routedEv, "expected sandbox_exec trace event");
   assert.equal(routedEv.data.shellUsed, expectedPsKind, "shellUsed must reflect actual routed PowerShell, not hardcoded bash");
   assert.equal(routedEv.data.routedToPowerShell, true);
+});
+
+test("Windows os-sandbox 检测到原生 Win32 busybox.exe 时优先直跑 POSIX sh（保留内核 ACL 隔离，零 PowerShell 提示）", async (t) => {
+  const root = createTempTree(t, "equaxis-win-busybox-");
+  const fakeAgentDir = path.join(root, "agent");
+  const fakeBb = touchFile(path.join(fakeAgentDir, "bin", "busybox.exe"), "stub");
+
+  // 1) 解析严格遵循显式 EQUAXIS_AGENT_DIR / EQUAXIS_HOME 隔离且支持 EQUAXIS_WIN_POSIX_SHELL=off 强制回退
+  const resolved = resolveWindowsNativePosixShell({
+    platform: "win32",
+    env: { EQUAXIS_AGENT_DIR: fakeAgentDir, PATH: "" }
+  });
+  assert.equal(resolved?.kind, "busybox");
+  assert.equal(path.resolve(resolved.shell), path.resolve(fakeBb));
+  assert.deepEqual(resolved.args, ["sh", "-c"]);
+
+  const disabled = resolveWindowsNativePosixShell({
+    platform: "win32",
+    env: { EQUAXIS_AGENT_DIR: fakeAgentDir, EQUAXIS_WIN_POSIX_SHELL: "off", PATH: "" }
+  });
+  assert.equal(disabled, null);
+
+  const isolatedEmpty = resolveWindowsNativePosixShell({
+    platform: "win32",
+    env: { EQUAXIS_HOME: path.join(root, "empty-home"), PATH: "" }
+  });
+  assert.equal(isolatedEmpty, null);
+
+  // 未设置显式隔离目录时可自动发现 Scoop / MinGit UCRT 路径下的 busybox.exe
+  const scoopBb = resolveWindowsNativePosixShell({
+    platform: "win32",
+    env: { USERPROFILE: "C:\\Users\\Dev", PATH: "" },
+    existsSyncImpl: (p) => p === "C:\\Users\\Dev\\scoop\\shims\\busybox.exe"
+  });
+  assert.equal(scoopBb?.kind, "busybox");
+  assert.equal(scoopBb?.shell, "C:\\Users\\Dev\\scoop\\shims\\busybox.exe");
+
+  // 2) 元数据简洁不注入 PowerShell 5.1 禁忌清单，明确 Windows BusyBox 边界（$TMPDIR / 无管道测试），包装脚本追加尾等待防止 _P_OVERLAY 丢 stdout
+  const meta = buildWindowsSandboxBashToolMetadata(
+    { description: "Execute bash.", promptSnippet: "Run bash", promptGuidelines: ["base"] },
+    { platform: "win32", sandboxEnabled: true, defaultTier: "os-sandbox", shellKind: "busybox" }
+  );
+  assert.equal(meta.promptSnippet, "Execute shell commands (Windows BusyBox POSIX sh)");
+  assert.doesNotMatch(meta.description, /PowerShell 5\.1|Avoid POSIX-only/);
+  assert.equal(meta.promptGuidelines.length, 2);
+  assert.equal(meta.promptGuidelines[0], "base");
+  assert.match(meta.promptGuidelines[1], /\$TMPDIR/);
+  assert.equal(wrapCommandForWindowsBusyBox("git --version\r\n"), "git --version\n__eqx_rc=$?\nexit $__eqx_rc");
+
+  // 3) 若当前 Windows 宿主已安装真实 busybox.exe 与 equaxis-native.exe，跑真实内核沙箱集成校验
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const realBb = path.join(os.homedir(), ".equaxis", "agent", "bin", "busybox.exe");
+  if (process.platform !== "win32" || !fs.existsSync(realBb) || !resolveNativeAccelerator({ repoRoot }).available) {
+    return;
+  }
+
+  const ws = path.join(root, "live-ws");
+  const isoHome = path.join(root, "live-home");
+  const isoBin = path.join(isoHome, ".equaxis", "agent", "bin");
+  fs.mkdirSync(path.join(ws, "out"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "out", "stage1.txt"), "keep\n", "utf8");
+  fs.mkdirSync(isoBin, { recursive: true });
+  fs.copyFileSync(realBb, path.join(isoBin, "busybox.exe"));
+  fs.writeFileSync(path.join(ws, ".env"), "SECRET=keep\n", "utf8");
+
+  const session = createSandboxSession({
+    platform: "win32",
+    repoRoot,
+    baseEnv: { ...process.env, EQUAXIS_HOME: isoHome, EQUAXIS_AGENT_DIR: path.join(isoHome, ".equaxis", "agent") }
+  });
+  t.after(() => session.dispose());
+
+  const events = [];
+  const ops = session.createPiBashOperations({
+    resolveSpec: (cwd) =>
+      createSandboxSpec({
+        cwd,
+        projectRoot: ws,
+        tier: "os-sandbox",
+        writablePaths: [ws],
+        readOnlyPaths: [ws],
+        protectedPaths: [".env"],
+        network: "allowlist"
+      }),
+    onExecutionEvent: (ev) => events.push(ev)
+  });
+
+  const chunks = [];
+  const okRes = await ops.exec(
+    "node - <<'EOF'\nconst fs = require('fs');\nfs.writeFileSync('out/stage3.json', '{\"ok\":true}');\nconsole.log('BB_LIVE_OK');\nEOF",
+    ws,
+    { onData: (b) => chunks.push(b.toString("utf8")) }
+  );
+  assert.equal(okRes.exitCode, 0);
+  assert.equal(okRes.effectiveShell, "busybox");
+  assert.equal(okRes.routedToPowerShell, false);
+  assert.match(chunks.join(""), /BB_LIVE_OK/);
+  assert.equal(fs.readFileSync(path.join(ws, "out", "stage3.json"), "utf8"), "{\"ok\":true}");
+  assert.equal(events[0]?.effectiveShell, "busybox");
+  assert.equal(events[0]?.routedToPowerShell, false);
+
+  // 内核 NTFS DENY ACL 对 .env 写入必须继续硬拦截
+  const denyRes = await ops.exec("echo PWNED > .env", ws, {});
+  assert.notEqual(denyRes.exitCode, 0);
+  assert.equal(fs.readFileSync(path.join(ws, ".env"), "utf8"), "SECRET=keep\n");
+});
+
+function buildSingleEntryZip(entryName, rawContent, compress = true) {
+  const nameBuf = Buffer.from(entryName, "utf8");
+  const dataBuf = Buffer.isBuffer(rawContent) ? rawContent : Buffer.from(rawContent);
+  const payload = compress ? zlib.deflateRawSync(dataBuf) : dataBuf;
+  const method = compress ? 8 : 0;
+
+  const localHeader = Buffer.alloc(30 + nameBuf.length);
+  localHeader.writeUInt32LE(0x04034b50, 0);
+  localHeader.writeUInt16LE(20, 4);
+  localHeader.writeUInt16LE(method, 8);
+  localHeader.writeUInt32LE(payload.length, 18);
+  localHeader.writeUInt32LE(dataBuf.length, 22);
+  localHeader.writeUInt16LE(nameBuf.length, 26);
+  nameBuf.copy(localHeader, 30);
+
+  const cdHeader = Buffer.alloc(46 + nameBuf.length);
+  cdHeader.writeUInt32LE(0x02014b50, 0);
+  cdHeader.writeUInt16LE(20, 4);
+  cdHeader.writeUInt16LE(20, 6);
+  cdHeader.writeUInt16LE(method, 10);
+  cdHeader.writeUInt32LE(payload.length, 20);
+  cdHeader.writeUInt32LE(dataBuf.length, 24);
+  cdHeader.writeUInt16LE(nameBuf.length, 28);
+  cdHeader.writeUInt32LE(0, 42);
+  nameBuf.copy(cdHeader, 46);
+
+  const cdOffset = localHeader.length + payload.length;
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cdHeader.length, 12);
+  eocd.writeUInt32LE(cdOffset, 16);
+
+  return Buffer.concat([localHeader, payload, cdHeader, eocd]);
+}
+
+test("Windows busybox-w32 支持打包 resources/native 解析与双重 SHA-256 原子自举（防篡改、守离线边界）", async (t) => {
+  const root = createTempTree(t, "equaxis-bb-bootstrap-");
+
+  // 1) 打包态 Desktop resources/native 与 resources/runtime 同级 native 解析
+  const packedResources = path.join(root, "resources");
+  const packedNativeBb = touchFile(path.join(packedResources, "native", "busybox.exe"), "PACKED_BB");
+  const packedRuntimeDir = path.join(packedResources, "runtime");
+  fs.mkdirSync(packedRuntimeDir, { recursive: true });
+
+  const byResourcesPath = resolveWindowsNativePosixShell({
+    platform: "win32",
+    env: { EQUAXIS_HOME: path.join(root, "iso-home"), PATH: "" },
+    resourcesPath: packedResources
+  });
+  assert.equal(path.resolve(byResourcesPath?.shell ?? ""), path.resolve(packedNativeBb));
+
+  const byRuntimeSibling = resolveWindowsNativePosixShell({
+    platform: "win32",
+    env: { EQUAXIS_HOME: path.join(root, "iso-home"), PATH: "" },
+    repoRoot: packedRuntimeDir,
+    resourcesPath: ""
+  });
+  assert.equal(path.resolve(byRuntimeSibling?.shell ?? ""), path.resolve(packedNativeBb));
+
+  // 2) 纯 Node ZIP 提取 + 双重 SHA-256 校验原子安装
+  const fakeExe = Buffer.from("MZ-FAKE-BUSYBOX-BINARY-PAYLOAD-1234567890", "utf8");
+  const zipBuf = buildSingleEntryZip("ucrt64/bin/busybox.exe", fakeExe, true);
+  assert.deepEqual(extractZipEntryBuffer(zipBuf, "ucrt64/bin/busybox.exe"), fakeExe);
+
+  const zipSha = crypto.createHash("sha256").update(zipBuf).digest("hex");
+  const exeSha = crypto.createHash("sha256").update(fakeExe).digest("hex");
+  const targetAgentDir = path.join(root, "fresh-agent");
+  let fetchCount = 0;
+  const mockFetch = async () => {
+    fetchCount += 1;
+    return { ok: true, status: 200, arrayBuffer: async () => zipBuf };
+  };
+
+  // 2a) 离线模式严格跳过（0 网络请求）
+  const offlineRes = await ensureWindowsNativePosixShell({
+    platform: "win32",
+    arch: "x64",
+    env: { EQUAXIS_AGENT_DIR: targetAgentDir, PI_OFFLINE: "1", PATH: "" },
+    resourcesPath: "",
+    allowInTests: true,
+    fetchImpl: mockFetch,
+    release: { version: "test", zipUrl: "https://example.invalid/bb.zip", zipSha256: zipSha, zipEntry: "ucrt64/bin/busybox.exe", exeSha256: exeSha }
+  });
+  assert.equal(offlineRes.ok, false);
+  assert.equal(offlineRes.status, "skipped-disabled");
+  assert.equal(fetchCount, 0);
+
+  // 2b) SHA-256 不匹配时严格拒绝落盘且无临时文件残留
+  const badShaRes = await ensureWindowsNativePosixShell({
+    platform: "win32",
+    arch: "x64",
+    env: { EQUAXIS_AGENT_DIR: targetAgentDir, PATH: "" },
+    resourcesPath: "",
+    allowInTests: true,
+    fetchImpl: mockFetch,
+    release: { version: "test", zipUrl: "https://example.invalid/bb.zip", zipSha256: "0".repeat(64), zipEntry: "ucrt64/bin/busybox.exe", exeSha256: exeSha }
+  });
+  assert.equal(badShaRes.ok, false);
+  assert.equal(badShaRes.status, "checksum-mismatch");
+  assert.equal(fs.existsSync(path.join(targetAgentDir, "bin", "busybox.exe")), false);
+
+  // 2c) 正常双重校验通过并原子落盘，再次调用命中缓存（0 新增网络请求）
+  const prevFetch = fetchCount;
+  const okRes = await ensureWindowsNativePosixShell({
+    platform: "win32",
+    arch: "x64",
+    env: { EQUAXIS_AGENT_DIR: targetAgentDir, PATH: "" },
+    resourcesPath: "",
+    allowInTests: true,
+    fetchImpl: mockFetch,
+    release: { version: "test", zipUrl: "https://example.invalid/bb.zip", zipSha256: zipSha, zipEntry: "ucrt64/bin/busybox.exe", exeSha256: exeSha }
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.status, "downloaded");
+  assert.equal(fetchCount, prevFetch + 1);
+  assert.deepEqual(fs.readFileSync(path.join(targetAgentDir, "bin", "busybox.exe")), fakeExe);
+
+  const cachedRes = await ensureWindowsNativePosixShell({
+    platform: "win32",
+    arch: "x64",
+    env: { EQUAXIS_AGENT_DIR: targetAgentDir, PATH: "" },
+    resourcesPath: "",
+    allowInTests: true,
+    fetchImpl: mockFetch,
+    release: { version: "test", zipUrl: "https://example.invalid/bb.zip", zipSha256: zipSha, zipEntry: "ucrt64/bin/busybox.exe", exeSha256: exeSha }
+  });
+  assert.equal(cachedRes.ok, true);
+  assert.equal(cachedRes.status, "existing");
+  assert.equal(fetchCount, prevFetch + 1);
 });

@@ -13,7 +13,8 @@ const HISTORY = /\bgit\s+(?:log|show|tag|branch|blame|reflog|fsck|rev-list|count
 const HISTORY_REQUEST = /\b(?:bisect|blame|commit history|search history|git (?:log|show|reflog|rev-list|fsck|branch))\b|提交历史|追溯|二分查找|查.{0,5}历史/i;
 const SEARCH = /^(?:cat|sed|rg|grep|ls|head|tail|find|awk|wc|git (?:status|diff|grep)|Get-Content|Select-String)\s|^(?:ls|pwd)$/i;
 const PROBE = /(?:^|&&|;|\|\|)\s*(?:python[\d.]*|node|ruby|perl)\s+(?:-(?:c|e|$|\s)|<<)/i;
-const WRITE = /\b(?:apply_patch|patch|tee|Set-Content|Add-Content|Out-File)\b|(?:^|\s)sed\s+-\w*i\b|\.(?:write_text|write_bytes|writeFileSync|writeFile)\s*\(|\bopen\([^\n]{0,300}?,\s*['"][wax]|\bcat\s*>{1,2}\s*[^&]/i;
+const SHELL_PATCH_CMD = /(?:^|[;&|\n]\s*(?:sudo\s+)?)(?:apply_patch|patch|git\s+apply)\b/i;
+const WRITE = /(?:^|[;&|\n]\s*(?:sudo\s+)?)(?:apply_patch|patch|tee|Set-Content|Add-Content|Out-File)\b|(?:^|[;&|\n]\s*)sed\s+-\w*i\b|\.(?:write_text|write_bytes|writeFileSync|writeFile)\s*\(|\bopen\([^\n]{0,300}?,\s*['"][wax]|\bcat\s*>{1,2}\s*[^&]/i;
 const TEST = /^(?:pytest|py\.test|(?:\S*\/)?(?:runtests\.py|pytest(?:\.exe)?)|(?:\.\/)?bin\/test|unittest|vitest|jest|tsc(?:\s+.*--noEmit)?|(?:python[\d.]*\s+-m\s+)(?:pytest|unittest)|(?:npm|pnpm|yarn|bun)\s+(?:(?:--filter|--prefix|-C)\s+\S+\s+)*(?:run\s+)?(?:test|typecheck|check)|(?:go|cargo|dotnet)\s+(?:nextest\s+run|test|check|clippy)|node\s+--test|mvn\s+test|(?:\.\/)?gradlew?\s+test)\b/i;
 const FAIL = /(?:\b[1-9]\d*\s+(?:failed|failures?|errors?|exceptions?)\b|\b(?:failures|errors)=[1-9]|^[#ℹ] (?:fail|cancelled) [1-9]|^(?:FAIL(?:ED)?|ERROR)(?:\b|:)|^AssertionError\b|^--- FAIL:|^test\s+\S+\s+\.\.\.\s+FAILED\b|^✖\s|\berror\s+TS\d{4}:|\berror\[E\d+\]:|^Command exited with code [1-9])/im;
 const PASS = /\b[1-9]\d*\s+passed\b|^(?:OK(?:\s|\(|$)|PASS\s|ok\s+\S|test result: ok\. [1-9])/im;
@@ -48,17 +49,13 @@ export function isRepairTask(text) {
   ) {
     return false;
   }
-  return isDoubleBlindRequest(prompt) || /(?:修复|修好|解决.{0,14}(?:bug|报错|回归)|修正.{0,12}(?:代码|错误)|改完.{0,12}测试)|\b(?:fix|repair|resolve)\s+(?:(?:this|a|the|these|an|my|our)\s+)?(?:repository|issue|bug|broken|failing|error|code|regression|test|failure)\b/i.test(prompt);
+  // 剔除文档提取/汇总场景中作为名词出现的“安全修复/漏洞修复/修复清单”等词组，避免误触发代码修复审查
+  const repairProbe = prompt.replace(
+    /(?:安全|漏洞|历史|已发布|版本|核心|已知)修复|修复(?:清单|列表|记录|说明|项|条目|映射|汇总|统计)/g,
+    ""
+  );
+  return isDoubleBlindRequest(prompt) || /(?:修复|修好|解决.{0,14}(?:bug|报错|回归)|修正.{0,12}(?:代码|错误)|改完.{0,12}测试)|\b(?:fix|repair|resolve)\s+(?:(?:this|a|the|these|an|my|our)\s+)?(?:repository|issue|bug|broken|failing|error|code|regression|test|failure)\b/i.test(repairProbe);
 }
-
-export const repairBrief = [
-  "For this fix, infer the full behavior from nearby implementations and tests. Check related paths, edge cases and exact observable output, not just the example.",
-  "Use two independent hypotheses: a local symptom vs an upstream invariant. Pick a distinguishing example. If the example already passes, audit neighboring callers, combinations and ordering rather than inventing a different bug. A proposed solution in a bug report is not the specification.",
-  "Prefer current sources to commit archaeology. Verify externally consumed representations against an independent convention. Inspect the final patch for admitted shortcuts and missing branches before declaring completion.",
-  "Prefer a small failing reproducer over searching git history. Once reproduced, try a minimal change and let tests guide further investigation. Run focused existing tests before editing when feasible and rerun them afterwards.",
-  "Compare behavior with and without the fix. Include a negative control that must stay unchanged and a variant that exercises a different branch or caller. Check the exact results, not only absence of errors.",
-  "If a previously passing test fails, fix the regression. Do not adjust expected outputs in a copy to justify it. Never call a failure pre-existing without matching evidence on the original code. Preserve user changes and report any unverified results."
-].join(" ");
 
 function text(message) {
   if (typeof message.content === "string") return message.content;
@@ -66,10 +63,16 @@ function text(message) {
 }
 
 // Keep the directory, suite and selectors in the key. Only a terminal
-// display filter and stderr merging are irrelevant to a direct rerun.
-const DISPLAY_PIPE = /\|[ \t]*(?:head|tail)(?:[ \t]+(?:-n[ \t]*)?-?\d+)?[ \t]*$/;
+// display filter, stderr merging, and leading temporary-probe cleanup are irrelevant to a direct rerun.
+const DISPLAY_PIPE = /\|[ \t]*(?:(?:head|tail)(?:[ \t]+(?:-n[ \t]*)?-?\d+)?|(?:Select-Object|select)(?:[ \t]+-(?:First|Last)[ \t]+\d+)?)[ \t]*$/i;
+const LEADING_TEMP_CLEANUP_RE = /^(?:Remove-Item|rm|del)\s+(?:-[A-Za-z]+(?:\s+SilentlyContinue)?\s+)*["']?([^\s;&|"']+)["']?(?:\s+-[A-Za-z]+(?:\s+SilentlyContinue)?)*\s*;\s*/i;
 export function testScope(cmd) {
-  return cmd.replace(DISPLAY_PIPE,"").trimEnd().replace(/[ \t]+2>&1$/, "").trim();
+  let normalized = cmd.replace(DISPLAY_PIPE, "").trimEnd().replace(/[ \t]+2>&1$/, "").trim();
+  const cleanup = LEADING_TEMP_CLEANUP_RE.exec(normalized);
+  if (cleanup && isTemporaryPath(cleanup[1])) {
+    normalized = normalized.slice(cleanup[0].length).trim();
+  }
+  return normalized;
 }
 
 function nodePassed(output, runner) {
@@ -102,11 +105,50 @@ function unittestPassed(output) {
   return Boolean(status && Number(run[1]) > Number(status[1] ?? 0) + Number(status[2] ?? status[3] ?? 0));
 }
 
+function stripTrailingExitWrapper(text, isPowerShell) {
+  let exitSemi = text.lastIndexOf(";");
+  if (exitSemi < 0) return text;
+  const tail = text.slice(exitSemi + 1).trimStart();
+  const exitMatch = isPowerShell
+    ? /^exit\s+\$(\w+)\s*$/i.exec(tail)
+    : /^exit ["']?\$(\w+)["']?$/.exec(tail);
+  if (!exitMatch) return text;
+  const varName = isPowerShell ? exitMatch[1].toLowerCase() : exitMatch[1];
+  let cursor = exitSemi;
+  while (cursor > 0) {
+    const prevSemi = text.lastIndexOf(";", cursor - 1);
+    if (prevSemi < 0) return text;
+    const body = text.slice(prevSemi + 1, cursor).trimStart();
+    if (isPowerShell) {
+      const assignMatch = /^\$(\w+)\s*=\s*\$(?:\?|LASTEXITCODE)\s*$/i.exec(body);
+      if (assignMatch && assignMatch[1].toLowerCase() === varName) {
+        return text.slice(0, prevSemi);
+      }
+      if (!body.includes("\n") && /^(?:Remove-Item|rm|del|Write-Output|echo)\b/i.test(body)) {
+        cursor = prevSemi;
+        continue;
+      }
+      return text;
+    }
+    const assignMatch = /^(\w+)=\$\?$/.exec(body);
+    if (assignMatch && assignMatch[1] === varName) {
+      return text.slice(0, prevSemi);
+    }
+    if (!body.includes("\n") && /^(?:echo|rm)\s/.test(body)) {
+      cursor = prevSemi;
+      continue;
+    }
+    return text;
+  }
+  return text;
+}
+
 function runnerOf(key) {
-  return key.replace(/^cd [^;&|\r\n]+&&\s*/, "")
+  const base = key.replace(/^cd [^;&|\r\n]+&&\s*/, "")
     .replace(/^(?:(?:env|\w+=[^\s;&|]+|npx|bunx|uv run|poetry run|pnpm exec|yarn exec)\s+)+/, "")
-    .replace(/^python[\d.]*\s+(?=(?:\.\/)?(?:bin\/test|[\w./-]*runtests\.py)\b)/, "")
-    .replace(/;\s*(\w+)=\$\?;\s*(?:echo [^\n;]*;\s*)?exit ["']?\$\1["']?$/, "");
+    .replace(/^&\s+/, "")
+    .replace(/^python[\d.]*\s+(?=(?:\.\/)?(?:bin\/test|[\w./-]*runtests\.py)\b)/, "");
+  return stripTrailingExitWrapper(stripTrailingExitWrapper(base, false), true);
 }
 
 // Compound commands share one exit status. Without per-command results we
@@ -171,20 +213,41 @@ export function testResult(cmd, raw, error, dialect) {
   ];
   // The separate blind check still requires an unqualified unittest OK.
   const summary = node || (python && /\nOK\s*$/.test(output)) || pytest || goPassed || (typeOrLint && passed);
-  return { keys: [key], failed: failed || incomplete, incomplete, names, summary };
+  const missingDirMatch = nodeRun && failed && !summary
+    ? /Error: Cannot find module ['"][^'"]+[\\/]([^\\/.'"]+)['"]/.exec(output)
+    : null;
+  const missingDirName = missingDirMatch?.[1] ?? "";
+  const invalidTargetArg = Boolean(
+    missingDirName &&
+    names.length <= 1 &&
+    (!names[0] || names[0].toLowerCase() === missingDirName.toLowerCase()) &&
+    new RegExp(`(?:^|\\s)(?:\\.[\\\\/])?${escapeRegex(missingDirName)}[\\\\/]?(?:\\s|$)`, "i").test(runner)
+  );
+  return {
+    keys: [key],
+    failed: failed || incomplete,
+    incomplete,
+    names,
+    summary,
+    ...(invalidTargetArg ? { invalidTargetArg: true } : {})
+  };
 }
 
 function escapeRegex(value) {
   return String(value ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const CHECK_MARKER_RE = /\bEQX_CHECK_[0-9a-f]{4,}\b/i;
+
 function isTemporaryPath(rawPath) {
   if (typeof rawPath !== "string" || !rawPath.trim()) return false;
   const trimmed = rawPath.trim();
+  // 带 EQX_CHECK_<hex> 标记的临时反例校验文件属于验证脚手架，不得污染生产代码 changed/tested 状态
+  if (CHECK_MARKER_RE.test(trimmed)) return true;
   const normalized = trimmed.replaceAll("\\", "/");
   if (/^(?:\/tmp\/|\/var\/tmp\/|\/private\/tmp\/)/i.test(normalized)) return true;
   if (/^[a-z]:\/(?:users\/[^/]+\/appdata\/local\/temp|windows\/temp)(?:\/|$)/i.test(normalized)) return true;
-  if (/^(?:%temp%|%tmp%|\$env:temp|\$env:tmp)(?:\/|$)/i.test(normalized)) return true;
+  if (/^(?:%temp%|%tmp%|\$env:temp|\$env:tmp|\$\{?(?:tmpdir|temp|tmp)\}?)(?:\/|$)/i.test(normalized)) return true;
   const sysTmp = path.resolve(os.tmpdir()).replaceAll("\\", "/").replace(/\/+$/, "");
   if (!sysTmp) return false;
   const resolved = path.isAbsolute(trimmed) ? path.resolve(trimmed).replaceAll("\\", "/") : normalized;
@@ -194,9 +257,21 @@ function isTemporaryPath(rawPath) {
   return cmpPath === cmpTmp || cmpPath.startsWith(`${cmpTmp}/`);
 }
 
+const INLINE_PROBE_RE = /(?:^|&&|;|\|\|)\s*(?:python[\d.]*|node|ruby|perl)\s+(?:[^;&|\n]*?\s)?(?:-(?:c|e)\b|<<)/i;
+const TEMP_DIR_ALLOC_RE = /\b(?:mkdtempSync|mkdtemp|TemporaryDirectory|tempfile\.mkdtemp)\s*\(/;
+const LITERAL_PROJECT_WRITE_RE = /\.(?:write_text|write_bytes|writeFileSync|writeFile)\s*\(\s*['"`](?:\.{0,2}[\\/])?(?:src|lib|app|packages|scripts|test|tests|spec|package\.json|tsconfig\.json)\b/i;
+
+function isSelfContainedTempProbe(cmd) {
+  return INLINE_PROBE_RE.test(cmd) &&
+    !SHELL_PATCH_CMD.test(cmd) &&
+    TEMP_DIR_ALLOC_RE.test(cmd) &&
+    !LITERAL_PROJECT_WRITE_RE.test(cmd);
+}
+
 function isTemporaryShellCommand(cmd) {
+  if (CHECK_MARKER_RE.test(cmd)) return true;
   if (/(?:\s|['">])\/(?:(?:var|private)\/)?tmp\//.test(cmd)) return true;
-  if (/(?:\s|['">])(?:[a-z]:[\\/](?:users[\\/][^\\/\s'"]+[\\/]appdata[\\/]local[\\/]temp|windows[\\/]temp)[\\/]|(?:%temp%|%tmp%|\$env:temp|\$env:tmp)[\\/])/i.test(cmd)) {
+  if (/(?:\s|['">])(?:[a-z]:[\\/](?:users[\\/][^\\/\s'"]+[\\/]appdata[\\/]local[\\/]temp|windows[\\/]temp)[\\/]|(?:%temp%|%tmp%|\$env:temp|\$env:tmp|\$\{?(?:tmpdir|temp|tmp)\}?)[\\/])/i.test(cmd)) {
     return true;
   }
   const sysTmp = path.resolve(os.tmpdir()).replaceAll("\\", "/").replace(/\/+$/, "");
@@ -244,7 +319,8 @@ export function collect(messages) {
     const pathTarget = args.path ?? args.file_path;
     const temporary = isTemporaryPath(pathTarget) ||
       (Array.isArray(args.files) && args.files.length > 0 && args.files.every((f) => isTemporaryPath(f?.path ?? f?.file_path))) ||
-      (shell && isTemporaryShellCommand(cmd) && !/\b(?:apply_patch|patch|git\s+apply)\b|\.write_(?:text|bytes)\(|\bopen\(/.test(cmd));
+      (shell && isSelfContainedTempProbe(cmd)) ||
+      (shell && isTemporaryShellCommand(cmd) && !SHELL_PATCH_CMD.test(cmd) && !/\.write_(?:text|bytes)\(|\bopen\(/.test(cmd));
     const isAppliedAst = call.name !== "ast_rename" || args.apply === true;
     const isAppliedUndo = call.name !== "checkpoint_undo" || (args.dryRun !== true && m.details?.dryRun !== true);
     const changed = !temporary && !error && isAppliedAst && isAppliedUndo && (CHANGE.has(call.name) || (shell && WRITE.test(cmd)));
@@ -258,17 +334,28 @@ export function collect(messages) {
 }
 
 export function failureState(records) {
-  const before = new Map(), pending = new Set();
+  const before = new Map(), pending = new Set(), invalidTargetKeys = new Set();
   let changed = false, tested = false;
   for (const r of records) {
     if (r.changed) { changed = true; tested = false; }
     if (!r.test) continue;
-    const {keys, failed, names} = r.test;
-    if (changed && !r.test.incomplete) tested = true;
+    const {keys, failed, names, incomplete, summary, invalidTargetArg} = r.test;
+    if (changed && !incomplete) tested = true;
     for (const key of keys) {
       if (!changed) before.set(key, failed ? names : []);
-      else if (!failed) pending.delete(key);
-      else if (!names.length || !names.every(name => before.get(key)?.includes(name))) pending.add(key);
+      else if (!failed) {
+        pending.delete(key);
+        invalidTargetKeys.delete(key);
+        if (summary && /^node\s+--test(?:\s|$)/i.test(runnerOf(key))) {
+          for (const badKey of [...invalidTargetKeys]) {
+            pending.delete(badKey);
+            invalidTargetKeys.delete(badKey);
+          }
+        }
+      } else if (!names.length || !names.every(name => before.get(key)?.includes(name))) {
+        pending.add(key);
+        if (invalidTargetArg) invalidTargetKeys.add(key);
+      }
     }
   }
   return { changed, tested, pending:pending.size, scopes:[...pending] };
@@ -324,11 +411,11 @@ export function projectRepairContext(messages, protectedIds = new Set()) {
       lookups = 0;
       if (r.changed) { seen.clear(); edited = true; histories = probes = 0; }
     }
-    if (r.test && edited && !checked) {
+    if (r.test && edited && !checked && r.test.failed) {
       checked = true;
-      hint = r.test.failed
-        ? "Failing tests detected. Compare against a clean baseline before calling them unrelated, then rerun the failed suite."
-        : "Passing this suite may miss adjacent behaviors. Check one counterexample that should stay unchanged and one alternate input or caller. Verify exact output, metadata and side effects.";
+      hint = r.test.incomplete && r.test.summary
+        ? "Test output was piped or chained; rerun the test command directly without pipes (| head/| tail) or && chains to verify the raw exit code."
+        : "Failing tests detected. Compare against a clean baseline before calling them unrelated, then rerun the failed suite.";
     } else if (r.probe && !r.changed && !r.isTest && ++probes % 5 === 0) {
       hint = edited
         ? "Several probes since the last change. Consolidate the distinguishing cases into assertions, run the repository tests and review the final diff."

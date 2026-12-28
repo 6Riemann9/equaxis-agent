@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveWindowsNativePosixShell } from "../../packages/sandbox/windows-shell-hints.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
@@ -560,6 +561,7 @@ export function stageDesktopResources(options = {}) {
     skipGitCheck = false,
     targetArch = null,
     nativeBin = null,
+    busyboxBin = null,
     targetPlatform = process.platform,
     repoRoot: customRepoRoot = repoRoot
   } = options;
@@ -582,11 +584,26 @@ export function stageDesktopResources(options = {}) {
   fs.mkdirSync(nativeOutDir, { recursive: true });
   fs.mkdirSync(runtimeOutDir, { recursive: true });
 
-  // 1. 暂存 Rust 原生引擎二进制
+  // 1. 暂存 Rust 原生引擎二进制，并在 Windows x64 包内顺带内置纯 Win32 busybox.exe（开箱即用，免首次联网拉取）
   const nativeDst = path.join(nativeOutDir, exeName);
   fs.copyFileSync(nativeSrc, nativeDst);
   if (targetPlatform !== "win32") {
     fs.chmodSync(nativeDst, 0o755);
+  }
+  let bundledBusyBox = null;
+  if (targetPlatform === "win32" && targetArch !== "arm64") {
+    const resolvedBb = busyboxBin
+      ? resolveExistingExplicitPath(busyboxBin, effectiveRepoRoot)
+      : resolveWindowsNativePosixShell({
+          platform: "win32",
+          env: process.env,
+          repoRoot: effectiveRepoRoot
+        })?.shell ?? null;
+    if (resolvedBb && fs.existsSync(resolvedBb)) {
+      const bbDst = path.join(nativeOutDir, "busybox.exe");
+      fs.copyFileSync(resolvedBb, bbDst);
+      bundledBusyBox = bbDst;
+    }
   }
 
   // 2. 暂存打包态自包含 Equaxis 运行时文件
@@ -661,7 +678,8 @@ export function stageDesktopResources(options = {}) {
     nativeSrc,
     nativeDst,
     exeName,
-    targetArch: targetArch ?? "host"
+    targetArch: targetArch ?? "host",
+    ...(bundledBusyBox ? { busyboxDst: bundledBusyBox } : {})
   };
 }
 

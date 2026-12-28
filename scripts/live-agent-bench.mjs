@@ -9,29 +9,24 @@ import { createManagedStreamDecoder, spawnManaged } from "#sandbox/spawn-managed
 import { killProcessTree } from "#sandbox/process-tree";
 import { resolveEquaxisAgentDir } from "#protocol/equaxis-paths";
 import { isRuntimeProfile } from "../src/runtime-profiles.mjs";
-import { LIVE_BENCH_CATEGORIES, LIVE_BENCH_TASKS, selectLiveBenchTasks } from "./live-bench-tasks.mjs";
+import {
+  addUsage,
+  collectPrefixStabilityTelemetry,
+  computeKvCacheHitRate,
+  createEmptyUsage,
+  normalizeUsageObject,
+  parsePiJsonStream,
+  roundNum,
+  toFiniteNumber
+} from "./live-bench-telemetry.mjs";
+import { LIVE_BENCH_ALL_CATEGORIES, selectLiveBenchTasks } from "./live-bench-tasks.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_EQUAXIS_ENTRY = path.join(__dirname, "equaxis.mjs");
 export const DEFAULT_LIVE_BENCH_TIMEOUT_MS = 180_000;
 export const DEFAULT_TOKEN_BLOAT_THRESHOLD = 1.35;
 export const DEFAULT_KV_CACHE_DROP_THRESHOLD = 0.15;
-
-const PI_JSON_EVENT_TYPES = new Set([
-  "session",
-  "agent_start",
-  "turn_start",
-  "message_start",
-  "message_update",
-  "message_end",
-  "tool_execution_start",
-  "tool_execution_update",
-  "tool_execution_end",
-  "turn_end",
-  "agent_end",
-  "agent_settled",
-  "error"
-]);
+export { collectPrefixStabilityTelemetry, computeKvCacheHitRate, parsePiJsonStream };
 
 const READ_ONLY_PROVIDER_CONFIG_FILES = Object.freeze([
   "auth.json",
@@ -40,171 +35,7 @@ const READ_ONLY_PROVIDER_CONFIG_FILES = Object.freeze([
   "magpie.json"
 ]);
 
-function roundNum(value, digits = 4) {
-  if (!Number.isFinite(value)) return 0;
-  return Number(value.toFixed(digits));
-}
-
-function toFiniteNumber(value) {
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? n : 0;
-}
-
-function createEmptyUsage() {
-  return {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheWriteTokens: 0,
-    totalTokens: 0,
-    costUsd: 0
-  };
-}
-
-function normalizeUsageObject(raw) {
-  if (!raw || typeof raw !== "object") return createEmptyUsage();
-  const inputTokens = toFiniteNumber(raw.inputTokens ?? raw.input ?? raw.prompt_tokens ?? 0);
-  const outputTokens = toFiniteNumber(raw.outputTokens ?? raw.output ?? raw.completion_tokens ?? 0);
-  const cacheReadTokens = toFiniteNumber(
-    raw.cacheReadTokens ?? raw.cacheRead ?? raw.cache_read_input_tokens ?? 0
-  );
-  const cacheWriteTokens = toFiniteNumber(
-    raw.cacheWriteTokens ?? raw.cacheWrite ?? raw.cacheCreationTokens ?? raw.cacheCreation ?? raw.cache_creation_input_tokens ?? 0
-  );
-  const explicitTotal = toFiniteNumber(raw.totalTokens ?? raw.total_tokens ?? 0);
-  const totalTokens = explicitTotal > 0 ? explicitTotal : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
-  const rawCost = typeof raw.cost === "object" && raw.cost !== null ? raw.cost.total : (raw.costUsd ?? raw.cost);
-  const costUsd = roundNum(toFiniteNumber(rawCost), 6);
-  return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, costUsd };
-}
-
-function addUsage(target, delta) {
-  target.inputTokens += delta.inputTokens;
-  target.outputTokens += delta.outputTokens;
-  target.cacheReadTokens += delta.cacheReadTokens;
-  target.cacheWriteTokens += delta.cacheWriteTokens;
-  target.totalTokens += delta.totalTokens;
-  target.costUsd = roundNum(target.costUsd + delta.costUsd, 6);
-}
-
-/**
- * 与 Equaxis 观测中心（trace-analysis.ts）同源计算 KV Prefix Cache 命中率：
- * `cacheReadTokens / (inputTokens + cacheReadTokens + cacheWriteTokens)`。
- * 无输入 Token 样本时返回 `null`。
- */
-export function computeKvCacheHitRate(usage) {
-  if (!usage || typeof usage !== "object") return null;
-  const input = toFiniteNumber(usage.inputTokens ?? usage.input ?? 0);
-  const cacheRead = toFiniteNumber(usage.cacheReadTokens ?? usage.cacheRead ?? 0);
-  const cacheWrite = toFiniteNumber(usage.cacheWriteTokens ?? usage.cacheWrite ?? usage.cacheCreationTokens ?? 0);
-  const promptPool = input + cacheRead + cacheWrite;
-  if (promptPool <= 0) return null;
-  return roundNum(Math.min(1, Math.max(0, cacheRead / promptPool)), 4);
-}
-
-function extractAssistantText(message) {
-  if (!message || typeof message !== "object") return "";
-  if (typeof message.content === "string") return message.content.trim();
-  if (!Array.isArray(message.content)) return "";
-  const parts = [];
-  for (const part of message.content) {
-    if (part && typeof part === "object" && part.type === "text" && typeof part.text === "string" && part.text.trim()) {
-      parts.push(part.text);
-    }
-  }
-  return parts.join("\n").trim();
-}
-
-/**
- * 解析 Pi/Equaxis `--mode json` 输出的 NDJSON 事件流，提取最终文本、Token 消耗、KV Cache 命中率、
- * 工具调用次数与终态错误信息。非 JSON 调试行安全跳过。
- *
- * @param {string} rawStdout
- */
-export function parsePiJsonStream(rawStdout) {
-  const usage = createEmptyUsage();
-  let isPiStream = false;
-  let sawMessageEndUsage = false;
-  let lastAssistantText = "";
-  let stopReason = null;
-  let errorMessage = null;
-  let toolCalls = 0;
-  let toolErrors = 0;
-  let turns = 0;
-
-  const lines = String(rawStdout ?? "").split(/\r?\n/);
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed[0] !== "{") continue;
-    let ev;
-    try {
-      ev = JSON.parse(trimmed);
-    } catch {
-      // catch-ok: 非 JSON 调试输出行不影响 Pi NDJSON 事件流解析
-      continue;
-    }
-    if (!ev || typeof ev !== "object" || typeof ev.type !== "string" || !PI_JSON_EVENT_TYPES.has(ev.type)) {
-      continue;
-    }
-    isPiStream = true;
-
-    if (ev.type === "turn_start") {
-      turns += 1;
-    } else if (ev.type === "tool_execution_start") {
-      toolCalls += 1;
-    } else if (ev.type === "tool_execution_end" && (ev.isError || ev.error)) {
-      toolErrors += 1;
-    } else if (ev.type === "error") {
-      const msg = String(ev.message ?? ev.error ?? "runtime error").trim();
-      if (msg) errorMessage = msg;
-    } else if (ev.type === "message_end" && ev.message?.role === "assistant") {
-      const msg = ev.message;
-      const text = extractAssistantText(msg);
-      if (text) lastAssistantText = text;
-      if (typeof msg.stopReason === "string" && msg.stopReason.trim()) {
-        stopReason = msg.stopReason.trim();
-      }
-      if (stopReason === "error" || stopReason === "aborted") {
-        errorMessage = String(msg.errorMessage ?? ev.errorMessage ?? stopReason).trim();
-      } else if (text) {
-        errorMessage = null;
-      }
-      if (msg.usage && typeof msg.usage === "object") {
-        sawMessageEndUsage = true;
-        addUsage(usage, normalizeUsageObject(msg.usage));
-      }
-    } else if (ev.type === "agent_end" && Array.isArray(ev.messages)) {
-      for (let i = ev.messages.length - 1; i >= 0; i -= 1) {
-        const msg = ev.messages[i];
-        if (msg?.role !== "assistant") continue;
-        const text = extractAssistantText(msg);
-        if (text && !lastAssistantText) lastAssistantText = text;
-        if (typeof msg.stopReason === "string" && msg.stopReason.trim()) {
-          stopReason = msg.stopReason.trim();
-        }
-        if (stopReason === "error" || stopReason === "aborted") {
-          errorMessage = String(msg.errorMessage ?? stopReason).trim();
-        }
-        if (!sawMessageEndUsage && msg.usage && typeof msg.usage === "object") {
-          addUsage(usage, normalizeUsageObject(msg.usage));
-        }
-        break;
-      }
-    }
-  }
-
-  return {
-    isPiStream,
-    transcript: isPiStream ? lastAssistantText : String(rawStdout ?? "").trim(),
-    stopReason,
-    errorMessage,
-    turns,
-    toolCalls,
-    toolErrors,
-    usage,
-    kvCacheHitRate: computeKvCacheHitRate(usage)
-  };
-}
+const READ_ONLY_HOST_BINARIES = Object.freeze(["fd", "fd.exe", "rg", "rg.exe", "busybox.exe", "busybox64u.exe"]);
 
 function copyReadOnlyProviderConfig(sourceEnv, isolatedAgentDir) {
   const hostAgentDir = resolveEquaxisAgentDir(undefined, sourceEnv);
@@ -221,6 +52,36 @@ function copyReadOnlyProviderConfig(sourceEnv, isolatedAgentDir) {
       // catch-ok: 可选只读凭据复制失败时不中断隔离环境启动，交由目标进程正常报错
     }
   }
+  // 将宿主已缓存的只读搜索二进制（fd/rg）硬链接到隔离 agent/bin，避免隔离沙箱重复触发 find/grep 缺二进制报错或外网下载超时
+  const hostBinDir = path.join(hostAgentDir, "bin");
+  if (fs.existsSync(hostBinDir)) {
+    const isolatedBinDir = path.join(isolatedAgentDir, "bin");
+    fs.mkdirSync(isolatedBinDir, { recursive: true });
+    for (const binName of READ_ONLY_HOST_BINARIES) {
+      const src = path.join(hostBinDir, binName);
+      const dst = path.join(isolatedBinDir, binName);
+      try {
+        if (!fs.existsSync(src) || !fs.statSync(src).isFile()) continue;
+        try {
+          fs.linkSync(src, dst);
+        } catch {
+          // catch-ok: 跨卷硬链接不可用时安全回退只读复制
+          fs.copyFileSync(src, dst);
+        }
+      } catch {
+        // catch-ok: 可选搜索工具二进制同步失败时不阻断基准运行
+      }
+    }
+  }
+}
+
+function applySkillsFixture(isolatedHome, skillsFixture) {
+  if (!skillsFixture || typeof skillsFixture !== "object") return;
+  for (const [relPath, content] of Object.entries(skillsFixture)) {
+    const absPath = path.join(isolatedHome, relPath);
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    fs.writeFileSync(absPath, String(content ?? ""), "utf8");
+  }
 }
 
 async function runLiveEquaxisProcess({
@@ -228,6 +89,7 @@ async function runLiveEquaxisProcess({
   profile,
   provider,
   model,
+  thinking,
   prompt,
   workDir,
   isolatedHome,
@@ -236,7 +98,11 @@ async function runLiveEquaxisProcess({
   inheritProviderConfig
 }) {
   const isolatedAgentDir = path.join(isolatedHome, ".equaxis", "agent");
+  const isolatedAppData = path.join(isolatedHome, "AppData", "Roaming");
+  const isolatedLocalAppData = path.join(isolatedHome, "AppData", "Local");
   fs.mkdirSync(isolatedAgentDir, { recursive: true });
+  fs.mkdirSync(isolatedAppData, { recursive: true });
+  fs.mkdirSync(isolatedLocalAppData, { recursive: true });
   if (inheritProviderConfig) {
     copyReadOnlyProviderConfig(baseEnv, isolatedAgentDir);
   }
@@ -251,10 +117,20 @@ async function runLiveEquaxisProcess({
   ];
   if (provider) childArgs.push("--provider", String(provider));
   if (model) childArgs.push("--model", String(model));
+  if (thinking) childArgs.push("--thinking", String(thinking));
   childArgs.push("--prompt", String(prompt));
+
+  const parsedHome = path.parse(path.resolve(isolatedHome));
+  const winDrive = /^[A-Za-z]:/.test(parsedHome.root) ? parsedHome.root.slice(0, 2) : undefined;
+  const winHomePath = winDrive ? path.resolve(isolatedHome).slice(2) : undefined;
 
   const childEnv = {
     ...baseEnv,
+    HOME: isolatedHome,
+    USERPROFILE: isolatedHome,
+    ...(winDrive ? { HOMEDRIVE: winDrive, HOMEPATH: winHomePath } : {}),
+    APPDATA: isolatedAppData,
+    LOCALAPPDATA: isolatedLocalAppData,
     EQUAXIS_HOME: isolatedHome,
     EQUAXIS_E2E_HOME: isolatedHome,
     EQUAXIS_AGENT_DIR: isolatedAgentDir,
@@ -329,6 +205,45 @@ async function runLiveEquaxisProcess({
   });
 }
 
+function inferTaskSuite(item) {
+  if (typeof item?.suite === "string" && item.suite.trim()) return item.suite.trim();
+  return item?.category === "behavior_prompt" ? "behavior10" : "core30";
+}
+
+function summarizePrefixStability(results) {
+  let totalSamples = 0;
+  let warmSamples = 0;
+  const avgRatios = [];
+  const minRatios = [];
+  let stableTasks = 0;
+  let multiTurnTasks = 0;
+  for (const item of results) {
+    const ps = item?.prefixStability;
+    if (!ps || typeof ps !== "object") continue;
+    totalSamples += toFiniteNumber(ps.samples);
+    warmSamples += toFiniteNumber(ps.warmSamples);
+    if (typeof ps.avgStableRatio === "number" && Number.isFinite(ps.avgStableRatio)) {
+      avgRatios.push(ps.avgStableRatio);
+    }
+    if (typeof ps.minStableRatio === "number" && Number.isFinite(ps.minStableRatio)) {
+      minRatios.push(ps.minStableRatio);
+    }
+    if (ps.byteStableAcrossTurns !== null && ps.byteStableAcrossTurns !== undefined) {
+      multiTurnTasks += 1;
+      if (ps.byteStableAcrossTurns === true) stableTasks += 1;
+    }
+  }
+  if (totalSamples === 0) return null;
+  return {
+    samples: totalSamples,
+    warmSamples,
+    avgStableRatio: avgRatios.length > 0 ? roundNum(avgRatios.reduce((s, v) => s + v, 0) / avgRatios.length, 4) : null,
+    minStableRatio: minRatios.length > 0 ? roundNum(Math.min(...minRatios), 4) : null,
+    multiTurnTasks,
+    byteStableMultiTurnTasks: stableTasks
+  };
+}
+
 function summarizeTaskResults(results) {
   const totalTasks = results.length;
   const passedTasks = results.filter((r) => r.passed).length;
@@ -343,7 +258,7 @@ function summarizeTaskResults(results) {
   let solvedPassedCount = 0;
 
   const byCategory = {};
-  for (const cat of LIVE_BENCH_CATEGORIES) {
+  for (const cat of LIVE_BENCH_ALL_CATEGORIES) {
     byCategory[cat] = {
       totalTasks: 0,
       passedTasks: 0,
@@ -354,8 +269,11 @@ function summarizeTaskResults(results) {
     };
   }
 
+  const suiteBuckets = new Map();
+
   for (const item of results) {
-    addUsage(usage, normalizeUsageObject(item.usage));
+    const normUsage = normalizeUsageObject(item.usage);
+    addUsage(usage, normUsage);
     totalToolCalls += toFiniteNumber(item.toolCalls);
     totalToolErrors += toFiniteNumber(item.toolErrors);
     if (item.unsolvedCheck?.passed === true) unsolvedPassedCount += 1;
@@ -377,7 +295,11 @@ function summarizeTaskResults(results) {
     if (item.passed) bucket.passedTasks += 1;
     bucket.avgScore += Number.isFinite(item.score) ? item.score : 0;
     bucket.totalDurationMs = roundNum(bucket.totalDurationMs + toFiniteNumber(item.durationMs), 2);
-    bucket.totalTokens += normalizeUsageObject(item.usage).totalTokens;
+    bucket.totalTokens += normUsage.totalTokens;
+
+    const suite = inferTaskSuite(item);
+    if (!suiteBuckets.has(suite)) suiteBuckets.set(suite, []);
+    suiteBuckets.get(suite).push(item);
   }
 
   for (const [cat, bucket] of Object.entries(byCategory)) {
@@ -387,6 +309,37 @@ function summarizeTaskResults(results) {
     }
     bucket.passRate = roundNum(bucket.passedTasks / bucket.totalTasks, 4);
     bucket.avgScore = roundNum(bucket.avgScore / bucket.totalTasks, 4);
+  }
+
+  const bySuite = {};
+  for (const [suiteName, suiteItems] of suiteBuckets.entries()) {
+    const sUsage = createEmptyUsage();
+    let sToolCalls = 0;
+    let sToolErrors = 0;
+    let sPassed = 0;
+    let sScore = 0;
+    let sDuration = 0;
+    for (const item of suiteItems) {
+      addUsage(sUsage, normalizeUsageObject(item.usage));
+      sToolCalls += toFiniteNumber(item.toolCalls);
+      sToolErrors += toFiniteNumber(item.toolErrors);
+      if (item.passed) sPassed += 1;
+      sScore += Number.isFinite(item.score) ? item.score : 0;
+      sDuration = roundNum(sDuration + toFiniteNumber(item.durationMs), 2);
+    }
+    bySuite[suiteName] = {
+      totalTasks: suiteItems.length,
+      passedTasks: sPassed,
+      passRate: suiteItems.length > 0 ? roundNum(sPassed / suiteItems.length, 4) : 0,
+      avgScore: suiteItems.length > 0 ? roundNum(sScore / suiteItems.length, 4) : 0,
+      totalDurationMs: sDuration,
+      toolCalls: sToolCalls,
+      toolErrors: sToolErrors,
+      usage: sUsage,
+      totalTokens: sUsage.totalTokens,
+      kvCacheHitRate: computeKvCacheHitRate(sUsage),
+      prefixStability: summarizePrefixStability(suiteItems)
+    };
   }
 
   return {
@@ -404,7 +357,9 @@ function summarizeTaskResults(results) {
     toolErrors: totalToolErrors,
     usage,
     kvCacheHitRate: computeKvCacheHitRate(usage),
-    byCategory
+    prefixStability: summarizePrefixStability(results),
+    byCategory,
+    bySuite
   };
 }
 
@@ -428,10 +383,14 @@ function normalizeVerifyOutput(raw) {
  *
  * @param {{
  *   tasks?: readonly any[];
+ *   suite?: "core30" | "behavior10" | "all40";
  *   profile?: "raw" | "minimal" | "full";
+ *   label?: string;
  *   mode?: "dry-run" | "live";
  *   provider?: string;
  *   model?: string;
+ *   thinking?: string;
+ *   skillsFixture?: Record<string, string>;
  *   limit?: number;
  *   categories?: string[] | string;
  *   ids?: string[] | string;
@@ -445,11 +404,15 @@ function normalizeVerifyOutput(raw) {
  * }} [options]
  */
 export async function runLiveAgentBench({
-  tasks = LIVE_BENCH_TASKS,
+  tasks,
+  suite = "core30",
   profile = "full",
+  label,
   mode = "dry-run",
   provider,
   model,
+  thinking,
+  skillsFixture,
   limit,
   categories,
   ids,
@@ -472,7 +435,7 @@ export async function runLiveAgentBench({
     throw new Error(`Invalid timeoutMs "${String(timeoutMs)}" (expected positive number)`);
   }
 
-  const selectedTasks = selectLiveBenchTasks({ tasks, categories, ids, limit });
+  const selectedTasks = selectLiveBenchTasks({ tasks, suite, categories, ids, limit });
   if (selectedTasks.length === 0) {
     throw new Error("No live-bench tasks matched the requested filters");
   }
@@ -490,25 +453,35 @@ export async function runLiveAgentBench({
       const taskWorkDir = path.join(runRoot, "work", safeId);
       const isolatedHome = path.join(runRoot, "home", safeId);
       fs.mkdirSync(taskWorkDir, { recursive: true });
+      fs.mkdirSync(isolatedHome, { recursive: true });
+      const taskSuite = inferTaskSuite(task);
 
       let entry;
       try {
+        applySkillsFixture(isolatedHome, skillsFixture);
+        await task.setupHome?.(isolatedHome);
         await task.setup(taskWorkDir);
 
         if (mode === "dry-run") {
-          const unsolvedRaw = await task.verify(taskWorkDir, "");
+          const emptyCtx = { toolTrace: [], toolCounts: {}, usedTools: [], toolCalls: 0, toolErrors: 0, turns: 0, prefixStability: null };
+          const unsolvedRaw = await task.verify(taskWorkDir, "", emptyCtx);
           const unsolvedCheck = normalizeVerifyOutput(unsolvedRaw);
-          const solveRet = await task.referenceSolve(taskWorkDir);
+          const solveRet = await task.referenceSolve(taskWorkDir, isolatedHome);
           const solveTranscript =
             typeof solveRet === "string"
               ? solveRet
               : (typeof solveRet?.transcript === "string" ? solveRet.transcript : "");
-          const solvedRaw = await task.verify(taskWorkDir, solveTranscript);
+          const solveRunContext =
+            solveRet && typeof solveRet === "object" && solveRet.runContext
+              ? solveRet.runContext
+              : emptyCtx;
+          const solvedRaw = await task.verify(taskWorkDir, solveTranscript, solveRunContext);
           const solvedCheck = normalizeVerifyOutput(solvedRaw);
           const dualSideOk = !unsolvedCheck.passed && solvedCheck.passed;
 
           entry = {
             id: task.id,
+            suite: taskSuite,
             category: task.category,
             title: task.title,
             passed: dualSideOk,
@@ -521,8 +494,11 @@ export async function runLiveAgentBench({
             solvedCheck,
             usage: createEmptyUsage(),
             kvCacheHitRate: null,
+            prefixStability: solveRunContext?.prefixStability ?? null,
             toolCalls: 0,
             toolErrors: 0,
+            toolTrace: [],
+            usedTools: [],
             error: !dualSideOk
               ? (unsolvedCheck.passed
                   ? `False-green fixture: unsolved workspace unexpectedly passed (${unsolvedCheck.details})`
@@ -530,53 +506,118 @@ export async function runLiveAgentBench({
               : null
           };
         } else {
-          fs.mkdirSync(isolatedHome, { recursive: true });
-          const execRes = await runLiveEquaxisProcess({
-            equaxisEntry: path.resolve(String(equaxisEntry)),
-            profile,
-            provider,
-            model,
-            prompt: task.prompt,
-            workDir: taskWorkDir,
-            isolatedHome,
-            timeoutMs: resolvedTimeoutMs,
-            baseEnv: env,
-            inheritProviderConfig
-          });
-          const parsed = parsePiJsonStream(execRes.stdout);
-          const verified = normalizeVerifyOutput(await task.verify(taskWorkDir, parsed.transcript));
-          const runtimeError = execRes.timedOut
-            ? `Task timed out after ${resolvedTimeoutMs}ms`
-            : execRes.spawnError
-              ? `Spawn failed: ${execRes.spawnError}`
-              : parsed.errorMessage
-                ? parsed.errorMessage
-                : execRes.exitCode !== 0
-                  ? `Process exited with code ${execRes.exitCode}${execRes.stderr.trim() ? `: ${execRes.stderr.trim().slice(0, 240)}` : ""}`
-                  : null;
+          const promptList =
+            Array.isArray(task.prompts) && task.prompts.length > 0
+              ? task.prompts
+              : [task.prompt];
+          const combinedUsage = createEmptyUsage();
+          const combinedToolTrace = [];
+          const combinedToolCounts = {};
+          const combinedUsedTools = [];
+          const combinedUsedSet = new Set();
+          const transcripts = [];
+          let combinedTurns = 0;
+          let combinedToolCalls = 0;
+          let combinedToolErrors = 0;
+          let lastStopReason = null;
+          let lastExitCode = 0;
+          let anyTimedOut = false;
+          let firstSpawnError = null;
+          let lastRuntimeError = null;
+
+          for (let stepIdx = 0; stepIdx < promptList.length; stepIdx += 1) {
+            const stepPrompt = promptList[stepIdx];
+            const execRes = await runLiveEquaxisProcess({
+              equaxisEntry: path.resolve(String(equaxisEntry)),
+              profile,
+              provider,
+              model,
+              thinking,
+              prompt: stepPrompt,
+              workDir: taskWorkDir,
+              isolatedHome,
+              timeoutMs: resolvedTimeoutMs,
+              baseEnv: env,
+              inheritProviderConfig
+            });
+            const parsed = parsePiJsonStream(execRes.stdout);
+            addUsage(combinedUsage, parsed.usage);
+            combinedTurns += parsed.turns;
+            combinedToolCalls += parsed.toolCalls;
+            combinedToolErrors += parsed.toolErrors;
+            for (const rec of parsed.toolTrace) {
+              combinedToolTrace.push(promptList.length > 1 ? { ...rec, promptStep: stepIdx + 1 } : rec);
+            }
+            for (const [tName, count] of Object.entries(parsed.toolCounts)) {
+              combinedToolCounts[tName] = (combinedToolCounts[tName] ?? 0) + count;
+            }
+            for (const tName of parsed.usedTools) {
+              if (!combinedUsedSet.has(tName)) {
+                combinedUsedSet.add(tName);
+                combinedUsedTools.push(tName);
+              }
+            }
+            if (parsed.transcript) transcripts.push(parsed.transcript);
+            if (parsed.stopReason) lastStopReason = parsed.stopReason;
+            lastExitCode = execRes.exitCode;
+            if (execRes.timedOut) anyTimedOut = true;
+            if (execRes.spawnError && !firstSpawnError) firstSpawnError = execRes.spawnError;
+
+            const stepError = execRes.timedOut
+              ? `Task timed out after ${resolvedTimeoutMs}ms`
+              : execRes.spawnError
+                ? `Spawn failed: ${execRes.spawnError}`
+                : parsed.errorMessage
+                  ? parsed.errorMessage
+                  : execRes.exitCode !== 0
+                    ? `Process exited with code ${execRes.exitCode}${execRes.stderr.trim() ? `: ${execRes.stderr.trim().slice(0, 240)}` : ""}`
+                    : null;
+            if (stepError) {
+              lastRuntimeError = stepError;
+              if (execRes.timedOut || execRes.spawnError) break;
+            }
+          }
+
+          const finalTranscript = transcripts.join("\n\n");
+          const prefixStability = collectPrefixStabilityTelemetry(taskWorkDir, isolatedHome);
+          const runContext = {
+            toolTrace: combinedToolTrace,
+            toolCounts: combinedToolCounts,
+            usedTools: combinedUsedTools,
+            toolCalls: combinedToolCalls,
+            toolErrors: combinedToolErrors,
+            turns: combinedTurns,
+            prefixStability
+          };
+          const verified = normalizeVerifyOutput(await task.verify(taskWorkDir, finalTranscript, runContext));
 
           entry = {
             id: task.id,
+            suite: taskSuite,
             category: task.category,
             title: task.title,
-            passed: verified.passed && !execRes.timedOut && !execRes.spawnError,
-            score: execRes.timedOut || execRes.spawnError ? 0 : verified.score,
+            passed: verified.passed && !anyTimedOut && !firstSpawnError,
+            score: anyTimedOut || firstSpawnError ? 0 : verified.score,
             durationMs: roundNum(performance.now() - taskStart, 2),
-            exitCode: execRes.exitCode,
-            timedOut: execRes.timedOut,
-            stopReason: parsed.stopReason,
+            exitCode: lastExitCode,
+            timedOut: anyTimedOut,
+            stopReason: lastStopReason,
             verify: verified,
-            usage: parsed.usage,
-            kvCacheHitRate: parsed.kvCacheHitRate,
-            turns: parsed.turns,
-            toolCalls: parsed.toolCalls,
-            toolErrors: parsed.toolErrors,
-            error: runtimeError
+            usage: combinedUsage,
+            kvCacheHitRate: computeKvCacheHitRate(combinedUsage),
+            prefixStability,
+            turns: combinedTurns,
+            toolCalls: combinedToolCalls,
+            toolErrors: combinedToolErrors,
+            usedTools: combinedUsedTools,
+            toolTrace: combinedToolTrace,
+            error: lastRuntimeError
           };
         }
       } catch (err) {
         entry = {
           id: task.id,
+          suite: taskSuite,
           category: task.category,
           title: task.title,
           passed: false,
@@ -584,8 +625,11 @@ export async function runLiveAgentBench({
           durationMs: roundNum(performance.now() - taskStart, 2),
           usage: createEmptyUsage(),
           kvCacheHitRate: null,
+          prefixStability: null,
           toolCalls: 0,
           toolErrors: 0,
+          usedTools: [],
+          toolTrace: [],
           error: err instanceof Error ? err.message : String(err)
         };
       }
@@ -603,9 +647,13 @@ export async function runLiveAgentBench({
     return {
       benchmarkKind: "live-agent-e2e",
       mode,
+      suite,
       profile,
+      label: label ? String(label) : profile,
+      equaxisEntry: path.resolve(String(equaxisEntry)),
       provider: provider ?? null,
       model: model ?? null,
+      thinking: thinking ?? null,
       ok,
       generatedAt: new Date().toISOString(),
       durationMs: roundNum(performance.now() - benchStart, 2),
@@ -643,6 +691,7 @@ function normalizeRunMetrics(run) {
 
   return {
     profile: String(run.profile ?? "unknown"),
+    label: String(run.label ?? run.profile ?? "unknown"),
     mode: String(run.mode ?? "live"),
     totalTasks,
     passedTasks,
@@ -650,11 +699,19 @@ function normalizeRunMetrics(run) {
     avgScore,
     totalDurationMs,
     avgDurationMs: totalTasks > 0 ? roundNum(totalDurationMs / totalTasks, 2) : 0,
+    toolCalls: Number.isFinite(Number(summary.toolCalls)) ? Number(summary.toolCalls) : derived.toolCalls,
+    toolErrors: Number.isFinite(Number(summary.toolErrors)) ? Number(summary.toolErrors) : derived.toolErrors,
     usage,
+    inputTokens: usage.inputTokens,
+    cacheReadTokens: usage.cacheReadTokens,
+    outputTokens: usage.outputTokens,
     totalTokens: usage.totalTokens,
     costUsd: usage.costUsd,
+    costPerPassedTaskUsd: passedTasks > 0 ? roundNum(usage.costUsd / passedTasks, 6) : null,
     kvCacheHitRate,
+    prefixStability: summary.prefixStability ?? derived.prefixStability,
     byCategory: summary.byCategory ?? derived.byCategory,
+    bySuite: summary.bySuite ?? derived.bySuite,
     tasks
   };
 }
@@ -700,16 +757,29 @@ export function compareLiveBenchRuns(
     else if (b.passed && c.passed) unchangedPass.push(id);
     else unchangedFail.push(id);
 
-    const bTok = normalizeUsageObject(b.usage).totalTokens;
-    const cTok = normalizeUsageObject(c.usage).totalTokens;
+    const bUsage = normalizeUsageObject(b.usage);
+    const cUsage = normalizeUsageObject(c.usage);
+    const bTok = bUsage.totalTokens;
+    const cTok = cUsage.totalTokens;
+    const bDur = toFiniteNumber(b.durationMs);
+    const cDur = toFiniteNumber(c.durationMs);
+    const durationDeltaMs = roundNum(cDur - bDur, 2);
+    const durationRatio = bDur > 0 ? roundNum(cDur / bDur, 4) : null;
+    const tokenRatio = bTok > 0 ? roundNum(cTok / bTok, 4) : (cTok > 0 ? null : 1);
     perTask.push({
       id,
+      suite: inferTaskSuite(c) ?? inferTaskSuite(b),
       category: c.category ?? b.category ?? "unknown",
       baselinePassed: Boolean(b.passed),
       candidatePassed: Boolean(c.passed),
-      durationDeltaMs: roundNum(toFiniteNumber(c.durationMs) - toFiniteNumber(b.durationMs), 2),
+      durationDeltaMs,
+      durationRatio,
+      toolCallsDelta: toFiniteNumber(c.toolCalls) - toFiniteNumber(b.toolCalls),
+      inputTokensDelta: cUsage.inputTokens - bUsage.inputTokens,
+      cacheReadTokensDelta: cUsage.cacheReadTokens - bUsage.cacheReadTokens,
+      outputTokensDelta: cUsage.outputTokens - bUsage.outputTokens,
       tokenDelta: cTok - bTok,
-      tokenRatio: bTok > 0 ? roundNum(cTok / bTok, 4) : (cTok > 0 ? null : 1)
+      tokenRatio
     });
   }
 
@@ -718,6 +788,9 @@ export function compareLiveBenchRuns(
   const avgScoreDelta = roundNum(cand.avgScore - base.avgScore, 4);
   const durationDeltaMs = roundNum(cand.totalDurationMs - base.totalDurationMs, 2);
   const durationRatio = base.totalDurationMs > 0 ? roundNum(cand.totalDurationMs / base.totalDurationMs, 4) : null;
+  const inputTokensDelta = cand.inputTokens - base.inputTokens;
+  const cacheReadTokensDelta = cand.cacheReadTokens - base.cacheReadTokens;
+  const outputTokensDelta = cand.outputTokens - base.outputTokens;
   const tokenDelta = cand.totalTokens - base.totalTokens;
   const tokenRatio =
     base.totalTokens > 0
@@ -727,22 +800,63 @@ export function compareLiveBenchRuns(
     base.totalTokens > 0 ? roundNum(((cand.totalTokens - base.totalTokens) / base.totalTokens) * 100, 2) : null;
   const costDeltaUsd = roundNum(cand.costUsd - base.costUsd, 6);
   const costRatio = base.costUsd > 0 ? roundNum(cand.costUsd / base.costUsd, 4) : null;
+  const costPerPassedTaskDeltaUsd =
+    base.costPerPassedTaskUsd !== null && cand.costPerPassedTaskUsd !== null
+      ? roundNum(cand.costPerPassedTaskUsd - base.costPerPassedTaskUsd, 6)
+      : null;
   const kvCacheHitRateDelta =
     base.kvCacheHitRate !== null && cand.kvCacheHitRate !== null
       ? roundNum(cand.kvCacheHitRate - base.kvCacheHitRate, 4)
       : null;
 
   const byCategory = {};
+  const categoryEfficiencyRegressions = [];
   const cats = new Set([...Object.keys(base.byCategory ?? {}), ...Object.keys(cand.byCategory ?? {})]);
   for (const cat of cats) {
-    const bc = base.byCategory?.[cat] ?? { totalTasks: 0, passedTasks: 0, passRate: 0, totalTokens: 0 };
-    const cc = cand.byCategory?.[cat] ?? { totalTasks: 0, passedTasks: 0, passRate: 0, totalTokens: 0 };
+    const bc = base.byCategory?.[cat] ?? { totalTasks: 0, passedTasks: 0, passRate: 0, totalDurationMs: 0, totalTokens: 0 };
+    const cc = cand.byCategory?.[cat] ?? { totalTasks: 0, passedTasks: 0, passRate: 0, totalDurationMs: 0, totalTokens: 0 };
+    const cDurDelta = roundNum(toFiniteNumber(cc.totalDurationMs) - toFiniteNumber(bc.totalDurationMs), 2);
+    const cDurRatio = toFiniteNumber(bc.totalDurationMs) > 0 ? roundNum(toFiniteNumber(cc.totalDurationMs) / toFiniteNumber(bc.totalDurationMs), 4) : null;
+    const cTokDelta = cc.totalTokens - bc.totalTokens;
+    const cTokRatio = bc.totalTokens > 0 ? roundNum(cc.totalTokens / bc.totalTokens, 4) : null;
     byCategory[cat] = {
       baselinePassRate: bc.passRate,
       candidatePassRate: cc.passRate,
       passRateDelta: roundNum(cc.passRate - bc.passRate, 4),
-      tokenDelta: cc.totalTokens - bc.totalTokens,
-      tokenRatio: bc.totalTokens > 0 ? roundNum(cc.totalTokens / bc.totalTokens, 4) : null
+      durationDeltaMs: cDurDelta,
+      durationRatio: cDurRatio,
+      tokenDelta: cTokDelta,
+      tokenRatio: cTokRatio
+    };
+    if ((cTokRatio !== null && cTokRatio >= 1.1) || (cDurRatio !== null && cDurRatio >= 1.1)) {
+      categoryEfficiencyRegressions.push({ category: cat, durationDeltaMs: cDurDelta, durationRatio: cDurRatio, tokenDelta: cTokDelta, tokenRatio: cTokRatio });
+    }
+  }
+  const taskEfficiencyRegressions = perTask
+    .filter((t) => (t.tokenRatio !== null && t.tokenRatio >= 1.35 && t.tokenDelta >= 3000) || (t.durationRatio !== null && t.durationRatio >= 1.35 && t.durationDeltaMs >= 3000))
+    .map((t) => ({ id: t.id, category: t.category, durationDeltaMs: t.durationDeltaMs, durationRatio: t.durationRatio, tokenDelta: t.tokenDelta, tokenRatio: t.tokenRatio, toolCallsDelta: t.toolCallsDelta }));
+  const efficiencyRegressions = { byCategory: categoryEfficiencyRegressions, perTask: taskEfficiencyRegressions };
+
+  const bySuite = {};
+  const suites = new Set([...Object.keys(base.bySuite ?? {}), ...Object.keys(cand.bySuite ?? {})]);
+  for (const sName of suites) {
+    const bs = base.bySuite?.[sName] ?? { totalTasks: 0, passedTasks: 0, passRate: 0, avgScore: 0, totalDurationMs: 0, totalTokens: 0, toolCalls: 0, kvCacheHitRate: null, prefixStability: null };
+    const cs = cand.bySuite?.[sName] ?? { totalTasks: 0, passedTasks: 0, passRate: 0, avgScore: 0, totalDurationMs: 0, totalTokens: 0, toolCalls: 0, kvCacheHitRate: null, prefixStability: null };
+    bySuite[sName] = {
+      totalTasks: cs.totalTasks || bs.totalTasks,
+      baselinePassed: bs.passedTasks,
+      candidatePassed: cs.passedTasks,
+      baselinePassRate: bs.passRate,
+      candidatePassRate: cs.passRate,
+      passRateDelta: roundNum(cs.passRate - bs.passRate, 4),
+      avgScoreDelta: roundNum((cs.avgScore ?? 0) - (bs.avgScore ?? 0), 4),
+      durationDeltaMs: roundNum((cs.totalDurationMs ?? 0) - (bs.totalDurationMs ?? 0), 2),
+      tokenDelta: (cs.totalTokens ?? 0) - (bs.totalTokens ?? 0),
+      tokenRatio: bs.totalTokens > 0 ? roundNum((cs.totalTokens ?? 0) / bs.totalTokens, 4) : null,
+      baselineKvCacheHitRate: bs.kvCacheHitRate ?? null,
+      candidateKvCacheHitRate: cs.kvCacheHitRate ?? null,
+      baselinePrefixStability: bs.prefixStability ?? null,
+      candidatePrefixStability: cs.prefixStability ?? null
     };
   }
 
@@ -756,7 +870,7 @@ export function compareLiveBenchRuns(
       candidate: cand.passRate,
       delta: passRateDelta,
       message:
-        `Negative optimization: candidate "${cand.profile}" pass rate dropped vs "${base.profile}" ` +
+        `Negative optimization: candidate "${cand.label}" pass rate dropped vs "${base.label}" ` +
         `(${(base.passRate * 100).toFixed(1)}% -> ${(cand.passRate * 100).toFixed(1)}%, ${(passRateDelta * 100).toFixed(1)}pp).`
     });
   }
@@ -772,7 +886,7 @@ export function compareLiveBenchRuns(
       ratio: tokenRatio,
       threshold: maxTokenOverheadRatio,
       message:
-        `Negative optimization: candidate "${cand.profile}" increased total tokens by +${tokenOverheadPct}% ` +
+        `Negative optimization: candidate "${cand.label}" increased total tokens by +${tokenOverheadPct}% ` +
         `(${tokenRatio}x > ${thresholdPct}% threshold) with no pass-rate gain (${(passRateDelta * 100).toFixed(1)}pp).`
     });
   }
@@ -786,7 +900,7 @@ export function compareLiveBenchRuns(
       candidate: cand.passedTasks,
       regressedTasks: regressed,
       message:
-        `Candidate "${cand.profile}" regressed ${regressed.length} task(s) that passed under "${base.profile}": ${regressed.join(", ")}.`
+        `Candidate "${cand.label}" regressed ${regressed.length} task(s) that passed under "${base.label}": ${regressed.join(", ")}.`
     });
   }
 
@@ -799,7 +913,7 @@ export function compareLiveBenchRuns(
       candidate: cand.kvCacheHitRate,
       delta: kvCacheHitRateDelta,
       message:
-        `Candidate "${cand.profile}" degraded KV Cache hit rate by ${(kvCacheHitRateDelta * 100).toFixed(1)}pp ` +
+        `Candidate "${cand.label}" degraded KV Cache hit rate by ${(kvCacheHitRateDelta * 100).toFixed(1)}pp ` +
         `(${(base.kvCacheHitRate * 100).toFixed(1)}% -> ${(cand.kvCacheHitRate * 100).toFixed(1)}%) without pass-rate gain.`
     });
   }
@@ -818,30 +932,48 @@ export function compareLiveBenchRuns(
     benchmarkKind: "live-agent-ab-comparison",
     baselineProfile: base.profile,
     candidateProfile: cand.profile,
+    baselineLabel: base.label,
+    candidateLabel: cand.label,
     verdict,
     hasNegativeOptimization,
     negativeOptimizationWarnings,
     baseline: {
       profile: base.profile,
+      label: base.label,
       totalTasks: base.totalTasks,
       passedTasks: base.passedTasks,
       passRate: base.passRate,
       avgScore: base.avgScore,
       totalDurationMs: base.totalDurationMs,
+      toolCalls: base.toolCalls,
+      toolErrors: base.toolErrors,
+      inputTokens: base.inputTokens,
+      cacheReadTokens: base.cacheReadTokens,
+      outputTokens: base.outputTokens,
       totalTokens: base.totalTokens,
       costUsd: base.costUsd,
-      kvCacheHitRate: base.kvCacheHitRate
+      costPerPassedTaskUsd: base.costPerPassedTaskUsd,
+      kvCacheHitRate: base.kvCacheHitRate,
+      prefixStability: base.prefixStability
     },
     candidate: {
       profile: cand.profile,
+      label: cand.label,
       totalTasks: cand.totalTasks,
       passedTasks: cand.passedTasks,
       passRate: cand.passRate,
       avgScore: cand.avgScore,
       totalDurationMs: cand.totalDurationMs,
+      toolCalls: cand.toolCalls,
+      toolErrors: cand.toolErrors,
+      inputTokens: cand.inputTokens,
+      cacheReadTokens: cand.cacheReadTokens,
+      outputTokens: cand.outputTokens,
       totalTokens: cand.totalTokens,
       costUsd: cand.costUsd,
-      kvCacheHitRate: cand.kvCacheHitRate
+      costPerPassedTaskUsd: cand.costPerPassedTaskUsd,
+      kvCacheHitRate: cand.kvCacheHitRate,
+      prefixStability: cand.prefixStability
     },
     deltas: {
       passedTasksDelta,
@@ -849,13 +981,19 @@ export function compareLiveBenchRuns(
       avgScoreDelta,
       durationDeltaMs,
       durationRatio,
+      toolCallsDelta: cand.toolCalls - base.toolCalls,
+      inputTokensDelta,
+      cacheReadTokensDelta,
+      outputTokensDelta,
       tokenDelta,
       tokenRatio,
       tokenOverheadPct,
       costDeltaUsd,
       costRatio,
+      costPerPassedTaskDeltaUsd,
       kvCacheHitRateDelta
     },
+    efficiencyRegressions,
     taskDiffs: {
       matchedCount: perTask.length,
       improved,
@@ -866,6 +1004,7 @@ export function compareLiveBenchRuns(
       onlyInCandidate,
       perTask
     },
+    bySuite,
     byCategory
   };
 }
@@ -893,15 +1032,42 @@ export function formatLiveBenchReport(report) {
     const b = report.baseline;
     const c = report.candidate;
     const d = report.deltas;
+    const baseName = b.label ?? b.profile;
+    const candName = c.label ?? c.profile;
+    const fmtPrefix = (ps) =>
+      ps && ps.avgStableRatio !== null && ps.avgStableRatio !== undefined
+        ? `${fmtPct(ps.avgStableRatio)} (min ${fmtPct(ps.minStableRatio)}, warm=${ps.warmSamples})`
+        : "n/a";
     const lines = [
-      `Equaxis Live Agent A/B Comparison (${b.profile} -> ${c.profile}) — Verdict: ${String(report.verdict).toUpperCase()}`,
-      `  Pass Rate : ${b.passedTasks}/${b.totalTasks} (${fmtPct(b.passRate)}) -> ${c.passedTasks}/${c.totalTasks} (${fmtPct(c.passRate)}) [${fmtSignedPct(d.passRateDelta)}]`,
-      `  Duration  : ${b.totalDurationMs} ms -> ${c.totalDurationMs} ms (${d.durationDeltaMs >= 0 ? "+" : ""}${d.durationDeltaMs} ms, ${d.durationRatio ?? "n/a"}x)`,
-      `  Tokens    : ${b.totalTokens} -> ${c.totalTokens} (${d.tokenDelta >= 0 ? "+" : ""}${d.tokenDelta}, ${d.tokenRatio ?? "n/a"}x${d.tokenOverheadPct !== null ? ` / ${d.tokenOverheadPct >= 0 ? "+" : ""}${d.tokenOverheadPct}%` : ""})`,
-      `  KV Cache  : ${fmtPct(b.kvCacheHitRate)} -> ${fmtPct(c.kvCacheHitRate)} (${fmtSignedPct(d.kvCacheHitRateDelta)})`,
-      `  Cost USD  : $${b.costUsd.toFixed(4)} -> $${c.costUsd.toFixed(4)} (${d.costDeltaUsd >= 0 ? "+" : ""}$${d.costDeltaUsd.toFixed(4)})`,
-      `  Task Diff : improved=${report.taskDiffs.improved.length}, regressed=${report.taskDiffs.regressed.length}, samePass=${report.taskDiffs.unchangedPass.length}, sameFail=${report.taskDiffs.unchangedFail.length}`
+      `Equaxis Live Agent A/B Comparison (${baseName} -> ${candName}) — Verdict: ${String(report.verdict).toUpperCase()}`,
+      `  Pass Rate       : ${b.passedTasks}/${b.totalTasks} (${fmtPct(b.passRate)}) -> ${c.passedTasks}/${c.totalTasks} (${fmtPct(c.passRate)}) [${fmtSignedPct(d.passRateDelta)}]`,
+      `  Duration        : ${b.totalDurationMs} ms -> ${c.totalDurationMs} ms (${d.durationDeltaMs >= 0 ? "+" : ""}${d.durationDeltaMs} ms, ${d.durationRatio ?? "n/a"}x)`,
+      `  Tokens (Total)  : ${b.totalTokens} -> ${c.totalTokens} (${d.tokenDelta >= 0 ? "+" : ""}${d.tokenDelta}, ${d.tokenRatio ?? "n/a"}x${d.tokenOverheadPct !== null ? ` / ${d.tokenOverheadPct >= 0 ? "+" : ""}${d.tokenOverheadPct}%` : ""})`,
+      `  Token Breakdown : uncachedIn=${b.inputTokens ?? 0}->${c.inputTokens ?? 0}, cacheRead=${b.cacheReadTokens ?? 0}->${c.cacheReadTokens ?? 0}, out=${b.outputTokens ?? 0}->${c.outputTokens ?? 0}`,
+      `  Server KV Cache : ${fmtPct(b.kvCacheHitRate)} -> ${fmtPct(c.kvCacheHitRate)} (${fmtSignedPct(d.kvCacheHitRateDelta)})`,
+      `  Prefix Stability: ${fmtPrefix(b.prefixStability)} -> ${fmtPrefix(c.prefixStability)}`,
+      `  Cost USD        : ${b.costUsd.toFixed(4)} -> ${c.costUsd.toFixed(4)} (perPassed: ${b.costPerPassedTaskUsd !== null ? `${b.costPerPassedTaskUsd.toFixed(5)}` : "n/a"} -> ${c.costPerPassedTaskUsd !== null ? `${c.costPerPassedTaskUsd.toFixed(5)}` : "n/a"})`,
+      `  Pass-Status Diff: improved=${report.taskDiffs.improved.length}, regressed=${report.taskDiffs.regressed.length}, samePass=${report.taskDiffs.unchangedPass.length}, sameFail=${report.taskDiffs.unchangedFail.length}`
     ];
+    const effCat = report.efficiencyRegressions?.byCategory ?? [];
+    const effTask = report.efficiencyRegressions?.perTask ?? [];
+    if (effCat.length > 0 || effTask.length > 0) {
+      lines.push(`  Efficiency Regressions: categories=${effCat.map((x) => `${x.category}(tok=${x.tokenRatio ?? "n/a"}x,dur=${x.durationRatio ?? "n/a"}x)`).join(", ") || "none"}; tasks=${effTask.map((x) => x.id).join(", ") || "none"}`);
+    }
+    if (report.bySuite && Object.keys(report.bySuite).length > 0) {
+      lines.push("  By Suite:");
+      for (const [sName, sb] of Object.entries(report.bySuite)) {
+        lines.push(
+          `    - ${sName}: ${sb.baselinePassed}/${sb.totalTasks} (${fmtPct(sb.baselinePassRate)}) -> ${sb.candidatePassed}/${sb.totalTasks} (${fmtPct(sb.candidatePassRate)}) [${fmtSignedPct(sb.passRateDelta)}], tokens=${sb.tokenDelta >= 0 ? "+" : ""}${sb.tokenDelta}`
+        );
+      }
+    }
+    if (report.taskDiffs.improved.length > 0) {
+      lines.push(`  Improved Tasks  : ${report.taskDiffs.improved.join(", ")}`);
+    }
+    if (report.taskDiffs.regressed.length > 0) {
+      lines.push(`  Regressed Tasks : ${report.taskDiffs.regressed.join(", ")}`);
+    }
     if (report.negativeOptimizationWarnings.length > 0) {
       lines.push("  NEGATIVE OPTIMIZATION WARNINGS:");
       for (const w of report.negativeOptimizationWarnings) {
@@ -955,10 +1121,14 @@ export function formatLiveBenchReport(report) {
  */
 export function parseLiveBenchCliArgs(argv = []) {
   let mode = "dry-run";
+  let suite = "core30";
   let profile = "full";
   let compareProfiles = null;
+  let compareEntries = null;
+  let labels = null;
   let provider;
   let model;
+  let thinking;
   let limit;
   let categories;
   let ids;
@@ -992,6 +1162,12 @@ export function parseLiveBenchCliArgs(argv = []) {
     } else if (arg === "--mode" || arg.startsWith("--mode=")) {
       mode = arg.includes("=") ? arg.slice("--mode=".length) : readVal(i, "--mode");
       if (!arg.includes("=")) i += 1;
+    } else if (arg === "--suite" || arg.startsWith("--suite=")) {
+      suite = arg.includes("=") ? arg.slice("--suite=".length) : readVal(i, "--suite");
+      if (!arg.includes("=")) i += 1;
+      if (!["core30", "behavior10", "all40"].includes(suite)) {
+        throw new Error(`Invalid --suite "${suite}" (expected core30 | behavior10 | all40)`);
+      }
     } else if (arg === "--profile" || arg.startsWith("--profile=")) {
       profile = arg.includes("=") ? arg.slice("--profile=".length) : readVal(i, "--profile");
       if (!arg.includes("=")) i += 1;
@@ -1008,11 +1184,30 @@ export function parseLiveBenchCliArgs(argv = []) {
         }
       }
       compareProfiles = parts;
+    } else if (arg === "--compare-entries" || arg.startsWith("--compare-entries=")) {
+      const raw = arg.includes("=") ? arg.slice("--compare-entries=".length) : readVal(i, "--compare-entries");
+      if (!arg.includes("=")) i += 1;
+      const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+      if (parts.length !== 2) {
+        throw new Error(`--compare-entries expects two comma-separated equaxis.mjs entry paths, got "${raw}"`);
+      }
+      compareEntries = parts;
+    } else if (arg === "--labels" || arg.startsWith("--labels=")) {
+      const raw = arg.includes("=") ? arg.slice("--labels=".length) : readVal(i, "--labels");
+      if (!arg.includes("=")) i += 1;
+      const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+      if (parts.length !== 2) {
+        throw new Error(`--labels expects two comma-separated labels (e.g. A-baseline,D-upgraded), got "${raw}"`);
+      }
+      labels = parts;
     } else if (arg === "--provider" || arg.startsWith("--provider=")) {
       provider = arg.includes("=") ? arg.slice("--provider=".length) : readVal(i, "--provider");
       if (!arg.includes("=")) i += 1;
     } else if (arg === "--model" || arg.startsWith("--model=")) {
       model = arg.includes("=") ? arg.slice("--model=".length) : readVal(i, "--model");
+      if (!arg.includes("=")) i += 1;
+    } else if (arg === "--thinking" || arg.startsWith("--thinking=")) {
+      thinking = arg.includes("=") ? arg.slice("--thinking=".length) : readVal(i, "--thinking");
       if (!arg.includes("=")) i += 1;
     } else if (arg === "--limit" || arg.startsWith("--limit=")) {
       const raw = arg.includes("=") ? arg.slice("--limit=".length) : readVal(i, "--limit");
@@ -1042,10 +1237,14 @@ export function parseLiveBenchCliArgs(argv = []) {
 
   return {
     mode,
+    suite,
     profile,
     compareProfiles,
+    compareEntries,
+    labels,
     provider,
     model,
+    thinking,
     limit,
     categories,
     ids,
@@ -1063,21 +1262,25 @@ function renderHelpText() {
     "Usage: node scripts/live-agent-bench.mjs [options]",
     "",
     "Options:",
-    "  --dry-run                Run dual-side fixture verification (0 API keys; unsolved MUST FAIL, referenceSolve MUST PASS)",
-    "  --live                   Run real Equaxis CLI end-to-end tasks in isolated EQUAXIS_HOME workspaces",
-    "  --profile <p>            Runtime profile: raw | minimal | full (default: full)",
-    "  --compare <base,cand>    Run A/B comparison across two profiles (e.g. --compare raw,full)",
-    "  --provider <name>        Provider name forwarded to scripts/equaxis.mjs in live mode",
-    "  --model <id>             Model id forwarded to scripts/equaxis.mjs in live mode",
-    "  --categories <a,b>       Filter categories: code, general_doc, research_synthesis, recovery_long_horizon",
-    "  --ids <id1,id2>          Filter specific task IDs",
-    "  --limit <N>              Limit number of tasks executed",
-    "  --timeout <ms>           Per-task timeout in live mode (default: 180000)",
-    "  --cwd <dir>              Parent directory for isolated temporary workspaces",
-    "  --inherit-auth           Copy read-only provider config (auth.json/models.json/magpie.json) into isolated EQUAXIS_HOME",
-    "  --out <path>             Write JSON report payload to file",
-    "  --json                   Print machine-readable JSON output",
-    "  --help, -h               Show this help"
+    "  --dry-run                        Run dual-side fixture verification (0 API keys; unsolved MUST FAIL, referenceSolve MUST PASS)",
+    "  --live                           Run real Equaxis CLI end-to-end tasks in isolated EQUAXIS_HOME workspaces",
+    "  --suite <sName>                  Task suite: core30 (default) | behavior10 | all40",
+    "  --profile <p>                    Runtime profile: raw | minimal | full (default: full)",
+    "  --compare <base,cand>            Run A/B comparison across two profiles (e.g. --compare raw,full)",
+    "  --compare-entries <base,cand>    Run controlled A/D comparison across two equaxis.mjs checkouts under the same --profile",
+    "  --labels <base,cand>             Custom labels for A/B or A/D comparison reports (e.g. --labels A-baseline,D-upgraded)",
+    "  --provider <name>                Provider name forwarded to scripts/equaxis.mjs in live mode",
+    "  --model <id>                     Model id forwarded to scripts/equaxis.mjs in live mode",
+    "  --thinking <level>               Thinking effort forwarded to scripts/equaxis.mjs in live mode",
+    "  --categories <a,b>               Filter categories: code, general_doc, research_synthesis, recovery_long_horizon, behavior_prompt",
+    "  --ids <id1,id2>                  Filter specific task IDs",
+    "  --limit <N>                      Limit number of tasks executed",
+    "  --timeout <ms>                   Per-task timeout in live mode (default: 180000)",
+    "  --cwd <dir>                      Parent directory for isolated temporary workspaces",
+    "  --inherit-auth                   Copy read-only provider config (auth.json/models.json/magpie.json) into isolated EQUAXIS_HOME",
+    "  --out <path>                     Write JSON report payload to file",
+    "  --json                           Print machine-readable JSON output",
+    "  --help, -h                       Show this help"
   ].join("\n");
 }
 
@@ -1096,8 +1299,10 @@ export async function runLiveAgentBenchCli(argv = process.argv.slice(2), overrid
 
   const commonOpts = {
     mode: cli.mode,
+    suite: cli.suite,
     provider: cli.provider,
     model: cli.model,
+    thinking: cli.thinking,
     limit: cli.limit,
     categories: cli.categories,
     ids: cli.ids,
@@ -1111,10 +1316,21 @@ export async function runLiveAgentBenchCli(argv = process.argv.slice(2), overrid
 
   let outputPayload;
   let ok;
-  if (cli.compareProfiles) {
-    const [baseProfile, candProfile] = cli.compareProfiles;
-    const baselineRun = await runLiveAgentBench({ ...commonOpts, profile: baseProfile });
-    const candidateRun = await runLiveAgentBench({ ...commonOpts, profile: candProfile });
+  if (cli.compareEntries) {
+    const [baseEntry, candEntry] = cli.compareEntries;
+    const [baseLabel, candLabel] = cli.labels ?? ["baseline", "candidate"];
+    const baselineRun = await runLiveAgentBench({
+      ...commonOpts,
+      profile: cli.profile,
+      equaxisEntry: baseEntry,
+      label: baseLabel
+    });
+    const candidateRun = await runLiveAgentBench({
+      ...commonOpts,
+      profile: cli.profile,
+      equaxisEntry: candEntry,
+      label: candLabel
+    });
     const comparison = compareLiveBenchRuns(baselineRun, candidateRun);
     ok =
       cli.mode === "dry-run"
@@ -1125,6 +1341,28 @@ export async function runLiveAgentBenchCli(argv = process.argv.slice(2), overrid
     outputPayload = {
       benchmarkKind: "live-agent-ab-bundle",
       mode: cli.mode,
+      suite: cli.suite,
+      ok,
+      generatedAt: new Date().toISOString(),
+      runs: [baselineRun, candidateRun],
+      comparison
+    };
+  } else if (cli.compareProfiles) {
+    const [baseProfile, candProfile] = cli.compareProfiles;
+    const [baseLabel, candLabel] = cli.labels ?? [baseProfile, candProfile];
+    const baselineRun = await runLiveAgentBench({ ...commonOpts, profile: baseProfile, label: baseLabel });
+    const candidateRun = await runLiveAgentBench({ ...commonOpts, profile: candProfile, label: candLabel });
+    const comparison = compareLiveBenchRuns(baselineRun, candidateRun);
+    ok =
+      cli.mode === "dry-run"
+        ? baselineRun.ok && candidateRun.ok && comparison.verdict !== "negative_optimization"
+        : baselineRun.summary.totalTasks > 0 &&
+          candidateRun.summary.totalTasks > 0 &&
+          comparison.verdict !== "negative_optimization";
+    outputPayload = {
+      benchmarkKind: "live-agent-ab-bundle",
+      mode: cli.mode,
+      suite: cli.suite,
       ok,
       generatedAt: new Date().toISOString(),
       runs: [baselineRun, candidateRun],

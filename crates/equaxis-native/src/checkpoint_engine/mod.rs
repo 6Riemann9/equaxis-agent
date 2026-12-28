@@ -10,7 +10,9 @@ pub use restore::checkpoint_restore;
 pub use types::*;
 
 #[allow(unused_imports)]
-pub(crate) use shadow_git::{resolve_shadow_dir, resolve_shadow_dir_for_read, sha256_hex};
+pub(crate) use shadow_git::{
+    resolve_equaxis_project_data_dir, resolve_shadow_dir, resolve_shadow_dir_for_read, sha256_hex,
+};
 
 use crate::path_guard;
 use shadow_git::{

@@ -719,3 +719,32 @@ test("P1-17 & P1-18: batchApprovedTurn 无幻影落盘、webQueue.timeoutMs 生�
   assert.match(rp4.block.reason, /rephrase limit/i);
   assert.equal(selectCalls, 3, "4th call after exhausted rephrase cap must auto-block without opening another popup");
 });
+
+test("EQUAXIS_NONINTERACTIVE=1 fails closed immediately without UI instead of blocking on webQueue timeout", async (t) => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-approval-noninteractive-"));
+  const prevNonInteractive = process.env.EQUAXIS_NONINTERACTIVE;
+  process.env.EQUAXIS_NONINTERACTIVE = "1";
+  t.after(() => {
+    if (prevNonInteractive === undefined) delete process.env.EQUAXIS_NONINTERACTIVE;
+    else process.env.EQUAXIS_NONINTERACTIVE = prevNonInteractive;
+    fs.rmSync(ws, { recursive: true, force: true });
+  });
+
+  const started = Date.now();
+  const res = await requestToolApproval({
+    event: { toolCallId: "ni-1", toolName: "bash", input: { command: "rm -rf probe.tmp" } },
+    ctx: { cwd: ws, hasUI: false },
+    state: makeState(),
+    config: { traceDir: ".pi/runtime", approval: { timeoutMs: 60000, webQueue: { enabled: true, timeoutMs: 60000 } } },
+    projectRoot: ws,
+    classification: { risk: "high", reason: "destructive", approval: true },
+    decision: { toolCallId: "ni-1", toolName: "bash" },
+    trace: () => {},
+    updateStatus: () => {}
+  });
+  const elapsed = Date.now() - started;
+
+  assert.equal(res.approved, false);
+  assert.match(res.block?.reason || "", /non-interactive/i);
+  assert.ok(elapsed < 1000, `expected immediate fail-closed without waiting webQueue timeout, took ${elapsed}ms`);
+});

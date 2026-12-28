@@ -1963,3 +1963,174 @@ rl.on("line", (line) => {
   assert.ok(events.some((ev) => ev.sessionId === "claimed-real-42"), "events after setSessionId must carry new sessionId");
   assert.equal(events.some((ev) => ev.sessionId === "warm-orig"), false);
 });
+
+test("RUN-01: createDefaultPiRpcSessionBackend abort 不重复发射 status:false 且屏蔽迟到 agent_settled 避免吞并下轮回复", async (t) => {
+  const { createDefaultPiRpcSessionBackend } = await import("../src/hub-daemon/pi-rpc-backend.mjs");
+  const cwd = makeTempDir(t, "equaxis-abort-race-");
+  const fakeCli = path.join(cwd, "fake-abort-race.mjs");
+  fs.writeFileSync(
+    fakeCli,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+let promptCount = 0;
+let pendingAbortId = null;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type === "get_state") {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "get_state", success: true, data: { isStreaming: false } }) + "\\n");
+  } else if (msg.type === "prompt") {
+    promptCount += 1;
+    const seq = promptCount;
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
+    if (seq === 1) {
+      // Scenario A: agent_settled arrives BEFORE abort RPC response
+      process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "turn1-chunk" } }) + "\\n");
+    } else if (seq === 2) {
+      // Scenario B: delayed turn1 settle arrives while turn2 runs; turn2 must still complete cleanly
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "TURN2_OK" } }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "agent_end", willRetry: false }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+      }, 40);
+    } else if (seq === 3) {
+      process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "turn3-chunk" } }) + "\\n");
+    } else if (seq === 4) {
+      // Emit delayed turn3 agent_settled BEFORE turn4 agent_start!
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: true }) + "\\n");
+      }, 10);
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "TURN4_OK" } }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "agent_end", willRetry: false }) + "\\n");
+        process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+      }, 50);
+    }
+  } else if (msg.type === "abort") {
+    pendingAbortId = msg.id;
+    if (promptCount === 1) {
+      // Emit agent_settled BEFORE abort response -> backend must NOT emit a duplicate status:false
+      process.stdout.write(JSON.stringify({ type: "agent_end", willRetry: false }) + "\\n");
+      process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: true }) + "\\n");
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ id: pendingAbortId, type: "response", command: "abort", success: true, data: {} }) + "\\n");
+      }, 20);
+    } else {
+      // Respond to abort immediately, leaving agent_settled delayed until after next prompt!
+      process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "abort", success: true, data: {} }) + "\\n");
+    }
+  } else {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: msg.type, success: true, data: {} }) + "\\n");
+  }
+});
+rl.on("close", () => process.exit(0));
+    `.trim(),
+    "utf8"
+  );
+
+  const backend = createDefaultPiRpcSessionBackend({ cliPath: fakeCli });
+  try {
+    await backend.start({ cwd, sessionId: "abort-race-s1" });
+
+    // Case A: agent_settled before abort response -> exactly ONE status:false
+    let idleCountA = 0;
+    const unsubA = backend.onEvent((ev) => {
+      if (ev.type === "status" && ev.isRunning === false) idleCountA += 1;
+    });
+    await backend.prompt({ message: "turn1" });
+    await new Promise((r) => setTimeout(r, 30));
+    await backend.abort();
+    await new Promise((r) => setTimeout(r, 40));
+    unsubA();
+    assert.equal(idleCountA, 1, "agent_settled 已发出 status:false 时，abort() 不得重复发射第二次 status:false");
+
+    // Follow-up turn2 completes cleanly
+    let turn2Text = "";
+    const turn2Done = new Promise((resolve) => {
+      const u = backend.onEvent((ev) => {
+        if (ev.type === "text_delta") turn2Text += ev.delta;
+        if (ev.type === "status" && ev.isRunning === false) { u(); resolve(); }
+      });
+    });
+    await backend.prompt({ message: "turn2" });
+    await turn2Done;
+    assert.equal(turn2Text, "TURN2_OK");
+
+    // Case B: abort responds immediately, turn3 agent_settled arrives AFTER turn4 prompt starts -> turn4 must NOT be prematurely closed
+    await backend.prompt({ message: "turn3" });
+    await new Promise((r) => setTimeout(r, 30));
+    await backend.abort();
+    let turn4Text = "";
+    const turn4Done = new Promise((resolve) => {
+      const u = backend.onEvent((ev) => {
+        if (ev.type === "text_delta") turn4Text += ev.delta;
+        if (ev.type === "status" && ev.isRunning === false) { u(); resolve(); }
+      });
+    });
+    await backend.prompt({ message: "turn4" });
+    await turn4Done;
+    assert.equal(turn4Text, "TURN4_OK", "turn3 迟到的 agent_settled 不得提前终止 turn4");
+  } finally {
+    await backend.stop().catch(() => {});
+  }
+
+  // Case C (RUN-02): abort 超时强杀顽固子进程时，必须仍发射一次 status:false 解锁调用方
+  const hungCli = path.join(cwd, "fake-hung-abort.mjs");
+  fs.writeFileSync(
+    hungCli,
+    `import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type === "get_state") process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "get_state", success: true, data: { isStreaming: false } }) + "\\n");
+  else if (msg.type === "prompt") {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");
+  } else if (msg.type !== "abort") {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: msg.type, success: true, data: {} }) + "\\n");
+  }
+});`,
+    "utf8"
+  );
+  const hungBackend = createDefaultPiRpcSessionBackend({ cliPath: hungCli, abortTimeoutMs: 250 });
+  try {
+    let hungIdle = 0;
+    hungBackend.onEvent((ev) => {
+      if (ev.type === "status" && ev.isRunning === false) hungIdle += 1;
+    });
+    await hungBackend.start({ cwd, sessionId: "abort-hung-s1" });
+    await hungBackend.prompt({ message: "hang" });
+    await hungBackend.abort();
+    assert.equal(hungIdle, 1, "abort 超时强杀顽固子进程后必须发射 1 次 status:false 解锁 UI");
+  } finally {
+    await hungBackend.stop().catch(() => {});
+  }
+});
+
+test("Swarm HTTP 控制面同时允许 GET 与 POST 调用 /swarms/worktree/diff 和 /swarms/worktree/conflicts（不误返 405）", async (t) => {
+  const { createHubDaemonManager } = await import("../src/hub-daemon.mjs");
+  const stateDir = makeTempDir(t, "equaxis-swarm-route-http-");
+  const manager = createHubDaemonManager({ stateDir, port: 0 });
+  const started = await manager.startForeground({ handleSignals: false });
+  try {
+    const token = manager.readToken();
+    for (const pathname of ["/swarms/worktree/diff", "/swarms/worktree/conflicts"]) {
+      const res = await fetch(`http://127.0.0.1:${started.port}${pathname}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Equaxis-Token": token
+        },
+        body: JSON.stringify({ projectRoot: stateDir, swarmId: "missing", name: "ghost" })
+      });
+      assert.notEqual(res.status, 405, `POST ${pathname} 不应被 SWARM_GET_ROUTES 误拦截为 405`);
+      assert.ok(res.status === 404 || res.status === 400, `POST ${pathname} 预期进入路由返回 404/400，实际 ${res.status}`);
+    }
+  } finally {
+    await manager.stop().catch(() => {});
+  }
+});

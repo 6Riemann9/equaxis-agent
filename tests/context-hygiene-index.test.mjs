@@ -283,6 +283,54 @@ test("context-hygiene 扩展真实 tool_result 链路：对 grep_batch 与 bash 
   assert.equal(serialized.includes("ONE_SECRET_PAYLOAD"), false);
   assert.equal(serialized.includes("UNIQUE_ERR_490"), false);
 
+  // 3) JIT 真实文件感知：小 CSV 零提示，二进制 Office/PDF 与超大 CSV 精准附带 tool_search("document") 提示
+  const smallCsvRes = await mock.emit(
+    "tool_result",
+    {
+      type: "tool_result",
+      toolCallId: "call:read:small-csv",
+      toolName: "read",
+      input: { path: "data/sales.csv" },
+      content: [{ type: "text", text: "id,amount\n1,100\n2,200\n" }],
+      isError: false
+    },
+    ctx
+  );
+  assert.equal(smallCsvRes?.details?.documentHintAttached, undefined, "small CSV must not receive noisy document_inspect hint");
+  assert.equal(smallCsvRes.content.length, 1);
+
+  const xlsxRes = await mock.emit(
+    "tool_result",
+    {
+      type: "tool_result",
+      toolCallId: "call:read:xlsx",
+      toolName: "read",
+      input: { path: "reports/q4.xlsx" },
+      content: [{ type: "text", text: "Binary file cannot be displayed as UTF-8 text" }],
+      isError: true
+    },
+    ctx
+  );
+  assert.equal(xlsxRes?.details?.documentHintAttached, true);
+  assert.match(xlsxRes.content.at(-1).text, /tool_search\("document"\)/);
+
+  const largeCsvBody = ["id,val", ...Array.from({ length: 350 }, (_, i) => `${i},${i * 10}`)].join("\n");
+  const largeCsvRes = await mock.emit(
+    "tool_result",
+    {
+      type: "tool_result",
+      toolCallId: "call:read:large-csv",
+      toolName: "read",
+      input: { path: "data/big.csv" },
+      content: [{ type: "text", text: largeCsvBody }],
+      isError: false
+    },
+    ctx
+  );
+  assert.equal(largeCsvRes?.details?.contextHygieneSpilled, true);
+  assert.equal(largeCsvRes?.details?.documentHintAttached, true);
+  assert.match(largeCsvRes.content[0].text, /tool_search\("document"\)/);
+
   // 确保 unused import 检查满意（同时验证 spill 命名辅助可用）
   assert.equal(sanitizeToolCallId("a:b"), "a_b");
   assert.ok(resolveSpillRelPath(ws, path.join(ws, "x.log"), "x.log"));

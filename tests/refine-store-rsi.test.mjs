@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
 import {
   approveAndApplyProposal,
   createProposal,
@@ -14,7 +15,8 @@ import {
   verifyProposal
 } from "../src/refine-store.mjs";
 
-function makeTempProject(prefix = "equaxis-refine-rsi-") {
+function makeTempProject(t, prefix = "equaxis-refine-rsi-") {
+  withIsolatedHome(t, "equaxis-refine-rsi-home-");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   return {
     root,
@@ -24,8 +26,8 @@ function makeTempProject(prefix = "equaxis-refine-rsi-") {
   };
 }
 
-test("Refine 账本支持 skill 提案白名单，同时严格阻断 mcp: 注入与安全内核/越界路径", () => {
-  const env = makeTempProject();
+test("Refine 账本支持 skill 提案白名单，同时严格阻断 mcp: 注入与安全内核/越界路径", (t) => {
+  const env = makeTempProject(t);
   try {
     // 1. 合法 skill 提案放行
     const skillProp = createProposal({
@@ -97,8 +99,8 @@ test("Refine 账本支持 skill 提案白名单，同时严格阻断 mcp: 注入
   }
 });
 
-test("人机协同编辑、写前验证门禁、原子应用、并发冲突保护与完整回滚全闭环", () => {
-  const env = makeTempProject();
+test("人机协同编辑、写前验证门禁、原子应用、并发冲突保护与完整回滚全闭环", (t) => {
+  const env = makeTempProject(t);
   try {
     // 1. 创建待审 prompt 提案
     const created = createProposal({

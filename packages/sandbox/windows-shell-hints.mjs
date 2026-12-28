@@ -209,17 +209,23 @@ export function describeWindowsSandboxShell({
   shellKind = "powershell",
   routedToPowerShell = platform === "win32"
 } = {}) {
-  if (platform !== "win32" || !routedToPowerShell) {
+  if (platform !== "win32") {
+    return null;
+  }
+  if (shellKind === "busybox") {
+    return "Windows os-sandbox uses native Win32 POSIX sh (busybox); standard POSIX syntax ('&&', '||', '/dev/null', heredocs) works normally.";
+  }
+  if (!routedToPowerShell) {
     return null;
   }
   if (shellKind === "pwsh") {
     return "Windows os-sandbox uses PowerShell 7 (pwsh); '&&' and '||' are supported, use '$null' instead of '/dev/null'.";
   }
-  return "Windows os-sandbox uses Windows PowerShell 5.1; do not use '&&', '||', or '/dev/null'—use ';', '$LASTEXITCODE', and '$null'. Prefer built-in read/edit/write for source files. Use '-Encoding UTF8' for non-ASCII UTF-8 files.";
+  return "Windows os-sandbox uses Windows PowerShell 5.1; do not use '&&', '||', or '/dev/null'. Semicolons (';') do not short-circuit—check $LASTEXITCODE before dependent steps (e.g., if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }) and use '$null' instead of '/dev/null'. Prefer built-in read/edit/write for source files. Use '-Encoding UTF8' for non-ASCII UTF-8 files.";
 }
 
 /**
- * 为默认 `bash` 工具注入当前平台的沙箱 Shell 前置提示（Windows + os-sandbox 时提示 PowerShell 5.1 / pwsh 语法差异）。
+ * 为默认 `bash` 工具注入当前平台的沙箱 Shell 前置提示（Windows + os-sandbox 时按实际运行器提示 busybox POSIX sh 或 PowerShell 5.1 / pwsh）。
  * @param {{ description?: string; promptSnippet?: string; promptGuidelines?: string[] }} baseDef
  * @param {{ platform?: string; sandboxEnabled?: boolean; defaultTier?: string; shellKind?: string }} [options]
  */
@@ -244,6 +250,17 @@ export function buildWindowsSandboxBashToolMetadata(
       description: baseDef?.description,
       promptSnippet: baseDef?.promptSnippet,
       ...(fallbackGuidelines ? { promptGuidelines: fallbackGuidelines } : {})
+    };
+  }
+
+  // 纯 Win32 原生 POSIX sh（busybox-w32）：提供标准 POSIX sh 体验，同时简明交代 Windows 边界，避免误用 /tmp、/dev/fd 或管道掩盖测试退出码
+  if (shellKind === "busybox") {
+    const busyboxGuideline =
+      "Windows BusyBox POSIX sh: prefer inline stdin/eval (e.g. node --input-type=module <<'EOF') over temp files; if using $TMPDIR in bash (never /tmp or with the write tool), create and run in the same command ($TMPDIR is ephemeral per call). Run tests (e.g. node --test or explicit test file paths) directly without | head/| tail pipes or && chains.";
+    return {
+      description: baseDef?.description,
+      promptSnippet: "Execute shell commands (Windows BusyBox POSIX sh)",
+      promptGuidelines: [...(fallbackGuidelines ?? []), busyboxGuideline]
     };
   }
 
@@ -403,6 +420,129 @@ export function resolveDefaultPowerShell({ env = process.env, existsSyncImpl = f
     args: ["-NoProfile", "-NonInteractive", "-Command"],
     kind: "powershell"
   };
+}
+
+const WIN_POSIX_BIN_NAMES = Object.freeze(["busybox64u.exe", "busybox.exe"]);
+
+/**
+ * 解析 Windows 内核沙箱（Restricted Token / AppContainer）下可直接运行的纯 Win32 原生 POSIX Shell（busybox-w32，
+ * 零 msys-2.0.dll 依赖且零 .NET CLR 冷启动）。
+ * 严格尊重显式 EQUAXIS_AGENT_DIR / PI_CODING_AGENT_DIR / EQUAXIS_HOME 隔离边界，同时支持打包态 Desktop `resources/native/` 内置二进制。
+ *
+ * @param {{ platform?: string; env?: Record<string, string | undefined>; agentDir?: string; repoRoot?: string; resourcesPath?: string; existsSyncImpl?: typeof fs.existsSync }} [options]
+ */
+export function resolveWindowsNativePosixShell({
+  platform = process.platform,
+  env = process.env,
+  agentDir = undefined,
+  repoRoot = undefined,
+  resourcesPath = /** @type {{ resourcesPath?: string }} */ (process).resourcesPath,
+  existsSyncImpl = fs.existsSync
+} = {}) {
+  if (platform !== "win32") return null;
+  const sourceEnv = env && typeof env === "object" ? env : {};
+  const explicitRaw = typeof sourceEnv.EQUAXIS_WIN_POSIX_SHELL === "string"
+    ? sourceEnv.EQUAXIS_WIN_POSIX_SHELL.trim()
+    : "";
+  if (/^(?:0|off|false|none)$/i.test(explicitRaw)) return null;
+  if (explicitRaw && existsSyncImpl(explicitRaw)) {
+    return { shell: explicitRaw, args: ["sh", "-c"], kind: "busybox", isWin32NativePosix: true };
+  }
+
+  const binDirs = [];
+  const pushDir = (dir) => {
+    const clean = typeof dir === "string" ? dir.trim() : "";
+    if (clean && !binDirs.includes(clean)) binDirs.push(clean);
+  };
+  const explicitAgentDir =
+    (typeof agentDir === "string" && agentDir.trim()) ||
+    (typeof sourceEnv.EQUAXIS_AGENT_DIR === "string" && sourceEnv.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof sourceEnv.PI_CODING_AGENT_DIR === "string" && sourceEnv.PI_CODING_AGENT_DIR.trim()) ||
+    "";
+  const explicitEquaxisHome =
+    typeof sourceEnv.EQUAXIS_HOME === "string" ? sourceEnv.EQUAXIS_HOME.trim() : "";
+
+  if (explicitAgentDir) {
+    pushDir(pathOpsFor(explicitAgentDir).join(explicitAgentDir, "bin"));
+  } else if (explicitEquaxisHome) {
+    const p = pathOpsFor(explicitEquaxisHome);
+    const base = path.basename(explicitEquaxisHome).toLowerCase() === ".equaxis"
+      ? explicitEquaxisHome
+      : p.join(explicitEquaxisHome, ".equaxis");
+    pushDir(p.join(base, "agent", "bin"));
+    pushDir(p.join(explicitEquaxisHome, "agent", "bin"));
+  } else {
+    const home =
+      (typeof sourceEnv.USERPROFILE === "string" && sourceEnv.USERPROFILE.trim()) ||
+      (typeof sourceEnv.HOME === "string" && sourceEnv.HOME.trim()) ||
+      "";
+    if (home) {
+      pushDir(pathOpsFor(home).join(home, ".equaxis", "agent", "bin"));
+    }
+  }
+  if (typeof resourcesPath === "string" && resourcesPath.trim()) {
+    pushDir(pathOpsFor(resourcesPath).join(resourcesPath.trim(), "native"));
+  }
+  const explicitNativeBin =
+    typeof sourceEnv.EQUAXIS_NATIVE_BIN === "string" ? sourceEnv.EQUAXIS_NATIVE_BIN.trim() : "";
+  if (explicitNativeBin) {
+    pushDir(pathOpsFor(explicitNativeBin).dirname(explicitNativeBin));
+  }
+  if (typeof repoRoot === "string" && repoRoot.trim()) {
+    const p = pathOpsFor(repoRoot);
+    pushDir(p.join(repoRoot, "bin"));
+    // 打包态 Desktop 的 runtime 目录（resources/runtime）同级即为 resources/native
+    if (p.basename(repoRoot).toLowerCase() === "runtime") {
+      pushDir(p.join(p.dirname(repoRoot), "native"));
+    }
+  }
+  for (const dir of splitWindowsPathEntries(sourceEnv.PATH || sourceEnv.Path || "")) {
+    pushDir(dir);
+  }
+  if (!explicitAgentDir && !explicitEquaxisHome) {
+    const home =
+      (typeof sourceEnv.USERPROFILE === "string" && sourceEnv.USERPROFILE.trim()) ||
+      (typeof sourceEnv.HOME === "string" && sourceEnv.HOME.trim()) ||
+      "";
+    const localAppData =
+      typeof sourceEnv.LOCALAPPDATA === "string" ? sourceEnv.LOCALAPPDATA.trim() : "";
+    const programFiles =
+      typeof sourceEnv.ProgramFiles === "string" ? sourceEnv.ProgramFiles.trim() : "";
+    if (home) {
+      const p = pathOpsFor(home);
+      pushDir(p.join(home, "scoop", "shims"));
+      pushDir(p.join(home, "scoop", "apps", "busybox", "current"));
+    }
+    if (localAppData) {
+      pushDir(pathOpsFor(localAppData).join(localAppData, "Programs", "Git", "ucrt64", "bin"));
+    }
+    if (programFiles) {
+      pushDir(pathOpsFor(programFiles).join(programFiles, "Git", "ucrt64", "bin"));
+    }
+  }
+
+  for (const dir of binDirs) {
+    const p = pathOpsFor(dir);
+    for (const binName of WIN_POSIX_BIN_NAMES) {
+      const candidate = p.join(dir, binName);
+      if (existsSyncImpl(candidate)) {
+        return { shell: candidate, args: ["sh", "-c"], kind: "busybox", isWin32NativePosix: true };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 包装交由 busybox-w32 `sh -c` 执行的命令：
+ * 在脚本末尾追加换行等待语句以阻止 Windows `_P_OVERLAY` 尾调用优化提前退出父进程截断 stdout/stderr，
+ * 同时 100% 透传原命令退出码 `$?`。
+ */
+export function wrapCommandForWindowsBusyBox(command) {
+  const raw = String(command ?? "");
+  if (!raw.trim()) return raw;
+  const normalized = raw.replace(/\r\n/g, "\n").replace(/\n+$/, "");
+  return `${normalized}\n__eqx_rc=$?\nexit $__eqx_rc`;
 }
 
 /**

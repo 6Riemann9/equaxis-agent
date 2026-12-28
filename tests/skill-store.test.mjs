@@ -7,6 +7,8 @@ import {
   deriveSkillFromRun,
   parseSkillFile,
   loadSkillsFromDirectory,
+  loadUnifiedSearchableSkills,
+  renderBudgetOmittedSkills,
   scoreSkill,
   requestedSkillNames,
   selectRelevantSkills,
@@ -358,5 +360,78 @@ test("Wave1 regression: serializeSkill sanitizes CR/LF and --- delimiters on all
   assert.equal(/^mcp:/m.test(reserialized), false);
   assert.deepEqual(parseSkillFile(reserialized, "hostile/SKILL.md").mcpServers, []);
 });
+
+test("loadUnifiedSearchableSkills unifies all 6 skill directories with deterministic collision precedence, retired tombstones, and non-standard layouts", (t) => {
+  const root = workspace(t);
+  const fakeHome = path.join(root, "home");
+  const ws = path.join(root, "ws");
+  const env = {
+    EQUAXIS_HOME: fakeHome,
+    HOME: fakeHome,
+    USERPROFILE: fakeHome
+  };
+
+  const writeRaw = (filePath, content) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, content, "utf8");
+  };
+
+  // 1) 六个目录各放一个独特技能，含非标准根目录单文件 .md 与深层嵌套 SKILL.md，外加普通 README.md（应忽略）
+  writeRaw(path.join(fakeHome, ".equaxis", "skills", "user-eqx-only", "SKILL.md"), "---\nname: user-eqx-only\ndescription: User equaxis skill\n---\nBody UE");
+  writeRaw(path.join(ws, ".equaxis", "skills", "ws-eqx-only", "SKILL.md"), "---\nname: ws-eqx-only\ndescription: Workspace equaxis skill\n---\nBody WE");
+  writeRaw(path.join(ws, ".pi", "skills", "nested", "deep", "SKILL.md"), "---\nname: ws-pi-deep\ndescription: Deep nested pi skill\n---\nBody WPD");
+  writeRaw(path.join(ws, ".agents", "skills", "ws-agents-flat.md"), "---\nname: ws-agents-flat\ndescription: Standalone markdown skill\n---\nBody WAF");
+  writeRaw(path.join(ws, ".agents", "skills", "README.md"), "---\nname: readme-trap\n---\nShould never be loaded as skill");
+  writeRaw(path.join(fakeHome, ".equaxis", "agent", "skills", "agent-dir-only", "SKILL.md"), "---\nname: agent-dir-only\ndescription: Agent dir skill\n---\nBody AD");
+  writeRaw(path.join(fakeHome, ".agents", "skills", "global-agents-only", "SKILL.md"), "---\nname: global-agents-only\ndescription: Global ~/.agents skill\n---\nBody GA");
+
+  // 2) 同名冲突：~/.equaxis/skills 高于 ~/.agents/skills
+  writeRaw(path.join(fakeHome, ".equaxis", "skills", "shared-skill", "SKILL.md"), "---\nname: shared-skill\ndescription: Winner from ~/.equaxis/skills\n---\nWINNER");
+  writeRaw(path.join(fakeHome, ".agents", "skills", "shared-skill", "SKILL.md"), "---\nname: shared-skill\ndescription: Loser from ~/.agents/skills\n---\nLOSER");
+
+  // 3) 高优先级 retired: true 必须遮蔽低优先级同名副本，防止已停用技能诈尸复活
+  writeRaw(path.join(ws, ".equaxis", "skills", "retired-shadow", "SKILL.md"), "---\nname: retired-shadow\ndescription: Retired in workspace\nretired: true\n---\nDO NOT USE");
+  writeRaw(path.join(fakeHome, ".agents", "skills", "retired-shadow", "SKILL.md"), "---\nname: retired-shadow\ndescription: Active copy in ~/.agents/skills\n---\nSHOULD STAY SHADOWED");
+
+  const result = loadUnifiedSearchableSkills({ workspaceDir: ws, env });
+  const byName = new Map(result.skills.map((s) => [s.name, s]));
+
+  for (const expected of ["user-eqx-only", "ws-eqx-only", "ws-pi-deep", "ws-agents-flat", "agent-dir-only", "global-agents-only"]) {
+    assert.ok(byName.has(expected), `expected unified discovery to find ${expected}`);
+  }
+  assert.equal(byName.has("readme-trap"), false, "README.md must never be treated as a skill");
+  assert.equal(byName.get("shared-skill")?.body, "WINNER");
+  assert.equal(byName.get("retired-shadow")?.retired, true);
+  assert.ok(result.retiredNames.has("retired-shadow"));
+  assert.ok(result.collisions.some((c) => c.name === "shared-skill" && c.winnerScope === "user-equaxis" && c.loserScope === "user-agents"));
+  assert.ok(result.collisions.some((c) => c.name === "retired-shadow" && c.winnerRetired === true));
+
+  // selectRelevantSkills 必须排除被 tombstone 遮蔽的 retired-shadow
+  const { selected } = selectRelevantSkills(result.skills, "retired-shadow", { maxTokens: 3000 });
+  assert.equal(selected.length, 0);
+});
+
+test("selectRelevantSkills and renderBudgetOmittedSkills surface oversized matching skills with path and reason instead of dropping silently", () => {
+  const hugeBody = "Detailed verification step.\n".repeat(1200); // ~31KB, > 3000 tokens
+  const hugeSkill = parseSkillFile(
+    `---\nname: huge-playbook\ndescription: Comprehensive release audit checklist\ntriggers: [release, audit]\n---\n${hugeBody}`,
+    "C:/Users/demo/.agents/skills/huge-playbook/SKILL.md"
+  );
+  const { selected, omitted } = selectRelevantSkills([hugeSkill], "huge-playbook release audit", { maxTokens: 3000 });
+  assert.equal(selected.length, 0);
+  assert.equal(omitted.length, 1);
+  assert.equal(omitted[0].name, "huge-playbook");
+  assert.equal(omitted[0].reason, "context_budget");
+  assert.equal(omitted[0].filePath, "C:/Users/demo/.agents/skills/huge-playbook/SKILL.md");
+  assert.match(omitted[0].description, /Comprehensive release audit checklist/);
+  assert.ok(omitted[0].estimatedTokens > 3000);
+
+  const rendered = renderBudgetOmittedSkills(omitted, { maxTokens: 3000 });
+  assert.match(rendered, /maxTokens=3000/);
+  assert.match(rendered, /huge-playbook/);
+  assert.match(rendered, /Path: C:\/Users\/demo\/\.agents\/skills\/huge-playbook\/SKILL\.md/);
+  assert.match(rendered, /`read`/);
+});
+
 
 

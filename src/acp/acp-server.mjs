@@ -213,7 +213,49 @@ function createDefaultPiRunner(options = {}) {
   const extraCliArgs = Array.isArray(options.cliArgs) ? options.cliArgs : [];
   const logDiag = options.onDiagnostic ?? ((msg) => process.stderr.write(`${msg}\n`));
 
+  function startAbortDrain(runnerState, timeoutMs = 5_000) {
+    if (!runnerState?.rpc) return Promise.resolve({ settled: true, timedOut: false });
+    if (runnerState.pendingAbort) return runnerState.pendingAbort;
+    const { rpc } = runnerState;
+    const proc = rpc.process;
+    const p = new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      let unsub = null;
+      const finishDrain = (result) => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        unsub?.();
+        proc?.off?.("exit", onExit);
+        resolve(result);
+      };
+      const onExit = () => finishDrain({ settled: true, timedOut: false });
+      unsub = rpc.onEvent((raw) => {
+        if (raw && typeof raw === "object" && String(raw.type ?? "") === "agent_settled") {
+          finishDrain({ settled: true, timedOut: false });
+        }
+      });
+      proc?.once?.("exit", onExit);
+      timer = setTimeout(() => finishDrain({ settled: false, timedOut: true }), timeoutMs);
+      timer.unref?.();
+      void rpc.abort().catch(() => {
+        // catch-ok: abort RPC may reject if child already exited during cancel drain
+      });
+    });
+    runnerState.pendingAbort = p;
+    return p;
+  }
+
   async function ensureSessionRpc(session) {
+    if (session.runnerState?.pendingAbort) {
+      const drained = await session.runnerState.pendingAbort;
+      if (session.runnerState) session.runnerState.pendingAbort = null;
+      if (drained?.timedOut && session.runnerState?.rpc) {
+        await stopPiRpcProcessSafe(session.runnerState.rpc);
+        session.runnerState = null;
+      }
+    }
     if (
       session.runnerState?.rpc?.process &&
       session.runnerState.rpc.process.exitCode === null &&
@@ -283,6 +325,7 @@ function createDefaultPiRunner(options = {}) {
 
       return await new Promise((resolve, reject) => {
         let settled = false;
+        let promptAccepted = false;
         let lastErrorMessage = null;
         const runnerState = session.runnerState;
         const proc = rpc.process;
@@ -324,13 +367,16 @@ function createDefaultPiRunner(options = {}) {
         };
 
         const onAbort = () => {
-          void rpc.abort().catch(() => {});
+          void startAbortDrain(runnerState);
           finish({ stopReason: "cancelled" });
         };
 
         const unsubscribe = rpc.onEvent((raw) => {
           if (!raw || typeof raw !== "object") return;
           const type = String(raw.type ?? "");
+          if (type === "agent_start" || type === "turn_start" || type === "message_start") {
+            promptAccepted = true;
+          }
 
           if (type === "extension_ui_request") {
             const reqId = String(raw.id ?? "");
@@ -428,6 +474,9 @@ function createDefaultPiRunner(options = {}) {
           }
 
           if (type === "agent_settled") {
+            if (!promptAccepted && !signal.aborted && raw.aborted === true) {
+              return;
+            }
             if (signal.aborted) {
               finish({ stopReason: "cancelled" });
             } else if (lastErrorMessage) {
@@ -445,6 +494,7 @@ function createDefaultPiRunner(options = {}) {
         void rpc
           .prompt(text, images.length > 0 ? images : undefined)
           .then((disposition) => {
+            promptAccepted = true;
             if (disposition === "handled") {
               finish({ stopReason: signal.aborted ? "cancelled" : "end_turn" });
             }
@@ -456,9 +506,8 @@ function createDefaultPiRunner(options = {}) {
     },
 
     async cancel({ session }) {
-      const rpc = session.runnerState?.rpc;
-      if (rpc) {
-        await rpc.abort().catch(() => {});
+      if (session.runnerState?.rpc) {
+        void startAbortDrain(session.runnerState);
       }
     },
 

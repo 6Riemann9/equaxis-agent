@@ -165,13 +165,20 @@ test("full profile loads all extensions with lazy defaultActive: false tools and
     const allToolNames = new Set(allTools.map((tool) => tool.name));
     const activeBefore = new Set(session.getActiveToolNames());
 
-    // 验证标准核心活跃自定义工具（含高频只读工具 web_search / web_crawl / settings_panel 以保 KV Cache）
-    for (const activeTool of ["bash", "memory", "tool_search", "multi_edit", "todo_write", "task_update", "task_list", "web_search", "web_crawl", "settings_panel"]) {
-      assert.equal(activeBefore.has(activeTool), true, `核心/高频工具 ${activeTool} 应默认保持活跃`);
+    // 验证极简首屏核心活跃工具（仅基础原语 + multi_edit + tool_search + ask_user），把其余工具收进按需池
+    for (const activeTool of ["bash", "tool_search", "multi_edit", "ask_user"]) {
+      assert.equal(activeBefore.has(activeTool), true, `极简核心工具 ${activeTool} 应默认保持活跃`);
     }
 
-    // 验证全量模式下低频与专科工具已全部注册，但默认未预注入活跃列表
+    // 验证全量模式下低频、按需与专科工具均已注册，默认未预注入模型上下文
     const deferredTools = [
+      "todo_write",
+      "task_update",
+      "task_list",
+      "memory",
+      "web_search",
+      "web_crawl",
+      "settings_panel",
       "browser_action",
       "swarm",
       "post_message",
@@ -197,7 +204,7 @@ test("full profile loads all extensions with lazy defaultActive: false tools and
       assert.equal(allToolNames.has(fcTool), false, `已移除 vendored firecrawl-search 后不得注册 ${fcTool}`);
     }
 
-    // 量化校验：full 模式下初始活跃工具 Schema 字符数依然控制在 13,500 chars 以内
+    // 量化校验：极简化后 full 模式初始活跃工具 Schema 字符数应严格控制在 7,000 chars 以内
     let activeSchemaChars = 0;
     for (const tool of allTools) {
       if (activeBefore.has(tool.name)) {
@@ -208,13 +215,25 @@ test("full profile loads all extensions with lazy defaultActive: false tools and
         }).length;
       }
     }
-    assert.ok(activeSchemaChars < 13_500, `活跃工具 Schema (${activeSchemaChars} chars) 应显著小于 13,500 chars`);
+    assert.ok(activeSchemaChars < 7_000, `活跃工具 Schema (${activeSchemaChars} chars) 应小于 7,000 chars`);
 
-    // 实际调用 tool_search 验证延迟专科工具的自动激活闭环
+    // 实际调用 tool_search 验证延迟工具的按需自动激活闭环
     const loadedExts = services.resourceLoader.getExtensions().extensions;
     const catalogExt = loadedExts.find((ext) => path.basename(ext.path) === "tool-catalog.ts");
     const toolSearch = catalogExt?.tools.get("tool_search")?.definition;
     assert.ok(toolSearch, "已加载扩展中应包含 tool_search 工具定义");
+
+    const webRes = await toolSearch.execute("slim-search-web", { query: "web_search", limit: 5 });
+    assert.ok(webRes.details.activated.includes("web_search"));
+    assert.equal(session.getActiveToolNames().includes("web_search"), true);
+
+    const todoRes = await toolSearch.execute("slim-search-todo", { query: "todo_write", limit: 5 });
+    assert.ok(todoRes.details.activated.includes("todo_write"));
+    assert.equal(session.getActiveToolNames().includes("todo_write"), true);
+
+    const memRes = await toolSearch.execute("slim-search-mem", { query: "memory", limit: 5 });
+    assert.ok(memRes.details.activated.includes("memory"));
+    assert.equal(session.getActiveToolNames().includes("memory"), true);
 
     const browserRes = await toolSearch.execute("slim-search-browser", { query: "browser_action", limit: 5 });
     assert.ok(browserRes.details.activated.includes("browser_action"));

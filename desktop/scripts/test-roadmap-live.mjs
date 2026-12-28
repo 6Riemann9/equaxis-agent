@@ -68,7 +68,7 @@ export async function reviewRoadmap({page,id,runtime,cwd,home,setStage}) {
   const [proposal]=await runtime.refineList({cwd});
   assert.equal(proposal.status,"pending");
   setStage("review proposal");
-  await role("自定义").click();
+  await id("sidebar-nav-customize").click();
   await id("customize-refine").click();
   await id("refine-approve").click();
   assert.equal(fs.existsSync(pathToFile),false);
@@ -85,7 +85,7 @@ export async function reviewRoadmap({page,id,runtime,cwd,home,setStage}) {
   await role("打开设置").click();
   await id("settings-tab-privacy").click();
   const section=page.locator("#cross-project-memory");
-  const search=section.getByRole("searchbox");
+  const search=section.locator("input").first();
   await search.fill("orchard");
   await section.getByText("orchard",{exact:true}).waitFor();
   const click=async(project)=>section.getByRole("switch",{name:project,exact:true}).click();

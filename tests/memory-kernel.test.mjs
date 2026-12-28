@@ -1294,53 +1294,62 @@ test("memory regression: symlink leaf/protected target guards, numeric now, CRLF
   assert.equal(linkerContent.includes("TargetUpper.MD"), false);
 
   // 3) symlink leaves & realRelPath protected checks
+  const dirLinkType = process.platform === "win32" ? "junction" : "dir";
   const linkToTarget = path.join(memRoot, "notes", "link-target.md");
   const linkToLock = path.join(memRoot, "notes", "link-lock.md");
   const linkToRoot = path.join(memRoot, "notes", "link-root");
   const linkToNotes = path.join(memRoot, "notes", "link-notes");
   const danglingLink = path.join(memRoot, "notes", "dangling-link.md");
-  fs.symlinkSync(targetAbs, linkToTarget);
-  fs.symlinkSync(lockAbs, linkToLock);
-  fs.symlinkSync(memRoot, linkToRoot);
-  fs.symlinkSync(path.join(memRoot, "notes"), linkToNotes);
-  fs.symlinkSync(path.join(memRoot, "notes", "missing-target.md"), danglingLink);
+  fs.symlinkSync(memRoot, linkToRoot, dirLinkType);
+  fs.symlinkSync(path.join(memRoot, "notes"), linkToNotes, dirLinkType);
+  let fileSymlinksSupported = false;
+  try {
+    fs.symlinkSync(targetAbs, linkToTarget);
+    fs.symlinkSync(lockAbs, linkToLock);
+    fs.symlinkSync(path.join(memRoot, "notes", "missing-target.md"), danglingLink);
+    fileSymlinksSupported = true;
+  } catch (err) {
+    if (process.platform !== "win32" || (err?.code !== "EPERM" && err?.code !== "EACCES")) throw err;
+  }
 
-  assert.equal(
-    executeMemoryCommand(memRoot, { command: "create", path: "notes/link-target.md", file_text: "overwrite" }, { overwrite: true }).code,
-    "FORBIDDEN"
-  );
-  assert.equal(
-    executeMemoryCommand(memRoot, { command: "str_replace", path: "notes/link-target.md", old_str: "line1", new_str: "hack" }).code,
-    "FORBIDDEN"
-  );
-  assert.equal(
-    executeMemoryCommand(memRoot, { command: "insert", path: "notes/link-target.md", insert_line: 0, insert_text: "hack" }).code,
-    "FORBIDDEN"
-  );
-  assert.equal(
-    executeMemoryCommand(memRoot, { command: "rename", old_path: "notes/link-target.md", new_path: "notes/moved-link.md" }).code,
-    "FORBIDDEN"
-  );
-  assert.equal(
-    executeMemoryCommand(memRoot, { command: "rename", old_path: "notes/TargetUpper.MD", new_path: "notes/dangling-link.md" }).code,
-    "FORBIDDEN"
-  );
-  assert.equal(executeMemoryCommand(memRoot, { command: "delete", path: "notes/link-lock.md" }).code, "FORBIDDEN");
   assert.equal(executeMemoryCommand(memRoot, { command: "delete", path: "notes/link-root" }).code, "FORBIDDEN");
   assert.equal(executeMemoryCommand(memRoot, { command: "delete", path: "notes/link-notes" }).code, "FORBIDDEN");
+
+  if (fileSymlinksSupported) {
+    assert.equal(
+      executeMemoryCommand(memRoot, { command: "create", path: "notes/link-target.md", file_text: "overwrite" }, { overwrite: true }).code,
+      "FORBIDDEN"
+    );
+    assert.equal(
+      executeMemoryCommand(memRoot, { command: "str_replace", path: "notes/link-target.md", old_str: "line1", new_str: "hack" }).code,
+      "FORBIDDEN"
+    );
+    assert.equal(
+      executeMemoryCommand(memRoot, { command: "insert", path: "notes/link-target.md", insert_line: 0, insert_text: "hack" }).code,
+      "FORBIDDEN"
+    );
+    assert.equal(
+      executeMemoryCommand(memRoot, { command: "rename", old_path: "notes/link-target.md", new_path: "notes/moved-link.md" }).code,
+      "FORBIDDEN"
+    );
+    assert.equal(
+      executeMemoryCommand(memRoot, { command: "rename", old_path: "notes/TargetUpper.MD", new_path: "notes/dangling-link.md" }).code,
+      "FORBIDDEN"
+    );
+    assert.equal(executeMemoryCommand(memRoot, { command: "delete", path: "notes/link-lock.md" }).code, "FORBIDDEN");
+
+    // delete on symlink to normal note unlinks only the symlink
+    const delLink = executeMemoryCommand(memRoot, { command: "delete", path: "notes/link-target.md" });
+    assert.equal(delLink.ok, true);
+    assert.equal(fs.lstatSync(linkToTarget, { throwIfNoEntry: false }), undefined);
+
+    // delete on dangling symlink cleans the symlink itself
+    const delDangling = executeMemoryCommand(memRoot, { command: "delete", path: "notes/dangling-link.md" });
+    assert.equal(delDangling.ok, true);
+    assert.equal(fs.lstatSync(danglingLink, { throwIfNoEntry: false }), undefined);
+  }
   assert.equal(fs.existsSync(lockAbs), true);
   assert.equal(fs.readFileSync(targetAbs, "utf8"), "line1\nline2\nline3\n");
-
-  // delete on symlink to normal note unlinks only the symlink
-  const delLink = executeMemoryCommand(memRoot, { command: "delete", path: "notes/link-target.md" });
-  assert.equal(delLink.ok, true);
-  assert.equal(fs.lstatSync(linkToTarget, { throwIfNoEntry: false }), undefined);
-  assert.equal(fs.existsSync(targetAbs), true);
-
-  // delete on dangling symlink cleans the symlink itself
-  const delDangling = executeMemoryCommand(memRoot, { command: "delete", path: "notes/dangling-link.md" });
-  assert.equal(delDangling.ok, true);
-  assert.equal(fs.lstatSync(danglingLink, { throwIfNoEntry: false }), undefined);
 
   // 4) CJK multi-char stopwords do not leak orphaned single chars; all-stopword queries return []
   for (const greeting of ["你好", "您好", "早安", "午安", "晚安", "谢谢", "好的", "你好早安", "the and of"]) {

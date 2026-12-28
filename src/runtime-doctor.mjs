@@ -12,7 +12,7 @@ import {
 import { detectCurrentSandbox } from "#sandbox/probe";
 import { describeProcessCleanup } from "#sandbox/process-tree";
 import { resolveNativeAccelerator } from "#sandbox/native-accelerator";
-import { resolveDefaultPowerShell } from "#sandbox/windows-shell-hints";
+import { resolveDefaultPowerShell, resolveWindowsNativePosixShell } from "#sandbox/windows-shell-hints";
 import { resolveExplicitAgentDir } from "#protocol/equaxis-paths";
 import { redactSecretText } from "#protocol/secrets";
 import { inspectAuthEntry } from "#protocol/auth-entry";
@@ -306,13 +306,23 @@ export function createEquaxisDoctorRegistry(options = {}) {
     registry.register(
       "windows-shell",
       "Windows sandbox shell",
-      ({ env, existsSyncImpl }) => {
+      ({ env, packageRoot, existsSyncImpl }) => {
+        const bb = resolveWindowsNativePosixShell({
+          platform: "win32",
+          env,
+          repoRoot: packageRoot,
+          existsSyncImpl
+        });
+        if (bb) {
+          return { ok: true, detail: `Native Win32 POSIX sh (busybox) at ${bb.shell}` };
+        }
         const { kind } = resolveDefaultPowerShell({ env, existsSyncImpl });
         if (kind === "pwsh") return { ok: true, detail: "PowerShell 7 (pwsh) found on PATH" };
         return {
           ok: true,
           warning: true,
-          detail: "Using Windows PowerShell 5.1. For UTF-8 defaults, install PowerShell 7 with winget install Microsoft.PowerShell"
+          detail:
+            "Using Windows PowerShell 5.1. For faster native POSIX sh, place busybox.exe in ~/.equaxis/agent/bin (or install PowerShell 7 with winget install Microsoft.PowerShell)"
         };
       },
       "sandbox"

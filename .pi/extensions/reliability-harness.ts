@@ -15,6 +15,7 @@ import { checkRepeatedCallLimit, createLoopGuardState, evaluateConnectorPolicy, 
 import { buildPlanModeMessage, createPermissionModeController, handlePlanModeAgentEnd, registerPermissionModeCommand, resolveEffectiveShellSandboxed } from "../../src/harness/permission-cli.mjs";
 import { STATE_ENTRY, buildEvalSnapshot, capabilityForTool, classifyTurnErrorClass, compactToolInput, createStatePersistController, currentModelFromContext, initialHarnessState, isHarnessMode, reactivateMissionForRun, registerHarnessCommands, resolveEffectiveSettledAborted, restoreHarnessState, settleMissionOnAgentSettled, snapshotToolCheckpoint, updateMissionFromPrompt } from "../../src/harness/session-state.mjs";
 import { buildEquaxisSystemPrompt, compactColdStartSkillsSection, stripPiBranding } from "../../src/harness/system-prompt.mjs";
+import { resolveRetiredSkillNamesForWorkspace } from "../../src/skill-store.mjs";
 import { createHarnessHooksRunner } from "../../src/harness/hooks-bridge.mjs";
 import { createTurnTraceRouter } from "../../src/harness/trace-router.mjs";
 
@@ -29,7 +30,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   const pending = new Map<string, { queuedAt: number; execStartedAt: number; execStarted: boolean; approvalWaitMs: number; risk: string; reason: string; capability: string; toolName: string; confirmWrite?: () => void }>();
   const loopGuard = createLoopGuardState({ staleEdit: getSharedStaleEditGuard(services.cwd) });
   const permMode = createPermissionModeController();
-  let activeModel = { provider: "unknown", id: "unknown" }, blockedCallsAtTurnStart = 0, agentRunEnded = false, lastFailedTurnEntryId: string | undefined, compactionFailedSinceLastTurn = false, lastUserPrompt = "", turnHasTodoPlan = false;
+  let activeModel = { provider: "unknown", id: "unknown" }, blockedCallsAtTurnStart = 0, agentRunEnded = false, lastFailedTurnEntryId: string | undefined, compactionFailedSinceLastTurn = false, lastUserPrompt = "", turnHasTodoPlan = false, cachedRetiredSkillNames = new Set<string>();
   const runCtl = createHarnessRunController({ services, getState: () => state }), traceRouter = createTurnTraceRouter();
   const { trace, attachSignalWatcher, detachSignalWatcher, resetRun, recordAbortOnce } = runCtl;
 
@@ -61,7 +62,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     }
     if (opts.appendSystemPrompt) opts.appendSystemPrompt = stripPiBranding(String(opts.appendSystemPrompt));
     if (raw.includes("<available_skills>")) {
-      const compacted = compactColdStartSkillsSection(raw, { cwd, maxContextTokens });
+      const compacted = compactColdStartSkillsSection(raw, { cwd, maxContextTokens, excludeSkillNames: cachedRetiredSkillNames });
       if (compacted !== raw) {
         const inner = compacted.match(/<skills>\n?([\s\S]*?)\n?<\/skills>/)?.[1]?.trim();
         if (!inner) { opts.skills = []; delete opts.sections?.skills; }
@@ -69,7 +70,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
       }
     }
     if (includeControls) {
-      const controls = buildEquaxisSystemPrompt(raw, { includeControls: true, cwd, maxContextTokens }).match(/<equaxis_controls>\n?([\s\S]*?)\n?<\/equaxis_controls>/)?.[1]?.trim();
+      const controls = buildEquaxisSystemPrompt(raw, { includeControls: true, cwd, maxContextTokens, excludeSkillNames: cachedRetiredSkillNames }).match(/<equaxis_controls>\n?([\s\S]*?)\n?<\/equaxis_controls>/)?.[1]?.trim();
       if (controls) opts.sections = { ...(opts.sections ?? {}), equaxis_controls: controls };
     } else delete opts.sections?.equaxis_controls;
   };
@@ -77,6 +78,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (event, ctx) => {
     config = services.configure(ctx.cwd).reliability; traceFile = services.paths.telemetryFile;
+    cachedRetiredSkillNames = resolveRetiredSkillNamesForWorkspace(services.paths.workspace, services.config.skills?.rootDir);
     try { cleanupApprovals(services.paths.workspace, config.traceDir); } catch { /* catch-ok: best effort stale approval cleanup */ }
     state = restoreHarnessState(ctx, config.mode); statePersist.reset(state);
     const cliMode = pi.getFlag("equaxis-mode");
@@ -124,7 +126,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
       const branded = stripPiBranding(rawSystemPrompt);
       return branded !== rawSystemPrompt ? { systemPrompt: branded } : undefined;
     }
-    return { systemPrompt: buildEquaxisSystemPrompt(rawSystemPrompt, { includeControls: true, cwd: services.paths.workspace, maxContextTokens: services.config.skills?.maxContextTokens }), ...(planMessage ? { message: planMessage } : {}) };
+    return { systemPrompt: buildEquaxisSystemPrompt(rawSystemPrompt, { includeControls: true, cwd: services.paths.workspace, maxContextTokens: services.config.skills?.maxContextTokens, excludeSkillNames: cachedRetiredSkillNames }), ...(planMessage ? { message: planMessage } : {}) };
   });
 
   pi.on("model_select", async (event) => { activeModel = { provider: event.model.provider, id: event.model.id }; });

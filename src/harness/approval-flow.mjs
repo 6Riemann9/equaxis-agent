@@ -95,6 +95,11 @@ export function recordL1GateDecision({
   }
 }
 
+function isNonInteractiveEnv(env = process.env) {
+  const raw = typeof env?.EQUAXIS_NONINTERACTIVE === "string" ? env.EQUAXIS_NONINTERACTIVE.trim().toLowerCase() : "";
+  return raw === "1" || raw === "true";
+}
+
 export function writeWebApprovalRequest(projectRoot, cfg, requestId, toolName, summary, reason, risk, toolCallId) {
   const web = cfg.approval?.webQueue;
   if (!web?.enabled) return null;
@@ -244,6 +249,16 @@ export async function requestToolApproval({ event, ctx, state, config, projectRo
   if (!single && config.approval?.denyRephrase && maxDenyRephrase > 0 && rephraseUsed > maxDenyRephrase) {
     const limitMsg = `High-risk action denied; per-turn rephrase limit (${maxDenyRephrase}) reached`;
     return rejectBlockedCall({ eventName: "approval_denied", outcome: "denied", reason: limitMsg, blockReason: `Reliability Harness: ${limitMsg}`, extra: { rephraseCount: rephraseUsed, maxDenyRephrase } });
+  }
+
+  // 非交互无 UI 运行态（如 eval:live / CI 批处理）直接 fail-closed，不落盘 webQueue 也不干等审批超时
+  if (!ctx.hasUI && isNonInteractiveEnv()) {
+    return rejectBlockedCall({
+      eventName: "tool_blocked",
+      outcome: "cancelled",
+      reason: "high-risk action blocked in non-interactive mode without approval UI",
+      blockReason: "Reliability Harness: high-risk action blocked because approval UI is unavailable in non-interactive mode"
+    });
   }
 
   // Provider call IDs can repeat across sessions. A persisted decision belongs

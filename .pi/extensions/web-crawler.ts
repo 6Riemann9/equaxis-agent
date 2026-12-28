@@ -58,8 +58,8 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
   pi.registerTool({
     name: "web_search",
     label: "Web Search",
-    defaultActive: true,
-    description: "Search public web content via zero-config multi-engine cascade (DuckDuckGo/Bing/Wikipedia + configured APIs). Use fetchTop=1..3 or web_crawl for page bodies.",
+    defaultActive: false,
+    description: "Search public web pages (optional fetchTop=1..3).",
     parameters: WEB_SEARCH_PARAMS,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       onUpdate?.({ content: [{ type: "text", text: `Searching web: ${params.query}` }], details: undefined });
@@ -83,8 +83,8 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
   pi.registerTool({
     name: "web_crawl",
     label: "Web Crawl",
-    defaultActive: true,
-    description: "Fetch 1..5 public HTTP(S) pages as clean Markdown/text with SSRF checks (use browser_action for localhost/JS-rendered pages).",
+    defaultActive: false,
+    description: "Fetch 1..5 public HTTP(S) pages as Markdown/text with SSRF checks.",
     parameters: WEB_CRAWL_PARAMS,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const targetLabel = params.url ?? params.urls?.join(", ") ?? "";

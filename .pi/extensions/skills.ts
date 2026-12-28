@@ -4,12 +4,13 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { containsSecretLikeInput } from "../../src/policy.mjs";
-import { defaultUserSkillsDir } from "#protocol/equaxis-paths";
 import { beforeAgentStartText, isBeforeAgentStartUserRun, stripEquaxisControlBlocks } from "../../src/pi-event-utils.mjs";
 import { extractToolErrorSignature } from "../../src/harness/loop-guard.mjs";
 import {
   deriveSkillFromRun,
   loadSkillsFromDirectory,
+  loadUnifiedSearchableSkills,
+  renderBudgetOmittedSkills,
   renderSkillBlock,
   requestedSkillNames,
   selectRelevantSkills
@@ -128,25 +129,19 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
     }
   }
 
-  /** 扫描用户全局目录、工作区配置目录与旧版 .pi/skills，按桌面目录优先级去重合并供 skill_search 使用。 */
+  /** 统一扫描用户与工作区全部 Equaxis / Pi / .agents 技能目录，按优先级去重并保持 retired 遮蔽语义。 */
   function loadAllSearchableSkills(): LoadedSkill[] {
     if (!config.enabled) return [];
-    const merged = new Map<string, LoadedSkill>();
-    const collect = (items: LoadedSkill[]) => {
-      for (const item of items) {
-        if (!merged.has(item.name)) merged.set(item.name, item);
-      }
-    };
-    const userDir = defaultUserSkillsDir();
-    const legacyDir = path.join(services.paths.workspace, ".pi", "skills");
-    collect(loadSkills(userDir));
-    if (path.resolve(skillsDir) !== path.resolve(userDir)) {
-      collect(loadSkills(skillsDir));
+    try {
+      const { skills } = loadUnifiedSearchableSkills({
+        workspaceDir: services.paths.workspace,
+        workspaceSkillsDir: skillsDir
+      });
+      return skills as LoadedSkill[];
+    } catch (error) {
+      services.trace.record({} as ExtensionContext, "skills_load_failed", { error: String(error) });
+      return [];
     }
-    if (path.resolve(legacyDir) !== path.resolve(skillsDir) && path.resolve(legacyDir) !== path.resolve(userDir)) {
-      collect(loadSkills(legacyDir));
-    }
-    return [...merged.values()];
   }
 
   function updateStatus(ctx: ExtensionContext, count: number): void {
@@ -178,18 +173,14 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
     const workspace = loadSkills();
     let skills = workspace;
     if (requested.size) {
-      // Match the desktop catalog's precedence. Only explicitly named skills are
-      // eligible outside the configured workspace directory.
+      // 复用统一跨目录技能发现与优先级/retired 遮蔽规则；仅显式 /skill:<name> 点名时才允许注入工作区外技能。
+      const allSearchable = loadAllSearchableSkills();
       const named = new Map<string, LoadedSkill>();
-      const collect = (items: LoadedSkill[]) => {
-        for (const item of items) {
-          if (requested.has(item.name) && !item.retired && !named.has(item.name)) named.set(item.name, item);
+      for (const item of allSearchable) {
+        if (requested.has(item.name) && !item.retired && !named.has(item.name)) {
+          named.set(item.name, item);
         }
-      };
-      collect(loadSkills(defaultUserSkillsDir()));
-      collect(workspace);
-      const legacy = path.join(services.paths.workspace, ".pi", "skills");
-      if (named.size < requested.size && skillsDir !== legacy) collect(loadSkills(legacy));
+      }
       skills = [...named.values()];
       if (config.autoInject) skills.push(...workspace.filter((item) => !named.has(item.name)));
     }
@@ -438,8 +429,14 @@ async function ensureSkillMcpServers(
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       syncWorkspace(ctx);
+      const maxTokens = params.maxTokens ?? 3000;
       const skills = loadAllSearchableSkills();
-      const { selected, omitted } = selectRelevantSkills(skills, params.query, { maxTokens: params.maxTokens ?? 3000 });
+      const { selected, omitted } = selectRelevantSkills(skills, params.query, { maxTokens });
+      const budgetOmitted = omitted.filter((entry) => entry.reason === "context_budget");
+      const queryLower = String(params.query ?? "").trim().toLowerCase();
+      const matchedRetired = skills.filter(
+        (s) => s.retired === true && (s.name.toLowerCase() === queryLower || queryLower.includes(s.name.toLowerCase()))
+      );
       // Skills surfaced by search become active too: bring up any MCP servers
       // they declare so the model can use them in the same turn.
       const mcpEvents: Array<Record<string, unknown>> = [];
@@ -448,28 +445,48 @@ async function ensureSkillMcpServers(
         hasUI: Boolean(ctx?.hasUI),
         confirmFn: typeof ctx?.ui?.confirm === "function" ? ctx.ui.confirm.bind(ctx.ui) : undefined
       });
+      const sections: string[] = [];
+      if (selected.length > 0) {
+        sections.push(selected.map(renderSkillBlock).join("\n\n"));
+      }
+      if (budgetOmitted.length > 0) {
+        sections.push(renderBudgetOmittedSkills(budgetOmitted, { maxTokens }));
+      }
+      if (matchedRetired.length > 0) {
+        sections.push(
+          `Matched skill(s) are retired and excluded: ${matchedRetired.map((s) => s.name).join(", ")}.`
+        );
+      }
       return {
         content: [
           {
             type: "text",
-            text: selected.length
-              ? selected.map(renderSkillBlock).join("\n\n")
-              : "No matching skills found."
+            text: sections.length > 0 ? sections.join("\n\n") : "No matching skills found."
           }
         ],
         details: {
           query: params.query,
+          maxTokens,
           mcpRegistered,
           mcpEvents,
           matches: selected.map((s: SkillView) => ({
             name: s.name,
             description: s.description,
+            filePath: s.filePath,
             estimatedTokens: s.estimatedTokens,
             source: (s as { source?: string }).source ?? "",
             evidence: (s as { evidence?: string[] }).evidence ?? [],
             retired: (s as { retired?: boolean }).retired === true
           })),
-          omitted: omitted.map((s) => s.name)
+          omitted: omitted.map((s) => s.name),
+          budgetOmitted: budgetOmitted.map((s) => ({
+            name: s.name,
+            filePath: s.filePath ?? "",
+            description: s.description ?? "",
+            estimatedTokens: s.estimatedTokens ?? 0,
+            reason: s.reason
+          })),
+          retiredMatches: matchedRetired.map((s) => s.name)
         }
       };
     }
@@ -479,11 +496,11 @@ async function ensureSkillMcpServers(
     name: "skill_list",
     label: "Skill List",
     defaultActive: false,
-    description: "List available procedural skills with their name, description, and triggers.",
+    description: "List available procedural skills across user and project skill libraries with their name, description, triggers, and path.",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
       syncWorkspace(ctx);
-      const skills = loadSkills();
+      const skills = loadAllSearchableSkills().filter((s) => s.retired !== true);
       const views: SkillView[] = skills.map((s) => ({
         name: s.name,
         description: s.description,

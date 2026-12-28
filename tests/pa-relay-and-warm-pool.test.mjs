@@ -1048,7 +1048,7 @@ test("Wave 2 回归：uplink 能力收敛、assertAuthorizedCwd 根与软链拦�
   fs.mkdirSync(projDir, { recursive: true });
   fs.mkdirSync(outsideDir, { recursive: true });
   const escapeLink = path.join(projDir, "escape-link");
-  fs.symlinkSync(outsideDir, escapeLink, "dir");
+  fs.symlinkSync(outsideDir, escapeLink, process.platform === "win32" ? "junction" : "dir");
 
   const hubCalls = [];
   const hubServer = http.createServer((req, res) => {

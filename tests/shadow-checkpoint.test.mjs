@@ -479,7 +479,7 @@ test("shadow-checkpoint and native-accelerator flush trailing buffered stdout li
   assert.ok(envRes);
 
   const symShadow = path.join(ws, "escape-shadow.git");
-  fs.symlinkSync(outside, symShadow);
+  fs.symlinkSync(outside, symShadow, process.platform === "win32" ? "junction" : "dir");
   await assert.rejects(
     () => listShadowCheckpoints({ cwd: ws, shadowDir: symShadow }, shadowRuntime),
     (err) => err instanceof ShadowCheckpointError && err.code === "INVALID_PARAMS"

@@ -256,7 +256,8 @@ npm run companion:backends
 npm pack --dry-run --json
 npm audit --audit-level=high
 npm --prefix desktop audit --audit-level=high
-node scripts/generate-sbom.mjs --out-dir "$env:TEMP\equaxis-sbom-qa" --verify
+node scripts/generate-sbom.mjs --out-dir "$env:TEMP\equaxis-sbom-qa"
+Get-ChildItem "$env:TEMP\equaxis-sbom-qa\*.cdx.json" | ForEach-Object { node scripts/generate-sbom.mjs --verify $_.FullName }
 ```
 
 > 若安装了 `cargo-audit` 与 `cargo-deny`，同步执行：`cargo audit -f crates/equaxis-native/Cargo.lock` 与 `cargo deny --manifest-path crates/equaxis-native/Cargo.toml check licenses bans`。

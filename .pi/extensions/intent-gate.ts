@@ -33,6 +33,7 @@ const staged = {
   inject: "STAGED. Compare at most two approaches in three lines or edit one representative sample file and show its diff. Before widening scope, ask_user to choose continue, adjust sample, or roll back and stop.",
   description: "Sample first"
 };
+// 仅保留用户显式下达的工作流模式词；移除会误导模型的通用关键词/后缀正则（如 .csv/报告/调研），把复杂度与工具选择交还模型与真实文件 JIT 感知
 const DEFAULT_PATTERNS: IntentPattern[] = [
   staged,
   {
@@ -44,31 +45,6 @@ const DEFAULT_PATTERNS: IntentPattern[] = [
     regex: "^\\s*(?:quick|fast|brief)\\b|\\b(?:quick\\s+fix|brief\\s+answer|keep\\s+it\\s+brief)\\b|简短回答|一句话总结",
     inject: "Mode: QUICK. Prefer the most concise direct answer or smallest correct change; skip elaborate planning and verbose reporting.",
     description: "Brevity mode"
-  },
-  {
-    regex: "\\b(deep\\s+research|literature\\s+review|competitive\\s+analysis|market\\s+research|fact[- ]?check)\\b|深度调研|竞品分析|行业研究|文献综述|资料调研|交叉核证",
-    inject: "Domain: DEEP RESEARCH. Cross-check multiple primary sources (use web_search/web_crawl, wiki_search, or researcher subagents when appropriate), separate verified facts from inferences, cite exact URLs or file paths, and structure output as an executive-ready brief.",
-    description: "Deep research and citation synthesis"
-  },
-  {
-    regex: "\\b(write\\s+(?:a\\s+)?(?:report|proposal|prd|rfc|memo|article|essay|whitepaper|outline)|draft\\s+(?:a\\s+)?(?:doc|report|spec))\\b|写一份?(?:报告|方案|文档|文章|PRD|计划书|总结|简报|大纲)|撰写(?:报告|方案|文档|文章)",
-    inject: "Domain: STRUCTURED WRITING. Tailor tone and depth to the target audience, open with clear thesis/conclusions, organize into scannable sections with concrete specifics instead of filler, and save or present a ready-to-use deliverable.",
-    description: "Structured writing and deliverable drafting"
-  },
-  {
-    regex: "\\.(?:csv|tsv|xlsx|docx|pptx|pdf)\\b|\\b(?:spreadsheet|excel|pivot|aggregate|csv\\s+analysis|pdf\\s+extract|data\\s+analysis)\\b|分析(?:表格|数据|报表|财报|CSV|Excel|PDF)|统计(?:数据|分布|指标)|解析(?:PDF|Word|Excel|PPT)",
-    inject: "Domain: DATA & DOCUMENT ANALYSIS. Prefer tool_search -> document_inspect / document_query for CSV/TSV/XLSX/DOCX/PPTX/PDF instead of dumping raw files into context; state exact row counts, definitions, and observed calculations.",
-    description: "Office document and tabular data analysis"
-  },
-  {
-    regex: "\\b(self[- ]?improv|recursive\\s+self|rsi\\b|friction\\s+audit|refine\\s+proposal)\\b|人机协同\\s*rsi|自我(?:优化|进化|改进)|摩擦(?:分析|巡检)|改进提案|复盘优化",
-    inject: "Domain: HUMAN-IN-THE-LOOP RSI. Inspect concrete telemetry/memory evidence via tool_search -> rsi_scan first; draft concrete, reversible, evidence-backed proposals via refine_propose for human approval rather than silently mutating rules or bypassing review.",
-    description: "Human-in-the-loop RSI co-evolution"
-  },
-  {
-    regex: "\\b(long[- ]?horizon|lifetime\\s+goal|milestone\\s+plan)\\b|长期目标|跨天推进|阶段里程碑",
-    inject: "Domain: LONG-HORIZON GOAL. Check or update durable project state via tool_search -> goal_status / goal_manage and track active milestones in todo_write with verifiable completion criteria.",
-    description: "Long-horizon goal coordination"
   }
 ];
 

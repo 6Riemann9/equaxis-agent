@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
 import {
   buildDocIndex,
   collectDocFiles,
@@ -154,6 +155,7 @@ test("collectDocFiles walks includeDirs recursively with extensions", (t) => {
 });
 
 test("persistence round-trips and rejects corrupt files", (t) => {
+  withIsolatedHome(t, "doc-index-home-");
   const root = workspace(t);
   const index = buildDocIndex([{ text: SAMPLE_DOC, path: "docs/memory.md" }]);
   const file = docIndexPath(root, ".pi/runtime/wiki");

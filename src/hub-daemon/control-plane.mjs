@@ -651,12 +651,14 @@ export async function startHubControlPlane(
       }
 
       if (SWARM_GET_ROUTES.has(pathname)) {
-        if (method !== "GET") {
+        if (method === "GET") {
+          sendJsonResponse(res, 200, await swarmRoutes.handleGet(pathname, parsedUrl));
+          return;
+        }
+        if (!SWARM_POST_ROUTES.has(pathname)) {
           sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
           return;
         }
-        sendJsonResponse(res, 200, await swarmRoutes.handleGet(pathname, parsedUrl));
-        return;
       }
 
       if (method !== "POST") {

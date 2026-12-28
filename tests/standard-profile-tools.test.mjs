@@ -32,6 +32,22 @@ test("Pi 原生检索铁三角：scripts/equaxis.mjs 默认追加 --tools +grep,
   const toolsFlagIdx = defaultArgs.indexOf("--tools");
   assert.notEqual(toolsFlagIdx, -1, "默认参数中必须包含 --tools");
   assert.equal(defaultArgs[toolsFlagIdx + 1], "+grep,+find,+ls");
+  assert.ok(defaultArgs.includes("builtin:mcp"), "在 --no-extensions 治理基线下必须默认保留 Pi 原生 builtin:mcp");
+  assert.ok(defaultArgs.includes("builtin:codemode"), "默认应一并保留 builtin:codemode 以支持默认 codemode MCP 暴露");
+
+  // 2) 显式传 --no-mcp 时不得注入 builtin:mcp / builtin:codemode
+  execFileSync(
+    process.execPath,
+    [path.join(REPO_ROOT, "scripts", "equaxis.mjs"), "--no-mcp", "--print"],
+    {
+      cwd: REPO_ROOT,
+      env: { ...process.env, EQUAXIS_PI_ENTRY: mockPi, ELECTRON_RUN_AS_NODE: "1" },
+      windowsHide: true
+    }
+  );
+  const noMcpArgs = JSON.parse(fs.readFileSync(argsLog, "utf8"));
+  assert.ok(!noMcpArgs.includes("builtin:mcp"), "显式 --no-mcp 时不得注入 builtin:mcp");
+  assert.ok(!noMcpArgs.includes("builtin:codemode"), "显式 --no-mcp 时不得注入 builtin:codemode");
 
   // 2) 用户显式传 --tools read,bash 时不覆盖也不重复追加
   execFileSync(

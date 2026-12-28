@@ -25,6 +25,11 @@ mod suite {
 
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
+            if let Ok(canon) = crate::path_guard::canonical_path(&self.path) {
+                let project_data_dir =
+                    super::super::shadow_git::resolve_equaxis_project_data_dir(&canon);
+                let _ = fs::remove_dir_all(&project_data_dir);
+            }
             let _ = fs::remove_dir_all(&self.path);
         }
     }

@@ -234,3 +234,177 @@ test("collect prefers structurally valid details.equaxisTestVerdict over spilled
   assert.equal(fallbackRec.test.failed, false);
   assert.equal(fallbackRec.test.summary, true);
 });
+
+test("isRepairTask ignores document extraction nouns like 安全修复 and treats EQX_CHECK_* scaffolds as temporary", () => {
+  assert.equal(
+    isRepairTask(
+      "综合解析 docs/releases/v1.4.md、docs/releases/v1.5.md 与 docs/breaking-matrix.md，提取所有 BRK-* 破坏性变更、SEC-*/CVE-* 安全修复与废弃 CLI 标志替换映射，输出 output/migration-manifest.json。"
+    ),
+    false
+  );
+  assert.equal(isRepairTask("修复安全修复清单脚本中的解析 bug"), true);
+
+  const fileEdit = [
+    { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/app.mjs", oldText: "1", newText: "2" } }] },
+    { role: "toolResult", toolName: "edit", toolCallId: "e1", isError: false, content: [{ type: "text", text: "ok" }] }
+  ];
+  const writeCheckFile = [
+    { role: "assistant", content: [{ type: "toolCall", id: "w1", name: "write", arguments: { path: "probe.EQX_CHECK_a1b2c3.mjs", content: "import assert from 'node:assert/strict'; assert.equal(1,1);" } }] },
+    { role: "toolResult", toolName: "write", toolCallId: "w1", isError: false, content: [{ type: "text", text: "ok" }] }
+  ];
+  const rmCheckFile = shell("rm1", "Remove-Item probe.EQX_CHECK_a1b2c3.mjs", "");
+  const msgs = [
+    user,
+    ...fileEdit,
+    ...shell("t1", "node --test tests", "# pass 2\n# fail 0"),
+    ...writeCheckFile,
+    ...rmCheckFile
+  ];
+  const collected = collect(msgs);
+  assert.equal(collected.records.find((r) => r.id === "w1").changed, false);
+  assert.equal(collected.records.find((r) => r.id === "rm1").changed, false);
+  assert.equal(reviewAtSettle(boundary(msgs)), undefined);
+});
+
+test("PowerShell Select-Object display pipes normalize to direct scope and leading EQX_CHECK cleanup + direct test clears pending", () => {
+  const fileEdit = [
+    { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/app.mjs", oldText: "1", newText: "2" } }] },
+    { role: "toolResult", toolName: "edit", toolCallId: "e1", isError: false, content: [{ type: "text", text: "ok" }] }
+  ];
+  const pipedFail = shell(
+    "pf1",
+    "node --test test/checkout.test.mjs 2>&1 | Select-Object -First 40",
+    "ℹ tests 1\nℹ pass 0\nℹ fail 1",
+    true
+  );
+  const pipedPass = shell(
+    "pp1",
+    "node --test test/checkout.test.mjs 2>&1 | Select-Object -First 20",
+    "ℹ tests 1\nℹ pass 1\nℹ fail 0",
+    false
+  );
+  // Piped Node test alone does not clear pending, keeping the anti-truncation invariant
+  assert.ok(reviewAtSettle(boundary([user, ...fileEdit, ...pipedFail, ...pipedPass])));
+
+  // Leading EQX_CHECK_* temp removal + direct rerun of the same scope clears pending cleanly
+  const cleanupAndDirect = shell(
+    "cd1",
+    "Remove-Item test/EQX_CHECK_ad1d5d9fb4.counterexample.test.mjs; node --test test/checkout.test.mjs",
+    "ℹ tests 1\nℹ pass 1\nℹ fail 0",
+    false
+  );
+  assert.equal(reviewAtSettle(boundary([user, ...fileEdit, ...pipedFail, ...pipedPass, ...cleanupAndDirect])), undefined);
+
+  // Comment word "patch" inside inline node -e probe must never be misclassified as a shell file edit
+  const inlineProbeWithPatchWord = shell(
+    "ip1",
+    'node --input-type=module -e "// EQX_CHECK_486bca699f independent counterexample for final patch\nimport assert from \'node:assert/strict\'; assert.equal(1, 1);"',
+    "EQX_CHECK_486bca699f passed"
+  );
+  const collected = collect([user, ...fileEdit, ...cleanupAndDirect, ...inlineProbeWithPatchWord]);
+  assert.equal(collected.records.find((r) => r.id === "ip1").changed, false);
+  assert.equal(reviewAtSettle(boundary([user, ...fileEdit, ...cleanupAndDirect, ...inlineProbeWithPatchWord])), undefined);
+});
+
+test("Windows Node 24 invalid dir arg clears after passing node --test, and mkdtempSync inline probes do not count as project edits", () => {
+  const fileEdit = [
+    { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/safe.mjs", oldText: "a", newText: "b" } }] },
+    { role: "toolResult", toolName: "edit", toolCallId: "e1", isError: false, content: [{ type: "text", text: "ok" }] }
+  ];
+  const badDirArg = shell(
+    "d1",
+    "node --test test/",
+    "Error: Cannot find module 'C:\\repo\\test'\n✖ test (12ms)\nℹ tests 1\nℹ pass 0\nℹ fail 1",
+    true
+  );
+  // 仅跑出错的目录参数、未跑通过测试时仍必须保留 pending
+  assert.ok(reviewAtSettle(boundary([user, ...fileEdit, ...badDirArg])));
+
+  // 随后直接运行通过的具体测试文件，应清理先前的无效目录参数报错
+  const validPass = shell(
+    "p1",
+    "node --test test/safe.test.mjs",
+    "✔ safe path (1ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0",
+    false
+  );
+  assert.equal(reviewAtSettle(boundary([user, ...fileEdit, ...badDirArg, ...validPass])), undefined);
+
+  // 真实测试文件导入缺失源码模块时不得被误清
+  const realMissingImport = shell(
+    "m1",
+    "node --test test/other.test.mjs",
+    "Error: Cannot find module 'C:\\repo\\src\\missing.mjs'\n✖ test/other.test.mjs (12ms)\nℹ tests 1\nℹ pass 0\nℹ fail 1",
+    true
+  );
+  assert.ok(reviewAtSettle(boundary([user, ...fileEdit, ...realMissingImport, ...validPass])));
+
+  // 使用 mkdtempSync 自建并清理临时夹具目录的内联 node 探针不算项目源码编辑
+  const mkdtempProbe = shell(
+    "t1",
+    "node --input-type=module <<'EOF'\nimport fs from 'node:fs';\nimport path from 'node:path';\nconst base = fs.mkdtempSync(path.join(process.cwd(), '.probe-'));\nfs.writeFileSync(path.join(base, 'x.txt'), 'hi');\nfs.rmSync(base, { recursive: true, force: true });\nEOF",
+    "PASS"
+  );
+  const collected = collect([user, ...fileEdit, ...validPass, ...mkdtempProbe]);
+  assert.equal(collected.records.find((r) => r.id === "t1").changed, false);
+  assert.equal(reviewAtSettle(boundary([user, ...fileEdit, ...validPass, ...mkdtempProbe])), undefined);
+
+  // 管道化但已通过汇总的 node --test 应提示去管道重跑，而非误报 Failing tests detected
+  const pipedPass = shell(
+    "pp1",
+    "node --test test/safe.test.mjs 2>&1 | tail -20",
+    "✔ safe path (1ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0",
+    false
+  );
+  const projected = projectRepairContext([user, ...fileEdit, ...pipedPass]);
+  assert.match(projected.messages.at(-1).content[0].text, /piped or chained/i);
+  assert.doesNotMatch(projected.messages.at(-1).content[0].text, /Failing tests detected/);
+
+  // POSIX $TMPDIR / ${TMPDIR} 临时验证脚本写入不得被误判为仓库源码编辑
+  const tmpdirVerify = shell(
+    "td1",
+    'cat > "$TMPDIR/t.mjs" <<\'EOF\'\nimport assert from "node:assert/strict";\nassert.equal(1, 1);\nEOF\nnode "$TMPDIR/t.mjs"',
+    "all ok"
+  );
+  const collectedTmp = collect([user, ...fileEdit, ...validPass, ...tmpdirVerify]);
+  assert.equal(collectedTmp.records.find((r) => r.id === "td1").changed, false);
+  assert.equal(reviewAtSettle(boundary([user, ...fileEdit, ...validPass, ...tmpdirVerify])), undefined);
+});
+
+test("runnerOf strips POSIX and PowerShell trailing exit wrappers linearly without ReDoS", () => {
+  const posixWrapped = collect([
+    user,
+    ...edit,
+    ...shell("px1", 'node --test tests; rc=$?; rm -f tmp; echo ok; exit "$rc"', "# pass 2\n# fail 0")
+  ]);
+  const pxTest = posixWrapped.records.find((r) => r.id === "px1").test;
+  assert.equal(pxTest?.summary, true);
+  assert.equal(pxTest?.incomplete, false);
+  assert.equal(pxTest?.failed, false);
+
+  const psWrapped = collect([
+    user,
+    ...edit,
+    ...shell("ps1", "node --test tests; $rc = $LASTEXITCODE; Remove-Item tmp; exit $rc", "# pass 2\n# fail 0")
+  ]);
+  const psTest = psWrapped.records.find((r) => r.id === "ps1").test;
+  assert.equal(psTest?.summary, true);
+  assert.equal(psTest?.incomplete, false);
+  assert.equal(psTest?.failed, false);
+
+  // 变量名不匹配时不剥离尾部 exit 包装，仍按含 shell 复合符标记 incomplete=true
+  const mismatched = collect([
+    user,
+    ...edit,
+    ...shell("mm1", 'node --test tests; rc=$?; exit "$other"', "# pass 2\n# fail 0")
+  ]);
+  const mmTest = mismatched.records.find((r) => r.id === "mm1").test;
+  assert.equal(mmTest?.incomplete, true);
+  assert.equal(mmTest?.failed, true);
+
+  // CodeQL ReDoS 负载必须在极短时间内线性完成
+  const redosPayload = ";0=$?;rm" + "\t\t;rm".repeat(60);
+  const startedAt = performance.now();
+  collect([user, ...shell("rd1", `node --test tests${redosPayload}`, "# pass 1\n# fail 0")]);
+  const elapsedMs = performance.now() - startedAt;
+  assert.ok(elapsedMs < 100, `ReDoS payload took too long: ${elapsedMs.toFixed(2)}ms`);
+});
