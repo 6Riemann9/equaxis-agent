@@ -618,12 +618,13 @@ export async function runDreamCycle(
     const allowedSessionIds = transcripts
       .map((t) => t.sessionId)
       .filter((id) => typeof id === "string" && id.trim().length > 0);
+    const isCaseInsensitivePlatform = process.platform === "win32" || process.platform === "darwin";
     const normalizeRelKey = (rel) => {
       const clean = String(rel ?? "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
-      return process.platform === "win32" ? clean.toLowerCase() : clean;
+      return isCaseInsensitivePlatform ? clean.toLowerCase() : clean;
     };
     const deleteFileMapKey = (map, rel) => {
-      if (map.delete(rel) || process.platform !== "win32") return;
+      if (map.delete(rel) || !isCaseInsensitivePlatform) return;
       const targetKey = normalizeRelKey(rel);
       for (const k of map.keys()) {
         if (normalizeRelKey(k) === targetKey) {
@@ -634,7 +635,7 @@ export async function runDreamCycle(
     };
     const getFileMapEntry = (map, rel) => {
       const direct = map.get(rel);
-      if (direct !== undefined || process.platform !== "win32") return direct;
+      if (direct !== undefined || !isCaseInsensitivePlatform) return direct;
       const targetKey = normalizeRelKey(rel);
       for (const [k, v] of map.entries()) {
         if (normalizeRelKey(k) === targetKey) return v;

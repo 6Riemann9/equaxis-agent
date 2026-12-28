@@ -55,7 +55,7 @@ export function normalizeAuthorizedProjects(authorizedProjects) {
   for (const item of authorizedProjects) {
     const canon = canonicalizeProjectPath(item);
     if (!canon) continue;
-    const key = process.platform === "win32" ? canon.toLowerCase() : canon;
+    const key = process.platform === "win32" || process.platform === "darwin" ? canon.toLowerCase() : canon;
     if (!seen.has(key)) { seen.add(key); out.push(canon); }
   }
   return out;

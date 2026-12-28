@@ -1004,7 +1004,8 @@ test("Dream guard closes 81-char massShrink off-by-1 bypass and preserves case-v
   assert.equal(hugeCycle.phases.consolidate.rejectedActions, 3);
   assert.equal(fs.readFileSync(path.join(memRoot, "notes", "human-huge.md"), "utf8"), hugeHumanRaw);
 
-  // 2) Case-variant replacement during Dream on Windows (notes/Guide.md -> delete -> create notes/guide.md)
+  // 2) Case-variant replacement during Dream on case-insensitive filesystems (Windows NTFS / macOS APFS)
+  //    (notes/Guide.md -> delete -> create notes/guide.md)
   //    Rollback must restore notes/Guide.md and MUST NOT delete it via createdPaths case mismatch
   const origGuide = "---\nname: Guide\ntype: project\n---\nOriginal uppercase Guide.md content before Dream.";
   executeMemoryCommand(memRoot, {

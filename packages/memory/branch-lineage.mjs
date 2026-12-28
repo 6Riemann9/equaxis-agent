@@ -48,7 +48,7 @@ function normalizeRelPath(rawRelPath) {
 
 function normalizeLineagePathKey(rawRelPath) {
   const clean = normalizeRelPath(rawRelPath);
-  return process.platform === "win32" ? clean.toLowerCase() : clean;
+  return process.platform === "win32" || process.platform === "darwin" ? clean.toLowerCase() : clean;
 }
 
 function findMatchingNoteKeys(notes, relPath) {

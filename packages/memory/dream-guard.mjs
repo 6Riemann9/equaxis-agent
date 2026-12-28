@@ -27,18 +27,19 @@ const PRIORITY_FRONTMATTER_KEYS = new Set([
 ]);
 const ARRAY_FRONTMATTER_KEYS = new Set(["tags", "links", "relatedFiles", "related_files", "sourceSessions"]);
 const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
+const CASE_INSENSITIVE_PLATFORM = process.platform === "win32" || process.platform === "darwin";
 const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 function normalizeMemoryRelKey(relPath) {
   const clean = String(relPath ?? "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
-  return process.platform === "win32" ? clean.toLowerCase() : clean;
+  return CASE_INSENSITIVE_PLATFORM ? clean.toLowerCase() : clean;
 }
 
 function findInFilesMap(existingFilesByPath, relPath) {
   if (!(existingFilesByPath instanceof Map)) return null;
   const direct = existingFilesByPath.get(relPath);
   if (direct !== undefined) return direct;
-  if (process.platform !== "win32") return null;
+  if (!CASE_INSENSITIVE_PLATFORM) return null;
   const targetKey = normalizeMemoryRelKey(relPath);
   for (const [key, value] of existingFilesByPath.entries()) {
     if (normalizeMemoryRelKey(key) === targetKey) return value;
@@ -1279,12 +1280,17 @@ function restoreSnapshotFilesUnlocked(resolvedRoot, snapshotDir, manifest, creat
   }
 
   const restoredFiles = [];
+  const restoredFileIds = new Set();
   for (const item of restorePlan) {
     const leafStat = fs.lstatSync(item.absPath, { throwIfNoEntry: false });
     if (leafStat?.isSymbolicLink()) {
       fs.unlinkSync(item.absPath);
     }
     atomicWriteBuffer(item.absPath, item.buf);
+    const restoredStat = fs.lstatSync(item.absPath, { bigint: true, throwIfNoEntry: false });
+    if (restoredStat && restoredStat.ino > 0n) {
+      restoredFileIds.add(`${restoredStat.dev}:${restoredStat.ino}`);
+    }
     restoredFiles.push(item.relPath);
   }
 
@@ -1302,12 +1308,15 @@ function restoreSnapshotFilesUnlocked(resolvedRoot, snapshotDir, manifest, creat
     if (manifestPaths.has(normalizeMemoryRelKey(target.relPath)) || isForbiddenDreamRelPath(target.relPath)) {
       continue;
     }
-    const leafStat = fs.lstatSync(target.absPath, { throwIfNoEntry: false });
+    const leafStat = fs.lstatSync(target.absPath, { bigint: true, throwIfNoEntry: false });
     if (!leafStat) continue;
     if (leafStat.isSymbolicLink()) {
       fs.unlinkSync(target.absPath);
       removedFiles.push(target.relPath);
     } else if (leafStat.isFile()) {
+      if (leafStat.ino > 0n && restoredFileIds.has(`${leafStat.dev}:${leafStat.ino}`)) {
+        continue;
+      }
       fs.rmSync(target.absPath, { force: false });
       removedFiles.push(target.relPath);
     }
