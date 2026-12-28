@@ -2882,3 +2882,140 @@ test("UX-04, UX-05 & UX-06 (#244): 历史编辑重建指令、首条 /compact �
     });
   }
 });
+
+test("UI-05: 设置保存失败时无条件回滚主题/DOM/localStorage/快捷键并暴露可见错误（含并发写回滚基线）", async () => {
+  const { useDesktopStore } = await loadUiBundle();
+  const prevState = useDesktopStore.getState();
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+
+  const lsMap = new Map([
+    ["equaxis.desktop.theme", "dark"],
+    ["equaxis.desktop.brandTheme", "obsidian"],
+    ["equaxis.desktop.locale", "zh"]
+  ]);
+  const dataset = { brand: "obsidian" };
+  const classSet = new Set(["dark"]);
+  const styleProps = new Map();
+
+  globalThis.localStorage = {
+    getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => { lsMap.set(k, String(v)); },
+    removeItem: (k) => { lsMap.delete(k); }
+  };
+  globalThis.document = {
+    documentElement: {
+      dataset,
+      lang: "zh-CN",
+      classList: {
+        add: (c) => classSet.add(c),
+        remove: (c) => classSet.delete(c),
+        toggle: (c, force) => (force ? classSet.add(c) : classSet.delete(c))
+      },
+      style: {
+        setProperty: (k, v) => styleProps.set(k, String(v)),
+        removeProperty: (k) => styleProps.delete(k)
+      }
+    }
+  };
+
+  let failWrite = true;
+  let writeHandler = null;
+  globalThis.window = {
+    matchMedia: () => ({ matches: true }),
+    equaxis: {
+      settingsUpdate: async ({ patch }) => {
+        if (writeHandler) return await writeHandler(patch);
+        if (failWrite) {
+          throw new Error("EACCES: simulated disk write failure for UI-05");
+        }
+        const cur = useDesktopStore.getState().settings;
+        return {
+          ...cur,
+          ...(patch.appearance ? { appearance: { ...cur.appearance, ...patch.appearance } } : {}),
+          ...(patch.shortcuts ? { shortcuts: { ...cur.shortcuts, ...patch.shortcuts } } : {})
+        };
+      }
+    }
+  };
+
+  try {
+    const baseSettings = {
+      ...prevState.settings,
+      appearance: {
+        ...prevState.settings.appearance,
+        theme: "dark",
+        brandTheme: "obsidian",
+        accentColor: "teal",
+        locale: "zh"
+      }
+    };
+    useDesktopStore.setState({
+      settings: baseSettings,
+      theme: "dark",
+      brandTheme: "obsidian",
+      themePreference: "dark",
+      locale: "zh"
+    });
+
+    // 1) 未传 throwOnError 的 setBrandTheme / updateSettings 遇到保存失败时也必须回滚并记录 settingsSaveError
+    useDesktopStore.getState().setBrandTheme("atelier");
+    await new Promise((r) => setTimeout(r, 30));
+    const stAfterSetBrandFail = useDesktopStore.getState();
+    assert.equal(stAfterSetBrandFail.brandTheme, "obsidian", "setBrandTheme 保存失败必须回滚 brandTheme");
+    assert.equal(stAfterSetBrandFail.settings.appearance.brandTheme, "obsidian");
+    assert.equal(dataset.brand, "obsidian", "DOM data-brand 必须回滚为 obsidian");
+    assert.equal(lsMap.get("equaxis.desktop.brandTheme"), "obsidian", "localStorage brandTheme 必须回滚为 obsidian");
+    assert.match(
+      String(stAfterSetBrandFail.settingsSaveError ?? ""),
+      /EACCES: simulated disk write failure/,
+      "未传 throwOnError 时必须填充 settingsSaveError 供 SettingsModal 展示告警"
+    );
+
+    // 2) 传入 throwOnError: true 时既回滚又抛错供 AppearanceTab/ShortcutsTab 展示内联告警
+    await assert.rejects(
+      () =>
+        useDesktopStore
+          .getState()
+          .updateSettings({ appearance: { brandTheme: "celadon", theme: "light" } }, { throwOnError: true }),
+      /EACCES: simulated disk write failure/
+    );
+    assert.equal(useDesktopStore.getState().brandTheme, "obsidian");
+    assert.equal(dataset.brand, "obsidian");
+    assert.equal(lsMap.get("equaxis.desktop.brandTheme"), "obsidian");
+
+    // 3) 连续两次并发写入均失败时，必须回滚到最初持久化基线（obsidian + teal），不得停留在第一次失败的乐观状态（celadon）
+    const p1 = useDesktopStore
+      .getState()
+      .updateSettings({ appearance: { brandTheme: "celadon", theme: "light" } });
+    const p2 = useDesktopStore
+      .getState()
+      .updateSettings({ appearance: { accentColor: "cobalt" } });
+    await Promise.all([p1, p2]);
+    assert.equal(useDesktopStore.getState().brandTheme, "obsidian", "连续两次失败必须回滚到最初持久化基线");
+    assert.equal(useDesktopStore.getState().settings.appearance.accentColor, "teal");
+
+    // 4) 故障恢复后重新保存成功，清除错误并更新状态
+    failWrite = false;
+    await useDesktopStore
+      .getState()
+      .updateSettings({ appearance: { brandTheme: "celadon", theme: "light" } }, { throwOnError: true });
+    assert.equal(useDesktopStore.getState().brandTheme, "celadon");
+    assert.equal(dataset.brand, "celadon");
+    assert.equal(lsMap.get("equaxis.desktop.brandTheme"), "celadon");
+    assert.equal(useDesktopStore.getState().settingsSaveError, null);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.localStorage = prevLocalStorage;
+    useDesktopStore.setState({
+      settings: prevState.settings,
+      theme: prevState.theme,
+      brandTheme: prevState.brandTheme,
+      themePreference: prevState.themePreference,
+      locale: prevState.locale,
+      ...(typeof prevState.clearSettingsSaveError === "function" ? { settingsSaveError: null } : {})
+    });
+  }
+});

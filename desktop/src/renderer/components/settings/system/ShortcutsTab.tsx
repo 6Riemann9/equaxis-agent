@@ -14,6 +14,7 @@ import {
 } from "@shared/shortcuts";
 import { selectByLocale, useT } from "../../../lib/i18n";
 import { getDesktopClient } from "../../../lib/client";
+import { sanitizeUserFacingError } from "../../../lib/sanitize-notice";
 import { isImeComposingKeyEvent } from "../../../lib/useImeSafeEnter";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { SettingRow, SettingSection } from "../SettingsPrimitives";
@@ -337,7 +338,12 @@ export const ShortcutsTab: React.FC = () => {
                 setRecordingActionId(null);
                 setRecorderHint(null);
                 setAttempt(undefined);
-                void updateSettings({ shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS } });
+                void updateSettings(
+                  { shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS } },
+                  { throwOnError: true }
+                ).catch((err) => {
+                  setRecorderHint(sanitizeUserFacingError(err));
+                });
               }}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
             >
@@ -370,7 +376,7 @@ export const ShortcutsTab: React.FC = () => {
         )}
 
         {recorderHint && (
-          <div className="bg-[var(--bg-canvas)]/50 px-4 py-2 text-[12px] text-[var(--status-warn)]">
+          <div role="alert" className="bg-[var(--bg-canvas)]/50 px-4 py-2 text-[12px] text-[var(--status-warn)]">
             {recorderHint}
           </div>
         )}
@@ -443,7 +449,7 @@ export const ShortcutsTab: React.FC = () => {
                     if (rejectConflict(action.id, recorded)) return;
                     void updateSettings({ shortcuts: { [action.id]: recorded } }, { throwOnError: true }).catch(
                       (err) => {
-                        setRecorderHint(err instanceof Error ? err.message : String(err));
+                        setRecorderHint(sanitizeUserFacingError(err));
                       }
                     );
                   }}
@@ -469,7 +475,12 @@ export const ShortcutsTab: React.FC = () => {
                     onClick={() => {
                       setRecordingActionId(null);
                       setAttempt(undefined);
-                      void updateSettings({ shortcuts: { [action.id]: "" } });
+                      void updateSettings(
+                        { shortcuts: { [action.id]: "" } },
+                        { throwOnError: true }
+                      ).catch((err) => {
+                        setRecorderHint(sanitizeUserFacingError(err));
+                      });
                     }}
                     className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                   >
@@ -487,8 +498,11 @@ export const ShortcutsTab: React.FC = () => {
                       setRecordingActionId(null);
                       setAttempt(undefined);
                       if (rejectConflict(action.id, action.defaultCombo)) return;
-                      void updateSettings({
-                        shortcuts: { [action.id]: action.defaultCombo }
+                      void updateSettings(
+                        { shortcuts: { [action.id]: action.defaultCombo } },
+                        { throwOnError: true }
+                      ).catch((err) => {
+                        setRecorderHint(sanitizeUserFacingError(err));
                       });
                     }}
                     className="flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)]"

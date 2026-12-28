@@ -531,6 +531,8 @@ export interface SessionSlice {
 /** 系统设置、模型、项目、审批、记忆图谱、治理快照、调度任务与 Companion Slice */
 export interface GovernanceSlice {
   settings: DesktopSettings;
+  settingsSaveError: string | null;
+  clearSettingsSaveError: () => void;
   /** Last value confirmed by settings IPC. Null while unavailable. */
   queueRecoveryEnabled: boolean | null;
   updateStatus: UpdateCheckResult | null;
