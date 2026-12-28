@@ -4,6 +4,7 @@ import path from "node:path";
 import { resolveExplicitAgentDir, resolveUserHomeDir } from "#protocol/equaxis-paths";
 import { redactSecretText } from "#protocol/secrets";
 import { isSameFsPath, normalizeFsPath } from "../../shared/path-utils.js";
+import { readFileSyncWithRetry } from "../extras/shared.js";
 
 /**
  * 解析用户隔离主目录根路径（显式传入 > `EQUAXIS_HOME` > `EQUAXIS_E2E_HOME` > `HOME` / `USERPROFILE` > `os.homedir()`）。
@@ -255,6 +256,7 @@ export interface ReadJsonObjectStatus {
   data: Record<string, unknown> | null;
   error?: string;
   backupPath?: string;
+  ioError?: boolean;
 }
 
 function tryBackupCorruptJsonFile(filePath: string, logPrefix: string): string | undefined {
@@ -277,17 +279,41 @@ function tryBackupCorruptJsonFile(filePath: string, logPrefix: string): string |
   }
 }
 
-/** 读取并校验 JSON 对象文件，返回可检视的读取/损坏状态；存在且损坏时输出含文件路径的脱敏警告。 */
+/**
+ * 读取并校验 JSON 对象文件，返回可检视的读取/损坏状态；存在且损坏时输出含文件路径的脱敏警告。
+ * 对短暂 OS 文件锁（EBUSY/EACCES/EPERM 等）执行有界重试；绝不对 OS I/O 错误误做 `.corrupt-*` 备份，
+ * 且在 `throwOnIoError: true`（写前读取路径）下持续锁错误显式抛出，防止以默认值覆写清空原文件。
+ */
 export function readJsonObjectStatus(
   filePath: string,
-  options: { backupCorrupt?: boolean; silent?: boolean; logPrefix?: string } = {}
+  options: {
+    backupCorrupt?: boolean;
+    silent?: boolean;
+    logPrefix?: string;
+    throwOnIoError?: boolean;
+  } = {}
 ): ReadJsonObjectStatus {
   const logPrefix = options.logPrefix ?? "[Equaxis Settings]";
-  if (!filePath || !fs.existsSync(filePath)) {
+  if (!filePath) {
     return { exists: false, data: null };
   }
+  let raw: string;
   try {
-    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    raw = readFileSyncWithRetry(filePath, "utf8").replace(/^\uFEFF/, "");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { exists: false, data: null };
+    }
+    if (options.throwOnIoError) {
+      throw err;
+    }
+    const detail = redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" });
+    if (!options.silent) {
+      console.warn(`${logPrefix} unreadable JSON file at ${filePath}: ${detail}`);
+    }
+    return { exists: true, data: null, error: detail, ioError: true };
+  }
+  try {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return { exists: true, data: parsed as Record<string, unknown> };
@@ -301,9 +327,6 @@ export function readJsonObjectStatus(
     }
     return { exists: true, data: null, error: reason, ...(backupPath ? { backupPath } : {}) };
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return { exists: false, data: null };
-    }
     const detail = redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" });
     const backupPath = options.backupCorrupt ? tryBackupCorruptJsonFile(filePath, logPrefix) : undefined;
     if (!options.silent) {
@@ -318,7 +341,12 @@ export function readJsonObjectStatus(
 /** 安全读取 JSON 对象文件，缺失、损坏或非对象结构时返回 `null`（损坏时自动记录含文件路径的脱敏告警）。 */
 export function readJsonObjectSafe(
   filePath: string,
-  options?: { backupCorrupt?: boolean; silent?: boolean; logPrefix?: string }
+  options?: {
+    backupCorrupt?: boolean;
+    silent?: boolean;
+    logPrefix?: string;
+    throwOnIoError?: boolean;
+  }
 ): Record<string, unknown> | null {
   return readJsonObjectStatus(filePath, options).data;
 }

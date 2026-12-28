@@ -154,9 +154,10 @@ function enforceProjectCap(items: StoredProjectRecord[]): StoredProjectRecord[] 
  * 读取持久化的项目注册表，并自动去重与规范化路径。
  */
 export function readProjectRegistry(
-  projectsFile: string = defaultProjectsFilePath()
+  projectsFile: string = defaultProjectsFilePath(),
+  options?: { throwOnIoError?: boolean }
 ): StoredProjectRecord[] {
-  const parsed = readJsonObjectSafe(projectsFile);
+  const parsed = readJsonObjectSafe(projectsFile, options);
   if (parsed.error) {
     console.warn(
       `[Equaxis Projects] unreadable or corrupt project registry at ${projectsFile}: ${redactSecretText(parsed.error, { mode: "full" })}`
@@ -238,7 +239,7 @@ export function touchRegisteredProject(
     upsertProjectInRegistry({ projectPath, projectsFile });
     return true;
   }
-  const projects = readProjectRegistry(projectsFile);
+  const projects = readProjectRegistry(projectsFile, { throwOnIoError: true });
   const key = normalizePathForCompare(projectPath);
   const existing = projects.find(item => normalizePathForCompare(item.path) === key);
   if (!existing) return false;
@@ -268,7 +269,7 @@ export function upsertProjectInRegistry(params: {
   }
 
   const key = normalizePathForCompare(resolved);
-  const current = readProjectRegistry(projectsFile);
+  const current = readProjectRegistry(projectsFile, { throwOnIoError: true });
   const now = Date.now();
   const existingIdx = current.findIndex(
     (entry) => normalizePathForCompare(entry.path) === key
@@ -314,7 +315,7 @@ export function updateProjectInRegistry(params: {
   const projectsFile = params.projectsFile ?? defaultProjectsFilePath();
   const resolved = path.resolve(params.projectPath);
   const key = normalizePathForCompare(resolved);
-  const current = readProjectRegistry(projectsFile);
+  const current = readProjectRegistry(projectsFile, { throwOnIoError: true });
   const idx = current.findIndex((item) => normalizePathForCompare(item.path) === key);
   if (idx === -1) {
     throw new Error(`Project is not registered: ${resolved}`);
@@ -348,7 +349,7 @@ export function removeProjectsFromRegistry(
   },
   projectsFile: string = defaultProjectsFilePath()
 ): { removedPaths: string[]; projects: StoredProjectRecord[] } {
-  const current = readProjectRegistry(projectsFile);
+  const current = readProjectRegistry(projectsFile, { throwOnIoError: true });
   const keysToRemove = new Set<string>();
   if (typeof params.projectPath === "string" && params.projectPath.trim()) {
     keysToRemove.add(normalizePathForCompare(path.resolve(params.projectPath)));

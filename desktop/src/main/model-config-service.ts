@@ -163,7 +163,11 @@ function resolvePaths(cwd: string | undefined, options: ModelConfigServiceOption
 
 function readJsonObjectSafe(filePath: string, forUpdate = false): Record<string, unknown> | null {
   if (!filePath) return null;
-  const status = readJsonObjectStatus(filePath, { silent: forUpdate, logPrefix: "[Equaxis Models]" });
+  const status = readJsonObjectStatus(filePath, {
+    silent: forUpdate,
+    logPrefix: "[Equaxis Models]",
+    throwOnIoError: forUpdate
+  });
   if (forUpdate && status.exists && !status.data) {
     throw new Error("Unable to update " + filePath + ". Check JSON format and read permissions.");
   }

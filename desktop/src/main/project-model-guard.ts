@@ -14,6 +14,7 @@ import {
   type SafeStorageLike
 } from "./credential-vault.js";
 import { importRepoModule } from "./paths.js";
+import { readFileSyncWithRetry } from "./extras/shared.js";
 import {
   resolveEquaxisUserHomeDir,
   resolvePiAgentDir,
@@ -30,13 +31,29 @@ export interface ModelSlotsCatalogModule {
  * 安全读取并解析 JSON 对象文件；文件不存在、格式非法或非普通对象时返回结构化结果。
  */
 export function readJsonObjectSafe(
-  filePath: string
+  filePath: string,
+  options?: { throwOnIoError?: boolean }
 ): { exists: boolean; data: Record<string, any>; error?: string } {
-  if (!fs.existsSync(filePath)) {
+  if (!filePath) {
     return { exists: false, data: {} };
   }
+  let raw: string;
   try {
-    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    raw = readFileSyncWithRetry(filePath, "utf8").replace(/^\uFEFF/, "");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      return { exists: false, data: {} };
+    }
+    if (options?.throwOnIoError) {
+      throw err;
+    }
+    return {
+      exists: true,
+      data: {},
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+  try {
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return {
