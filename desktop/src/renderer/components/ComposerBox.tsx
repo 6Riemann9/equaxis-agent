@@ -47,7 +47,8 @@ import {
   buildProgrammaticEditGuards,
   computeMentionInsertResult,
   computeTriggerSpliceResult,
-  dispatchComposerKeyDown
+  dispatchComposerKeyDown,
+  restoreFocusAfterMenuEscape
 } from "./composer/composer-input-helpers";
 import { ComposerInlineTokens, matchQuickInlineToken } from "./composer/SlashCommandPill";
 import { ComposerTtsButton, ComposerVoiceButton, ComposerVoiceErrorBanner, useVoiceDictation } from "./composer/ComposerVoiceControls";
@@ -203,6 +204,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const isZenActive = activePermissionMode === "zen";
 
   const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
+  const menuTriggerRef = useRef<HTMLElement | null>(null);
+  const toggleMenu = useCallback((kind: Exclude<PopoverKind, null>) => {
+    setOpenMenu((prev) => { menuTriggerRef.current = prev === kind || typeof document === "undefined" || !(document.activeElement instanceof HTMLElement) ? null : document.activeElement; return prev === kind ? null : kind; });
+  }, []);
   const { submitError, attachmentErrors, submitting } = useComposerUiState(composerUiKey);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const isAborting = useIsSessionAborting(effectiveSessionId);
@@ -243,20 +248,21 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     return () => window.removeEventListener("mousedown", onPointerDown);
   }, []);
 
-  // 底部与 [+] 弹层打开时按 Escape 收起并把焦点还回输入框
+  // 底部与 [+] 弹层打开时按 Escape 收起并把焦点归还给原触发按钮（若缺失则回退至输入框）
   useEffect(() => {
     if (!openMenu) return;
     const onEscape = (e: KeyboardEvent) => {
-      if (settingsOpen || commandPaletteOpen || e.defaultPrevented || isImeComposingKeyEvent(e)) return;
-      if (e.key !== "Escape") return;
+      if (settingsOpen || commandPaletteOpen || e.defaultPrevented || isImeComposingKeyEvent(e) || e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation();
+      const trigger = menuTriggerRef.current;
+      menuTriggerRef.current = null;
       setOpenMenu(null);
-      window.requestAnimationFrame(focusOwnTextarea);
+      window.requestAnimationFrame(() => restoreFocusAfterMenuEscape(trigger, containerRef.current, textareaRef.current, focusOwnTextarea));
     };
     document.addEventListener("keydown", onEscape);
     return () => document.removeEventListener("keydown", onEscape);
-  }, [openMenu, settingsOpen, commandPaletteOpen, focusOwnTextarea]);
+  }, [openMenu, settingsOpen, commandPaletteOpen, focusOwnTextarea, containerRef, textareaRef]);
 
   // 全局 Ctrl+U / Cmd+U 文件与图片选择快捷键
   useEffect(() => {
@@ -641,10 +647,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
           />
 
           <div className="flex items-end gap-1.5 px-2 py-1.5">
-            <ComposerPlusButton
-              isOpen={openMenu === "plus"}
-              onToggle={() => setOpenMenu(openMenu === "plus" ? null : "plus")}
-            />
+            <ComposerPlusButton isOpen={openMenu === "plus"} onToggle={() => toggleMenu("plus")} />
 
             <div className="flex max-h-[min(19vh,220px)] min-w-0 flex-1 flex-wrap items-center gap-1.5 overflow-y-auto overscroll-contain">
               <ComposerInlineTokens
@@ -773,11 +776,11 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       <ComposerAlertBanner kind="attachment" message={attachmentErrors[0]} onDismiss={() => setComposerAttachmentErrors(composerUiKey, [])} />
 
       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-1 text-[12px]">
-        <ComposerEnvBar showEnvBar={showEnvBar} onToggleMenu={(menu) => setOpenMenu(openMenu === menu ? null : menu)} />
+        <ComposerEnvBar showEnvBar={showEnvBar} onToggleMenu={(menu) => toggleMenu(menu)} />
         <div className="ml-auto flex shrink-0 items-center gap-2.5">
-          <ComposerModelButton sessionId={targetDraftSessionArg} onToggle={() => setOpenMenu(openMenu === "model" ? null : "model")} />
-          <ComposerPermissionButton permissionMode={activePermissionMode} onToggle={() => setOpenMenu(openMenu === "perm" ? null : "perm")} />
-          <ComposerContextRingButton contextUsage={contextUsage} locale={locale} onToggle={() => setOpenMenu(openMenu === "context" ? null : "context")} />
+          <ComposerModelButton sessionId={targetDraftSessionArg} isOpen={openMenu === "model"} onToggle={() => toggleMenu("model")} />
+          <ComposerPermissionButton permissionMode={activePermissionMode} isOpen={openMenu === "perm"} onToggle={() => toggleMenu("perm")} />
+          <ComposerContextRingButton contextUsage={contextUsage} locale={locale} onToggle={() => toggleMenu("context")} />
         </div>
       </div>
 

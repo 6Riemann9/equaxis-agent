@@ -1,11 +1,13 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Check, Minus, Monitor, Plus } from "lucide-react";
 import type {
   AccentColorOption,
+  DesktopSettingsPatch,
   MotionPreference,
   TranscriptTextSize
 } from "@shared/protocol";
 import { selectByLocale, useT, type I18nKey } from "../../../lib/i18n";
+import { sanitizeUserFacingError } from "../../../lib/sanitize-notice";
 import { BRAND_THEME_META, BRAND_THEME_ORDER } from "../../../lib/spring";
 import {
   formatZoomPercent, getCurrentAppZoomFactor, resetAppZoom, zoomInApp, zoomOutApp,
@@ -64,12 +66,35 @@ export const AppearanceTab: React.FC = () => {
   const settings = useDesktopStore((s) => s.settings);
   const fonts = useFontCatalog();
   const brandTheme = useDesktopStore((s) => s.brandTheme);
-  const setBrandTheme = useDesktopStore((s) => s.setBrandTheme);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
   const t = useT(settings.appearance.locale);
+  const [appearanceError, setAppearanceError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const saveAppearance = (patch: NonNullable<DesktopSettingsPatch["appearance"]>) => {
+    setAppearanceError(null);
+    void updateSettings({ appearance: patch }, { throwOnError: true }).catch((err) => {
+      if (mountedRef.current) setAppearanceError(sanitizeUserFacingError(err));
+    });
+  };
 
   return (
     <div className="space-y-6">
+      {appearanceError && (
+        <div
+          role="alert"
+          data-testid="appearance-save-error"
+          className="rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-[13px] text-[var(--status-danger)]"
+        >
+          {appearanceError}
+        </div>
+      )}
       <SettingSection id="theme" title={t("prefs.appearance.section")}>
         <div className="space-y-3 px-4 py-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -80,15 +105,13 @@ export const AppearanceTab: React.FC = () => {
               type="button"
               aria-pressed={settings.appearance.theme === "system"}
               onClick={() =>
-                void updateSettings({
-                  appearance: {
-                    theme:
-                      settings.appearance.theme === "system"
-                        ? brandTheme === "obsidian"
-                          ? "dark"
-                          : "light"
-                        : "system"
-                  }
+                saveAppearance({
+                  theme:
+                    settings.appearance.theme === "system"
+                      ? brandTheme === "obsidian"
+                        ? "dark"
+                        : "light"
+                      : "system"
                 })
               }
               className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium transition-colors ${
@@ -111,7 +134,12 @@ export const AppearanceTab: React.FC = () => {
                   key={id}
                   type="button"
                   aria-pressed={active}
-                  onClick={() => setBrandTheme(id)}
+                  onClick={() =>
+                    saveAppearance({
+                      brandTheme: id,
+                      theme: id === "obsidian" ? "dark" : "light"
+                    })
+                  }
                   className={`group flex flex-col gap-2.5 rounded-xl p-3 text-left transition-all active:scale-[0.985] ${
                     active
                       ? "bg-[var(--bg-active)] ring-2 ring-[var(--accent-primary)]"
@@ -196,7 +224,7 @@ export const AppearanceTab: React.FC = () => {
                     type="button"
                     aria-pressed={active}
                     title={t(preset.titleKey)}
-                    onClick={() => void updateSettings({ appearance: { accentColor: preset.id } })}
+                    onClick={() => saveAppearance({ accentColor: preset.id })}
                     className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors ${
                       active
                         ? "bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--accent-primary)]"
@@ -226,7 +254,7 @@ export const AppearanceTab: React.FC = () => {
             <FontPicker kind="interface" catalog={fonts}
               label={t("prefs.appearance.interfaceFont")}
               value={settings.appearance.interfaceFont}
-              onChange={(interfaceFont) => void updateSettings({ appearance: { interfaceFont } })}
+              onChange={(interfaceFont) => saveAppearance({ interfaceFont })}
             />
           }
         />
@@ -238,7 +266,7 @@ export const AppearanceTab: React.FC = () => {
             <FontPicker kind="response" catalog={fonts}
               label={t("prefs.appearance.responseFont")}
               value={settings.appearance.responseFont}
-              onChange={(responseFont) => void updateSettings({ appearance: { responseFont } })}
+              onChange={(responseFont) => saveAppearance({ responseFont })}
             />
           }
         />
@@ -248,9 +276,7 @@ export const AppearanceTab: React.FC = () => {
           control={
             <SelectControl<TranscriptTextSize>
               value={settings.appearance.transcriptTextSize}
-              onChange={(transcriptTextSize) =>
-                void updateSettings({ appearance: { transcriptTextSize } })
-              }
+              onChange={(transcriptTextSize) => saveAppearance({ transcriptTextSize })}
               options={[
                 { value: "small", label: t("prefs.appearance.sizeSmall") },
                 { value: "medium", label: t("prefs.appearance.sizeMedium") },
@@ -265,7 +291,7 @@ export const AppearanceTab: React.FC = () => {
           control={
             <SelectControl<MotionPreference>
               value={settings.appearance.motion}
-              onChange={(motion) => void updateSettings({ appearance: { motion } })}
+              onChange={(motion) => saveAppearance({ motion })}
               options={[
                 { value: "system", label: t("prefs.appearance.motionSystem") },
                 { value: "full", label: t("prefs.appearance.motionFull") },

@@ -1066,3 +1066,147 @@ test("SSH 远端工作区加固：reconnect 切换主机重解 ssh_config、跨�
   await tunnelMgr.openTunnel({ channel: "file", host: "box-a", localPort: 45123, remotePort: 30241 });
   assert.equal(stdoutResumed, true, "tunnels.mjs must drain child.stdout via resume()");
 });
+
+test("AT-OPS-05: SshWorkspaceManager 与 createDefaultSshTransport 将自定义 sshConfigFile 通过 -F 透传至 execSsh 与隧道", async (t) => {
+  const net = await import("node:net");
+  const { sshMod, sshHelpersMod } = await loadM18Modules();
+  const { SshWorkspaceManager } = sshMod;
+  const { createDefaultSshTransport, openWorkspaceTunnels } = sshHelpersMod;
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ssh-at-ops05-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const srv = net.createServer();
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const closedPort = srv.address().port;
+  await new Promise((resolve) => srv.close(resolve));
+
+  const customCfg = path.join(root, "custom ssh config");
+  fs.writeFileSync(
+    customCfg,
+    [
+      "Host equaxis-ssh-lab",
+      "  HostName 127.0.0.1",
+      `  Port ${closedPort}`,
+      "  User labuser"
+    ].join("\n"),
+    "utf8"
+  );
+
+  // 1) 拒绝以 "-" 开头或含控制字符的 sshConfigFile
+  assert.throws(() => createDefaultSshTransport({ sshConfigFile: "-oProxyCommand=calc" }), /Invalid|Unsafe/i);
+  assert.throws(() => new SshWorkspaceManager({ sshConfigFile: "/tmp/cfg\nid" }), /Invalid|Unsafe/i);
+
+  // 2) SshWorkspaceManager 将自定义 sshConfigFile 透传至 openWorkspaceTunnels 与隧道 args（置于 -- 之前）
+  const mock = createFakeSshTransport();
+  const mgr = new SshWorkspaceManager({
+    sshConfigFile: customCfg,
+    transport: mock.transport,
+    tunnelReadyMaxAttempts: 2,
+    tunnelReadyIntervalMs: 5
+  });
+  t.after(() => mgr.dispose());
+  const snap = await mgr.connect({ host: "equaxis-ssh-lab", autoReconnect: false });
+  assert.equal(snap.state, "connected");
+  assert.ok(mock.tunnelSpawns.length >= 2);
+  for (const spawnReq of mock.tunnelSpawns) {
+    const fIdx = spawnReq.args.indexOf("-F");
+    assert.notEqual(fIdx, -1, "tunnel spawn args must include -F <customCfg>");
+    assert.equal(spawnReq.args[fIdx + 1], customCfg);
+    assert.ok(fIdx < spawnReq.args.indexOf("--"));
+  }
+
+  // 3) openWorkspaceTunnels 直接调用也透传 sshConfigFile -> -F
+  const directSpawns = [];
+  const opened = await openWorkspaceTunnels({
+    transport: {
+      async execSsh() {
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+      async openTunnelProcess(req) {
+        directSpawns.push(req);
+        return { killed: false, kill() { this.killed = true; } };
+      },
+      async probeLoopbackPort() {
+        return { ok: true, latencyMs: 1 };
+      }
+    },
+    host: "equaxis-ssh-lab",
+    sshConfigFile: customCfg,
+    connectTimeoutSec: 5,
+    defaultConnectTimeoutSec: 5
+  });
+  assert.ok(opened.size >= 2);
+  assert.ok(directSpawns.every((req) => req.args[req.args.indexOf("-F") + 1] === customCfg));
+
+  // 4) 真实 createDefaultSshTransport 调用 OpenSSH execSsh：必须通过 -F 读取 customCfg，不得报 Could not resolve hostname
+  const realTransport = createDefaultSshTransport({ sshConfigFile: customCfg });
+  let realErr = "";
+  try {
+    await realTransport.execSsh({
+      host: "equaxis-ssh-lab",
+      connectTimeoutSec: 4,
+      remoteCommand: "printf ok",
+      timeoutMs: 8000
+    });
+  } catch (err) {
+    realErr = `${err?.message ?? ""}\n${err?.stderr ?? ""}`;
+  }
+  assert.ok(realErr.length > 0, "expected connection attempt to closed loopback port to fail");
+  if (!/not recognized|ENOENT|not found/i.test(realErr)) {
+    assert.equal(
+      /Could not resolve hostname equaxis-ssh-lab/i.test(realErr),
+      false,
+      `createDefaultSshTransport must forward -F customCfg to ssh: ${realErr}`
+    );
+    assert.match(
+      realErr,
+      new RegExp(`127\\.0\\.0\\.1|port ${closedPort}|Connection refused|timed out`, "i"),
+      `expected ssh to read HostName/Port from customCfg via -F, got: ${realErr}`
+    );
+  }
+
+  // 5) 默认 ~/.ssh/config 在构造 SshWorkspaceManager 之后才创建时，connect() 仍须动态透传 -F（兼容 Windows USERPROFILE 隔离）
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  const deferredHome = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ssh-deferred-"));
+  const defaultCfg = path.join(deferredHome, ".ssh", "config");
+  process.env.HOME = deferredHome;
+  process.env.USERPROFILE = deferredHome;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    fs.rmSync(deferredHome, { recursive: true, force: true });
+  });
+
+  const deferredMgr = new SshWorkspaceManager({ sshConfigFile: defaultCfg });
+  t.after(() => deferredMgr.dispose());
+  fs.mkdirSync(path.dirname(defaultCfg), { recursive: true });
+  fs.writeFileSync(
+    defaultCfg,
+    [
+      "Host equaxis-deferred-lab",
+      "  HostName 127.0.0.1",
+      `  Port ${closedPort}`,
+      "  User labuser"
+    ].join("\n"),
+    "utf8"
+  );
+  const deferredSnap = await deferredMgr.connect({ host: "equaxis-deferred-lab", autoReconnect: false });
+  assert.equal(deferredSnap.state, "error");
+  const deferredErr = `${deferredSnap.lastError ?? ""}\n${deferredSnap.diagnosticHint ?? ""}`;
+  if (!/not recognized|ENOENT|not found/i.test(deferredErr)) {
+    assert.equal(
+      /Could not resolve hostname equaxis-deferred-lab/i.test(deferredErr),
+      false,
+      `deferred default ssh config created after constructor must still forward -F: ${deferredErr}`
+    );
+    assert.match(
+      deferredErr,
+      new RegExp(`127\\.0\\.0\\.1|port ${closedPort}|Connection refused|timed out`, "i"),
+      `expected deferred ssh connect to honor defaultCfg HostName/Port via -F, got: ${deferredErr}`
+    );
+  }
+});

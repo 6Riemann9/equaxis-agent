@@ -1,10 +1,9 @@
-import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionPluginItem, ExtensionsListData } from "../../shared/protocol.js";
 import { atomicWriteJsonFile } from "../desktop-extras.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import { importRepoModule } from "../paths.js";
-import { readJsonObjectSafe } from "./shared.js";
+import { readJsonObjectSafe, readJsonObjectStatus } from "./shared.js";
 
 const VALID_PROFILES = new Set(["raw", "minimal", "full"]);
 const VALID_SCOPES = new Set(["auto", "global", "project"]);
@@ -200,9 +199,10 @@ export async function updateExtensionsOrProfile(
   const globalPath = options.globalConfigPath ?? layers.globalPath;
   const projectPath = options.projectConfigPath ?? layers.projectPath;
   const projectReadPath = options.projectConfigPath ?? (layers as { projectReadPath?: string }).projectReadPath ?? projectPath;
-  const globalRaw = readJsonObjectSafe(globalPath) ?? {};
-  const projectExists = fs.existsSync(projectReadPath);
-  const projectRaw = projectExists ? (readJsonObjectSafe(projectReadPath) ?? {}) : {};
+  const globalRaw = readJsonObjectSafe(globalPath, { throwOnIoError: true }) ?? {};
+  const projectStatus = readJsonObjectStatus(projectReadPath, { throwOnIoError: true });
+  const projectExists = projectStatus.exists;
+  const projectRaw = projectStatus.data ?? {};
 
   // 检测项目级 .equaxis/equaxis.json 或遗留 .pi/equaxis.json 是否正在覆盖 runtime.profile 或 extensions 字段；
   // 未受信任项目下 sanitizeUntrustedProjectLayer 会剥离项目级 runtime/extensions，scope="auto" 必须直接写用户级配置避免回弹。

@@ -62,6 +62,8 @@ async function loadSideChatUiBundle() {
     stdin: {
       contents: [
         'export { SideChatPane } from "./src/renderer/components/SideChatPane.tsx";',
+        'export { submitComposerFromBox, executeComposerSubmit } from "./src/renderer/components/composer/composer-submit.ts";',
+        'export { getComposerUiEntry, resetAllComposerUiState } from "./src/renderer/lib/composer-ui-state.ts";',
         'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
         'export { setDesktopClient } from "./src/renderer/lib/client.ts";'
       ].join("\n"),
@@ -534,4 +536,180 @@ test("SideChat store action sends images through sideChatAsk RPC and SideChatPan
   assert.ok(html.includes('data-testid="sidechat-user-images"'), "must render sent images inside user bubble");
   assert.ok(html.includes(`data:image/png;base64,${PNG_1X1_BASE64}`));
   assert.ok(html.includes("bug-shot.png"));
+});
+
+test("AT-DESK-07: Side Chat 回复进行中提交 /btw 绝不静默清空草稿或丢弃提问，必须保留草稿并给出可见错误提示", async () => {
+  const {
+    submitComposerFromBox,
+    executeComposerSubmit,
+    getComposerUiEntry,
+    resetAllComposerUiState,
+    useDesktopStore,
+    setDesktopClient
+  } = await loadSideChatUiBundle();
+
+  let resolveFirstAsk;
+  const sentQuestions = [];
+  setDesktopClient({
+    sideChatAsk: async (payload) => {
+      sentQuestions.push(payload.question);
+      return await new Promise((resolve) => {
+        resolveFirstAsk = () => resolve({ reply: "First answer done", degraded: false });
+      });
+    }
+  });
+
+  const sid = "sess-btw-busy";
+  resetAllComposerUiState();
+  useDesktopStore.setState({
+    cwd: "C:\\workspace\\demo",
+    locale: "zh",
+    activeSessionId: sid,
+    sessions: [
+      {
+        id: sid,
+        path: "C:\\workspace\\demo\\s.jsonl",
+        cwd: "C:\\workspace\\demo",
+        name: "BTW Busy",
+        createdAt: "2026-12-28T00:00:00.000Z",
+        updatedAt: "2026-12-28T00:00:00.000Z",
+        messageCount: 0,
+        isRunning: false,
+        permissionMode: "default"
+      }
+    ],
+    composerDraft: "",
+    composerDraftsBySession: {},
+    composerAttachments: [],
+    composerAttachmentsBySession: {},
+    sideChatMessages: [],
+    sideChatLoading: false,
+    sideChatQuotedText: null,
+    sideChatDrawerOpen: false
+  });
+
+  // 1) 启动第一条 Side Chat 请求并挂起在 in-flight 状态（sideChatLoading === true）
+  const firstAskPromise = useDesktopStore.getState().askSideChat("Q1_IN_FLIGHT");
+  assert.equal(useDesktopStore.getState().sideChatLoading, true);
+  assert.equal(sentQuestions.length, 1);
+
+  // 2) 直接调用 askSideChat 也必须返回 false 显式表明未受理
+  const directWhileBusy = await useDesktopStore.getState().askSideChat("DIRECT_WHILE_BUSY");
+  assert.equal(directWhileBusy, false, "sideChatLoading 为 true 时 askSideChat 必须返回 false");
+
+  // 3) 在主输入框提交 /btw <question> -> 必须保留完整草稿与可见错误提示，绝不清空丢弃
+  const btwDraft = "/btw SECOND_QUESTION_MUST_NOT_BE_DROPPED";
+  useDesktopStore.getState().setComposerDraft(btwDraft, sid);
+  await submitComposerFromBox({
+    mode: "code",
+    locale: "zh",
+    sessionIdProp: sid,
+    fallbackSessionId: sid,
+    fallbackMidTurnSendMode: "queue",
+    fallbackMessagesCount: 0,
+    forceSteer: false,
+    getLiveState: () => useDesktopStore.getState(),
+    getCurrentPropSessionId: () => sid,
+    closeMenus: () => {}
+  });
+  assert.equal(
+    useDesktopStore.getState().composerDraft,
+    btwDraft,
+    "Side Chat 忙碌时提交 /btw 必须完整保留主输入框草稿"
+  );
+  assert.ok(
+    getComposerUiEntry(sid).submitError,
+    "Side Chat 忙碌时提交 /btw 必须展示可见错误提示"
+  );
+  assert.equal(sentQuestions.length, 1, "忙碌拦截期间不得发出第二条上游请求");
+
+  // 4) 竞态兜底：即使调用方未传 sideChatLoading 快照，若 askSideChat 返回 false，executeComposerSubmit 也必须恢复草稿+命令胶囊并报错
+  let raceDraft = "RACE_BTW_QUESTION";
+  let raceAtts = [{ id: "cmd-btw", kind: "command", name: "btw" }];
+  let raceErr = null;
+  const raceOk = await executeComposerSubmit({
+    mode: "code",
+    locale: "en",
+    activeSessionId: sid,
+    targetSessionId: sid,
+    activeMessagesCount: 0,
+    composerDraft: raceDraft,
+    attachments: raceAtts,
+    reviewCommentsCount: 0,
+    readComposerDraft: () => raceDraft,
+    readAttachments: () => raceAtts,
+    setComposerDraft: (v) => { raceDraft = v; },
+    setAttachments: (u) => { raceAtts = typeof u === "function" ? u(raceAtts) : u; },
+    setAttachmentErrors: () => {},
+    setSubmitError: (e) => { raceErr = e; },
+    closeMenus: () => {},
+    sendPrompt: async () => true,
+    compactSession: async () => true,
+    setPermissionMode: async () => {},
+    openSideChatWithQuote: () => {},
+    askSideChat: (q) => useDesktopStore.getState().askSideChat(q)
+  });
+  assert.equal(raceOk, false);
+  assert.equal(raceDraft, "RACE_BTW_QUESTION");
+  assert.equal(raceAtts.length, 1);
+  assert.equal(raceAtts[0].name, "btw");
+  assert.match(String(raceErr ?? ""), /Side Chat/i);
+
+  // 5) 仅输入裸 `/btw`（无提问正文）在忙碌时仍可打开 Side Chat 抽屉而不报错
+  let bareDraft = "/btw";
+  let bareErr = null;
+  let openedSideChat = false;
+  const bareOk = await executeComposerSubmit({
+    mode: "code",
+    locale: "zh",
+    activeSessionId: sid,
+    targetSessionId: sid,
+    activeMessagesCount: 0,
+    composerDraft: bareDraft,
+    attachments: [],
+    reviewCommentsCount: 0,
+    sideChatLoading: true,
+    readComposerDraft: () => bareDraft,
+    setComposerDraft: (v) => { bareDraft = v; },
+    setAttachments: () => {},
+    setAttachmentErrors: () => {},
+    setSubmitError: (e) => { bareErr = e; },
+    closeMenus: () => {},
+    sendPrompt: async () => true,
+    compactSession: async () => true,
+    setPermissionMode: async () => {},
+    openSideChatWithQuote: () => { openedSideChat = true; },
+    askSideChat: (q) => useDesktopStore.getState().askSideChat(q)
+  });
+  assert.equal(bareOk, true);
+  assert.equal(openedSideChat, true);
+  assert.equal(bareErr, null);
+  assert.equal(bareDraft, "");
+
+  // 6) 第一条回答完成后，再次提交保留的 /btw 草稿成功发出第二条请求并清空草稿
+  resolveFirstAsk();
+  assert.equal(await firstAskPromise, true);
+  assert.equal(useDesktopStore.getState().sideChatLoading, false);
+
+  setDesktopClient({
+    sideChatAsk: async (payload) => {
+      sentQuestions.push(payload.question);
+      return { reply: "Second answer ok", degraded: false };
+    }
+  });
+  await submitComposerFromBox({
+    mode: "code",
+    locale: "zh",
+    sessionIdProp: sid,
+    fallbackSessionId: sid,
+    fallbackMidTurnSendMode: "queue",
+    fallbackMessagesCount: 0,
+    forceSteer: false,
+    getLiveState: () => useDesktopStore.getState(),
+    getCurrentPropSessionId: () => sid,
+    closeMenus: () => {}
+  });
+  assert.equal(useDesktopStore.getState().composerDraft, "");
+  assert.equal(getComposerUiEntry(sid).submitError, null);
+  assert.deepEqual(sentQuestions, ["Q1_IN_FLIGHT", "SECOND_QUESTION_MUST_NOT_BE_DROPPED"]);
 });

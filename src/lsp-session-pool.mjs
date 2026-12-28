@@ -13,7 +13,8 @@ const DEFAULT_IDLE_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_UNAVAILABLE_TTL_MS = 60 * 1000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_DIAGNOSTIC_WAIT_MS = 1200;
-const MAX_DIAGNOSTIC_WAIT_MS = 2500;
+const MAX_DIAGNOSTIC_WAIT_MS = 5000;
+const DEFAULT_EMPTY_PULSE_SETTLE_MS = 350;
 
 const LANGUAGE_SPECS = Object.freeze({
   typescript: {
@@ -222,6 +223,10 @@ export function createLspSessionPool(options = {}) {
     200,
     Number(options.requestTimeoutMs ?? protocolCfg?.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS)
   );
+  const defaultDiagnosticWaitMs = Math.min(
+    Math.max(50, Number(options.diagnosticWaitMs ?? DEFAULT_DIAGNOSTIC_WAIT_MS)),
+    MAX_DIAGNOSTIC_WAIT_MS
+  );
   const resolveServerSpec =
     options.resolveServerSpec ??
     ((language, workspaceRoot) => {
@@ -345,7 +350,7 @@ export function createLspSessionPool(options = {}) {
       const client = new LspClient(transport, { rootPath: workspaceRoot, requestTimeoutMs, name: "equaxis-code-intelligence" });
       session = {
         key: poolKey, language, workspaceRoot, client, transport,
-        documents: new Map(), diagSeqByUri: new Map(), diagWaiters: new Map(),
+        documents: new Map(), diagSeqByUri: new Map(), diagMetaByUri: new Map(), diagWaiters: new Map(),
         lastUsedAt: nowFn(), closedReason: null
       };
       if (transportFactory) {
@@ -357,7 +362,12 @@ export function createLspSessionPool(options = {}) {
         origHandle(message);
         if (message?.method === "textDocument/publishDiagnostics" && message.params?.uri) {
           const uriKey = canonicalFileUri(message.params.uri);
-          session.diagSeqByUri.set(uriKey, (session.diagSeqByUri.get(uriKey) ?? 0) + 1);
+          const nextSeq = (session.diagSeqByUri.get(uriKey) ?? 0) + 1;
+          const rawVersion = message.params?.version;
+          const version = typeof rawVersion === "number" && Number.isFinite(rawVersion) ? rawVersion : null;
+          const count = Array.isArray(message.params?.diagnostics) ? message.params.diagnostics.length : 0;
+          session.diagSeqByUri.set(uriKey, nextSeq);
+          session.diagMetaByUri.set(uriKey, { seq: nextSeq, version, count });
           const waiters = session.diagWaiters.get(uriKey);
           if (waiters) for (const wake of [...waiters]) wake();
         }
@@ -367,7 +377,7 @@ export function createLspSessionPool(options = {}) {
         capabilities: {
           textDocument: {
             synchronization: { didSave: true, didOpen: true, didChange: true },
-            publishDiagnostics: { relatedInformation: true }
+            publishDiagnostics: { relatedInformation: true, versionSupport: true }
           }
         }
       });
@@ -498,41 +508,101 @@ export function createLspSessionPool(options = {}) {
     return { available: true, result: Array.isArray(res) ? res : [] };
   }
 
-  async function waitForDiagnosticPulse(session, uriOrKey, sinceSeq, timeoutMs) {
+  async function waitForDiagnosticPulse(
+    session,
+    uriOrKey,
+    sinceSeq,
+    timeoutMs,
+    { expectedVersion = null, settleEmptyMs = 0 } = {}
+  ) {
     const uriKey = canonicalFileUri(uriOrKey);
     if (session.closedReason) return false;
-    if ((session.diagSeqByUri.get(uriKey) ?? 0) > sinceSeq) return true;
+    const deadline = Date.now() + Math.max(10, Number(timeoutMs ?? defaultDiagnosticWaitMs));
+    const boundedSettleMs = Math.max(0, Number(settleEmptyMs ?? 0));
+
+    const classify = () => {
+      const seq = session.diagSeqByUri.get(uriKey) ?? 0;
+      if (seq <= sinceSeq) return { status: "pending", seq };
+      const meta = session.diagMetaByUri?.get(uriKey);
+      const version = meta && typeof meta.version === "number" ? meta.version : null;
+      const count = meta && typeof meta.count === "number"
+        ? meta.count
+        : session.client.getDiagnostics(uriKey).length;
+      if (expectedVersion !== null && version !== null) {
+        if (version < expectedVersion) return { status: "pending", seq };
+        return { status: "ready", seq };
+      }
+      if (count > 0 || boundedSettleMs <= 0) {
+        return { status: "ready", seq };
+      }
+      return { status: "settle_empty", seq };
+    };
+
+    const initial = classify();
+    if (initial.status === "ready") return true;
+
     return await new Promise((resolve) => {
       let settled = false;
-      let timer = null;
+      let hardTimer = null;
+      let settleTimer = null;
+      let lastEmptySeq = 0;
+
+      const done = (arrived) => {
+        if (settled) return;
+        settled = true;
+        if (hardTimer) clearTimeout(hardTimer);
+        if (settleTimer) clearTimeout(settleTimer);
+        session.diagWaiters.get(uriKey)?.delete(onUpdate);
+        resolve(arrived);
+      };
+
+      const armSettle = (seq) => {
+        if (seq <= lastEmptySeq && settleTimer) return;
+        lastEmptySeq = seq;
+        if (settleTimer) clearTimeout(settleTimer);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          done(true);
+          return;
+        }
+        settleTimer = setTimeout(() => done(true), Math.min(boundedSettleMs, remaining));
+      };
+
       const onUpdate = () => {
         if (session.closedReason) {
           done(false);
           return;
         }
-        if ((session.diagSeqByUri.get(uriKey) ?? 0) > sinceSeq) done(true);
+        const state = classify();
+        if (state.status === "ready") {
+          done(true);
+        } else if (state.status === "settle_empty") {
+          armSettle(state.seq);
+        }
       };
-      const done = (arrived) => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        session.diagWaiters.get(uriKey)?.delete(onUpdate);
-        resolve(arrived);
-      };
+
       let set = session.diagWaiters.get(uriKey);
       if (!set) { set = new Set(); session.diagWaiters.set(uriKey, set); }
       set.add(onUpdate);
-      timer = setTimeout(() => done(false), timeoutMs);
+
+      if (initial.status === "settle_empty") {
+        armSettle(initial.seq);
+      }
+
+      const hardRemaining = Math.max(1, deadline - Date.now());
+      hardTimer = setTimeout(() => done(lastEmptySeq > 0), hardRemaining);
     });
   }
 
-  async function diagnostics({ filePath, workspaceRoot, waitMs = DEFAULT_DIAGNOSTIC_WAIT_MS } = {}) {
+  async function diagnostics({ filePath, workspaceRoot, waitMs = defaultDiagnosticWaitMs } = {}) {
     const ctx = await ensureSessionForFile(filePath, workspaceRoot);
     if (!ctx) return { available: false, diagnostics: [], timedOut: false };
     const { absPath, uriKey } = await ensureDocumentOpened(ctx, filePath);
-    const boundedWait = Math.min(Math.max(50, Number(waitMs ?? DEFAULT_DIAGNOSTIC_WAIT_MS)), MAX_DIAGNOSTIC_WAIT_MS);
+    const boundedWait = Math.min(Math.max(50, Number(waitMs ?? defaultDiagnosticWaitMs)), MAX_DIAGNOSTIC_WAIT_MS);
+    const docVersion = ctx.session.documents.get(uriKey)?.version ?? null;
+    const settleEmptyMs = Math.min(DEFAULT_EMPTY_PULSE_SETTLE_MS, Math.max(50, Math.floor(boundedWait / 2)));
     const timedOut = (ctx.session.diagSeqByUri.get(uriKey) ?? 0) === 0
-      ? !(await waitForDiagnosticPulse(ctx.session, uriKey, 0, boundedWait))
+      ? !(await waitForDiagnosticPulse(ctx.session, uriKey, 0, boundedWait, { expectedVersion: docVersion, settleEmptyMs }))
       : false;
     return { available: true, diagnostics: ctx.session.client.getDiagnostics(absPath), timedOut };
   }
@@ -545,18 +615,23 @@ export function createLspSessionPool(options = {}) {
   }
 
   /** 推送磁盘最新文本到常驻 LSP 并限时等待该文件的最新诊断更新。 */
-  async function pushDocumentUpdateAndCollectDiagnostics({ filePath, workspaceRoot, text, waitMs = DEFAULT_DIAGNOSTIC_WAIT_MS } = {}) {
+  async function pushDocumentUpdateAndCollectDiagnostics({ filePath, workspaceRoot, text, waitMs = defaultDiagnosticWaitMs } = {}) {
     const ctx = await ensureSessionForFile(filePath, workspaceRoot);
     if (!ctx) return { available: false, diagnostics: [], timedOut: false };
     const absPath = path.resolve(filePath);
     const uriKey = canonicalFileUri(toFileUri(absPath));
     const prevSeq = ctx.session.diagSeqByUri.get(uriKey) ?? 0;
     const nextText = resolveDiskText(absPath, text);
-    const boundedWait = Math.min(Math.max(50, Number(waitMs ?? DEFAULT_DIAGNOSTIC_WAIT_MS)), MAX_DIAGNOSTIC_WAIT_MS);
+    const boundedWait = Math.min(Math.max(50, Number(waitMs ?? defaultDiagnosticWaitMs)), MAX_DIAGNOSTIC_WAIT_MS);
+    const settleEmptyMs = Math.min(DEFAULT_EMPTY_PULSE_SETTLE_MS, Math.max(50, Math.floor(boundedWait / 2)));
 
-    await didChange({ filePath: absPath, workspaceRoot, text: nextText });
+    const changeRes = await didChange({ filePath: absPath, workspaceRoot, text: nextText });
     await didSave({ filePath: absPath, workspaceRoot, text: nextText });
-    const arrived = await waitForDiagnosticPulse(ctx.session, uriKey, prevSeq, boundedWait);
+    const expectedVersion = typeof changeRes?.version === "number" ? changeRes.version : null;
+    const arrived = await waitForDiagnosticPulse(ctx.session, uriKey, prevSeq, boundedWait, {
+      expectedVersion,
+      settleEmptyMs
+    });
     return { available: true, diagnostics: ctx.session.client.getDiagnostics(absPath), timedOut: !arrived };
   }
 
@@ -565,8 +640,9 @@ export function createLspSessionPool(options = {}) {
    * Phase 1 先全量推送本批所有修改文件的 didChange + didSave，避免跨文件重构中产生瞬态假报错；
    * Phase 2 共享同一限时窗口并发等待所有文件诊断脉冲，不把总预算按文件数切碎。
    */
-  async function pushBatchUpdatesAndCollectDiagnostics({ files = [], workspaceRoot, waitMs = DEFAULT_DIAGNOSTIC_WAIT_MS } = {}) {
-    const boundedWait = Math.min(Math.max(50, Number(waitMs ?? DEFAULT_DIAGNOSTIC_WAIT_MS)), MAX_DIAGNOSTIC_WAIT_MS);
+  async function pushBatchUpdatesAndCollectDiagnostics({ files = [], workspaceRoot, waitMs = defaultDiagnosticWaitMs } = {}) {
+    const boundedWait = Math.min(Math.max(50, Number(waitMs ?? defaultDiagnosticWaitMs)), MAX_DIAGNOSTIC_WAIT_MS);
+    const settleEmptyMs = Math.min(DEFAULT_EMPTY_PULSE_SETTLE_MS, Math.max(50, Math.floor(boundedWait / 2)));
     const prepared = [];
     for (const item of files) {
       const filePath = typeof item === "string" ? item : item?.filePath;
@@ -580,12 +656,13 @@ export function createLspSessionPool(options = {}) {
       const uriKey = canonicalFileUri(toFileUri(absPath));
       const prevSeq = ctx.session.diagSeqByUri.get(uriKey) ?? 0;
       const nextText = resolveDiskText(absPath, typeof item === "object" ? item.text : undefined);
-      prepared.push({ filePath: absPath, uriKey, prevSeq, nextText, ctx, available: true });
+      prepared.push({ filePath: absPath, uriKey, prevSeq, nextText, ctx, available: true, expectedVersion: null });
     }
 
     for (const entry of prepared) {
       if (!entry.available) continue;
-      await didChange({ filePath: entry.filePath, workspaceRoot, text: entry.nextText });
+      const changeRes = await didChange({ filePath: entry.filePath, workspaceRoot, text: entry.nextText });
+      entry.expectedVersion = typeof changeRes?.version === "number" ? changeRes.version : null;
       await didSave({ filePath: entry.filePath, workspaceRoot, text: entry.nextText });
     }
 
@@ -594,7 +671,10 @@ export function createLspSessionPool(options = {}) {
         if (!entry.available) {
           return { filePath: entry.filePath, available: false, diagnostics: [], timedOut: false };
         }
-        const arrived = await waitForDiagnosticPulse(entry.ctx.session, entry.uriKey, entry.prevSeq, boundedWait);
+        const arrived = await waitForDiagnosticPulse(entry.ctx.session, entry.uriKey, entry.prevSeq, boundedWait, {
+          expectedVersion: entry.expectedVersion,
+          settleEmptyMs
+        });
         return {
           filePath: entry.filePath,
           available: true,

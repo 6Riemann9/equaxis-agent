@@ -1,6 +1,7 @@
 import type {
   ChatMessage,
   ChatMessageAttachment,
+  InlineReviewComment,
   PromptImageAttachment
 } from "../../shared/protocol";
 import {
@@ -843,4 +844,453 @@ export async function ingestDroppedDataTransfer(
     added: [...folderRes.added, ...fileRes.added],
     errors: [...earlyErrors, ...folderRes.errors, ...fileRes.errors]
   };
+}
+
+export interface RewindReplayPayload {
+  attachments?: readonly ChatMessageAttachment[];
+  images?: readonly PromptImageAttachment[];
+  reviewComments?: readonly InlineReviewComment[];
+  promptPrefix?: string;
+}
+
+const REPLAY_XML_ATTR_RE = /([a-zA-Z_][\w-]*)=(?:"([^"]*)"|'([^']*)')/g;
+const REPLAY_BLOCK_SCANNER_RE =
+  /<equaxis_quote>([\s\S]*?)<\/equaxis_quote>|<attached_folder\s+path="([^"]*)"\s*\/>|<attached_file\s+((?:(?!\/>)[^>])*)\/>|<attached_file\s+((?:(?!\/>)[^>])*)>([\s\S]*?)<\/attached_file>/gi;
+
+function unescapeXmlAttr(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function parseXmlAttrs(rawAttrs: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  REPLAY_XML_ATTR_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = REPLAY_XML_ATTR_RE.exec(rawAttrs)) !== null) {
+    attrs[match[1]] = unescapeXmlAttr(match[2] ?? match[3] ?? "");
+  }
+  return attrs;
+}
+
+function stripSingleEdgeNewlines(raw: string): string {
+  let content = raw;
+  if (content.startsWith("\r\n")) content = content.slice(2);
+  else if (content.startsWith("\n")) content = content.slice(1);
+  if (content.endsWith("\r\n")) content = content.slice(0, -2);
+  else if (content.endsWith("\n")) content = content.slice(0, -1);
+  return content;
+}
+
+function estimateBase64ByteSize(base64: string): number {
+  const trimmed = base64.trim();
+  if (!trimmed) return 0;
+  const padding = trimmed.endsWith("==") ? 2 : trimmed.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((trimmed.length * 3) / 4) - padding);
+}
+
+function utf8ByteLength(text: string): number {
+  if (!text) return 0;
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return text.length;
+}
+
+function parseFormattedByteSize(raw?: string): number | undefined {
+  if (!raw) return undefined;
+  const match = /^\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB)\s*$/i.exec(raw);
+  if (!match) return undefined;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num < 0) return undefined;
+  const unit = match[2].toUpperCase();
+  const mult =
+    unit === "GB" ? 1024 ** 3 : unit === "MB" ? 1024 ** 2 : unit === "KB" ? 1024 : 1;
+  return Math.round(num * mult);
+}
+
+function extractBasename(rawPath: string): string {
+  const parts = rawPath.trim().split(/[/\\]/).filter(Boolean);
+  return parts[parts.length - 1] ?? (rawPath.trim() || "item");
+}
+
+function parseDataUrlImage(previewUrl?: string): { mimeType: string; data: string } | null {
+  if (!previewUrl) return null;
+  const match = /^data:([^;]+);base64,([\s\S]+)$/.exec(previewUrl.trim());
+  if (!match) return null;
+  return { mimeType: match[1].trim().toLowerCase(), data: match[2].trim() };
+}
+
+/**
+ * 将历史消息回放载荷（attachments / images / promptPrefix）无损还原为 ComposerAttachment[]，
+ * 用于回溯截断已生效但重发失败时找回原消息的全部附件与内联文件内容。
+ */
+export function restoreComposerAttachmentsFromReplayPayload(
+  payload?: RewindReplayPayload | null
+): ComposerAttachment[] {
+  if (!payload) return [];
+  const rawPrefix = payload.promptPrefix ?? "";
+
+  const inlineFileBlocks: Array<{
+    name: string;
+    path?: string;
+    mimeType?: string;
+    sizeAttr?: string;
+    truncated: boolean;
+    content: string;
+    used: boolean;
+  }> = [];
+  const fileRefBlocks: Array<{
+    name: string;
+    path: string;
+    mimeType?: string;
+    sizeAttr?: string;
+    used: boolean;
+  }> = [];
+  const folderBlocks: Array<{ path: string; used: boolean }> = [];
+  const quoteBlocks: Array<{ content: string; used: boolean }> = [];
+
+  REPLAY_BLOCK_SCANNER_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = REPLAY_BLOCK_SCANNER_RE.exec(rawPrefix)) !== null) {
+    if (match[1] !== undefined) {
+      const content = match[1]
+        .replace(/\r\n/g, "\n")
+        .replace(/<\\\/equaxis_quote>/gi, "</equaxis_quote>")
+        .trim();
+      if (content) quoteBlocks.push({ content, used: false });
+    } else if (match[2] !== undefined) {
+      const folderPath = unescapeXmlAttr(match[2]).trim();
+      if (folderPath) folderBlocks.push({ path: folderPath, used: false });
+    } else if (match[3] !== undefined) {
+      const attrs = parseXmlAttrs(match[3]);
+      const filePath = attrs.path?.trim();
+      if (!filePath) continue;
+      fileRefBlocks.push({
+        name: attrs.name?.trim() || extractBasename(filePath),
+        path: filePath,
+        mimeType: attrs.mime?.trim() || undefined,
+        sizeAttr: attrs.size?.trim() || undefined,
+        used: false
+      });
+    } else if (match[4] !== undefined) {
+      const attrs = parseXmlAttrs(match[4]);
+      const filePath = attrs.path?.trim() || undefined;
+      const name = attrs.name?.trim() || (filePath ? extractBasename(filePath) : "file");
+      inlineFileBlocks.push({
+        name,
+        path: filePath,
+        mimeType: attrs.mime?.trim() || undefined,
+        sizeAttr: attrs.size?.trim() || undefined,
+        truncated: attrs.truncated === "true",
+        content: stripSingleEdgeNewlines(match[5] ?? ""),
+        used: false
+      });
+    }
+  }
+
+  const restored: ComposerAttachment[] = [];
+  const replayImages = payload.images ?? [];
+  const usedImageIndices = new Set<number>();
+
+  const claimMatchingFileRef = (name: string, filePath?: string) => {
+    const byPath = filePath
+      ? fileRefBlocks.find(
+          (b) => !b.used && b.path.toLowerCase() === filePath.toLowerCase()
+        )
+      : undefined;
+    const found = byPath ?? fileRefBlocks.find((b) => !b.used && b.name === name);
+    if (found) found.used = true;
+    return found;
+  };
+
+  const claimMatchingInlineFile = (name: string, filePath?: string) => {
+    const byPathAndName = filePath
+      ? inlineFileBlocks.find(
+          (b) =>
+            !b.used &&
+            b.name === name &&
+            b.path?.toLowerCase() === filePath.toLowerCase()
+        )
+      : undefined;
+    const found =
+      byPathAndName ?? inlineFileBlocks.find((b) => !b.used && b.name === name);
+    if (found) found.used = true;
+    return found;
+  };
+
+  for (const att of payload.attachments ?? []) {
+    if (att.kind === "quote") {
+      let content = att.content?.trim() ?? "";
+      const matchedQuote = content
+        ? quoteBlocks.find((b) => !b.used && b.content === content)
+        : quoteBlocks.find((b) => !b.used);
+      if (matchedQuote) {
+        matchedQuote.used = true;
+        if (!content) content = matchedQuote.content;
+      }
+      if (content) {
+        restored.push({
+          id: makeAttachmentId(),
+          kind: "quote",
+          name: att.name || buildQuoteSummaryTitle(content),
+          content
+        });
+      }
+      continue;
+    }
+
+    if (att.kind === "folder") {
+      const folderPath = att.path?.trim();
+      if (!folderPath) continue;
+      const matchedFolder = folderBlocks.find(
+        (b) => !b.used && b.path.toLowerCase() === folderPath.toLowerCase()
+      );
+      if (matchedFolder) matchedFolder.used = true;
+      restored.push({
+        id: makeAttachmentId(),
+        kind: "folder",
+        name: att.name || extractBasename(folderPath),
+        path: folderPath
+      });
+      continue;
+    }
+
+    if (att.kind === "image") {
+      const parsed = parseDataUrlImage(att.previewUrl);
+      let matchedIdx = -1;
+      if (parsed) {
+        matchedIdx = replayImages.findIndex(
+          (img, idx) => !usedImageIndices.has(idx) && img.data === parsed.data
+        );
+      }
+      if (matchedIdx < 0 && att.name) {
+        matchedIdx = replayImages.findIndex(
+          (img, idx) => !usedImageIndices.has(idx) && img.name === att.name
+        );
+      }
+      if (matchedIdx < 0) {
+        matchedIdx = replayImages.findIndex((_, idx) => !usedImageIndices.has(idx));
+      }
+      const matchedImg = matchedIdx >= 0 ? replayImages[matchedIdx] : undefined;
+      if (matchedIdx >= 0) usedImageIndices.add(matchedIdx);
+
+      const data = parsed?.data || matchedImg?.data?.trim() || "";
+      if (!data) continue;
+      const mimeType = (
+        parsed?.mimeType ||
+        matchedImg?.mimeType ||
+        att.mimeType ||
+        "image/png"
+      )
+        .trim()
+        .toLowerCase();
+      const previewUrl = att.previewUrl || `data:${mimeType};base64,${data}`;
+      const ext = mimeType.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
+      const name = att.name || matchedImg?.name || `image.${ext}`;
+      const size =
+        typeof att.size === "number" && Number.isFinite(att.size)
+          ? att.size
+          : estimateBase64ByteSize(data);
+      restored.push({
+        id: makeAttachmentId(),
+        kind: "image",
+        name,
+        mimeType,
+        size,
+        data,
+        previewUrl,
+        ...(att.path ? { path: att.path } : {})
+      });
+      continue;
+    }
+
+    if (att.kind === "file") {
+      if (att.referenceOnly && att.path) {
+        const refBlock = claimMatchingFileRef(att.name, att.path);
+        const mimeType = att.mimeType || refBlock?.mimeType || "";
+        const size =
+          typeof att.size === "number" && Number.isFinite(att.size)
+            ? att.size
+            : parseFormattedByteSize(refBlock?.sizeAttr) ?? 0;
+        restored.push({
+          id: makeAttachmentId(),
+          kind: "file-ref",
+          name: att.name || refBlock?.name || extractBasename(att.path),
+          mimeType,
+          size,
+          path: att.path,
+          reason: isLikelyTextFile(att.name, mimeType) ? "size-limit" : "binary"
+        });
+        continue;
+      }
+
+      const inlineBlock = claimMatchingInlineFile(att.name, att.path);
+      if (inlineBlock) {
+        const mimeType = att.mimeType || inlineBlock.mimeType || "text/plain";
+        const contentBytes = utf8ByteLength(inlineBlock.content);
+        const parsedSize = parseFormattedByteSize(inlineBlock.sizeAttr);
+        const size =
+          typeof att.size === "number" && Number.isFinite(att.size)
+            ? att.size
+            : inlineBlock.truncated && parsedSize !== undefined
+              ? Math.max(parsedSize, contentBytes)
+              : contentBytes;
+        const resolvedPath = att.path || inlineBlock.path;
+        restored.push({
+          id: makeAttachmentId(),
+          kind: "file",
+          name: att.name || inlineBlock.name,
+          mimeType,
+          size,
+          content: inlineBlock.content,
+          ...(inlineBlock.truncated ? { truncated: true } : {}),
+          ...(resolvedPath ? { path: resolvedPath } : {})
+        });
+        continue;
+      }
+
+      if (att.path) {
+        const refBlock = claimMatchingFileRef(att.name, att.path);
+        const mimeType = att.mimeType || refBlock?.mimeType || "";
+        const size =
+          typeof att.size === "number" && Number.isFinite(att.size)
+            ? att.size
+            : parseFormattedByteSize(refBlock?.sizeAttr) ?? 0;
+        restored.push({
+          id: makeAttachmentId(),
+          kind: "file-ref",
+          name: att.name || refBlock?.name || extractBasename(att.path),
+          mimeType,
+          size,
+          path: att.path,
+          reason: isLikelyTextFile(att.name, mimeType) ? "size-limit" : "binary"
+        });
+        continue;
+      }
+
+      restored.push({
+        id: makeAttachmentId(),
+        kind: "file",
+        name: att.name || "file",
+        mimeType: att.mimeType || "text/plain",
+        size: typeof att.size === "number" && Number.isFinite(att.size) ? att.size : 0,
+        content: ""
+      });
+    }
+  }
+
+  for (let i = 0; i < replayImages.length; i += 1) {
+    if (usedImageIndices.has(i)) continue;
+    const img = replayImages[i];
+    const data = img?.data?.trim() ?? "";
+    if (!data) continue;
+    const mimeType = (img.mimeType || "image/png").trim().toLowerCase();
+    const ext = mimeType.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
+    restored.push({
+      id: makeAttachmentId(),
+      kind: "image",
+      name: img.name || `image-${i + 1}.${ext}`,
+      mimeType,
+      size: estimateBase64ByteSize(data),
+      data,
+      previewUrl: `data:${mimeType};base64,${data}`
+    });
+  }
+
+  for (const qb of quoteBlocks) {
+    if (qb.used) continue;
+    restored.push({
+      id: makeAttachmentId(),
+      kind: "quote",
+      name: buildQuoteSummaryTitle(qb.content),
+      content: qb.content
+    });
+  }
+
+  for (const fb of folderBlocks) {
+    if (fb.used) continue;
+    restored.push({
+      id: makeAttachmentId(),
+      kind: "folder",
+      name: extractBasename(fb.path),
+      path: fb.path
+    });
+  }
+
+  for (const ib of inlineFileBlocks) {
+    if (ib.used) continue;
+    const contentBytes = utf8ByteLength(ib.content);
+    const parsedSize = parseFormattedByteSize(ib.sizeAttr);
+    restored.push({
+      id: makeAttachmentId(),
+      kind: "file",
+      name: ib.name,
+      mimeType: ib.mimeType || "text/plain",
+      size:
+        ib.truncated && parsedSize !== undefined
+          ? Math.max(parsedSize, contentBytes)
+          : contentBytes,
+      content: ib.content,
+      ...(ib.truncated ? { truncated: true } : {}),
+      ...(ib.path ? { path: ib.path } : {})
+    });
+  }
+
+  for (const rb of fileRefBlocks) {
+    if (rb.used) continue;
+    const mimeType = rb.mimeType || "";
+    restored.push({
+      id: makeAttachmentId(),
+      kind: "file-ref",
+      name: rb.name,
+      mimeType,
+      size: parseFormattedByteSize(rb.sizeAttr) ?? 0,
+      path: rb.path,
+      reason: isLikelyTextFile(rb.name, mimeType) ? "size-limit" : "binary"
+    });
+  }
+
+  return restored;
+}
+
+function composerAttachmentSemanticKey(att: ComposerAttachment): string {
+  switch (att.kind) {
+    case "image":
+      return `image:${att.mimeType}:${att.name}:${att.data.length}:${att.data}`;
+    case "file":
+      return `file:${att.name}:${(att.path ?? "").toLowerCase()}:${att.content.length}:${att.content}`;
+    case "file-ref":
+      return `file-ref:${att.path.toLowerCase()}`;
+    case "folder":
+      return `folder:${att.path.toLowerCase()}`;
+    case "quote":
+      return `quote:${att.content}`;
+    case "command":
+      return `command:${att.name.toLowerCase()}`;
+    case "mention":
+      return `mention:${att.path.toLowerCase()}`;
+  }
+}
+
+/**
+ * 合并回滚恢复出的附件与用户原有的独立草稿附件：
+ * 保留所有独立附件不被清空，仅对语义完全一致的已有条目去重。
+ */
+export function mergeRestoredComposerAttachments(
+  restored: readonly ComposerAttachment[],
+  existing: readonly ComposerAttachment[]
+): ComposerAttachment[] {
+  if (restored.length === 0) return [...existing];
+  if (existing.length === 0) return [...restored];
+  const seenKeys = new Set(restored.map(composerAttachmentSemanticKey));
+  const seenIds = new Set(restored.map((item) => item.id));
+  return [
+    ...restored,
+    ...existing.filter(
+      (item) => !seenIds.has(item.id) && !seenKeys.has(composerAttachmentSemanticKey(item))
+    )
+  ];
 }

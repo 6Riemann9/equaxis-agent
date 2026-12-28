@@ -6,7 +6,7 @@ import path from "node:path";
 import type { ScheduledTaskItem } from "../../shared/protocol.js";
 import { validateScheduleExpression } from "../../shared/schedule-validation.js";
 import type { EquaxisServices } from "../equaxis-services.js";
-import { atomicWriteJsonFile, readJsonObjectSafe } from "./shared.js";
+import { atomicWriteJsonFile, readFileSyncWithRetry, readJsonObjectSafe } from "./shared.js";
 import {
   listDesktopProjectCompanionCandidateDirs,
   resolveDesktopProjectRuntimeDir
@@ -268,9 +268,26 @@ function sanitizeScheduleOverrideEntry(raw: unknown): ScheduleOverrideEntry | nu
   };
 }
 
-function readSchedulesDoc(filePath: string, fallbackCwd: string): PersistedSchedulesDoc {
+function readSchedulesDoc(
+  filePath: string,
+  fallbackCwd: string,
+  options?: { throwOnIoError?: boolean }
+): PersistedSchedulesDoc {
+  let raw: string;
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    raw = readFileSyncWithRetry(filePath, "utf8").replace(/^\uFEFF/, "");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      return { version: 1, tasks: [], overrides: {} };
+    }
+    if (options?.throwOnIoError) {
+      throw err;
+    }
+    // catch-ok: 只读列出定时任务时若文件不可读则安全回退空列表；写前读取已通过 throwOnIoError 显式抛错
+    return { version: 1, tasks: [], overrides: {} };
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
     if (Array.isArray(parsed)) {
       return {
         version: 1,
@@ -298,7 +315,7 @@ function readSchedulesDoc(filePath: string, fallbackCwd: string): PersistedSched
       return { version: 1, tasks, overrides };
     }
   } catch {
-    // catch-ok: 定时任务持久化文件不存在或损坏时安全回退空列表
+    // catch-ok: 定时任务持久化文件 JSON 语法损坏时安全回退空列表
   }
   return { version: 1, tasks: [], overrides: {} };
 }
@@ -561,7 +578,7 @@ export async function updateScheduledTaskRunState(
     const id = String(params.id ?? "").trim();
     if (!id) throw new Error("Scheduled task id is required");
 
-    const doc = readSchedulesDoc(schedulesFile, resolvedCwd);
+    const doc = readSchedulesDoc(schedulesFile, resolvedCwd, { throwOnIoError: true });
     const idx = doc.tasks.findIndex((t) => t.id === id);
 
     if (idx !== -1) {
@@ -635,7 +652,7 @@ export async function upsertScheduledTask(
         : undefined;
 
     const id = String(input.id ?? "").trim() || `sched-${randomUUID()}`;
-    const doc = readSchedulesDoc(schedulesFile, resolvedCwd);
+    const doc = readSchedulesDoc(schedulesFile, resolvedCwd, { throwOnIoError: true });
     const existingIdx = doc.tasks.findIndex((t) => t.id === id);
 
     if (existingIdx !== -1) {
@@ -734,7 +751,7 @@ export async function deleteScheduledTask(
       throw new Error("Scheduled task id is required");
     }
 
-    const doc = readSchedulesDoc(schedulesFile, resolvedCwd);
+    const doc = readSchedulesDoc(schedulesFile, resolvedCwd, { throwOnIoError: true });
     const beforeLen = doc.tasks.length;
     doc.tasks = doc.tasks.filter((t) => t.id !== id);
     const removedFromDesktop = doc.tasks.length !== beforeLen;

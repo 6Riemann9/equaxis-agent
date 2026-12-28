@@ -347,7 +347,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
       await permBtn.click();
       const permMenu = window.getByTestId("composer-perm-menu");
       await expect(permMenu).toBeVisible({ timeout: 10_000 });
-      await permMenu.getByRole("button", { name: /^Auto\b/i }).click();
+      await permMenu.getByRole("menuitemradio", { name: /^Auto\b/i }).click();
       await expect(permBtn).toContainText("Auto");
 
       // 1) Auto 模式下高危 bash 仍弹窗请求审批
@@ -371,7 +371,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
       await permBtn.click();
       await expect(permMenu).toBeVisible({ timeout: 10_000 });
       await permMenu.getByTestId("composer-perm-advanced-toggle").click();
-      await permMenu.getByRole("button", { name: /Don't ask/i }).click();
+      await permMenu.getByRole("menuitemradio", { name: /Don't ask/i }).click();
       await expect(permBtn).toContainText("Don't ask");
 
       await window
@@ -391,7 +391,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
       // 3) 切到 Plan mode 显示只读护栏，再点 Exit Plan 切回 Default 并校验重新弹窗
       await permBtn.click();
       await expect(permMenu).toBeVisible({ timeout: 10_000 });
-      await permMenu.getByRole("button", { name: /Plan mode/i }).click();
+      await permMenu.getByRole("menuitemradio", { name: /Plan mode/i }).click();
       await expect(window.getByRole("button", { name: /退出规划|Exit Plan/ })).toBeVisible({
         timeout: 10_000
       });

@@ -171,7 +171,7 @@ if (metaCommand?.kind === "version") {
 const [
   { loadEquaxisConfig, loadEquaxisConfigLayers },
   { checkProviderCredentials, detectCliProviderCredentials, inspectCliSubcommandArgv, loadCliModelCatalog, resolveCliHomeDir, resolveCliPiAgentDir, translateEquaxisPromptArgs },
-  { checkExtensionContracts, extensionPaths, formatExtensionContractReport, resolveInvocationRoot, resolvePiEntry },
+  { checkExtensionContracts, formatExtensionContractReport, resolveDegradeExtensionLaunchPlan, resolveInvocationRoot, resolvePiEntry },
   { resolveRuntimeRoot },
   { ensureGitInfoExcludeRules, findEquaxisProjectRoot, migrateLegacyPiAgentDirIfNeeded },
   { redactSecretText }
@@ -510,7 +510,7 @@ async function handleLocalCommand(args) {
   if (group === "resources") {
     if (command === "read" && payload && !payload.startsWith("-")) {
       const { createDefaultResourceProviderRegistry } = await import("../src/resource-provider-registry.mjs");
-      const result = await createDefaultResourceProviderRegistry({ projectRoot }).read(payload);
+      const result = await createDefaultResourceProviderRegistry({ projectRoot, runtimeRoot: computeRuntimeRoot(), cwd: process.cwd(), env: process.env }).read(payload);
       if (wantsJson) await printJson(result);
       else console.log(result.text);
       return true;
@@ -661,10 +661,19 @@ const isStructuredLaunch =
   cliArgsWithoutProfile.some((a) => ["-p", "--print", "--doctor", "--diagnostics", "--list-models", "--json"].includes(a));
 const profileSelection = resolveEffectiveExtensionSelection(runtimeProfile, unifiedConfig.extensions, process.env, { headless: isHeadlessBatchLaunch });
 const required = resolveRequiredExtensionsFromEnv(process.env);
-const extensionArgs = profileSelection === null
-  ? []
-  : extensionPaths(runtimeRoot, extensionContracts.manifest, { ...profileSelection, required })
-      .flatMap((extPath) => ["--extension", extPath]);
+const resolvedPiEntry = process.env.EQUAXIS_PI_ENTRY?.trim() || piEntry || "";
+const launchExtPlan = resolveDegradeExtensionLaunchPlan({
+  runtimeRoot,
+  manifest: extensionContracts.manifest,
+  selection: profileSelection,
+  required,
+  piEntry: resolvedPiEntry,
+  preloadUrl: pathToFileURL(path.join(packageRoot, "src", "cli-degrade-preload.mjs")).href
+});
+for (const skipped of launchExtPlan.skippedMissing) {
+  process.stderr.write(`[equaxis] Warning: degraded optional extension "${skipped.id}" (missing file: .pi/extensions/${skipped.entry})\n`);
+}
+const extensionArgs = launchExtPlan.extensionArgs;
 const loadsEquaxisTui = extensionArgs.some((p) => p.includes("equaxis-tui"));
 
 if (!(loadsEquaxisTui && !isStructuredLaunch)) {
@@ -769,7 +778,6 @@ if (!isStructuredLaunch) {
   titlePreloadArgs = ["--import", pathToFileURL(path.join(packageRoot, "src", "tui", "equaxis-title-preload.mjs")).href];
 }
 
-const resolvedPiEntry = process.env.EQUAXIS_PI_ENTRY?.trim() || piEntry || "";
 if (!resolvedPiEntry) {
   process.stderr.write(`${renderErrorBox("Failed to start Equaxis", "Missing @earendil-works/pi-coding-agent CLI entry.", ["equaxis doctor"], errCaps)}\n`);
   process.exit(1);
@@ -779,11 +787,11 @@ if (!cliArgsWithoutProfile.includes("--pi-help") && !cliArgsWithoutProfile.inclu
   ensureGitInfoExcludeRules(projectRoot, { ownPackageRoot: packageRoot });
 }
 const builtinMcpArgs = profileSelection === null || hasOption("--no-mcp") ? [] : ["--extension", "builtin:mcp", "--extension", "builtin:codemode"];
-const piChildArgs = [...titlePreloadArgs, resolvedPiEntry, "--no-extensions", ...builtinMcpArgs, ...extensionArgs, ...externalUiArgs, ...themeArgs, ...defaultToolArgs, ...modelArgs, ...forwardedCliArgs];
+const piChildArgs = [...titlePreloadArgs, ...launchExtPlan.preloadArgs, resolvedPiEntry, "--no-extensions", ...builtinMcpArgs, ...extensionArgs, ...externalUiArgs, ...themeArgs, ...defaultToolArgs, ...modelArgs, ...forwardedCliArgs];
 const { launchPiChild } = await import("../src/cli-json-exit.mjs");
 process.exit(await launchPiChild(piChildArgs, {
   jsonMode: String(modeValue).toLowerCase() === "json",
   cwd: process.cwd(),
-  env: process.env,
+  env: { ...process.env, ...launchExtPlan.envPatch },
   onSpawnError: (error) => process.stderr.write(`${renderErrorBox("Failed to start Equaxis", error.message, ["equaxis doctor"], errCaps)}\n`)
 }));

@@ -6,7 +6,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ModelApiProtocol, ModelEntryConfig } from "../shared/protocol.js";
+import {
+  normalizeModelInputModalities,
+  type ModelApiProtocol,
+  type ModelEntryConfig,
+  type ModelInputModality
+} from "../shared/protocol.js";
 import { resolveRepoRoot } from "./paths.js";
 
 export const PROVIDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -41,6 +46,7 @@ export type CatalogModelEntry = {
   name?: string | null;
   reasoning?: boolean;
   thinkingLevelMap?: Record<string, string | null>;
+  input?: ModelInputModality[];
   api?: string;
   contextWindow?: number;
 };
@@ -114,11 +120,13 @@ export function loadPiaiBuiltinCatalog(repoRoot?: string): Map<string, Map<strin
         if (!id || (id !== key && !key.endsWith(`:${id}`))) continue;
         const api = typeof entry.api === "string" && entry.api.trim() ? entry.api.trim() : apiKey;
         const tlm = extractThinkingLevelMap(entry.thinkingLevelMap);
+        const input = normalizeModelInputModalities(entry.input);
         const cw = typeof entry.contextWindow === "number" && entry.contextWindow > 0 ? Math.round(entry.contextWindow) : undefined;
         models.set(id, {
           name: typeof entry.name === "string" ? entry.name : null,
           ...(typeof entry.reasoning === "boolean" ? { reasoning: entry.reasoning } : {}),
           ...(tlm ? { thinkingLevelMap: tlm } : {}),
+          ...(input ? { input } : {}),
           ...(api ? { api } : {}),
           ...(cw ? { contextWindow: cw } : {})
         });
@@ -145,6 +153,7 @@ export function mergeBuiltinCatalogs(
         ...prev, ...info,
         name: info.name ?? prev?.name, reasoning: info.reasoning ?? prev?.reasoning,
         thinkingLevelMap: info.thinkingLevelMap ?? prev?.thinkingLevelMap,
+        input: info.input ?? prev?.input,
         api: info.api ?? prev?.api, contextWindow: info.contextWindow ?? prev?.contextWindow
       });
     }

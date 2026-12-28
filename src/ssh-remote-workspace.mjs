@@ -10,6 +10,7 @@ import {
   splitSshUserAndHost,
   validateNpmPackageSpec,
   validateRemoteWorkspacePath,
+  validateSshConfigPath,
   validateSshHostAlias,
   validateTcpPort
 } from "#protocol/ssh-core";
@@ -59,9 +60,10 @@ export async function inspectRemoteWorkspaceConnection({
 } = {}) {
   const validatedHost = validateSshHostAlias(host);
   const validatedDir = remoteDir !== undefined ? validateRemoteWorkspacePath(remoteDir) : null;
+  const validatedConfigPath = validateSshConfigPath(sshConfigPath);
   const split = splitSshUserAndHost(validatedHost);
 
-  const hosts = listSshHosts(sshConfigPath);
+  const hosts = listSshHosts(validatedConfigPath);
   const matchedEntry =
     hosts.find((entry) => entry.alias === validatedHost) ??
     hosts.find((entry) => entry.alias === split.host) ??
@@ -74,15 +76,17 @@ export async function inspectRemoteWorkspaceConnection({
     host: validatedHost,
     ...(effectiveUser ? { user: effectiveUser } : {}),
     ...(effectivePort ? { port: effectivePort } : {}),
+    ...(validatedConfigPath ? { sshConfigPath: validatedConfigPath } : {}),
     ports
   });
 
-  // 不将 matchedEntry.identityFile 透传至 args 或返回结构，由 OpenSSH 按 alias 自主读取密钥，避免敏感路径与私钥信息泄漏
+  // 不将 matchedEntry.identityFile 透传至 args 或返回结构；显式 sshConfigPath 仅通过 -F 交给 OpenSSH 自主解析
   const runtime = await bootstrapRemoteRuntime({
     host: validatedHost,
     ...(validatedDir !== null ? { remoteDir: validatedDir } : {}),
     ...(effectiveUser ? { user: effectiveUser } : {}),
     ...(effectivePort ? { port: effectivePort } : {}),
+    ...(validatedConfigPath ? { sshConfigPath: validatedConfigPath } : {}),
     installNative: Boolean(bootstrap),
     installEquaxis: Boolean(bootstrap),
     probeOnly: !bootstrap,

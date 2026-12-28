@@ -350,6 +350,24 @@ test("UX-B2-3: UI-05 Settings save failures surface errors without false Saved s
   );
   assert.match(settingsModalSrc, /searchRef\.current\?\.focus\(\);\s*searchRef\.current\?\.select\(\);/);
   assert.match(settingsModalSrc, /data-testid="settings-add-project-input"[\s\S]*?aria-label=/);
+  assert.match(settingsModalSrc, /data-testid="settings-save-error-banner"/);
+
+  const appearanceSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "settings", "preferences", "AppearanceTab.tsx"),
+    "utf8"
+  );
+  assert.match(appearanceSrc, /updateSettings\(\{\s*appearance:\s*patch\s*\},\s*\{\s*throwOnError:\s*true\s*\}\)/);
+  assert.match(appearanceSrc, /data-testid="appearance-save-error"/);
+  assert.match(appearanceSrc, /role="alert"/);
+
+  const shortcutsSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "settings", "system", "ShortcutsTab.tsx"),
+    "utf8"
+  );
+  assert.match(shortcutsSrc, /DEFAULT_WORKBENCH_SHORTCUTS[\s\S]{0,100}throwOnError:\s*true/);
+  assert.match(shortcutsSrc, /shortcut-clear-[\s\S]{0,450}setRecorderHint\(null\)/);
+  assert.match(shortcutsSrc, /shortcut-reset-[\s\S]{0,450}setRecorderHint\(null\)/);
+  assert.match(shortcutsSrc, /role="alert"/);
 
   const modelControlsSrc = fs.readFileSync(
     path.join(desktopRoot, "src", "renderer", "components", "composer", "ComposerModelControls.tsx"),

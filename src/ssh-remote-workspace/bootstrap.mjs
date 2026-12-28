@@ -474,6 +474,7 @@ export async function bootstrapRemoteRuntime({
   user,
   port,
   identityFile,
+  sshConfigPath,
   connectTimeoutSec = 15,
   strictHostKeyChecking,
   controlPersistSec = 0,
@@ -489,11 +490,12 @@ export async function bootstrapRemoteRuntime({
   execImpl,
   dryRun = false
 } = {}) {
-  const { validatedAlias, sshTarget } = validateSshConnectionOptions({
+  const { validatedAlias, sshTarget, sshConfigPath: validatedConfigPath } = validateSshConnectionOptions({
     host,
     user,
     port,
     identityFile,
+    sshConfigPath,
     connectTimeoutSec,
     strictHostKeyChecking
   });
@@ -516,7 +518,13 @@ export async function bootstrapRemoteRuntime({
     },
     script,
     [],
-    { platform, sshPath, controlPathDir, rawCommand: true }
+    {
+      platform,
+      sshPath,
+      ...(validatedConfigPath ? { sshConfigPath: validatedConfigPath } : {}),
+      controlPathDir,
+      rawCommand: true
+    }
   );
 
   const plan = buildBootstrapPlan({

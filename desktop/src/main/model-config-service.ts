@@ -1,16 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  ModelAssignment,
-  ModelConnectionTestInput,
-  ModelConnectionTestResult,
-  ModelDescriptor,
-  ModelProviderSummary,
-  ModelProviderUpsertInput,
-  ModelsConfigSnapshot,
-  ModelSlotId,
-  ModelSlotUpdateInput,
-  ModelSlotSummary
+import {
+  normalizeModelInputModalities,
+  type ModelAssignment,
+  type ModelConnectionTestInput,
+  type ModelConnectionTestResult,
+  type ModelDescriptor,
+  type ModelInputModality,
+  type ModelProviderSummary,
+  type ModelProviderUpsertInput,
+  type ModelsConfigSnapshot,
+  type ModelSlotId,
+  type ModelSlotUpdateInput,
+  type ModelSlotSummary
 } from "../shared/protocol.js";
 import { resolveSupportedThinkingLevels } from "../shared/thinking-levels.js";
 import { saveModelDocuments } from "./model-config-batch.js";
@@ -163,7 +165,11 @@ function resolvePaths(cwd: string | undefined, options: ModelConfigServiceOption
 
 function readJsonObjectSafe(filePath: string, forUpdate = false): Record<string, unknown> | null {
   if (!filePath) return null;
-  const status = readJsonObjectStatus(filePath, { silent: forUpdate, logPrefix: "[Equaxis Models]" });
+  const status = readJsonObjectStatus(filePath, {
+    silent: forUpdate,
+    logPrefix: "[Equaxis Models]",
+    throwOnIoError: forUpdate
+  });
   if (forUpdate && status.exists && !status.data) {
     throw new Error("Unable to update " + filePath + ". Check JSON format and read permissions.");
   }
@@ -323,6 +329,9 @@ function buildUserModelDescriptor(
         ? Math.round(builtin.contextWindow)
         : undefined;
   const api = typeof m.api === "string" && m.api.trim() ? m.api.trim() : fallbackApi;
+  // 模态仅继承用户显式配置或精确同 provider+id 内置条目，避免跨厂商模糊匹配误判自定义网关模型
+  const exactBuiltin = catalog.get(provider)?.get(id);
+  const input = normalizeModelInputModalities(m.input) ?? normalizeModelInputModalities(exactBuiltin?.input);
   return {
     provider,
     id,
@@ -330,8 +339,31 @@ function buildUserModelDescriptor(
     ...(contextWindow ? { contextWindow } : {}),
     reasoning,
     thinkingLevels: resolveSupportedThinkingLevels({ reasoning, thinkingLevelMap }),
+    ...(input ? { input } : {}),
     ...(api ? { api } : {})
   };
+}
+
+/**
+ * 解析目标模型显式声明的输入模态（优先读用户 `models.json`/`magpie.json`，未命中再查精确同 provider+id 内置目录）。
+ */
+export function resolveModelInputModalities(
+  provider: string,
+  modelId: string,
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env
+): ModelInputModality[] | undefined {
+  const cleanProvider = String(provider ?? "").trim();
+  const cleanModelId = String(modelId ?? "").trim();
+  if (!cleanProvider || !cleanModelId) return undefined;
+  const userMatch = readUserDefinedModels(homeDir, env).find(
+    (item) => item.provider === cleanProvider && item.id === cleanModelId
+  );
+  if (userMatch) {
+    return normalizeModelInputModalities(userMatch.input);
+  }
+  const exactBuiltin = loadPiaiBuiltinCatalog().get(cleanProvider)?.get(cleanModelId);
+  return normalizeModelInputModalities(exactBuiltin?.input);
 }
 
 /**

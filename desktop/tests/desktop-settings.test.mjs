@@ -924,3 +924,100 @@ test("readDesktopSettings 与 updateDesktopSettings 对损坏 desktop-settings.j
     console.warn = origWarn;
   }
 });
+
+test("DATA-07: updateDesktopSettings 与 updateExtensionsOrProfile 对短暂/持续文件锁重试或抛错，绝不静默清空或误备份 .corrupt-*", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-settings-ebusy-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const settingsFile = path.join(tempDir, "desktop-settings.json");
+  updateDesktopSettings(
+    { profile: { displayName: "PRESERVE_ME" }, code: { codeFontSize: 18 } },
+    settingsFile
+  );
+  const origReadFileSync = fs.readFileSync;
+
+  // 1) 短暂单次 EBUSY：有界重试成功后保留已有字段并合入补丁，且零 .corrupt-* 误备份
+  let transientHits = 0;
+  fs.readFileSync = function patchedTransient(target, opts) {
+    if (String(target) === settingsFile && transientHits === 0) {
+      transientHits += 1;
+      const err = new Error(`EBUSY: resource busy or locked, open '${target}'`);
+      err.code = "EBUSY";
+      throw err;
+    }
+    return origReadFileSync.call(fs, target, opts);
+  };
+  try {
+    const updated = updateDesktopSettings({ appearance: { accentColor: "emerald" } }, settingsFile);
+    assert.equal(updated.profile.displayName, "PRESERVE_ME", "短暂锁后必须保留原 displayName");
+    assert.equal(updated.code.codeFontSize, 18, "短暂锁后必须保留原 codeFontSize");
+    assert.equal(updated.appearance.accentColor, "emerald");
+  } finally {
+    fs.readFileSync = origReadFileSync;
+  }
+  const corruptAfterTransient = fs
+    .readdirSync(tempDir)
+    .filter((f) => f.startsWith("desktop-settings.json.corrupt-"));
+  assert.deepEqual(corruptAfterTransient, [], "短暂文件锁不得误生成 .corrupt-* 备份");
+
+  // 2) 持续 EBUSY/EACCES：超过重试上限时必须显式抛错，绝不覆盖原文件或误生成 .corrupt-*
+  const beforeLockedRaw = fs.readFileSync(settingsFile, "utf8");
+  for (const code of ["EBUSY", "EACCES", "EPERM"]) {
+    fs.readFileSync = function patchedPersistent(target, opts) {
+      if (String(target) === settingsFile) {
+        const err = new Error(`${code}: locked '${target}'`);
+        err.code = code;
+        throw err;
+      }
+      return origReadFileSync.call(fs, target, opts);
+    };
+    try {
+      assert.throws(
+        () => updateDesktopSettings({ appearance: { accentColor: "cobalt" } }, settingsFile),
+        (err) => err?.code === code,
+        `持续 ${code} 必须显式抛出原 OS 锁错误`
+      );
+    } finally {
+      fs.readFileSync = origReadFileSync;
+    }
+    assert.equal(fs.readFileSync(settingsFile, "utf8"), beforeLockedRaw, `${code} 锁期间不得覆写原文件`);
+  }
+  const corruptAfterPersistent = fs
+    .readdirSync(tempDir)
+    .filter((f) => f.startsWith("desktop-settings.json.corrupt-"));
+  assert.deepEqual(corruptAfterPersistent, [], "持续 OS 锁不得误生成 .corrupt-* 备份");
+
+  // 3) 同类路径 updateExtensionsOrProfile：持续 EBUSY 时拒绝以空对象覆盖已有 global-config.json
+  const wsDir = path.join(tempDir, "ws");
+  fs.mkdirSync(wsDir, { recursive: true });
+  const globalCfg = path.join(tempDir, "global-equaxis.json");
+  fs.writeFileSync(
+    globalCfg,
+    JSON.stringify({ schemaVersion: 1, runtime: { profile: "full" }, extensions: { disabled: ["browser"] } }),
+    "utf8"
+  );
+  const beforeGlobalRaw = fs.readFileSync(globalCfg, "utf8");
+  const services = new EquaxisServices({ repoRoot });
+  // 跳过 loadEquaxisConfigLayers 的首读，精准命中 updateExtensionsOrProfile 写前二次读取时的持续 EBUSY
+  let globalReadCount = 0;
+  fs.readFileSync = function patchedGlobalLock(target, opts) {
+    if (String(target) === globalCfg) {
+      globalReadCount += 1;
+      if (globalReadCount >= 2) {
+        const err = new Error(`EBUSY: locked '${target}'`);
+        err.code = "EBUSY";
+        throw err;
+      }
+    }
+    return origReadFileSync.call(fs, target, opts);
+  };
+  try {
+    await assert.rejects(
+      () => updateExtensionsOrProfile(wsDir, { profile: "minimal", scope: "global" }, services, { repoRoot, globalConfigPath: globalCfg }),
+      (err) => err?.code === "EBUSY"
+    );
+  } finally {
+    fs.readFileSync = origReadFileSync;
+  }
+  assert.equal(fs.readFileSync(globalCfg, "utf8"), beforeGlobalRaw);
+});

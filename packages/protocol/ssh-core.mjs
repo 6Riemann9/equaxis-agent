@@ -397,6 +397,32 @@ export function validateTunnelChannel(rawChannel) {
 }
 
 /**
+ * 校验自定义 OpenSSH `-F` 配置文件路径，阻断 `-` 前导选项注入与控制字符/换行。
+ */
+export function validateSshConfigPath(rawPath) {
+  if (rawPath === undefined || rawPath === null || rawPath === "") {
+    return undefined;
+  }
+  if (typeof rawPath !== "string") {
+    throw new Error("Invalid SSH configPath: expected string");
+  }
+  if (CONTROL_CHAR_RE.test(rawPath)) {
+    throw new Error("Invalid SSH configPath: control characters are forbidden");
+  }
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    throw new Error("Invalid SSH configPath: path must not be blank");
+  }
+  if (trimmed.length > 4096) {
+    throw new Error("Invalid SSH configPath: path is too long");
+  }
+  if (trimmed.startsWith("-")) {
+    throw new Error(`Unsafe SSH configPath rejected (must not start with "-"): "${trimmed}"`);
+  }
+  return trimmed;
+}
+
+/**
  * 校验并标准化完整的 SSH 连接选项。
  */
 export function validateSshConnectionOptions({
@@ -404,6 +430,7 @@ export function validateSshConnectionOptions({
   user,
   port,
   identityFile,
+  sshConfigPath,
   connectTimeoutSec,
   strictHostKeyChecking
 }) {
@@ -427,6 +454,7 @@ export function validateSshConnectionOptions({
     }
     validatedIdentity = rawId.trim();
   }
+  const validatedConfigPath = validateSshConfigPath(sshConfigPath);
 
   const validatedTarget = validateSshTarget({
     host: split.host,
@@ -437,18 +465,19 @@ export function validateSshConnectionOptions({
     ...(strictHostKeyChecking !== undefined ? { strictHostKeyChecking } : {})
   });
 
-  return { validatedAlias, sshTarget: validatedTarget };
+  return { validatedAlias, sshTarget: validatedTarget, sshConfigPath: validatedConfigPath };
 }
 
 /**
  * 构造严格绑定 `127.0.0.1` 的 SSH `-L` 隧道参数数组。
  */
 export function buildSshTunnelArgs(options = {}, { defaultConnectTimeoutSec = 15 } = {}) {
-  const { validatedAlias, sshTarget } = validateSshConnectionOptions({
+  const { validatedAlias, sshTarget, sshConfigPath } = validateSshConnectionOptions({
     host: options.host,
     user: options.user,
     port: options.port,
     identityFile: options.identityFile,
+    sshConfigPath: options.sshConfigPath,
     connectTimeoutSec: options.connectTimeoutSec ?? defaultConnectTimeoutSec,
     strictHostKeyChecking: options.strictHostKeyChecking
   });
@@ -491,6 +520,9 @@ export function buildSshTunnelArgs(options = {}, { defaultConnectTimeoutSec = 15
   if (sshTarget.identityFile) {
     args.push("-i", sshTarget.identityFile);
   }
+  if (sshConfigPath) {
+    args.push("-F", sshConfigPath);
+  }
 
   const destination = sshTarget.user ? `${sshTarget.user}@${sshTarget.host}` : sshTarget.host;
   args.push("--", destination);
@@ -498,6 +530,7 @@ export function buildSshTunnelArgs(options = {}, { defaultConnectTimeoutSec = 15
   return {
     validatedAlias,
     sshTarget,
+    ...(sshConfigPath ? { sshConfigPath } : {}),
     channel,
     localHost,
     localPort,
@@ -511,11 +544,12 @@ export function buildSshTunnelArgs(options = {}, { defaultConnectTimeoutSec = 15
 /**
  * 生成远端 File / Diff / PTY / Preview Bridge 推荐端口映射清单（严格绑定 `127.0.0.1`）。
  */
-export function buildRecommendedTunnelMappings({ host, user, port, ports = {} } = {}) {
+export function buildRecommendedTunnelMappings({ host, user, port, sshConfigPath, ports = {} } = {}) {
   const validatedHost = validateSshHostAlias(host);
   const split = splitSshUserAndHost(validatedHost);
   const effectiveUser = user !== undefined && user !== null && user !== "" ? String(user).trim() : split.user;
   const effectivePort = port !== undefined && port !== null && port !== "" ? validateTcpPort(port, "sshPort") : undefined;
+  const validatedConfigPath = validateSshConfigPath(sshConfigPath);
   const destination = effectiveUser ? `${effectiveUser}@${split.host}` : split.host;
 
   const usedLocalPorts = new Set();
@@ -542,6 +576,7 @@ export function buildRecommendedTunnelMappings({ host, user, port, ports = {} } 
       "-L",
       forwardSpec,
       ...(effectivePort ? ["-p", String(effectivePort)] : []),
+      ...(validatedConfigPath ? ["-F", validatedConfigPath] : []),
       "--",
       destination
     ];

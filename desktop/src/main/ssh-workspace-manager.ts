@@ -1,4 +1,6 @@
-import { sanitizeSshRedacted, validateSshHostAlias } from "#protocol/ssh-core";
+import fs from "node:fs";
+import path from "node:path";
+import { sanitizeSshRedacted, validateSshConfigPath, validateSshHostAlias } from "#protocol/ssh-core";
 import type {
   SshWorkspaceBootstrapProbe,
   SshWorkspaceConnectParams,
@@ -64,6 +66,8 @@ export interface SshWorkspaceManagerOptions {
  */
 export class SshWorkspaceManager {
   private readonly sshConfigFile: string;
+  private readonly hasExplicitConfigFile: boolean;
+  private readonly isDefaultConfigFile: boolean;
   private readonly transport: SshWorkspaceTransport;
   private readonly maxReconnectAttempts: number;
   private readonly baseReconnectDelayMs: number;
@@ -101,10 +105,21 @@ export class SshWorkspaceManager {
   private operationEpoch = 0;
 
   constructor(options: SshWorkspaceManagerOptions = {}) {
-    this.sshConfigFile = options.sshConfigFile ?? defaultSshConfigPath();
+    const defaultCfg = defaultSshConfigPath();
+    const explicitCfg = validateSshConfigPath(options.sshConfigFile);
+    this.sshConfigFile = explicitCfg ?? defaultCfg;
+    this.hasExplicitConfigFile = explicitCfg !== undefined;
+    this.isDefaultConfigFile =
+      process.platform === "win32"
+        ? path.resolve(this.sshConfigFile).toLowerCase() === path.resolve(defaultCfg).toLowerCase()
+        : path.resolve(this.sshConfigFile) === path.resolve(defaultCfg);
     this.transport =
       options.transport ??
-      createDefaultSshTransport({ sshPath: options.sshPath, repoRoot: options.repoRoot });
+      createDefaultSshTransport({
+        sshPath: options.sshPath,
+        resolveSshConfigFile: () => this.resolveForwardConfigFile(),
+        repoRoot: options.repoRoot
+      });
     this.maxReconnectAttempts = Math.max(1, options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS);
     this.baseReconnectDelayMs = Math.max(0, options.baseReconnectDelayMs ?? DEFAULT_BASE_RECONNECT_DELAY_MS);
     this.maxReconnectDelayMs = Math.max(
@@ -119,6 +134,15 @@ export class SshWorkspaceManager {
     this.nowMs = options.now ?? (() => Date.now());
     this.sleepFn = options.sleep ?? abortableSleep;
     this.updatedAt = this.nowIso();
+  }
+
+  private resolveForwardConfigFile(): string | undefined {
+    if (!this.hasExplicitConfigFile) return undefined;
+    // 自定义配置路径始终透传 -F（缺失时 fail-closed）；默认路径按调用时存在性动态判定以兼容延迟创建与 Windows USERPROFILE 隔离
+    if (!this.isDefaultConfigFile || fs.existsSync(this.sshConfigFile)) {
+      return this.sshConfigFile;
+    }
+    return undefined;
   }
 
   private nowIso(): string {
@@ -248,6 +272,7 @@ export class SshWorkspaceManager {
         host,
         user: params.user,
         port: params.port,
+        sshConfigFile: this.resolveForwardConfigFile(),
         connectTimeoutSec,
         defaultConnectTimeoutSec: this.defaultConnectTimeoutSec,
         ports: params.ports

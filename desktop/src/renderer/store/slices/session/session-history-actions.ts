@@ -206,6 +206,11 @@ export function createSessionHistoryActions(deps: {
         }
 
         let rewound = false;
+        const restoreFailedRewind = () => {
+          if (rewound) {
+            restoreDraftAfterFailedRewind(get, sessionId, messageId, trimmedNext, replayPayload, set);
+          }
+        };
         try {
           const rewindRes = await api.sessionRewind({
             sessionId,
@@ -241,17 +246,18 @@ export function createSessionHistoryActions(deps: {
             const keptCount = rewindRes?.detail?.messages?.length ?? msgs.slice(0, Math.max(0, targetIdx)).length;
             if (keptCount === 0) {
               notifyEmptyCompact();
+              restoreFailedRewind();
               return false;
             }
             const compactOk = (await get().compactSession(sessionId)) !== false;
-            if (!compactOk && rewound) restoreDraftAfterFailedRewind(get, sessionId, messageId, trimmedNext);
+            if (!compactOk) restoreFailedRewind();
             return compactOk;
           }
           if (parsed.switchToPlan) {
             await get().setPermissionMode("plan");
             const planNotice = getSessionLastSendError(sessionId) ?? (get().activeSessionId === sessionId ? get().permissionNotice : null);
             if (planNotice) {
-              if (rewound) restoreDraftAfterFailedRewind(get, sessionId, messageId, trimmedNext);
+              restoreFailedRewind();
               return false;
             }
             if (parsed.switchPlanOnly && !hasReplayExtras) return true;
@@ -265,17 +271,21 @@ export function createSessionHistoryActions(deps: {
 
           const effectivePromptPrefix = buildRewindEffectivePrefix(parsed.promptPrefix, replayPayload.promptPrefix);
           const finalText = parsed.displayText || trimmedNext;
+          let sendDisposition: string | undefined;
           const sentOk = (await get().sendPrompt(finalText, replayPayload.reviewComments ?? [], {
             targetSessionId: sessionId,
             ...(replayPayload.images ? { images: replayPayload.images } : {}),
             ...(replayPayload.attachments ? { displayAttachments: replayPayload.attachments } : {}),
-            ...(effectivePromptPrefix ? { promptPrefix: effectivePromptPrefix } : {})
+            ...(effectivePromptPrefix ? { promptPrefix: effectivePromptPrefix } : {}),
+            onDisposition: (disposition) => {
+              sendDisposition = disposition;
+            }
           })) !== false;
-          if (!sentOk && rewound) restoreDraftAfterFailedRewind(get, sessionId, messageId, trimmedNext);
+          if (!sentOk && sendDisposition !== "aborted_started") restoreFailedRewind();
           return sentOk;
         } catch (err) {
           if (get().activeSessionId === sessionId) set({ permissionNotice: sanitizeUserFacingError(err) });
-          if (rewound) restoreDraftAfterFailedRewind(get, sessionId, messageId, trimmedNext);
+          restoreFailedRewind();
           return false;
         }
       } finally {

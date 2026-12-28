@@ -830,7 +830,7 @@ export function createSessionAgentActions(deps: {
           });
 
           if (!result.accepted) {
-            rollbackWithNotice(result.disposition || "Request was rejected by policy.", "sys");
+            rollbackWithNotice(result.error || result.disposition || "Request was rejected by policy.", "sys");
             return false;
           }
           if (result.disposition === "deduplicated") {

@@ -69,6 +69,13 @@ function normalizeConsoleErrors(rawLogs, limit) {
       level,
       text: String(entry.text ?? ""),
       ...(typeof entry.url === "string" && entry.url ? { url: entry.url } : {}),
+      ...(typeof entry.lineNumber === "number" && Number.isFinite(entry.lineNumber)
+        ? { lineNumber: entry.lineNumber }
+        : {}),
+      ...(typeof entry.columnNumber === "number" && Number.isFinite(entry.columnNumber)
+        ? { columnNumber: entry.columnNumber }
+        : {}),
+      ...(entry.isUncaught === true ? { isUncaught: true } : {}),
       ...(entry.timestamp !== undefined ? { timestamp: entry.timestamp } : {})
     });
   }

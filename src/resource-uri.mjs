@@ -5,6 +5,7 @@ export const RESOURCE_URI_SCHEMES = Object.freeze([
   "file",
   "http",
   "https",
+  "equaxis",
   "memory",
   "tool",
   "mcp",

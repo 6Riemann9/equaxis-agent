@@ -1,10 +1,11 @@
 use super::acl::{
-    apply_ace_for_cap_sid, apply_low_mandatory_label, canonical_win_path_key,
-    canonicalize_non_reparse_path, dacl_contains_sid, normalize_win_path_key, AclCleanupGuard,
+    apply_ace_for_cap_sid, apply_ace_for_cap_sid_with_inheritance, apply_low_mandatory_label,
+    canonical_win_path_key, canonicalize_non_reparse_path, dacl_contains_sid,
+    normalize_win_path_key, AclCleanupGuard,
 };
 use super::ffi::{
     DENY_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DENY_WRITE_RIGHTS, FILE_READ_ONLY_RIGHTS,
-    FILE_WRITE_RIGHTS_RWX_DELETE, GRANT_ACCESS,
+    FILE_TRAVERSE_ONLY_RIGHTS, FILE_WRITE_RIGHTS_RWX_DELETE, GRANT_ACCESS, NO_INHERITANCE,
 };
 use super::token::create_all_app_packages_sid;
 use super::types::SandboxExecParams;
@@ -113,6 +114,53 @@ fn is_windows_system_or_root_path(path: &Path) -> bool {
         .unwrap_or_else(|_| r"C:\Windows".to_string());
     let sys_key = normalize_win_path_key(Path::new(&sys_root));
     key == sys_key || key.starts_with(&format!("{}\\", sys_key))
+}
+
+/// 判断目录是否属于宿主机共享用户配置/系统临时/公共根目录（如 `%USERPROFILE%`、`%APPDATA%`、`%LOCALAPPDATA%`、`%TEMP%`、`C:\Users`）。
+/// 绝不能在这些共享目录上写入单次运行的 AppContainer Package SID ACE，否则会与宿主机并发 Low IL / Restricted Token 进程冲突。
+fn is_shared_windows_ancestor_boundary(path: &Path) -> bool {
+    let key = normalize_win_path_key(path);
+    let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let users_key = normalize_win_path_key(Path::new(&format!(
+        r"{}\Users",
+        sys_drive.trim_end_matches('\\')
+    )));
+    if key == users_key {
+        return true;
+    }
+    for env_key in [
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "PUBLIC",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+    ] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let p = Path::new(trimmed);
+                if key == canonical_win_path_key(p) {
+                    return true;
+                }
+                if matches!(env_key, "APPDATA" | "LOCALAPPDATA") {
+                    if let Some(parent) = p.parent() {
+                        if key == canonical_win_path_key(parent) {
+                            return true;
+                        }
+                    }
+                }
+                if env_key == "USERPROFILE" && key == canonical_win_path_key(&p.join("AppData")) {
+                    return true;
+                }
+            }
+        }
+    }
+    let temp_key = canonical_win_path_key(&std::env::temp_dir());
+    key == temp_key
 }
 
 fn find_env_case_insensitive(env: &[(String, String)], target: &str) -> Option<String> {
@@ -297,6 +345,62 @@ fn grant_read_only_path_for_appcontainer(
     }
 }
 
+fn grant_ancestor_traverse_for_appcontainer(
+    leaf_path: &Path,
+    ac_sid: *mut c_void,
+    all_app_packages_sid: *mut c_void,
+    protected_keys: &HashSet<String>,
+    visited_keys: &mut HashSet<String>,
+    acl_guard: &mut AclCleanupGuard,
+) {
+    let Ok(leaf_meta) = fs::symlink_metadata(leaf_path) else {
+        return;
+    };
+    if leaf_meta.file_type().is_symlink()
+        || (leaf_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return;
+    }
+    let canon_leaf = canonicalize_non_reparse_path(leaf_path);
+    let mut cursor = canon_leaf.parent();
+    while let Some(anc) = cursor {
+        if is_windows_system_or_root_path(anc) || is_shared_windows_ancestor_boundary(anc) {
+            break;
+        }
+        let Ok(anc_meta) = fs::symlink_metadata(anc) else {
+            cursor = anc.parent();
+            continue;
+        };
+        if anc_meta.file_type().is_symlink()
+            || (anc_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            cursor = anc.parent();
+            continue;
+        }
+        let key = normalize_win_path_key(anc);
+        if protected_keys.contains(&key) || !visited_keys.insert(key) {
+            cursor = anc.parent();
+            continue;
+        }
+        if dacl_contains_sid(anc, all_app_packages_sid) {
+            cursor = anc.parent();
+            continue;
+        }
+        if apply_ace_for_cap_sid_with_inheritance(
+            anc,
+            ac_sid,
+            GRANT_ACCESS,
+            FILE_TRAVERSE_ONLY_RIGHTS,
+            NO_INHERITANCE,
+        )
+        .is_ok()
+        {
+            acl_guard.track(anc);
+        }
+        cursor = anc.parent();
+    }
+}
+
 pub(super) fn apply_appcontainer_readonly_runtime_acls(
     params: &SandboxExecParams,
     cwd_path: &Path,
@@ -347,10 +451,11 @@ pub(super) fn apply_appcontainer_readonly_runtime_acls(
     }
 
     // 2. 为非系统目录中的可执行文件及其同目录 DLL 依赖授予临时 RX（若无 WRITE_DAC 且缺少 ALL APPLICATION PACKAGES 则诚实报错以便安全回退）
-    if let Some(exe_path) = resolve_executable_path(&params.command, &params.env, cwd_path) {
-        if !is_windows_system_or_root_path(&exe_path) {
+    let resolved_exe_path = resolve_executable_path(&params.command, &params.env, cwd_path);
+    if let Some(ref exe_path) = resolved_exe_path {
+        if !is_windows_system_or_root_path(exe_path) {
             grant_read_only_path_for_appcontainer(
-                &exe_path,
+                exe_path,
                 ac_sid,
                 all_app_packages.raw(),
                 acl_guard,
@@ -391,6 +496,30 @@ pub(super) fn apply_appcontainer_readonly_runtime_acls(
                 }
             }
         }
+    }
+
+    // 3. 为工作目录/可写/临时/只读/非系统可执行路径的严格祖先目录授予非继承的最小遍历权限（FILE_TRAVERSE | FILE_READ_ATTRIBUTES），
+    //    确保 powershell.exe 等逐级校验路径段的进程不会在 AppContainer 中把 CWD 降级为 C:\ 且不会泄露祖先目录列举/读写权限。
+    let mut traverse_roots: Vec<PathBuf> = vec![cwd_path.to_path_buf()];
+    traverse_roots.extend(params.writable_paths.iter().map(PathBuf::from));
+    if let Some(ref tmp_dir) = params.isolated_temp_dir {
+        traverse_roots.push(PathBuf::from(tmp_dir));
+    }
+    traverse_roots.extend(params.read_only_paths.iter().map(PathBuf::from));
+    if let Some(ref exe_path) = resolved_exe_path {
+        if !is_windows_system_or_root_path(exe_path) {
+            traverse_roots.push(exe_path.clone());
+        }
+    }
+    for root in &traverse_roots {
+        grant_ancestor_traverse_for_appcontainer(
+            root,
+            ac_sid,
+            all_app_packages.raw(),
+            protected_keys,
+            visited_keys,
+            acl_guard,
+        );
     }
 
     Ok(())

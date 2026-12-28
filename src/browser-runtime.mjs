@@ -218,6 +218,50 @@ export class BrowserController {
       pushBounded(this.consoleLogs, { level: String(p.type ?? "log"), text, timestamp: Date.now() });
     });
 
+    session.on("Runtime.exceptionThrown", (p) => {
+      const details = p?.exceptionDetails ?? {};
+      const exc = details.exception;
+      const excDesc =
+        typeof exc?.description === "string" && exc.description.trim() ? exc.description.trim() : "";
+      const excVal = !excDesc && exc?.value !== undefined ? String(exc.value) : "";
+      const excText = excDesc || excVal;
+      const baseText = typeof details.text === "string" ? details.text.trim() : "";
+      let text;
+      if (excText && baseText && !excText.toLowerCase().includes(baseText.toLowerCase())) {
+        text = `${baseText} ${excText}`;
+      } else {
+        text = excText || baseText || "Uncaught exception";
+      }
+      const firstFrame = Array.isArray(details.stackTrace?.callFrames) ? details.stackTrace.callFrames[0] : null;
+      const url =
+        typeof details.url === "string" && details.url
+          ? details.url
+          : typeof firstFrame?.url === "string" && firstFrame.url
+            ? firstFrame.url
+            : undefined;
+      const lineNumber =
+        typeof details.lineNumber === "number" && Number.isFinite(details.lineNumber)
+          ? details.lineNumber
+          : typeof firstFrame?.lineNumber === "number" && Number.isFinite(firstFrame.lineNumber)
+            ? firstFrame.lineNumber
+            : undefined;
+      const columnNumber =
+        typeof details.columnNumber === "number" && Number.isFinite(details.columnNumber)
+          ? details.columnNumber
+          : typeof firstFrame?.columnNumber === "number" && Number.isFinite(firstFrame.columnNumber)
+            ? firstFrame.columnNumber
+            : undefined;
+      pushBounded(this.consoleLogs, {
+        level: "error",
+        text,
+        isUncaught: true,
+        ...(url ? { url } : {}),
+        ...(lineNumber !== undefined ? { lineNumber } : {}),
+        ...(columnNumber !== undefined ? { columnNumber } : {}),
+        timestamp: Date.now()
+      });
+    });
+
     session.on("Log.entryAdded", (p) => {
       const entry = p.entry ?? {};
       pushBounded(this.consoleLogs, {

@@ -517,17 +517,32 @@ pub(super) fn apply_ace_for_cap_sid(
     access_mode: u32,
     access_mask: u32,
 ) -> Result<(), String> {
-    use super::ffi::SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    use super::ffi::{NO_INHERITANCE, SUB_CONTAINERS_AND_OBJECTS_INHERIT};
 
+    let is_dir = fs::symlink_metadata(path)
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    let grf_inheritance = if is_dir {
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT
+    } else {
+        NO_INHERITANCE
+    };
+    apply_ace_for_cap_sid_with_inheritance(path, cap_sid, access_mode, access_mask, grf_inheritance)
+}
+
+pub(super) fn apply_ace_for_cap_sid_with_inheritance(
+    path: &Path,
+    cap_sid: *mut c_void,
+    access_mode: u32,
+    access_mask: u32,
+    grf_inheritance: u32,
+) -> Result<(), String> {
     let key = canonical_win_path_key(path);
     let path_hash = path_hash_hex(&key);
     let _dacl_guard = dacl_stripe_lock_for_key(&key)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _named_guard = NamedMutexGuard::lock(&path_hash)?;
-    let is_dir = fs::symlink_metadata(path)
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
     let Some(handle) = open_non_reparse_security_handle(path, READ_CONTROL | WRITE_DAC)? else {
         return Ok(());
     };
@@ -556,11 +571,7 @@ pub(super) fn apply_ace_for_cap_sid(
     let ea = ExplicitAccessW {
         grf_access_permissions: access_mask,
         grf_access_mode: access_mode,
-        grf_inheritance: if is_dir {
-            SUB_CONTAINERS_AND_OBJECTS_INHERIT
-        } else {
-            0
-        },
+        grf_inheritance,
         trustee: TrusteeW {
             p_multiple_trustee: ptr::null_mut(),
             multiple_trustee_operation: NO_MULTIPLE_TRUSTEE,

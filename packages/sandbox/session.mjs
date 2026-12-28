@@ -660,6 +660,7 @@ export function createSandboxSession(options = {}) {
           existsSyncImpl: execOpts.existsSyncImpl ?? options.existsSyncImpl,
           nativeBinaryPath: execOpts.nativeBinaryPath ?? options.nativeBinaryPath,
           repoRoot: execOpts.repoRoot ?? options.repoRoot,
+          sshConfigPath: execOpts.sshConfigPath ?? options.sshConfigPath,
           useNativeWindows: execOpts.useNativeWindows ?? options.useNativeWindows
         });
 

@@ -198,3 +198,143 @@ test("the trace stream carries the rule version that produced each decision", as
   assert.ok(governance.some((record) => record.data?.toolName === "write"));
   assert.ok(governance.some((record) => record.data?.toolName === "bash"));
 });
+
+test("AT-GOV-05: sequential LLM turns inside one user run cannot bypass maxToolCallsPerTurn or maxHighRiskCallsPerTurn", async () => {
+  const { DEFAULT_EQUAXIS_CONFIG } = await import("../src/equaxis-config.mjs");
+  const { trustWorkspace } = await import("../src/workspace-trust.mjs");
+
+  const runWs = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-gov05-it-")));
+  const runHome = path.join(runWs, ".equaxis-home");
+  const prevHome = process.env.EQUAXIS_HOME;
+  const prevCwd = process.cwd();
+  try {
+    fs.mkdirSync(path.join(runWs, ".equaxis"), { recursive: true });
+    fs.mkdirSync(runHome, { recursive: true });
+    for (let i = 1; i <= 5; i += 1) {
+      fs.writeFileSync(path.join(runWs, `f${i}.txt`), `FILE_${i}\n`, "utf8");
+    }
+    const cfg = structuredClone(DEFAULT_EQUAXIS_CONFIG);
+    cfg.reliability.mode = "enforce";
+    cfg.reliability.limits.maxToolCallsPerTurn = 3;
+    cfg.reliability.limits.maxHighRiskCallsPerTurn = 1;
+    fs.writeFileSync(path.join(runWs, ".equaxis", "equaxis.json"), JSON.stringify(cfg, null, 2), "utf8");
+    trustWorkspace(runWs, { homeDir: runHome });
+
+    process.env.EQUAXIS_HOME = runHome;
+    process.chdir(runWs);
+
+    const govLoaded = await discoverAndLoadExtensions(
+      [path.join(extensionsDir, "reliability-harness.ts")],
+      runWs,
+      path.join(runHome, ".equaxis", "agent")
+    );
+    assert.deepEqual(govLoaded.errors, []);
+    const harness = govLoaded.extensions[0];
+    govLoaded.runtime.appendEntry = () => {};
+
+    const ctx = {
+      cwd: runWs,
+      hasUI: true,
+      sessionManager: {
+        getSessionId: () => "gov05-it-session",
+        getSessionFile: () => undefined,
+        getBranch: () => [],
+        getEntries: () => []
+      },
+      ui: {
+        notify: () => {},
+        setStatus: () => {},
+        select: async () => "Approve this call",
+        confirm: async () => true
+      }
+    };
+
+    const emit = async (name, ev) => {
+      let last;
+      for (const h of harness.handlers.get(name) ?? []) last = await h(ev, ctx);
+      return last;
+    };
+
+    await emit("session_start", { type: "session_start", reason: "startup" });
+    await emit("agent_start", { type: "agent_start" });
+
+    // 5 sequential 1-tool-per-LLM-step calls inside ONE user run: calls 1..3 allowed, 4..5 blocked.
+    const outcomes = [];
+    for (let step = 1; step <= 5; step += 1) {
+      await emit("turn_start", { type: "turn_start", turnIndex: step - 1 });
+      const res = await emit("tool_call", {
+        toolCallId: `gov05-tc-${step}`,
+        toolName: "read",
+        input: { path: `f${step}.txt` }
+      });
+      outcomes.push({ step, blocked: Boolean(res?.block), reason: res?.reason ?? "" });
+      await emit("tool_result", {
+        toolCallId: `gov05-tc-${step}`,
+        toolName: "read",
+        input: { path: `f${step}.txt` },
+        isError: false,
+        content: [{ type: "text", text: `FILE_${step}` }]
+      });
+      await emit("turn_end", { type: "turn_end", turnIndex: step - 1 });
+    }
+    assert.deepEqual(
+      outcomes.map((o) => o.blocked),
+      [false, false, false, true, true],
+      `expected calls 4 & 5 to be blocked by maxToolCallsPerTurn=3, got: ${JSON.stringify(outcomes)}`
+    );
+    assert.match(outcomes[3].reason, /tool-call limit exceeded \(3\)/i);
+    assert.match(outcomes[4].reason, /tool-call limit exceeded \(3\)/i);
+
+    // An empty summary LLM step after a blocked step preserves mission.lastOutcome = "blocked"
+    await emit("turn_start", { type: "turn_start", turnIndex: 5 });
+    await emit("turn_end", { type: "turn_end", turnIndex: 5 });
+    await emit("agent_end", { type: "agent_end", messages: [] });
+    await emit("agent_settled", { type: "agent_settled", aborted: false });
+
+    // Next user run (new agent_start) resets the per-run counters, and enforces maxHighRiskCallsPerTurn=1 across sequential turns.
+    await emit("agent_start", { type: "agent_start" });
+    await emit("turn_start", { type: "turn_start", turnIndex: 0 });
+    const hr1 = await emit("tool_call", {
+      toolCallId: "gov05-hr-1",
+      toolName: "bash",
+      input: { command: "rm -rf /tmp/gov05-probe-1" }
+    });
+    assert.equal(hr1, undefined, "first approved high-risk call in new run should succeed");
+    await emit("tool_result", {
+      toolCallId: "gov05-hr-1",
+      toolName: "bash",
+      input: { command: "rm -rf /tmp/gov05-probe-1" },
+      isError: false,
+      content: [{ type: "text", text: "ok" }]
+    });
+    await emit("turn_end", { type: "turn_end", turnIndex: 0 });
+
+    await emit("turn_start", { type: "turn_start", turnIndex: 1 });
+    const hr2 = await emit("tool_call", {
+      toolCallId: "gov05-hr-2",
+      toolName: "bash",
+      input: { command: "rm -rf /tmp/gov05-probe-2" }
+    });
+    assert.equal(hr2?.block, true, "second sequential high-risk call in same user run must be blocked");
+    assert.match(hr2.reason, /high-risk tool-call limit exceeded \(1\)/i);
+    await emit("turn_end", { type: "turn_end", turnIndex: 1 });
+    await emit("agent_end", { type: "agent_end", messages: [] });
+    await emit("agent_settled", { type: "agent_settled", aborted: false });
+    await emit("session_shutdown", {});
+
+    const govSink = getExtensionTelemetrySink("reliability", runWs);
+    const agentEndRecords = (govSink ? govSink.query() : []).filter((r) => r.event === "agent_end");
+    assert.ok(agentEndRecords.length >= 2);
+    assert.equal(
+      agentEndRecords[0].data?.mission?.lastOutcome,
+      "blocked",
+      "empty follow-up summary step must not overwrite blocked outcome with ok"
+    );
+  } finally {
+    await resetTelemetryHubs();
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    process.chdir(prevCwd);
+    fs.rmSync(runWs, { recursive: true, force: true });
+  }
+});

@@ -11,6 +11,7 @@ import { DEFAULT_WORKBENCH_SHORTCUTS } from "@shared/shortcuts";
 import { DEFAULT_MASCOT, mergeMascotSettings } from "@shared/mascot";
 import { getDesktopClient } from "../../lib/client";
 import { resolveEffectiveDefaultPermissionMode } from "../../lib/permission-defaults";
+import { sanitizeUserFacingError } from "../../lib/sanitize-notice";
 import {
   applySettingsToDom,
   BRAND_THEME_STORAGE_KEY,
@@ -201,12 +202,16 @@ function mergeSettingsPatch(base: DesktopSettings, patch: DesktopSettingsPatch):
 export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set, get) => {
   let settingsWriteQueue = Promise.resolve();
   let latestSettingsWriteSeq = 0;
+  let pendingSettingsWrites = 0;
+  let rollbackBaseSettings: DesktopSettings | null = null;
   let latestProjectRefresh = 0;
   let latestSessionApprovalRulesSeq = 0;
   let latestMemorySearchSeq = 0;
 
   return {
   settings: DEFAULT_CLIENT_SETTINGS,
+  settingsSaveError: null,
+  clearSettingsSaveError: () => set({ settingsSaveError: null }),
   queueRecoveryEnabled: null,
   updateStatus: null,
   checkingUpdates: false,
@@ -247,7 +252,10 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
 
   updateSettings: async (patch, opts) => {
     const prevSettings = get().settings;
-    const prevResolved = applySettingsToDom(prevSettings);
+    if (pendingSettingsWrites === 0) {
+      rollbackBaseSettings = prevSettings;
+    }
+    pendingSettingsWrites += 1;
     const optimistic = mergeSettingsPatch(prevSettings, patch);
     const resolved = applySettingsToDom(optimistic);
     const writeSeq = ++latestSettingsWriteSeq;
@@ -260,6 +268,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     }
     set({
       settings: optimistic,
+      settingsSaveError: null,
       theme: resolved.theme,
       brandTheme: resolved.brandTheme,
       themePreference: optimistic.appearance.theme,
@@ -269,6 +278,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     const runWrite = settingsWriteQueue.catch(() => undefined).then(async () => {
       try {
         const saved = await getDesktopClient().settingsUpdate({ patch });
+        rollbackBaseSettings = saved;
         // These writes are serialized. Even if a newer view update is pending,
         // the last successful persistence decision governs queue storage.
         const queueRecoveryEnabled = saved.code.recoverTextQueueOnReload === true;
@@ -278,6 +288,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
           const savedResolved = applySettingsToDom(saved);
           set({
             settings: saved,
+            settingsSaveError: null,
             theme: savedResolved.theme,
             brandTheme: savedResolved.brandTheme,
             themePreference: saved.appearance.theme,
@@ -285,27 +296,34 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
           });
         }
       } catch (err) {
-        if (opts?.throwOnError) {
-          if (latestSettingsWriteSeq === writeSeq) {
-            applySettingsToDom(prevSettings);
-            try {
-              localStorage.setItem(THEME_STORAGE_KEY, prevSettings.appearance.theme);
-              localStorage.setItem(BRAND_THEME_STORAGE_KEY, prevResolved.brandTheme);
-              localStorage.setItem(LOCALE_STORAGE_KEY, prevSettings.appearance.locale);
-            } catch {
-              // catch-ok: localStorage 不可用或配额超限时跳过设置回滚写入
-            }
-            set({
-              settings: prevSettings,
-              theme: prevResolved.theme,
-              brandTheme: prevResolved.brandTheme,
-              themePreference: prevSettings.appearance.theme,
-              locale: prevSettings.appearance.locale
-            });
+        const safeError = sanitizeUserFacingError(err);
+        if (latestSettingsWriteSeq === writeSeq) {
+          const fallbackSettings = rollbackBaseSettings ?? prevSettings;
+          const fallbackResolved = applySettingsToDom(fallbackSettings);
+          try {
+            localStorage.setItem(THEME_STORAGE_KEY, fallbackSettings.appearance.theme);
+            localStorage.setItem(BRAND_THEME_STORAGE_KEY, fallbackResolved.brandTheme);
+            localStorage.setItem(LOCALE_STORAGE_KEY, fallbackSettings.appearance.locale);
+          } catch {
+            // catch-ok: localStorage 不可用或配额超限时跳过设置回滚写入
           }
+          set({
+            settings: fallbackSettings,
+            theme: fallbackResolved.theme,
+            brandTheme: fallbackResolved.brandTheme,
+            themePreference: fallbackSettings.appearance.theme,
+            locale: fallbackSettings.appearance.locale,
+            ...(opts?.throwOnError ? {} : { settingsSaveError: safeError })
+          });
+        }
+        if (opts?.throwOnError) {
           throw err;
         }
-        // 桥接未就绪时保留本地已应用的视图设置
+      } finally {
+        pendingSettingsWrites = Math.max(0, pendingSettingsWrites - 1);
+        if (pendingSettingsWrites === 0) {
+          rollbackBaseSettings = null;
+        }
       }
     });
     settingsWriteQueue = runWrite.catch(() => undefined);

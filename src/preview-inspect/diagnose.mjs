@@ -63,6 +63,12 @@ function collectConsoleIssues(inspectResult, opts) {
         text: rawText,
         isRuntimeException,
         ...(typeof entry.url === "string" && entry.url ? { url: entry.url } : {}),
+        ...(typeof entry.lineNumber === "number" && Number.isFinite(entry.lineNumber)
+          ? { lineNumber: entry.lineNumber }
+          : {}),
+        ...(typeof entry.columnNumber === "number" && Number.isFinite(entry.columnNumber)
+          ? { columnNumber: entry.columnNumber }
+          : {}),
         ...(entry.timestamp !== undefined ? { timestamp: entry.timestamp } : {})
       }
     });

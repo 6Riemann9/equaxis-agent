@@ -629,3 +629,120 @@ test("askSideChat mounts provider.ts, discovers isolated magpie.json, and clamps
   assert.equal(capturedOptions.envOverrides.PI_CODING_AGENT_DIR, path.join(e2eHome, ".equaxis", "agent"));
   assert.ok(capturedOptions.timeoutMs >= 30_000);
 });
+
+test("DATA-07: desktop-ui-state / desktop-schedules / projects 注册表在短暂或持续文件锁下绝不静默清空既有记录", async (t) => {
+  const { upsertScheduledTask, listScheduledTasks } = await loadMainModule("desktop-extras");
+  const { readProjectRegistry, upsertProjectInRegistry } = await loadMainModule("projects-service");
+  const { EquaxisServices } = await loadMainModule("equaxis-services");
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-extras-ebusy-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const origReadFileSync = fs.readFileSync;
+
+  // 1) desktop-ui-state.json: 短暂单次 EBUSY 重试成功保留 sess-a；持续 EBUSY 显式抛错不擦除 sess-a
+  const uiStateFile = path.join(tempDir, "desktop-ui-state.json");
+  updateSessionMeta({ sessionId: "sess-a", patch: { customName: "Alpha", pinned: true } }, uiStateFile);
+
+  let uiTransientHits = 0;
+  fs.readFileSync = function patchedUiTransient(target, opts) {
+    if (String(target) === uiStateFile && uiTransientHits === 0) {
+      uiTransientHits += 1;
+      const err = new Error(`EBUSY: locked '${target}'`);
+      err.code = "EBUSY";
+      throw err;
+    }
+    return origReadFileSync.call(fs, target, opts);
+  };
+  try {
+    const afterTransient = updateSessionMeta(
+      { sessionId: "sess-b", patch: { customName: "Beta" } },
+      uiStateFile
+    );
+    assert.equal(afterTransient["sess-a"]?.customName, "Alpha", "短暂锁后必须保留 sess-a");
+    assert.equal(afterTransient["sess-b"]?.customName, "Beta");
+  } finally {
+    fs.readFileSync = origReadFileSync;
+  }
+
+  const uiRawBeforePersistent = fs.readFileSync(uiStateFile, "utf8");
+  fs.readFileSync = function patchedUiPersistent(target, opts) {
+    if (String(target) === uiStateFile) {
+      const err = new Error(`EACCES: locked '${target}'`);
+      err.code = "EACCES";
+      throw err;
+    }
+    return origReadFileSync.call(fs, target, opts);
+  };
+  try {
+    assert.throws(
+      () => updateSessionMeta({ sessionId: "sess-c", patch: { customName: "Gamma" } }, uiStateFile),
+      (err) => err?.code === "EACCES"
+    );
+  } finally {
+    fs.readFileSync = origReadFileSync;
+  }
+  assert.equal(fs.readFileSync(uiStateFile, "utf8"), uiRawBeforePersistent);
+
+  // 2) desktop-schedules.json: 短暂/持续 EBUSY 下绝不静默清空既有定时任务
+  const wsDir = path.join(tempDir, "ws");
+  fs.mkdirSync(wsDir, { recursive: true });
+  const schedulesFile = path.join(tempDir, "desktop-schedules.json");
+  const services = new EquaxisServices({ repoRoot });
+  await upsertScheduledTask(
+    { cwd: wsDir, task: { id: "sched-keep", name: "Keep Task", schedule: "every 10m", prompt: "ping", cwd: wsDir, isolatedWorktree: false, enabled: true } },
+    services,
+    schedulesFile
+  );
+  const schedRawBeforeLock = fs.readFileSync(schedulesFile, "utf8");
+  fs.readFileSync = function patchedSchedLock(target, opts) {
+    if (String(target) === schedulesFile) {
+      const err = new Error(`EBUSY: locked '${target}'`);
+      err.code = "EBUSY";
+      throw err;
+    }
+    return origReadFileSync.call(fs, target, opts);
+  };
+  try {
+    await assert.rejects(
+      () =>
+        upsertScheduledTask(
+          { cwd: wsDir, task: { id: "sched-new", name: "New Task", schedule: "every 15m", prompt: "pong", cwd: wsDir, isolatedWorktree: false, enabled: true } },
+          services,
+          schedulesFile
+        ),
+      (err) => err?.code === "EBUSY"
+    );
+  } finally {
+    fs.readFileSync = origReadFileSync;
+  }
+  assert.equal(fs.readFileSync(schedulesFile, "utf8"), schedRawBeforeLock);
+  assert.ok((await listScheduledTasks({ cwd: wsDir }, services, schedulesFile)).some((t) => t.id === "sched-keep"));
+
+  // 3) projects.json: 持续 EBUSY 时 upsertProjectInRegistry 必须抛错，绝不擦除已注册项目
+  const projA = path.join(tempDir, "proj-a");
+  const projB = path.join(tempDir, "proj-b");
+  fs.mkdirSync(projA, { recursive: true });
+  fs.mkdirSync(projB, { recursive: true });
+  const projectsFile = path.join(tempDir, "projects.json");
+  upsertProjectInRegistry({ projectPath: projA, name: "Proj A", projectsFile });
+  const projRawBeforeLock = fs.readFileSync(projectsFile, "utf8");
+  fs.readFileSync = function patchedProjLock(target, opts) {
+    if (String(target) === projectsFile) {
+      const err = new Error(`EPERM: locked '${target}'`);
+      err.code = "EPERM";
+      throw err;
+    }
+    return origReadFileSync.call(fs, target, opts);
+  };
+  try {
+    assert.throws(
+      () => upsertProjectInRegistry({ projectPath: projB, name: "Proj B", projectsFile }),
+      (err) => err?.code === "EPERM"
+    );
+  } finally {
+    fs.readFileSync = origReadFileSync;
+  }
+  assert.equal(fs.readFileSync(projectsFile, "utf8"), projRawBeforeLock);
+  assert.equal(readProjectRegistry(projectsFile).length, 1);
+});

@@ -8,11 +8,13 @@ import {
   resolveNetworkProfilePolicy
 } from "../../shared/network-profile.js";
 import { stripAnsiEscapes } from "../../shared/session-naming.js";
-import type {
-  DesktopSettings,
-  GitStatusResult,
-  HarnessSnapshotData,
-  PromptImageAttachment
+import {
+  formatUnsupportedImageModelError,
+  isExplicitTextOnlyModel,
+  type DesktopSettings,
+  type GitStatusResult,
+  type HarnessSnapshotData,
+  type PromptImageAttachment
 } from "../../shared/protocol.js";
 import {
   decodeAuthEntryApiKey,
@@ -24,6 +26,7 @@ import {
 import type { EquaxisServices } from "../equaxis-services.js";
 import type { NativeClient } from "../native-client.js";
 import { killProcessTreeSafe } from "../paths.js";
+import { resolveModelInputModalities } from "../model-config-service.js";
 import {
   readEquaxisMagpieConfig,
   resolvePiEphemeralCliConfig,
@@ -742,6 +745,19 @@ export async function askSideChat(
     } else if (!credProbe.hasKey && !deps.cliRunner) {
       degradeReason =
         "未检测到可用模型凭据（环境变量、~/.equaxis/magpie.json 或 ~/.equaxis/agent/auth.json），已回退为只读本地摘要";
+    } else if (
+      sanitizedImages.length > 0 &&
+      credProbe.provider &&
+      credProbe.model &&
+      isExplicitTextOnlyModel(
+        resolveModelInputModalities(credProbe.provider, credProbe.model, deps.piAgentHomeDir)
+      )
+    ) {
+      return {
+        reply: formatUnsupportedImageModelError(credProbe.provider, credProbe.model),
+        degraded: true,
+        reason: "image_unsupported_by_text_only_model"
+      };
     } else {
       const piEntry = path.join(
         deps.repoRoot,

@@ -176,7 +176,7 @@ export interface SessionRpcSchema {
       executionEnv?: ExecutionEnv;
       sshHost?: string;
     };
-    result: { accepted: boolean; disposition?: string };
+    result: { accepted: boolean; disposition?: string; error?: string };
   };
   agentAbort: {
     params: { sessionId: string; expectedRunStartedAtMs?: number };

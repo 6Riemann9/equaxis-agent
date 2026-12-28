@@ -412,7 +412,7 @@ export class DesktopRuntime implements DesktopRpcApi {
     return detail;
   }
 
-  async agentSend(params: { sessionId: string; cwd: string; sessionFile?: string; message: string; permissionMode: P.PermissionMode; reviewComments?: P.InlineReviewComment[]; images?: P.PromptImageAttachment[]; streamingBehavior?: "steer" | "followUp"; model?: { provider: string; modelId: string }; thinkingLevel?: string; executionEnv?: P.ExecutionEnv; sshHost?: string }): Promise<{ accepted: boolean; disposition?: string }> {
+  async agentSend(params: { sessionId: string; cwd: string; sessionFile?: string; message: string; permissionMode: P.PermissionMode; reviewComments?: P.InlineReviewComment[]; images?: P.PromptImageAttachment[]; streamingBehavior?: "steer" | "followUp"; model?: { provider: string; modelId: string }; thinkingLevel?: string; executionEnv?: P.ExecutionEnv; sshHost?: string }): Promise<{ accepted: boolean; disposition?: string; error?: string }> {
     const cwd = this.assertAuthorizedWorkspace(params.cwd);
     const lock = await this.teleportService.getStatusSafe(params.sessionId);
     if (lock?.locked && lock.holder && lock.holder !== "desktop") {

@@ -969,3 +969,191 @@ test("页面首轮即健康时直接通过且不触发 applyFix，并兼容 insp
   assert.equal(loopRes.history.length, 1);
   assert.equal(loopRes.history[0].fixApplied, false);
 });
+
+test("AT-ECO-06 回归：BrowserController 捕获 CDP Runtime.exceptionThrown（无 console.error）并驱动 diagnosePreviewIssues 与自修恢复", async (t) => {
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-preview-cdp-exc-"));
+  t.after(() => fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
+
+  const fakeChrome = path.join(workDir, "chrome.exe");
+  fs.writeFileSync(fakeChrome, "stub", "utf8");
+
+  let pageBroken = true;
+  let currentUrl = "about:blank";
+  let currentTitle = "Uncaught Exception Page";
+
+  class ExceptionEmittingCdpWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.listeners = new Map();
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.emit("open", {});
+      });
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    emit(type, payload) {
+      for (const fn of this.listeners.get(type) ?? []) fn(payload);
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      queueMicrotask(() => {
+        if (msg.method === "Page.navigate") {
+          currentUrl = msg.params.url;
+          if (pageBroken) {
+            // 仅触发真实 Chromium CDP Runtime.exceptionThrown，绝不调用 Runtime.consoleAPICalled
+            this.emit("message", {
+              data: JSON.stringify({
+                method: "Runtime.exceptionThrown",
+                params: {
+                  timestamp: Date.now(),
+                  exceptionDetails: {
+                    exceptionId: 1,
+                    text: "Uncaught",
+                    lineNumber: 0,
+                    columnNumber: 34,
+                    url: `${currentUrl}app.js`,
+                    exception: {
+                      type: "object",
+                      subtype: "error",
+                      className: "TypeError",
+                      description: "TypeError: Cannot read properties of undefined (reading 'boom')"
+                    }
+                  }
+                }
+              })
+            });
+            // 额外覆盖 throw 字符串字面量且仅在 stackTrace.callFrames 带位置信息的场景
+            this.emit("message", {
+              data: JSON.stringify({
+                method: "Runtime.exceptionThrown",
+                params: {
+                  timestamp: Date.now(),
+                  exceptionDetails: {
+                    exceptionId: 2,
+                    text: "Uncaught (in promise)",
+                    stackTrace: {
+                      callFrames: [
+                        { url: `${currentUrl}worker.js`, lineNumber: 12, columnNumber: 7 }
+                      ]
+                    },
+                    exception: {
+                      type: "string",
+                      value: "custom_async_failure"
+                    }
+                  }
+                }
+              })
+            });
+          }
+          this.emit("message", { data: JSON.stringify({ id: msg.id, result: { frameId: "main" } }) });
+          return;
+        }
+        if (msg.method === "Runtime.evaluate") {
+          const expr = String(msg.params?.expression ?? "");
+          let value = true;
+          if (expr === "document.readyState") value = "complete";
+          else if (expr.includes("location.href, title: document.title")) {
+            value = { url: currentUrl, title: currentTitle };
+          } else if (expr.includes("interactive")) {
+            value = {
+              url: currentUrl,
+              title: currentTitle,
+              text: pageBroken ? "Buggy App" : "Healthy App",
+              interactive: [{ role: "button", id: "go", label: "Go" }]
+            };
+          }
+          this.emit("message", { data: JSON.stringify({ id: msg.id, result: { result: { value } } }) });
+          return;
+        }
+        this.emit("message", { data: JSON.stringify({ id: msg.id, result: {} }) });
+      });
+    }
+    close() {
+      this.readyState = 3;
+      this.emit("close", {});
+    }
+  }
+
+  const fetchImpl = async (url) => {
+    const s = String(url);
+    if (s.endsWith("/json/version")) {
+      return new Response(JSON.stringify({ Browser: "Chrome/135.0.0.0", "Protocol-Version": "1.3" }), { status: 200 });
+    }
+    if (s.endsWith("/json/list")) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: "exc-tab-1",
+            type: "page",
+            title: currentTitle,
+            url: currentUrl,
+            webSocketDebuggerUrl: "ws://127.0.0.1:19566/devtools/page/exc-tab-1"
+          }
+        ]),
+        { status: 200 }
+      );
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const spawnImpl = () => {
+    const child = new EventEmitter();
+    child.pid = 525299;
+    child.killed = false;
+    child.stderr = new EventEmitter();
+    child.kill = () => { child.killed = true; };
+    setTimeout(() => {
+      child.stderr.emit("data", "DevTools listening on ws://127.0.0.1:19566/devtools/browser/local\n");
+    }, 5);
+    return child;
+  };
+
+  const controller = new BrowserController({
+    fetchImpl,
+    WebSocketImpl: ExceptionEmittingCdpWebSocket,
+    spawnImpl,
+    browserConfig: {
+      mode: "managed",
+      executablePath: fakeChrome,
+      headless: true,
+      persistProfile: false
+    }
+  });
+  t.after(() => controller.dispose());
+
+  const loopRes = await runPreviewSelfHealLoop({
+    controller,
+    url: "http://127.0.0.1:19567/",
+    maxAttempts: 2,
+    applyFix() {
+      pageBroken = false;
+    }
+  });
+
+  assert.equal(loopRes.initialDiagnosis.healthy, false);
+  assert.equal(loopRes.initialDiagnosis.issueCount, 2);
+  const [firstIssue, secondIssue] = loopRes.initialDiagnosis.issues;
+  assert.equal(firstIssue.kind, "console_error");
+  assert.equal(firstIssue.detail.isRuntimeException, true);
+  assert.match(firstIssue.detail.text, /TypeError.*boom/);
+  assert.equal(firstIssue.detail.url, "http://127.0.0.1:19567/app.js");
+  assert.equal(firstIssue.detail.lineNumber, 0);
+  assert.equal(firstIssue.detail.columnNumber, 34);
+
+  assert.equal(secondIssue.kind, "console_error");
+  assert.equal(secondIssue.detail.isRuntimeException, true);
+  assert.match(secondIssue.detail.text, /Uncaught \(in promise\) custom_async_failure/);
+  assert.equal(secondIssue.detail.url, "http://127.0.0.1:19567/worker.js");
+  assert.equal(secondIssue.detail.lineNumber, 12);
+  assert.equal(secondIssue.detail.columnNumber, 7);
+
+  assert.equal(loopRes.healed, true);
+  assert.equal(loopRes.attempts, 2);
+  assert.equal(loopRes.finalDiagnosis.healthy, true);
+  assert.equal(loopRes.finalDiagnosis.issueCount, 0);
+});

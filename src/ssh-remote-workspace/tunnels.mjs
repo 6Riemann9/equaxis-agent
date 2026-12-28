@@ -5,6 +5,7 @@ import {
   STRICT_TUNNEL_LOCAL_HOST,
   buildSshTunnelArgs,
   sanitizeSshRedacted,
+  validateSshConfigPath,
   validateTunnelChannel
 } from "#protocol/ssh-core";
 import { killProcessTree } from "#sandbox/process-tree";
@@ -100,8 +101,10 @@ export function createSshTunnelManager({
   probeImpl,
   platform = process.platform,
   sshPath = "ssh",
+  sshConfigPath,
   defaultConnectTimeoutSec = 15
 } = {}) {
+  const defaultSshConfigPath = validateSshConfigPath(sshConfigPath);
   const isMockSpawn = spawnImpl !== spawn;
   const records = new Map();
   const activePorts = new Map();
@@ -113,7 +116,15 @@ export function createSshTunnelManager({
       throw new Error("Tunnel options must be an object");
     }
 
-    const spec = buildSshTunnelArgs(options, { defaultConnectTimeoutSec });
+    const overrideConfigPath = validateSshConfigPath(options.sshConfigPath);
+    const effectiveConfigPath = overrideConfigPath ?? defaultSshConfigPath;
+    const spec = buildSshTunnelArgs(
+      {
+        ...options,
+        ...(effectiveConfigPath ? { sshConfigPath: effectiveConfigPath } : {})
+      },
+      { defaultConnectTimeoutSec }
+    );
     const id =
       options.id !== undefined && options.id !== null && String(options.id).trim() !== ""
         ? validateTunnelChannel(String(options.id))

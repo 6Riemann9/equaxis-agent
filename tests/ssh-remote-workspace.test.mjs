@@ -7,6 +7,17 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
+  buildSshInvocation,
+  createSandboxSession,
+  executeInSandbox
+} from "#sandbox";
+import {
+  createSandboxSpec
+} from "#protocol/sandbox-spec";
+import {
+  validateSshConfigPath
+} from "#protocol/ssh-core";
+import {
   DEFAULT_EQUAXIS_PACKAGE,
   DEFAULT_REMOTE_TUNNEL_SPECS,
   REMOTE_WORKSPACE_CHANNELS,
@@ -721,9 +732,12 @@ test("inspectRemoteWorkspaceConnection composes #sandbox/ssh-backend config, pre
   assert.equal(inspection.sshConfig.identityConfigured, true);
   assert.equal("identityFile" in inspection.sshConfig, false);
 
-  // 确认调用参数继承了配置中的 user/port，同时未把 identityFile 路径泄露进返回或 args
+  // 确认调用参数继承了配置中的 user/port，并通过 -F 转发自定义 sshConfigPath，同时未把 identityFile 路径泄露进返回或 args
   assert.ok(capturedArgs.includes("-p"));
   assert.ok(capturedArgs.includes("2222"));
+  const fIdx = capturedArgs.indexOf("-F");
+  assert.notEqual(fIdx, -1, "inspectRemoteWorkspaceConnection must forward custom sshConfigPath via -F");
+  assert.equal(capturedArgs[fIdx + 1], sshConfigPath);
   assert.ok(capturedArgs.includes("deploy@prod-gpu"));
   assert.ok(!capturedArgs.some((a) => String(a).includes("id_ed25519_super_secret")));
 
@@ -745,6 +759,10 @@ test("inspectRemoteWorkspaceConnection composes #sandbox/ssh-backend config, pre
     assert.ok(tunnelSpec.sshArgs.includes("ExitOnForwardFailure=yes"));
     assert.ok(tunnelSpec.sshArgs.includes("-L"));
     assert.ok(tunnelSpec.sshArgs.includes(tunnelSpec.forwardSpec));
+    const tfIdx = tunnelSpec.sshArgs.indexOf("-F");
+    assert.notEqual(tfIdx, -1, "recommendedTunnels must include -F <sshConfigPath>");
+    assert.equal(tunnelSpec.sshArgs[tfIdx + 1], sshConfigPath);
+    assert.ok(tfIdx < tunnelSpec.sshArgs.indexOf("--"));
     assert.ok(tunnelSpec.sshArgs.includes("deploy@prod-gpu"));
     assert.ok(!tunnelSpec.sshArgs.some((a) => a.includes("0.0.0.0")));
   }
@@ -823,4 +841,195 @@ test("parseBootstrapProbeOutput respects explicit equaxis_ok=0 and native_ok=0 e
   assert.equal(fallback.equaxis.available, true);
   assert.equal(fallback.equaxisNative.executable, true);
   assert.equal(fallback.ready, true);
+});
+
+test("AT-OPS-05: validateSshConfigPath blocks injection and all SSH entrypoints forward custom sshConfigPath via -F", async (t) => {
+  const dir = makeTempDir(t, "equaxis-ssh-cfg-f-");
+  const customConfig = path.join(dir, "custom ssh config");
+  const [closedPort] = await reserveFreeLoopbackPorts(1);
+  fs.writeFileSync(
+    customConfig,
+    [
+      "Host equaxis-ssh-lab",
+      "  HostName 127.0.0.1",
+      `  Port ${closedPort}`,
+      "  User labuser"
+    ].join("\n"),
+    "utf8"
+  );
+
+  // 1) validateSshConfigPath 校验：拒绝选项注入/控制字符/空白，允许含空格的正常路径
+  assert.equal(validateSshConfigPath(undefined), undefined);
+  assert.equal(validateSshConfigPath(""), undefined);
+  assert.equal(validateSshConfigPath(customConfig), customConfig);
+  for (const badPath of [
+    "-oProxyCommand=calc",
+    " -F/etc/passwd",
+    "--config=/tmp/x",
+    "/tmp/cfg\nid",
+    "/tmp/cfg\r\nid",
+    "/tmp/cfg\0evil",
+    "   ",
+    123,
+    `/${"a".repeat(4097)}`
+  ]) {
+    assert.throws(
+      () => validateSshConfigPath(badPath),
+      /Invalid|Unsafe/i,
+      `Expected sshConfigPath rejection for ${JSON.stringify(badPath)}`
+    );
+  }
+
+  // 2) buildSshInvocation 与 executeInSandbox 转发 -F <customConfig> 且置于 -- 之前
+  const spec = createSandboxSpec({
+    cwd: dir,
+    projectRoot: dir,
+    tier: "ssh",
+    ssh: { host: "equaxis-ssh-lab", remoteCwd: "/srv/lab" }
+  });
+  const inv = buildSshInvocation(spec, "echo", ["ok"], {
+    platform: "win32",
+    sshPath: "ssh.exe",
+    sshConfigPath: customConfig
+  });
+  const invFIdx = inv.args.indexOf("-F");
+  assert.notEqual(invFIdx, -1);
+  assert.equal(inv.args[invFIdx + 1], customConfig);
+  assert.ok(invFIdx < inv.args.indexOf("--"));
+  assert.throws(
+    () => buildSshInvocation(spec, "echo", ["ok"], { sshConfigPath: "-oProxyCommand=calc" }),
+    /Invalid|Unsafe/i
+  );
+
+  let spawnedSshArgs = null;
+  await executeInSandbox(spec, {
+    command: "echo",
+    args: ["ok"],
+    sshConfigPath: customConfig,
+    probe: {
+      platform: "win32",
+      currentlySandboxed: false,
+      tiers: [],
+      byTier: { ssh: { tier: "ssh", engine: "openssh", binary: "ssh.exe", available: true, kernelIsolated: false } }
+    },
+    spawnImpl: (_cmd, args) => {
+      spawnedSshArgs = args;
+      const child = new EventEmitter();
+      child.pid = 71001;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        child.stdout.end("ok\n");
+        child.stderr.end("");
+        child.emit("close", 0, null);
+      });
+      return child;
+    }
+  });
+  assert.equal(spawnedSshArgs?.[spawnedSshArgs.indexOf("-F") + 1], customConfig);
+
+  // 3) createSshTunnelManager 支持构造级与单隧道级 sshConfigPath 透传 -F，并拦截危险路径
+  const tunnelSpawnArgs = [];
+  const tunnelMgr = createSshTunnelManager({
+    sshConfigPath: customConfig,
+    spawnImpl: (_cmd, args) => {
+      tunnelSpawnArgs.push(args);
+      return createFakeChild({ pid: 72000 + tunnelSpawnArgs.length });
+    },
+    probeImpl: async () => ({ ok: true, latencyMs: 1 })
+  });
+  t.after(() => tunnelMgr.stopAll());
+
+  const [tPort1, tPort2] = await reserveFreeLoopbackPorts(2);
+  const t1 = await tunnelMgr.openTunnel({
+    channel: "file",
+    host: "equaxis-ssh-lab",
+    localPort: tPort1,
+    remotePort: 30241
+  });
+  const t1FIdx = t1.args.indexOf("-F");
+  assert.notEqual(t1FIdx, -1);
+  assert.equal(t1.args[t1FIdx + 1], customConfig);
+  assert.ok(t1FIdx < t1.args.indexOf("--"));
+
+  const altConfig = path.join(dir, "alt-config");
+  const t2 = await tunnelMgr.openTunnel({
+    channel: "diff",
+    host: "equaxis-ssh-lab",
+    localPort: tPort2,
+    remotePort: 30242,
+    sshConfigPath: altConfig
+  });
+  assert.equal(t2.args[t2.args.indexOf("-F") + 1], altConfig);
+  // 空字符串 sshConfigPath 不得覆盖/清空构造级 defaultSshConfigPath
+  const [tPort3] = await reserveFreeLoopbackPorts(1);
+  const t3 = await tunnelMgr.openTunnel({
+    channel: "pty",
+    host: "equaxis-ssh-lab",
+    localPort: tPort3,
+    remotePort: 30243,
+    sshConfigPath: ""
+  });
+  assert.equal(t3.args[t3.args.indexOf("-F") + 1], customConfig);
+  assert.throws(() => createSshTunnelManager({ sshConfigPath: "-oProxyCommand=calc" }), /Invalid|Unsafe/i);
+
+  // 3b) createSandboxSession({ sshConfigPath }) 必须将 -F 透传至 executeInSandbox（并支持单次覆盖）
+  const sessionSpawnArgs = [];
+  const sbxSession = createSandboxSession({
+    platform: "win32",
+    sshConfigPath: customConfig,
+    probeImpl: async () => ({
+      platform: "win32",
+      currentlySandboxed: false,
+      tiers: [],
+      byTier: { ssh: { tier: "ssh", engine: "openssh", binary: "ssh.exe", available: true, kernelIsolated: false } }
+    }),
+    spawnImpl: (_cmd, args) => {
+      sessionSpawnArgs.push(args);
+      const child = new EventEmitter();
+      child.pid = 73000 + sessionSpawnArgs.length;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        child.stdout.end("ok\n");
+        child.stderr.end("");
+        child.emit("close", 0, null);
+      });
+      return child;
+    }
+  });
+  t.after(() => sbxSession.dispose());
+  await sbxSession.exec(spec, { command: "echo", args: ["ok"] });
+  await sbxSession.exec(spec, { command: "echo", args: ["ok"], sshConfigPath: altConfig });
+  assert.equal(sessionSpawnArgs[0]?.[sessionSpawnArgs[0].indexOf("-F") + 1], customConfig);
+  assert.equal(sessionSpawnArgs[1]?.[sessionSpawnArgs[1].indexOf("-F") + 1], altConfig);
+
+  // 4) inspectRemoteWorkspaceConnection 在 dryRun 下也拦截危险 sshConfigPath
+  await assert.rejects(
+    () => inspectRemoteWorkspaceConnection({ host: "equaxis-ssh-lab", sshConfigPath: "-oProxyCommand=calc", dryRun: true }),
+    /Invalid|Unsafe/i
+  );
+
+  // 5) 真实 OpenSSH 运行态验证：Windows ssh.exe 必须真实读取 -F customConfig 并解析到 127.0.0.1:<closedPort>
+  const realInspect = await inspectRemoteWorkspaceConnection({
+    host: "equaxis-ssh-lab",
+    sshConfigPath: customConfig,
+    timeoutMs: 8000
+  });
+  assert.equal(realInspect.sshConfig.configured, true);
+  assert.equal(realInspect.sshConfig.hostName, "127.0.0.1");
+  assert.equal(realInspect.sshConfig.port, closedPort);
+  const combinedErr = `${realInspect.error ?? ""}\n${realInspect.runtime?.error ?? ""}\n${realInspect.runtime?.stderr ?? ""}`;
+  if (!/not recognized|ENOENT|not found/i.test(combinedErr)) {
+    assert.equal(
+      /Could not resolve hostname equaxis-ssh-lab/i.test(combinedErr),
+      false,
+      `real ssh must read -F customConfig instead of failing hostname resolution: ${combinedErr}`
+    );
+    assert.match(
+      combinedErr,
+      new RegExp(`127\\.0\\.0\\.1|port ${closedPort}|Connection refused|timed out`, "i"),
+      `expected ssh to attempt connecting via customConfig HostName/Port, got: ${combinedErr}`
+    );
+  }
 });

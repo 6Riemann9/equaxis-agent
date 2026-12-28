@@ -47,18 +47,67 @@ export function atomicWriteJsonFile(filePath: string, data: unknown): void {
   }
 }
 
+const RETRYABLE_FS_READ_CODES = new Set([
+  "EPERM",
+  "EBUSY",
+  "EACCES",
+  "EMFILE",
+  "ENFILE",
+  "EAGAIN"
+]);
+
+/**
+ * Windows 下短暂文件句柄冲突（AV/索引器 EPERM/EBUSY/EACCES）或句柄短暂耗尽时有界重试 readFileSync。
+ */
+export function readFileSyncWithRetry(
+  filePath: string,
+  encoding: BufferEncoding = "utf8"
+): string {
+  const maxAttempts = process.platform === "win32" ? 6 : 2;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return fs.readFileSync(filePath, encoding);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (attempt >= maxAttempts || !code || !RETRYABLE_FS_READ_CODES.has(code)) {
+        throw err;
+      }
+      Atomics.wait(sleeper, 0, 0, Math.min(40, attempt * 8));
+    }
+  }
+}
+
 /**
  * 安全读取并解析 JSON 对象文件；文件缺失、损坏或顶层非普通对象时返回 null（自动剥离 UTF-8 BOM）。
+ * 对短暂 OS 文件锁（EBUSY/EACCES/EPERM 等）执行有界重试；当 `throwOnIoError: true`（写前读取路径）
+ * 且重试后仍遇非 ENOENT 的 OS I/O 错误时显式抛错，绝不静默返回 null 导致覆写清空既有状态。
  */
-export function readJsonObjectSafe(filePath: string): Record<string, unknown> | null {
+export function readJsonObjectSafe(
+  filePath: string,
+  options?: { throwOnIoError?: boolean }
+): Record<string, unknown> | null {
+  let raw: string;
   try {
-    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    raw = readFileSyncWithRetry(filePath, "utf8").replace(/^\uFEFF/, "");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      return null;
+    }
+    if (options?.throwOnIoError) {
+      throw err;
+    }
+    // catch-ok: 只读读取路径在文件不可读时降级返回 null，写前读取路径已通过 throwOnIoError 显式抛错
+    return null;
+  }
+  try {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
     return null;
   } catch {
+    // catch-ok: JSON 语法损坏时按既定契约返回 null
     return null;
   }
 }

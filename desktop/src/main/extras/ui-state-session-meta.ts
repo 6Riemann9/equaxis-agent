@@ -62,8 +62,11 @@ function sanitizeSessionMetaEntry(raw: unknown): SessionMetaOverride | null {
   return Object.keys(out).length > 0 ? out : null;
 }
 
-function readUiStateDoc(filePath: string): PersistedUiStateDoc {
-  const rawDoc = readJsonObjectSafe(filePath);
+function readUiStateDoc(
+  filePath: string,
+  options?: { throwOnIoError?: boolean }
+): PersistedUiStateDoc {
+  const rawDoc = readJsonObjectSafe(filePath, options);
   if (!rawDoc) {
     return { version: 1, sessionMeta: {} };
   }
@@ -124,7 +127,7 @@ export function updateSessionMeta(
     string,
     unknown
   >;
-  const doc = readUiStateDoc(filePath);
+  const doc = readUiStateDoc(filePath, { throwOnIoError: true });
   const current: SessionMetaOverride = { ...(doc.sessionMeta[sessionId] ?? {}) };
 
   if ("pinned" in patch) {
@@ -224,7 +227,7 @@ export function removeSessionMetaEntries(
   if (!Array.isArray(sessionIds) || sessionIds.length === 0) {
     return listSessionMeta(filePath);
   }
-  const doc = readUiStateDoc(filePath);
+  const doc = readUiStateDoc(filePath, { throwOnIoError: true });
   let changed = false;
   for (const rawId of sessionIds) {
     const id = typeof rawId === "string" ? rawId.trim() : "";

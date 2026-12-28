@@ -288,6 +288,39 @@ export function translateEquaxisPromptArgs(args = []) {
       beforeDashDash.push("--help");
       continue;
     }
+    if (arg === "--mode") {
+      const next = list[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        const lower = next.trim().toLowerCase();
+        if (lower === "print") {
+          beforeDashDash.push("--print");
+          i += 1;
+          continue;
+        }
+        if (lower === "interactive") {
+          i += 1;
+          continue;
+        }
+        beforeDashDash.push("--mode", next);
+        i += 1;
+        continue;
+      }
+      beforeDashDash.push(arg);
+      continue;
+    }
+    if (arg.startsWith("--mode=")) {
+      const rawMode = arg.slice("--mode=".length).trim();
+      const lower = rawMode.toLowerCase();
+      if (lower === "print") {
+        beforeDashDash.push("--print");
+        continue;
+      }
+      if (lower === "interactive") {
+        continue;
+      }
+      beforeDashDash.push("--mode", rawMode);
+      continue;
+    }
     if (arg === "--prompt") {
       const next = list[i + 1];
       if (next === undefined || !next.trim()) {

@@ -1,7 +1,14 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  resolveEquaxisAgentDir,
+  resolveExplicitAgentDir,
+  resolveReadableAgentFilePath,
+  resolveUserHomeDir
+} from "#protocol/equaxis-paths";
 import { renameSyncWithRetry } from "#sandbox/workspace-guard";
 import { createNotifier } from "../../src/companion-notify.mjs";
 import { createDefaultContextEnricher, parsePiJsonReply, parsePiUsage, runCompanionWorker } from "../../src/companion-runtime.mjs";
@@ -92,6 +99,218 @@ function removeWorkerPidFile(workerFile, pid) {
   }
 }
 
+const ISOLATED_AGENT_CONFIG_FILES = Object.freeze(["auth.json", "models.json", "settings.json"]);
+
+function sameFsPath(a, b, platform = process.platform) {
+  if (!a || !b) return false;
+  const pa = path.resolve(a);
+  const pb = path.resolve(b);
+  return platform === "win32" ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+}
+
+function writePrivateFileAtomic(dstPath, content) {
+  const dir = path.dirname(dstPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dstStat = fs.lstatSync(dstPath, { throwIfNoEntry: false });
+  if (dstStat?.isSymbolicLink()) {
+    fs.rmSync(dstPath, { force: true });
+  }
+  const tmpPath = path.join(dir, `.seed-${process.pid}-${crypto.randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, content, { mode: 0o600 });
+    renameSyncWithRetry(tmpPath, dstPath, { maxAttempts: 8, baseDelayMs: 10 });
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // catch-ok: 清理隔离配置临时文件失败不影响主错误传播
+    }
+    throw err;
+  }
+}
+
+function resolveSourceMagpieConfigPath(env = process.env, platform = process.platform) {
+  const override = typeof env?.EQUAXIS_MAGPIE_CONFIG === "string" ? env.EQUAXIS_MAGPIE_CONFIG.trim() : "";
+  if (override) return path.resolve(override);
+  const homeDir = resolveUserHomeDir(undefined, env, platform);
+  const defaultAgentDir = path.join(homeDir, ".equaxis", "agent");
+  const legacyAgentDir = path.join(homeDir, ".pi", "agent");
+  const explicitAgentDir = resolveExplicitAgentDir(env, undefined, platform);
+  if (
+    explicitAgentDir &&
+    !sameFsPath(explicitAgentDir, defaultAgentDir, platform) &&
+    !sameFsPath(explicitAgentDir, legacyAgentDir, platform)
+  ) {
+    const parentBase = path.basename(path.dirname(explicitAgentDir)).toLowerCase();
+    if (
+      path.basename(explicitAgentDir).toLowerCase() === "agent" &&
+      (parentBase === ".pi" || parentBase === ".equaxis")
+    ) {
+      const sibling = path.join(path.dirname(path.dirname(explicitAgentDir)), ".equaxis", "magpie.json");
+      if (fs.lstatSync(sibling, { throwIfNoEntry: false })?.isFile()) {
+        return sibling;
+      }
+    }
+    return null;
+  }
+  return path.join(homeDir, ".equaxis", "magpie.json");
+}
+
+function parseMagpieProviderForModelsJson(rawText) {
+  let parsed;
+  try {
+    const data = JSON.parse(String(rawText ?? "").replace(/^\uFEFF/, ""));
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    parsed = data;
+  } catch {
+    // catch-ok: 忽略损坏的 magpie.json，不阻断其余模型配置同步
+    return null;
+  }
+  const baseUrl = typeof parsed.baseUrl === "string" ? parsed.baseUrl.trim() : "";
+  const apiKey = typeof parsed.apiKey === "string" ? parsed.apiKey.trim() : "";
+  if (!baseUrl || !apiKey || !Array.isArray(parsed.models)) return null;
+  const models = [];
+  for (const item of parsed.models) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id) continue;
+    const contextWindow =
+      typeof item.contextWindow === "number" && Number.isFinite(item.contextWindow) && item.contextWindow >= 1024
+        ? Math.round(item.contextWindow)
+        : 128_000;
+    const rawMaxTokens =
+      typeof item.maxTokens === "number" && Number.isFinite(item.maxTokens) && item.maxTokens >= 1
+        ? Math.round(item.maxTokens)
+        : Math.min(16_384, contextWindow);
+    const cost = item.cost && typeof item.cost === "object" && !Array.isArray(item.cost) ? item.cost : {};
+    const input = Array.isArray(item.input)
+      ? item.input.filter((m) => m === "text" || m === "image")
+      : ["text"];
+    models.push({
+      id,
+      name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : id,
+      reasoning: Boolean(item.reasoning),
+      input: input.length > 0 ? input : ["text"],
+      contextWindow,
+      maxTokens: Math.min(rawMaxTokens, contextWindow),
+      cost: {
+        input: typeof cost.input === "number" && Number.isFinite(cost.input) && cost.input >= 0 ? cost.input : 0,
+        output: typeof cost.output === "number" && Number.isFinite(cost.output) && cost.output >= 0 ? cost.output : 0,
+        cacheRead: typeof cost.cacheRead === "number" && Number.isFinite(cost.cacheRead) && cost.cacheRead >= 0 ? cost.cacheRead : 0,
+        cacheWrite: typeof cost.cacheWrite === "number" && Number.isFinite(cost.cacheWrite) && cost.cacheWrite >= 0 ? cost.cacheWrite : 0
+      },
+      ...(typeof item.api === "string" && item.api.trim() ? { api: item.api.trim() } : {}),
+      ...(typeof item.baseUrl === "string" && item.baseUrl.trim() ? { baseUrl: item.baseUrl.trim() } : {})
+    });
+  }
+  if (models.length === 0) return null;
+  const providerId =
+    typeof parsed.defaultProvider === "string" && parsed.defaultProvider.trim()
+      ? parsed.defaultProvider.trim()
+      : "magpie";
+  const api = typeof parsed.api === "string" && parsed.api.trim() ? parsed.api.trim() : "openai-completions";
+  return { providerId, entry: { baseUrl, apiKey, api, models } };
+}
+
+/**
+ * 为非 Linux bwrap 后端（Windows Restricted Token / macOS Seatbelt / container 等）的隔离 Companion HOME
+ * 仅同步白名单模型与鉴权配置文件（auth.json / models.json / settings.json 及可选 magpie.json），
+ * 严禁跟随符号链接或泄露无关宿主机 HOME 文件；当源文件被删除时同步清理过期副本。
+ */
+export function seedIsolatedCompanionHome({
+  homePath,
+  env = process.env,
+  backendId = "bwrap",
+  platform = process.platform
+} = {}) {
+  if (!homePath) return { seeded: [], removed: [], synthesizedMagpie: false };
+  const targetEquaxisDir = path.join(homePath, ".equaxis");
+  const targetAgentDir = path.join(targetEquaxisDir, "agent");
+  fs.mkdirSync(path.join(targetAgentDir, "sessions"), { recursive: true, mode: 0o700 });
+
+  // Linux bwrap 通过只读 bind-mount 直接映射宿主机配置文件；仅在宿主机无 models.json 且存在 magpie.json 时补合成副本
+  if (backendId === "bwrap" && platform === "linux") {
+    const srcModels = resolveReadableAgentFilePath("models.json", { env, platform });
+    const hasHostModels = Boolean(fs.lstatSync(srcModels, { throwIfNoEntry: false })?.isFile());
+    const srcMagpie = resolveSourceMagpieConfigPath(env, platform);
+    const dstMagpie = path.join(targetEquaxisDir, "magpie.json");
+    const magpieStat = !hasHostModels && srcMagpie && !sameFsPath(srcMagpie, dstMagpie, platform)
+      ? fs.lstatSync(srcMagpie, { throwIfNoEntry: false })
+      : null;
+    if (magpieStat && !magpieStat.isSymbolicLink() && magpieStat.isFile()) {
+      const magpieRaw = fs.readFileSync(srcMagpie, "utf8");
+      const parsedMagpie = parseMagpieProviderForModelsJson(magpieRaw);
+      if (parsedMagpie) {
+        writePrivateFileAtomic(dstMagpie, magpieRaw);
+        writePrivateFileAtomic(
+          path.join(targetAgentDir, "models.json"),
+          `${JSON.stringify({ providers: { [parsedMagpie.providerId]: parsedMagpie.entry } }, null, 2)}\n`
+        );
+        return { seeded: ["magpie.json"], removed: [], synthesizedMagpie: true };
+      }
+    }
+    return { seeded: [], removed: [], synthesizedMagpie: false };
+  }
+
+  const seeded = [];
+  const removed = [];
+  for (const fileName of ISOLATED_AGENT_CONFIG_FILES) {
+    const srcPath = resolveReadableAgentFilePath(fileName, { env, platform });
+    const dstPath = path.join(targetAgentDir, fileName);
+    if (sameFsPath(srcPath, dstPath, platform)) continue;
+    const srcStat = fs.lstatSync(srcPath, { throwIfNoEntry: false });
+    if (srcStat && !srcStat.isSymbolicLink() && srcStat.isFile()) {
+      const data = fs.readFileSync(srcPath);
+      writePrivateFileAtomic(dstPath, data);
+      seeded.push(fileName);
+    } else if (fs.lstatSync(dstPath, { throwIfNoEntry: false })) {
+      fs.rmSync(dstPath, { force: true });
+      removed.push(fileName);
+    }
+  }
+
+  let synthesizedMagpie = false;
+  const srcMagpie = resolveSourceMagpieConfigPath(env, platform);
+  const dstMagpie = path.join(targetEquaxisDir, "magpie.json");
+  const magpieStat = srcMagpie && !sameFsPath(srcMagpie, dstMagpie, platform)
+    ? fs.lstatSync(srcMagpie, { throwIfNoEntry: false })
+    : null;
+  if (magpieStat && !magpieStat.isSymbolicLink() && magpieStat.isFile()) {
+    const magpieRaw = fs.readFileSync(srcMagpie, "utf8");
+    writePrivateFileAtomic(dstMagpie, magpieRaw);
+    seeded.push("magpie.json");
+    // Companion 以 noExtensions: true 启动 Pi，不会加载 provider.ts；若仅有 magpie.json，将其合成进隔离 models.json
+    const parsedMagpie = parseMagpieProviderForModelsJson(magpieRaw);
+    if (parsedMagpie) {
+      const dstModelsPath = path.join(targetAgentDir, "models.json");
+      let modelsDoc = { providers: {} };
+      if (fs.lstatSync(dstModelsPath, { throwIfNoEntry: false })?.isFile()) {
+        try {
+          const existing = JSON.parse(fs.readFileSync(dstModelsPath, "utf8").replace(/^\uFEFF/, ""));
+          if (existing && typeof existing === "object" && !Array.isArray(existing)) {
+            modelsDoc = existing;
+          }
+        } catch {
+          // catch-ok: 若隔离副本 models.json 损坏则用空 providers 结构重建，不阻断 Magpie 注入
+        }
+      }
+      if (!modelsDoc.providers || typeof modelsDoc.providers !== "object" || Array.isArray(modelsDoc.providers)) {
+        modelsDoc.providers = {};
+      }
+      if (!Object.prototype.hasOwnProperty.call(modelsDoc.providers, parsedMagpie.providerId)) {
+        modelsDoc.providers[parsedMagpie.providerId] = parsedMagpie.entry;
+        writePrivateFileAtomic(dstModelsPath, `${JSON.stringify(modelsDoc, null, 2)}\n`);
+        synthesizedMagpie = true;
+      }
+    }
+  } else if (fs.lstatSync(dstMagpie, { throwIfNoEntry: false })) {
+    fs.rmSync(dstMagpie, { force: true });
+    removed.push("magpie.json");
+  }
+
+  return { seeded, removed, synthesizedMagpie };
+}
+
 export async function runWorkerOrServeCommand({ command, flags, projectRoot, runtimeRoot, store, fail }) {
   const isServe = command === "serve";
   const piEntry = defaultPiEntry(runtimeRoot);
@@ -148,14 +367,15 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
     const sessionId = contextMode === "per-teammate"
       ? store.ensureTeammateSession(teammate.name)
       : null;
+    const homePath = homeModel === "isolated" ? store.teammateHome(teammate, projectRoot) : null;
+    if (homePath) {
+      seedIsolatedCompanionHome({ homePath, env: process.env, backendId, platform: process.platform });
+    }
     const cacheKey = `${workspacePath}|${teammate.model ?? ""}|${sessionId ?? "per-task"}`;
     const cached = executors.get(teammate.id);
     if (cached && cached.key === cacheKey) {
       return cached.executor;
     }
-    const homePath = homeModel === "isolated" ? store.teammateHome(teammate, projectRoot) : null;
-    // Create <HOME>/.equaxis/agent/sessions before the first isolated run.
-    if (homePath) fs.mkdirSync(path.join(homePath, ".equaxis", "agent", "sessions"), { recursive: true });
     const modelArgs = teammateModelArgs(teammate.model).args;
     const sessionArgs = sessionId ? ["--session-id", sessionId] : [];
     const onOutput = (chunk) => {
@@ -184,9 +404,7 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
     const allowedHosts = Array.isArray(sandboxCfg.network?.allowedHosts)
       ? sandboxCfg.network.allowedHosts
       : [];
-    const piAgentDir =
-      String(process.env.EQUAXIS_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR ?? "").trim() ||
-      path.join(os.homedir(), ".equaxis", "agent");
+    const piAgentDir = resolveEquaxisAgentDir(undefined, process.env);
     const extraEnvAllowlist = [
       "ELECTRON_RUN_AS_NODE",
       "PI_CODING_AGENT_DIR",
@@ -240,6 +458,7 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
               backend: backendId,
               workspace: workspacePath,
               projectRoot,
+              readOnlyPaths: runtimeRoot ? [runtimeRoot] : [],
               homeDir: homePath,
               image: String(flags.image ?? sandboxCfg.container?.image ?? "docker.io/library/node:22-slim"),
               ssh: sshConfig,

@@ -243,6 +243,8 @@ export const SettingsModal: React.FC = () => {
   const setSettingsSelectedProject = useDesktopStore((s) => s.setSettingsSelectedProject);
   const refreshProjects = useDesktopStore((s) => s.refreshProjects);
   const addProject = useDesktopStore((s) => s.addProject);
+  const settingsSaveError = useDesktopStore((s) => s.settingsSaveError);
+  const clearSettingsSaveError = useDesktopStore((s) => s.clearSettingsSaveError);
   const locale = useDesktopStore((s) => s.locale);
   const t = useT(locale);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -286,9 +288,12 @@ export const SettingsModal: React.FC = () => {
   const activeSubSections = getSettingsSubSections(activeTab);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      clearSettingsSaveError();
+      return;
+    }
     void refreshProjects();
-  }, [open, refreshProjects]);
+  }, [open, refreshProjects, clearSettingsSaveError]);
 
   useFocusTrap(dialogRef, {
     active: open,
@@ -765,6 +770,23 @@ export const SettingsModal: React.FC = () => {
             </div>
 
             <div className="p-5 @2xl:p-7">
+              {settingsSaveError && (
+                <div
+                  role="alert"
+                  data-testid="settings-save-error-banner"
+                  className="mb-4 flex items-start justify-between gap-2 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-[13px] text-[var(--status-danger)]"
+                >
+                  <span className="min-w-0 break-words">{settingsSaveError}</span>
+                  <button
+                    type="button"
+                    onClick={clearSettingsSaveError}
+                    aria-label={t("ccs.composer.dismissError")}
+                    className="shrink-0 rounded p-0.5 text-[var(--status-danger)] hover:bg-[var(--status-danger)]/15"
+                  >
+                    <EqIcon name="x" size={14} className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
               {/* Search Results Quick Jump Banner */}
               {searchQuery.trim().length > 0 && (
                 <div className="mb-5 rounded-xl bg-[var(--bg-surface)] p-3.5 ring-1 ring-[var(--accent-primary)]/35">

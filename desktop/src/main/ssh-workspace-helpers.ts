@@ -11,6 +11,7 @@ import {
   shellQuotePosix,
   splitSshUserAndHost,
   validateRemoteWorkspacePath,
+  validateSshConfigPath,
   validateSshConnectionOptions,
   validateSshHostAlias
 } from "#protocol/ssh-core";
@@ -113,9 +114,16 @@ export async function probeLoopbackTcpPort(
 /** 创建基于系统 OpenSSH CLI 的默认传输适配器（严格遵循 `spawn-hygiene` 与 `windowsHide: true`）。 */
 export function createDefaultSshTransport(options: {
   sshPath?: string;
+  sshConfigFile?: string;
+  resolveSshConfigFile?: () => string | undefined;
   repoRoot?: string;
 } = {}): SshWorkspaceTransport {
   const sshPath = options.sshPath ?? "ssh";
+  const staticConfigFile = validateSshConfigPath(options.sshConfigFile);
+  const getConfigFile = () =>
+    options.resolveSshConfigFile
+      ? validateSshConfigPath(options.resolveSshConfigFile())
+      : staticConfigFile;
   return {
     async execSsh({ host, user, port, connectTimeoutSec = 15, remoteCommand, timeoutMs = 20_000 }) {
       const { sshTarget } = validateSshConnectionOptions({
@@ -124,6 +132,7 @@ export function createDefaultSshTransport(options: {
         port,
         connectTimeoutSec
       });
+      const activeConfigFile = getConfigFile();
       const destination = sshTarget.user ? `${sshTarget.user}@${sshTarget.host}` : sshTarget.host;
       const args = [
         "-T",
@@ -132,6 +141,7 @@ export function createDefaultSshTransport(options: {
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3",
         ...(sshTarget.port ? ["-p", String(sshTarget.port)] : []),
+        ...(activeConfigFile ? ["-F", activeConfigFile] : []),
         "--",
         destination,
         `sh -lc ${shellQuotePosix(remoteCommand)}`
@@ -147,7 +157,18 @@ export function createDefaultSshTransport(options: {
     },
 
     async openTunnelProcess({ args }) {
-      const child = spawn(sshPath, args, {
+      const finalArgs = [...args];
+      const activeConfigFile = getConfigFile();
+      const sepIdx = finalArgs.indexOf("--");
+      const flagSlice = sepIdx === -1 ? finalArgs : finalArgs.slice(0, sepIdx);
+      if (activeConfigFile && !flagSlice.includes("-F")) {
+        if (sepIdx !== -1) {
+          finalArgs.splice(sepIdx, 0, "-F", activeConfigFile);
+        } else {
+          finalArgs.unshift("-F", activeConfigFile);
+        }
+      }
+      const child = spawn(sshPath, finalArgs, {
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
         shell: false
@@ -240,14 +261,17 @@ export async function openWorkspaceTunnels(options: {
   host: string;
   user?: string;
   port?: number;
+  sshConfigFile?: string;
   connectTimeoutSec: number;
   defaultConnectTimeoutSec: number;
   ports?: SshWorkspaceConnectParams["ports"];
 }): Promise<Map<string, ActiveTunnelEntry>> {
+  const validatedConfigFile = validateSshConfigPath(options.sshConfigFile);
   const recommended = buildRecommendedTunnelMappings({
     host: options.host,
     user: options.user,
     port: options.port,
+    ...(validatedConfigFile ? { sshConfigPath: validatedConfigFile } : {}),
     ports: options.ports
   });
   const activeTunnels = new Map<string, ActiveTunnelEntry>();
@@ -258,6 +282,7 @@ export async function openWorkspaceTunnels(options: {
           host: options.host,
           user: options.user,
           port: options.port,
+          ...(validatedConfigFile ? { sshConfigPath: validatedConfigFile } : {}),
           channel: spec.channel,
           localHost: STRICT_TUNNEL_LOCAL_HOST,
           localPort: spec.localPort,
