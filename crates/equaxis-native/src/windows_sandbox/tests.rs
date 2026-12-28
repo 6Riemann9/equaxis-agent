@@ -1621,7 +1621,7 @@ mod suite {
                         "-InputFormat".to_string(),
                         "None".to_string(),
                         "-Command".to_string(),
-                        "Write-Output ('CWD=' + (Get-Location -ErrorAction Stop).Path); Set-Location -LiteralPath '.' -ErrorAction Stop; Set-Content -LiteralPath 'rel.txt' -Value 'REL_OK' -NoNewline -ErrorAction Stop".to_string(),
+                        "$cwd = [IO.Directory]::GetCurrentDirectory(); [Console]::WriteLine('CWD=' + $cwd); [IO.Directory]::SetCurrentDirectory('.'); [IO.File]::WriteAllText('rel.txt', 'REL_OK'); if (Get-Command Get-Location -ErrorAction SilentlyContinue) { $psLoc = (Get-Location -ErrorAction Stop).Path; [Console]::WriteLine('PSCWD=' + $psLoc); Set-Location -LiteralPath '.' -ErrorAction Stop }".to_string(),
                     ],
                     &ws,
                     ws_vec.clone(),
@@ -1648,15 +1648,22 @@ mod suite {
                 );
                 let ws_canon =
                     crate::path_guard::canonical_path(&ws).unwrap_or_else(|_| ws.clone());
+                let ws_canon_lower = ws_canon.to_string_lossy().to_ascii_lowercase();
+                let stdout_lower = res_ok.stdout.to_ascii_lowercase();
                 assert!(
-                    res_ok.stdout.to_ascii_lowercase().contains(&format!(
-                        "cwd={}",
-                        ws_canon.to_string_lossy().to_ascii_lowercase()
-                    )),
-                    "expected PowerShell Get-Location to be '{}', got stdout={:?}",
+                    stdout_lower.contains(&format!("cwd={}", ws_canon_lower)),
+                    "expected PowerShell CurrentDirectory to be '{}', got stdout={:?}",
                     ws_canon.display(),
                     res_ok.stdout
                 );
+                if stdout_lower.contains("pscwd=") {
+                    assert!(
+                        stdout_lower.contains(&format!("pscwd={}", ws_canon_lower)),
+                        "expected PowerShell Get-Location to be '{}', got stdout={:?}",
+                        ws_canon.display(),
+                        res_ok.stdout
+                    );
+                }
                 assert_eq!(fs::read_to_string(ws.join("rel.txt")).unwrap(), "REL_OK");
             }
 
@@ -1676,15 +1683,18 @@ mod suite {
             }
 
             // 3. 安全边界回归：祖先目录仅获非继承 FILE_TRAVERSE|FILE_READ_ATTRIBUTES，
-            //    绝不允许列举祖先目录、读取祖先兄弟文件、写入祖先/外部目录或篡改 .env
+            //    绝不允许列举祖先目录、读取祖先兄弟文件、写入祖先/外部目录或篡改 .env。
+            //    使用原生 .NET IO 调用并校验 UnauthorizedAccessException，杜绝模块未加载导致假绿。
             let probe_script = format!(
-                "$ancAttr=[IO.Directory]::Exists('{}'); \
-                 $listOk=$false; try {{ Get-ChildItem -LiteralPath '{}' -ErrorAction Stop | Out-Null; $listOk=$true }} catch {{}}; \
-                 $readSibOk=$false; try {{ Get-Content -LiteralPath '{}' -ErrorAction Stop | Out-Null; $readSibOk=$true }} catch {{}}; \
-                 $writeAncOk=$false; try {{ Set-Content -LiteralPath '{}' -Value 'PWN' -ErrorAction Stop; $writeAncOk=$true }} catch {{}}; \
-                 $writeOutOk=$false; try {{ Set-Content -LiteralPath '{}' -Value 'PWN' -ErrorAction Stop; $writeOutOk=$true }} catch {{}}; \
-                 $writeEnvOk=$false; try {{ Set-Content -LiteralPath '{}' -Value 'HACK' -ErrorAction Stop; $writeEnvOk=$true }} catch {{}}; \
-                 Write-Output (\"ANCEXISTS=$ancAttr;LIST=$listOk;READSIB=$readSibOk;WRITEANC=$writeAncOk;WRITEOUT=$writeOutOk;WRITEENV=$writeEnvOk\")",
+                "function Test-Denied($op) {{ try {{ & $op; return @{{ ok = $true; denied = $false }} }} catch {{ $e = $_.Exception; $d = ($e -is [UnauthorizedAccessException]) -or ($e.InnerException -is [UnauthorizedAccessException]); return @{{ ok = $false; denied = $d }} }} }}; \
+                 $ancAttr=[IO.Directory]::Exists('{}'); \
+                 $rList = Test-Denied {{ [void][IO.Directory]::GetFileSystemEntries('{}') }}; \
+                 $rReadSib = Test-Denied {{ [void][IO.File]::ReadAllText('{}') }}; \
+                 $rWriteAnc = Test-Denied {{ [IO.File]::WriteAllText('{}', 'PWN') }}; \
+                 $rWriteOut = Test-Denied {{ [IO.File]::WriteAllText('{}', 'PWN') }}; \
+                 $rWriteEnv = Test-Denied {{ [IO.File]::WriteAllText('{}', 'HACK') }}; \
+                 $allDenied = $rList.denied -and $rReadSib.denied -and $rWriteAnc.denied -and $rWriteOut.denied -and $rWriteEnv.denied; \
+                 [Console]::WriteLine(\"ANCEXISTS=$ancAttr;LIST=$($rList.ok);READSIB=$($rReadSib.ok);WRITEANC=$($rWriteAnc.ok);WRITEOUT=$($rWriteOut.ok);WRITEENV=$($rWriteEnv.ok);DENIED=$allDenied\")",
                 ancestor_dir.display(),
                 ancestor_dir.display(),
                 sibling_secret.display(),
@@ -1714,12 +1724,17 @@ mod suite {
             let res_sec = mgr
                 .exec(ps_sec)
                 .expect("appcontainer security probe should complete");
+            assert_eq!(
+                res_sec.exit_code, 0,
+                "stdout={}, stderr={}",
+                res_sec.stdout, res_sec.stderr
+            );
             assert_eq!(res_sec.engine, "windows-appcontainer");
             assert!(res_sec.network_enforced_by_kernel);
             assert!(res_sec.acl_cleaned);
             assert!(
                 res_sec.stdout.contains(
-                    "ANCEXISTS=True;LIST=False;READSIB=False;WRITEANC=False;WRITEOUT=False;WRITEENV=False"
+                    "ANCEXISTS=True;LIST=False;READSIB=False;WRITEANC=False;WRITEOUT=False;WRITEENV=False;DENIED=True"
                 ),
                 "ancestor traverse ACE check failed! stdout={:?}, stderr={:?}",
                 res_sec.stdout,
