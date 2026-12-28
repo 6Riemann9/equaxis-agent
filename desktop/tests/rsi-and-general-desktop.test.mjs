@@ -60,7 +60,7 @@ test("DesktopRuntime 完整打通 RSI / Skill / Dream / Goal 全套 RPC 并严�
 
     // 2. RSI 巡检 -> 创建提案 -> 详情读取 -> 协同编辑 -> 写前校验 -> 批准应用 -> 回滚
     const scan = await runtime.invokeRpc("refineScan", { cwd: workspace });
-    assert.equal(scan.projectRoot, path.resolve(workspace));
+    assert.equal(scan.projectRoot, fs.realpathSync(workspace));
     assert.equal(typeof scan.summary.eventsScanned, "number");
 
     const created = await runtime.invokeRpc("refineCreate", {
