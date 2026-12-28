@@ -28,6 +28,7 @@ import {
 import { profileExtensionSelection } from "../src/runtime-profiles.mjs";
 import { createSwarmManager } from "../src/swarm/swarm-manager.mjs";
 import { loadPluginsState, togglePluginState } from "../src/tui/customize-center.mjs";
+import { trustWorkspace } from "../src/workspace-trust.mjs";
 
 const projectRoot = path.resolve(import.meta.dirname, "..");
 
@@ -572,4 +573,107 @@ test("provider.ts expands ~ in agent dir env vars and avoids bare !node under pa
   if (process.platform !== "win32") {
     assert.match(inpriorKey, /^!ELECTRON_RUN_AS_NODE=1 /);
   }
+});
+
+test("AT-CLI-05 回归：缺失或抛错的 degrade 扩展优雅降级启动，fatal 扩展仍 fail-closed 阻断", async (t) => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-degrade-cli05-"));
+  t.after(() => fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
+
+  const isoHome = path.join(sandbox, "home");
+  fs.mkdirSync(path.join(isoHome, ".equaxis", "agent"), { recursive: true });
+  const env = {
+    ...process.env,
+    HOME: isoHome,
+    USERPROFILE: isoHome,
+    EQUAXIS_HOME: isoHome,
+    EQUAXIS_E2E_HOME: isoHome,
+    EQUAXIS_AGENT_DIR: path.join(isoHome, ".equaxis", "agent"),
+    PI_CODING_AGENT_DIR: path.join(isoHome, ".equaxis", "agent"),
+    NO_COLOR: "1",
+    OPENAI_API_KEY: "sk-test-degrade-placeholder"
+  };
+
+  function makeRepoFixture(name, { removeDegrade = false, throwDegrade = false, throwFatal = false, removeFatal = false } = {}) {
+    const repo = path.join(sandbox, name);
+    const extDir = path.join(repo, ".pi", "extensions");
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, ".pi", "equaxis.json"),
+      JSON.stringify({ schemaVersion: 1, runtime: { profile: "full" }, extensions: { manifest: ".pi/extensions/contracts.json" } }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(extDir, "contracts.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        manifestVersion: 1,
+        piRange: ">=1.3.0 <2.0.0",
+        extensions: [
+          { id: "provider", entry: "provider.ts", contractVersion: 1, piRange: ">=1.3.0 <2.0.0", failureMode: "fatal", requires: [], provides: [] },
+          { id: "reliability", entry: "reliability-harness.ts", contractVersion: 1, piRange: ">=1.3.0 <2.0.0", failureMode: "fatal", requires: [], provides: [] },
+          { id: "optional-ext", entry: "optional-ext.ts", contractVersion: 1, piRange: ">=1.3.0 <2.0.0", failureMode: "degrade", requires: [], provides: [] }
+        ]
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(path.join(extDir, "provider.ts"), "export default function () {}\n", "utf8");
+    if (!removeFatal) {
+      fs.writeFileSync(
+        path.join(extDir, "reliability-harness.ts"),
+        throwFatal ? 'export default function () { throw new Error("QA_INJECTED_FATAL_THROW"); }\n' : "export default function () {}\n",
+        "utf8"
+      );
+    }
+    if (!removeDegrade) {
+      fs.writeFileSync(
+        path.join(extDir, "optional-ext.ts"),
+        throwDegrade ? 'export default function () { throw new Error("QA_INJECTED_DEGRADE_FAULT"); }\n' : "export default function () {}\n",
+        "utf8"
+      );
+    }
+    trustWorkspace(repo, { homeDir: isoHome });
+    return repo;
+  }
+
+  // 1) extensionPaths 在真实扩展目录存在时跳过缺失的 degrade 扩展，但绝不跳过 fatal 扩展
+  const missingDegradeRepo = makeRepoFixture("missing-degrade", { removeDegrade: true });
+  const missingReport = checkExtensionContracts({ projectRoot: missingDegradeRepo, packageRoot: projectRoot });
+  assert.equal(missingReport.ok, true);
+  assert.ok(missingReport.warnings.some((w) => w.message.includes("optional-ext.ts")));
+  const resolvedMissing = extensionPaths(missingDegradeRepo, missingReport.manifest);
+  assert.deepEqual(resolvedMissing.map((p) => path.basename(p)), ["provider.ts", "reliability-harness.ts"]);
+
+  // 2) 真实 Pi 1.8.0 CLI RPC 启动：缺失 degrade 扩展 -> 退出 0 且正常响应 get_state，stderr 输出降级告警
+  const cliPath = path.join(projectRoot, "scripts", "equaxis.mjs");
+  const runRpcGetState = (cwd) =>
+    spawnSync(process.execPath, [cliPath, "--no-banner", "--mode", "rpc", "--no-session", "--offline"], {
+      cwd,
+      env,
+      input: `${JSON.stringify({ id: "state-1", type: "get_state" })}\n`,
+      encoding: "utf8",
+      timeout: 30_000,
+      windowsHide: true
+    });
+
+  const missingRun = runRpcGetState(missingDegradeRepo);
+  assert.equal(missingRun.status, 0, `missing degrade must degrade cleanly, stderr=${missingRun.stderr}`);
+  assert.match(missingRun.stdout, /"id":"state-1"/);
+  assert.match(missingRun.stderr, /degraded optional extension "optional-ext"/i);
+
+  // 3) 真实 Pi 1.8.0 CLI RPC 启动：抛错 degrade 扩展 -> 退出 0 且正常响应 get_state，stderr 输出降级告警
+  const throwDegradeRepo = makeRepoFixture("throw-degrade", { throwDegrade: true });
+  const throwDegradeRun = runRpcGetState(throwDegradeRepo);
+  assert.equal(throwDegradeRun.status, 0, `throwing degrade must degrade cleanly, stderr=${throwDegradeRun.stderr}`);
+  assert.match(throwDegradeRun.stdout, /"id":"state-1"/);
+  assert.match(throwDegradeRun.stderr, /QA_INJECTED_DEGRADE_FAULT/);
+
+  // 4) 真实 Pi 1.8.0 CLI 启动：缺失或抛错 fatal 扩展 -> 必须 fail-closed 退出 1
+  const missingFatalRepo = makeRepoFixture("missing-fatal", { removeFatal: true });
+  const missingFatalRun = runRpcGetState(missingFatalRepo);
+  assert.equal(missingFatalRun.status, 1, "missing fatal extension must exit 1");
+
+  const throwFatalRepo = makeRepoFixture("throw-fatal", { throwFatal: true });
+  const throwFatalRun = runRpcGetState(throwFatalRepo);
+  assert.equal(throwFatalRun.status, 1, "throwing fatal extension must exit 1");
+  assert.match(throwFatalRun.stderr, /QA_INJECTED_FATAL_THROW/);
 });

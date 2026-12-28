@@ -576,15 +576,94 @@ export function extensionPaths(projectRoot, manifest, selection = {}) {
       ? sel.required.map((id) => String(id ?? "").trim()).filter(Boolean)
       : []
   );
-  return (manifest.extensions ?? [])
-    .filter((contract) => {
-      if (required.has(contract.id) || contract.failureMode === "fatal") return true;
-      if (disabled.has(contract.id)) return false;
-      return enabled.size === 0 || enabled.has(contract.id);
-    })
-    .map((contract) => path.join(
-      path.resolve(projectRoot), ".pi", "extensions", contract.entry
-    ));
+  const resolvedRoot = path.resolve(projectRoot);
+  const extensionsDir = path.join(resolvedRoot, ".pi", "extensions");
+  const filterMissingDegrade =
+    sel.skipMissingDegrade === true ||
+    (sel.skipMissingDegrade !== false && fs.existsSync(extensionsDir));
+
+  const out = [];
+  for (const contract of manifest.extensions ?? []) {
+    const isFatal = contract.failureMode === "fatal";
+    const isRequired = required.has(contract.id);
+    if (!isFatal && !isRequired) {
+      if (disabled.has(contract.id)) continue;
+      if (enabled.size > 0 && !enabled.has(contract.id)) continue;
+    }
+    const resolvedPath = path.join(resolvedRoot, ".pi", "extensions", contract.entry);
+    if (filterMissingDegrade && contract.failureMode === "degrade" && !isRequired && !fs.existsSync(resolvedPath)) {
+      continue;
+    }
+    out.push(resolvedPath);
+  }
+  return out;
+}
+
+/**
+ * 解析启动期扩展参数与 `failureMode: "degrade"` 降级保护计划：
+ * 1. 磁盘缺失的可选降级扩展直接过滤并收集告警，避免向 Pi 传入不存在的 `--extension` 路径；
+ * 2. 仍存在的 `degrade`（非 `fatal`、非 `required`）扩展向子进程注入轻量预加载保护，
+ *    当其导入或工厂抛错时由 Pi 降级为 warning 而不阻断 CLI 启动；`fatal` 扩展保持 fail-closed。
+ */
+export function resolveDegradeExtensionLaunchPlan({
+  runtimeRoot,
+  manifest,
+  selection,
+  required = [],
+  piEntry = "",
+  preloadUrl = ""
+} = {}) {
+  if (selection === null || !manifest) {
+    return { extensionArgs: [], skippedMissing: [], degradeEntries: [], preloadArgs: [], envPatch: {} };
+  }
+  const sel = selection ?? {};
+  const enabled = new Set(sel.enabled ?? []);
+  const disabled = new Set(sel.disabled ?? []);
+  const requiredSet = new Set(
+    Array.isArray(required)
+      ? required.map((id) => String(id ?? "").trim()).filter(Boolean)
+      : []
+  );
+  const resolvedRoot = path.resolve(runtimeRoot);
+  const extensionsDir = path.join(resolvedRoot, ".pi", "extensions");
+  const checkDisk = fs.existsSync(extensionsDir);
+
+  const selectedPaths = [];
+  const skippedMissing = [];
+  const degradeEntries = [];
+
+  for (const contract of manifest.extensions ?? []) {
+    const isFatal = contract.failureMode === "fatal";
+    const isRequired = requiredSet.has(contract.id);
+    if (!isFatal && !isRequired) {
+      if (disabled.has(contract.id)) continue;
+      if (enabled.size > 0 && !enabled.has(contract.id)) continue;
+    }
+    const extPath = path.join(resolvedRoot, ".pi", "extensions", contract.entry);
+    if (checkDisk && contract.failureMode === "degrade" && !isRequired && !fs.existsSync(extPath)) {
+      skippedMissing.push({ id: contract.id, entry: contract.entry, path: extPath });
+      continue;
+    }
+    selectedPaths.push(extPath);
+    if (contract.failureMode === "degrade" && !isRequired) {
+      degradeEntries.push({ id: contract.id, path: extPath });
+    }
+  }
+
+  const piIndexPath = piEntry ? path.resolve(path.dirname(piEntry), "index.js") : "";
+  const canPreload = Boolean(degradeEntries.length > 0 && preloadUrl && piIndexPath && fs.existsSync(piIndexPath));
+  return {
+    extensionArgs: selectedPaths.flatMap((extPath) => ["--extension", extPath]),
+    skippedMissing,
+    degradeEntries,
+    preloadArgs: canPreload ? ["--import", preloadUrl] : [],
+    envPatch: canPreload
+      ? {
+          EQUAXIS_DEGRADE_EXTENSION_PATHS: JSON.stringify(degradeEntries),
+          EQUAXIS_PI_PACKAGE_INDEX: piIndexPath
+        }
+      : {}
+  };
 }
 
 function samePath(left, right) {
