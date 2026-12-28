@@ -116,7 +116,8 @@ export function createSshTunnelManager({
       throw new Error("Tunnel options must be an object");
     }
 
-    const effectiveConfigPath = validateSshConfigPath(options.sshConfigPath ?? defaultSshConfigPath);
+    const overrideConfigPath = validateSshConfigPath(options.sshConfigPath);
+    const effectiveConfigPath = overrideConfigPath ?? defaultSshConfigPath;
     const spec = buildSshTunnelArgs(
       {
         ...options,

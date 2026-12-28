@@ -66,7 +66,8 @@ export interface SshWorkspaceManagerOptions {
  */
 export class SshWorkspaceManager {
   private readonly sshConfigFile: string;
-  private readonly forwardConfigFile: string | undefined;
+  private readonly hasExplicitConfigFile: boolean;
+  private readonly isDefaultConfigFile: boolean;
   private readonly transport: SshWorkspaceTransport;
   private readonly maxReconnectAttempts: number;
   private readonly baseReconnectDelayMs: number;
@@ -107,20 +108,16 @@ export class SshWorkspaceManager {
     const defaultCfg = defaultSshConfigPath();
     const explicitCfg = validateSshConfigPath(options.sshConfigFile);
     this.sshConfigFile = explicitCfg ?? defaultCfg;
-    const sameAsDefault =
+    this.hasExplicitConfigFile = explicitCfg !== undefined;
+    this.isDefaultConfigFile =
       process.platform === "win32"
         ? path.resolve(this.sshConfigFile).toLowerCase() === path.resolve(defaultCfg).toLowerCase()
         : path.resolve(this.sshConfigFile) === path.resolve(defaultCfg);
-    // 自定义配置路径始终透传 -F（缺失时 fail-closed）；默认路径仅在文件真实存在时透传以兼容 Windows USERPROFILE 隔离
-    this.forwardConfigFile =
-      explicitCfg !== undefined && (!sameAsDefault || fs.existsSync(this.sshConfigFile))
-        ? this.sshConfigFile
-        : undefined;
     this.transport =
       options.transport ??
       createDefaultSshTransport({
         sshPath: options.sshPath,
-        sshConfigFile: this.forwardConfigFile,
+        resolveSshConfigFile: () => this.resolveForwardConfigFile(),
         repoRoot: options.repoRoot
       });
     this.maxReconnectAttempts = Math.max(1, options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS);
@@ -137,6 +134,15 @@ export class SshWorkspaceManager {
     this.nowMs = options.now ?? (() => Date.now());
     this.sleepFn = options.sleep ?? abortableSleep;
     this.updatedAt = this.nowIso();
+  }
+
+  private resolveForwardConfigFile(): string | undefined {
+    if (!this.hasExplicitConfigFile) return undefined;
+    // 自定义配置路径始终透传 -F（缺失时 fail-closed）；默认路径按调用时存在性动态判定以兼容延迟创建与 Windows USERPROFILE 隔离
+    if (!this.isDefaultConfigFile || fs.existsSync(this.sshConfigFile)) {
+      return this.sshConfigFile;
+    }
+    return undefined;
   }
 
   private nowIso(): string {
@@ -266,7 +272,7 @@ export class SshWorkspaceManager {
         host,
         user: params.user,
         port: params.port,
-        sshConfigFile: this.forwardConfigFile,
+        sshConfigFile: this.resolveForwardConfigFile(),
         connectTimeoutSec,
         defaultConnectTimeoutSec: this.defaultConnectTimeoutSec,
         ports: params.ports

@@ -8,6 +8,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
   buildSshInvocation,
+  createSandboxSession,
   executeInSandbox
 } from "#sandbox";
 import {
@@ -960,7 +961,48 @@ test("AT-OPS-05: validateSshConfigPath blocks injection and all SSH entrypoints 
     sshConfigPath: altConfig
   });
   assert.equal(t2.args[t2.args.indexOf("-F") + 1], altConfig);
+  // 空字符串 sshConfigPath 不得覆盖/清空构造级 defaultSshConfigPath
+  const [tPort3] = await reserveFreeLoopbackPorts(1);
+  const t3 = await tunnelMgr.openTunnel({
+    channel: "pty",
+    host: "equaxis-ssh-lab",
+    localPort: tPort3,
+    remotePort: 30243,
+    sshConfigPath: ""
+  });
+  assert.equal(t3.args[t3.args.indexOf("-F") + 1], customConfig);
   assert.throws(() => createSshTunnelManager({ sshConfigPath: "-oProxyCommand=calc" }), /Invalid|Unsafe/i);
+
+  // 3b) createSandboxSession({ sshConfigPath }) 必须将 -F 透传至 executeInSandbox（并支持单次覆盖）
+  const sessionSpawnArgs = [];
+  const sbxSession = createSandboxSession({
+    platform: "win32",
+    sshConfigPath: customConfig,
+    probeImpl: async () => ({
+      platform: "win32",
+      currentlySandboxed: false,
+      tiers: [],
+      byTier: { ssh: { tier: "ssh", engine: "openssh", binary: "ssh.exe", available: true, kernelIsolated: false } }
+    }),
+    spawnImpl: (_cmd, args) => {
+      sessionSpawnArgs.push(args);
+      const child = new EventEmitter();
+      child.pid = 73000 + sessionSpawnArgs.length;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        child.stdout.end("ok\n");
+        child.stderr.end("");
+        child.emit("close", 0, null);
+      });
+      return child;
+    }
+  });
+  t.after(() => sbxSession.dispose());
+  await sbxSession.exec(spec, { command: "echo", args: ["ok"] });
+  await sbxSession.exec(spec, { command: "echo", args: ["ok"], sshConfigPath: altConfig });
+  assert.equal(sessionSpawnArgs[0]?.[sessionSpawnArgs[0].indexOf("-F") + 1], customConfig);
+  assert.equal(sessionSpawnArgs[1]?.[sessionSpawnArgs[1].indexOf("-F") + 1], altConfig);
 
   // 4) inspectRemoteWorkspaceConnection 在 dryRun 下也拦截危险 sshConfigPath
   await assert.rejects(

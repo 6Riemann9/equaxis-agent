@@ -1165,4 +1165,48 @@ test("AT-OPS-05: SshWorkspaceManager 与 createDefaultSshTransport 将自定义 
       `expected ssh to read HostName/Port from customCfg via -F, got: ${realErr}`
     );
   }
+
+  // 5) 默认 ~/.ssh/config 在构造 SshWorkspaceManager 之后才创建时，connect() 仍须动态透传 -F（兼容 Windows USERPROFILE 隔离）
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  const deferredHome = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ssh-deferred-"));
+  const defaultCfg = path.join(deferredHome, ".ssh", "config");
+  process.env.HOME = deferredHome;
+  process.env.USERPROFILE = deferredHome;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    fs.rmSync(deferredHome, { recursive: true, force: true });
+  });
+
+  const deferredMgr = new SshWorkspaceManager({ sshConfigFile: defaultCfg });
+  t.after(() => deferredMgr.dispose());
+  fs.mkdirSync(path.dirname(defaultCfg), { recursive: true });
+  fs.writeFileSync(
+    defaultCfg,
+    [
+      "Host equaxis-deferred-lab",
+      "  HostName 127.0.0.1",
+      `  Port ${closedPort}`,
+      "  User labuser"
+    ].join("\n"),
+    "utf8"
+  );
+  const deferredSnap = await deferredMgr.connect({ host: "equaxis-deferred-lab", autoReconnect: false });
+  assert.equal(deferredSnap.state, "error");
+  const deferredErr = `${deferredSnap.lastError ?? ""}\n${deferredSnap.diagnosticHint ?? ""}`;
+  if (!/not recognized|ENOENT|not found/i.test(deferredErr)) {
+    assert.equal(
+      /Could not resolve hostname equaxis-deferred-lab/i.test(deferredErr),
+      false,
+      `deferred default ssh config created after constructor must still forward -F: ${deferredErr}`
+    );
+    assert.match(
+      deferredErr,
+      new RegExp(`127\\.0\\.0\\.1|port ${closedPort}|Connection refused|timed out`, "i"),
+      `expected deferred ssh connect to honor defaultCfg HostName/Port via -F, got: ${deferredErr}`
+    );
+  }
 });
