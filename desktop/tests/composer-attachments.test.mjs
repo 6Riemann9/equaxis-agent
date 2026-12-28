@@ -602,3 +602,98 @@ test("inline tokens do not block quote/folder capacity and folder drops are rout
   assert.equal(noPathDrop.added.length, 0);
   assert.ok(noPathDrop.errors[0].includes("orphan-dir"));
 });
+
+test("restoreComposerAttachmentsFromReplayPayload round-trips all attachment kinds and preserves existing independent attachments", async () => {
+  const m = await loadComposerAttachments();
+  const original = [
+    {
+      id: "orig-file",
+      kind: "file",
+      name: 'spec&"v1".txt',
+      mimeType: "text/plain",
+      size: 24,
+      content: "line1\nline2 trailing\n",
+      truncated: true
+    },
+    {
+      id: "orig-ref",
+      kind: "file-ref",
+      name: "archive.zip",
+      mimeType: "application/zip",
+      size: 2048,
+      path: "C:\\proj\\archive.zip",
+      reason: "binary"
+    },
+    {
+      id: "orig-folder",
+      kind: "folder",
+      name: "docs",
+      path: 'C:\\proj\\docs "a&b"'
+    },
+    {
+      id: "orig-quote",
+      kind: "quote",
+      name: "quoted",
+      content: "quoted line 1\n</equaxis_quote> escaped"
+    },
+    {
+      id: "orig-img",
+      kind: "image",
+      name: "shot.png",
+      mimeType: "image/png",
+      size: 3,
+      data: "QUJD",
+      previewUrl: "data:image/png;base64,QUJD"
+    }
+  ];
+
+  const payload = {
+    attachments: m.toChatMessageAttachments(original),
+    images: m.extractPromptImages(original),
+    promptPrefix: m.formatAttachmentPromptPrefix(original)
+  };
+  const restored = m.restoreComposerAttachmentsFromReplayPayload(payload);
+  assert.equal(restored.length, 5);
+  assert.equal(restored[0].kind, "file");
+  assert.equal(restored[0].name, 'spec&"v1".txt');
+  assert.equal(restored[0].content, "line1\nline2 trailing\n");
+  assert.equal(restored[0].truncated, true);
+  assert.equal(restored[1].kind, "file-ref");
+  assert.equal(restored[1].path, "C:\\proj\\archive.zip");
+  assert.equal(restored[1].reason, "binary");
+  assert.equal(restored[2].kind, "folder");
+  assert.equal(restored[2].path, 'C:\\proj\\docs "a&b"');
+  assert.equal(restored[3].kind, "quote");
+  assert.equal(restored[3].content, "quoted line 1\n</equaxis_quote> escaped");
+  assert.equal(restored[4].kind, "image");
+  assert.equal(restored[4].data, "QUJD");
+
+  // Re-serializing restored attachments matches original promptPrefix verbatim
+  assert.equal(m.formatAttachmentPromptPrefix(restored), payload.promptPrefix);
+
+  // Merging preserves independent existing attachments and deduplicates identical ones
+  const existing = [
+    { ...restored[0], id: "dup-same-content" },
+    {
+      id: "keep-independent",
+      kind: "file",
+      name: "independent.md",
+      mimeType: "text/markdown",
+      size: 4,
+      content: "keep"
+    }
+  ];
+  const merged = m.mergeRestoredComposerAttachments(restored, existing);
+  assert.equal(merged.length, 6);
+  assert.ok(merged.some((a) => a.id === "keep-independent"));
+  assert.equal(merged.filter((a) => a.name === 'spec&"v1".txt').length, 1);
+
+  // Images-only payload without attachments array still restores image chips
+  const imgOnly = m.restoreComposerAttachmentsFromReplayPayload({
+    images: [{ type: "image", data: "WFlZ", mimeType: "image/jpeg", name: "photo.jpg" }]
+  });
+  assert.equal(imgOnly.length, 1);
+  assert.equal(imgOnly[0].kind, "image");
+  assert.equal(imgOnly[0].name, "photo.jpg");
+  assert.equal(imgOnly[0].previewUrl, "data:image/jpeg;base64,WFlZ");
+});

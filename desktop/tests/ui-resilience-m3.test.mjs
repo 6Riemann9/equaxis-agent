@@ -2367,8 +2367,11 @@ test("UX-04, UX-05 & UX-06 (#244): 历史编辑重建指令、首条 /compact �
   const compactCalls = [];
   const permCalls = [];
   let rejectSendDisposition = null;
+  let sendThrowError = null;
+  let permModeError = null;
   let rewindThrow = false;
   let fullHistoryFromDisk = null;
+  let onBeforeAgentSend = null;
 
   globalThis.window = {
     equaxis: {
@@ -2407,10 +2410,25 @@ test("UX-04, UX-05 & UX-06 (#244): 历史编辑重建指令、首条 /compact �
       },
       setPermissionMode: async ({ mode }) => {
         permCalls.push(mode);
+        if (permModeError) {
+          const reason = permModeError;
+          permModeError = null;
+          return { ok: false, mode, reason };
+        }
         return { ok: true, mode };
       },
       agentSend: async (p) => {
         sentCalls.push(p);
+        if (onBeforeAgentSend) {
+          const cb = onBeforeAgentSend;
+          onBeforeAgentSend = null;
+          cb();
+        }
+        if (sendThrowError) {
+          const err = sendThrowError;
+          sendThrowError = null;
+          throw err;
+        }
         if (rejectSendDisposition) {
           const msg = rejectSendDisposition;
           rejectSendDisposition = null;
@@ -2635,6 +2653,214 @@ test("UX-04, UX-05 & UX-06 (#244): 历史编辑重建指令、首条 /compact �
     assert.equal(editingId, null, "气泡已回退移除时清理悬空编辑态并退回到底部草稿");
     assert.equal(useDesktopStore.getState().composerDraft, "REVISED_MUST_SURVIVE");
     assert.equal(useDesktopStore.getState().composerDraftsBySession[session.id], "REVISED_MUST_SURVIVE");
+
+    // 6c) UX-06 回归：带附件/图片/引用/文件引用/代码评审批注的消息在 rewind 后遭拒发 -> 全部附件与改稿完整恢复，且不清空独立草稿/附件/批注
+    const keepAttachment = {
+      id: "att-keep-independent",
+      kind: "file",
+      name: "keep-independent.txt",
+      mimeType: "text/plain",
+      size: 9,
+      content: "KEEP_BODY"
+    };
+    const keepComment = {
+      id: "rc-keep-independent",
+      filePath: "src/keep.ts",
+      side: "new",
+      line: 7,
+      body: "keep independent comment",
+      createdAt: 10
+    };
+    const origComment = {
+      id: "rc-orig-rewind",
+      filePath: "src/app.ts",
+      side: "new",
+      line: 42,
+      body: "fix edge case",
+      createdAt: 20
+    };
+    const richUserMsg = {
+      id: "u-rich",
+      entryId: "e-u-rich",
+      role: "user",
+      text: "original text",
+      attachments: [
+        { kind: "file", name: "ux06-attach.txt" },
+        { kind: "image", name: "shot.png", mimeType: "image/png", previewUrl: "data:image/png;base64,QUJD" },
+        { kind: "folder", name: "docs", path: "C:\\repo\\docs" },
+        { kind: "quote", name: "quoted snippet", content: "quoted snippet\nline 2" },
+        { kind: "file", name: "big.bin", mimeType: "application/octet-stream", size: 2048, path: "C:\\repo\\big.bin", referenceOnly: true }
+      ],
+      images: [{ type: "image", data: "QUJD", mimeType: "image/png", name: "shot.png" }],
+      reviewComments: [origComment],
+      promptPrefix: [
+        '<attached_file name="ux06-attach.txt" size="18 B">\nUX06_BODY_1\nline2\n</attached_file>',
+        '<attached_folder path="C:\\repo\\docs" />',
+        "<equaxis_quote>\nquoted snippet\nline 2\n</equaxis_quote>",
+        '<attached_file name="big.bin" path="C:\\repo\\big.bin" size="2.0 KB" mime="application/octet-stream" reference="local_path" />'
+      ].join("\n\n"),
+      timestamp: 400
+    };
+    const richMsgs = () => [
+      { id: "u0", entryId: "e-u0", role: "user", text: "first", timestamp: 100 },
+      { id: "a0", entryId: "e-a0", role: "assistant", text: "ok", timestamp: 200 },
+      richUserMsg
+    ];
+
+    const sentBefore6c = sentCalls.length;
+    rejectSendDisposition = "UX06_POLICY_REJECTED";
+    useDesktopStore.setState({
+      activeSessionId: session.id,
+      composerDraft: "INDEPENDENT_DRAFT_KEEP",
+      composerDraftsBySession: { [session.id]: "INDEPENDENT_DRAFT_KEEP" },
+      composerAttachments: [keepAttachment],
+      composerAttachmentsBySession: { [session.id]: [keepAttachment] },
+      reviewComments: [keepComment],
+      reviewCommentsBySession: { [session.id]: [keepComment] },
+      messagesBySession: { [session.id]: richMsgs() }
+    });
+    const res6c = await useDesktopStore
+      .getState()
+      .rewindAndResendMessage(session.id, "u-rich", "EDITED_WITH_ATTACH");
+    assert.equal(res6c, false);
+    assert.equal(sentCalls.length, sentBefore6c + 1, "6c 不得自动重发");
+    const st6c = useDesktopStore.getState();
+    assert.equal(st6c.composerDraft, "EDITED_WITH_ATTACH\nINDEPENDENT_DRAFT_KEEP");
+    const restoredFile = st6c.composerAttachments.find(
+      (a) => a.kind === "file" && a.name === "ux06-attach.txt"
+    );
+    assert.ok(restoredFile, "6c 必须恢复原文本文件附件芯片");
+    assert.equal(restoredFile.content, "UX06_BODY_1\nline2", "6c 必须无损恢复内联文本附件正文");
+    assert.ok(
+      st6c.composerAttachments.some((a) => a.kind === "image" && a.name === "shot.png" && a.data === "QUJD"),
+      "6c 必须恢复图片附件与 base64 载荷"
+    );
+    assert.ok(
+      st6c.composerAttachments.some((a) => a.kind === "folder" && a.path === "C:\\repo\\docs"),
+      "6c 必须恢复文件夹附件"
+    );
+    assert.ok(
+      st6c.composerAttachments.some((a) => a.kind === "quote" && a.content === "quoted snippet\nline 2"),
+      "6c 必须恢复引用卡片"
+    );
+    assert.ok(
+      st6c.composerAttachments.some((a) => a.kind === "file-ref" && a.path === "C:\\repo\\big.bin"),
+      "6c 必须恢复本地路径大文件/二进制引用附件"
+    );
+    assert.ok(
+      st6c.composerAttachments.some((a) => a.id === "att-keep-independent"),
+      "6c 必须保留原有独立附件"
+    );
+    assert.deepEqual(
+      st6c.reviewComments.map((c) => c.id),
+      ["rc-orig-rewind", "rc-keep-independent"],
+      "6c 必须恢复原消息 reviewComments 并保留独立批注"
+    );
+
+    // 6d) 纯附件（无文字）消息在 rewind 后遭遇网络超时抛错 -> 保留原独立草稿不篡改，并恢复附件芯片
+    const pureAttachMsg = {
+      id: "u-pure-img",
+      entryId: "e-u-pure-img",
+      role: "user",
+      text: "",
+      images: [{ type: "image", data: "WFlZ", mimeType: "image/png", name: "pure.png" }],
+      attachments: [{ kind: "image", name: "pure.png", mimeType: "image/png", previewUrl: "data:image/png;base64,WFlZ" }],
+      timestamp: 450
+    };
+    sendThrowError = new Error("Failed to fetch");
+    useDesktopStore.setState({
+      activeSessionId: session.id,
+      composerDraft: "KEEP_PURE_DRAFT",
+      composerDraftsBySession: { [session.id]: "KEEP_PURE_DRAFT" },
+      composerAttachments: [],
+      composerAttachmentsBySession: { [session.id]: [] },
+      reviewComments: [],
+      reviewCommentsBySession: {},
+      messagesBySession: { [session.id]: [richMsgs()[0], richMsgs()[1], pureAttachMsg] }
+    });
+    const res6d = await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-pure-img", "");
+    assert.equal(res6d, false);
+    const st6d = useDesktopStore.getState();
+    assert.equal(st6d.composerDraft, "KEEP_PURE_DRAFT", "6d 空改稿不应污染既有独立草稿");
+    assert.ok(
+      st6d.composerAttachments.some((a) => a.kind === "image" && a.name === "pure.png" && a.data === "WFlZ"),
+      "6d 纯附件消息超时失败也必须恢复图片附件"
+    );
+
+    // 6e) 异步重发期间切换活跃会话后失败 -> 恢复的草稿、附件、批注必须仅写入原会话，零串写到新会话
+    const otherSession = {
+      id: "ux06-other", path: "ux06-other.jsonl", cwd: repoRoot, name: "OTHER",
+      createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+      isRunning: false, messageCount: 0, permissionMode: "default"
+    };
+    sendThrowError = new Error("timeout after switch");
+    onBeforeAgentSend = () => {
+      useDesktopStore.setState({
+        activeSessionId: otherSession.id,
+        composerDraft: "OTHER_DRAFT",
+        composerAttachments: [],
+        reviewComments: []
+      });
+    };
+    useDesktopStore.setState({
+      sessions: [session, otherSession],
+      activeSessionId: session.id,
+      composerDraft: "ORIG_INDEP",
+      composerDraftsBySession: { [session.id]: "ORIG_INDEP", [otherSession.id]: "OTHER_DRAFT" },
+      composerAttachments: [keepAttachment],
+      composerAttachmentsBySession: { [session.id]: [keepAttachment], [otherSession.id]: [] },
+      reviewComments: [],
+      reviewCommentsBySession: {},
+      messagesBySession: { [session.id]: richMsgs(), [otherSession.id]: [] }
+    });
+    const res6e = await useDesktopStore
+      .getState()
+      .rewindAndResendMessage(session.id, "u-rich", "BG_REVISED");
+    assert.equal(res6e, false);
+    const st6e = useDesktopStore.getState();
+    assert.equal(st6e.activeSessionId, otherSession.id);
+    assert.equal(st6e.composerDraft, "OTHER_DRAFT", "6e 不得串写当前已切换会话的草稿");
+    assert.equal(st6e.composerAttachments.length, 0, "6e 不得串写当前已切换会话的附件");
+    assert.equal(st6e.reviewComments.length, 0, "6e 不得串写当前已切换会话的批注");
+    assert.equal(st6e.composerDraftsBySession[session.id], "BG_REVISED\nORIG_INDEP");
+    assert.ok(
+      st6e.composerAttachmentsBySession[session.id]?.some((a) => a.name === "ux06-attach.txt"),
+      "6e 原会话后台附件必须恢复"
+    );
+    assert.ok(
+      st6e.composerAttachmentsBySession[session.id]?.some((a) => a.id === "att-keep-independent"),
+      "6e 原会话原有独立附件必须保留"
+    );
+    assert.deepEqual(
+      st6e.reviewCommentsBySession[session.id]?.map((c) => c.id),
+      ["rc-orig-rewind"],
+      "6e 原会话后台批注必须恢复"
+    );
+
+    // 6f) rewind 成功后 /plan 切换失败（planNotice） -> 改稿与原附件同样必须恢复
+    permModeError = "plan mode rejected";
+    useDesktopStore.setState({
+      sessions: [session],
+      activeSessionId: session.id,
+      composerDraft: "",
+      composerDraftsBySession: {},
+      composerAttachments: [],
+      composerAttachmentsBySession: {},
+      reviewComments: [],
+      reviewCommentsBySession: {},
+      permissionNotice: null,
+      messagesBySession: { [session.id]: richMsgs() }
+    });
+    const res6f = await useDesktopStore
+      .getState()
+      .rewindAndResendMessage(session.id, "u-rich", "/plan PLAN_WITH_ATT");
+    assert.equal(res6f, false);
+    const st6f = useDesktopStore.getState();
+    assert.equal(st6f.composerDraft, "/plan PLAN_WITH_ATT");
+    assert.ok(
+      st6f.composerAttachments.some((a) => a.kind === "file" && a.name === "ux06-attach.txt"),
+      "6f /plan 失败也必须恢复附件"
+    );
   } finally {
     globalThis.window = prevWindow;
     useDesktopStore.setState({
@@ -2647,6 +2873,10 @@ test("UX-04, UX-05 & UX-06 (#244): 历史编辑重建指令、首条 /compact �
       messageWindowBySession: prevState.messageWindowBySession,
       composerDraft: prevState.composerDraft,
       composerDraftsBySession: prevState.composerDraftsBySession,
+      composerAttachments: prevState.composerAttachments,
+      composerAttachmentsBySession: prevState.composerAttachmentsBySession,
+      reviewComments: prevState.reviewComments,
+      reviewCommentsBySession: prevState.reviewCommentsBySession,
       permissionMode: prevState.permissionMode,
       permissionNotice: prevState.permissionNotice
     });

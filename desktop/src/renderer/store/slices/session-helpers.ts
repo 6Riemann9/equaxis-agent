@@ -10,7 +10,13 @@ import type {
 import type { DesktopStoreState } from "./types";
 import { serializeQuotePromptBlock, stripCommandInstructionBlocks } from "@shared/prompt-instruction";
 import { isPlaceholderSessionName } from "@shared/session-naming";
+import {
+  mergeRestoredComposerAttachments,
+  restoreComposerAttachmentsFromReplayPayload,
+  type RewindReplayPayload
+} from "../../lib/composer-attachments";
 import { collectOpenSessionIds, type SplitLayoutNode } from "../../lib/split-layout";
+import { syncSessionReviewComments } from "./session/review-comments-actions";
 
 export { stripCommandInstructionBlocks };
 
@@ -368,7 +374,7 @@ export function buildRewindEffectivePrefix(
   return [parsedPrefix, baseReplayPrefix].filter(Boolean).join("\n\n");
 }
 
-/** 回溯截断已生效但重发/压缩失败时，将改稿安全回填至原会话草稿（绝不串写或自动重发） */
+/** 回溯截断已生效但重发/压缩失败时，将改稿、附件、图片与代码评审批注安全回填至原会话草稿（绝不串写、清空独立草稿或自动重发） */
 export function restoreDraftAfterFailedRewind(
   get: () => Pick<
     DesktopStoreState,
@@ -378,12 +384,30 @@ export function restoreDraftAfterFailedRewind(
     | "composerDraft"
     | "composerDraftsBySession"
     | "setComposerDraft"
-  >,
+  > &
+    Partial<
+      Pick<
+        DesktopStoreState,
+        | "composerAttachments"
+        | "composerAttachmentsBySession"
+        | "setComposerAttachments"
+        | "reviewComments"
+        | "reviewCommentsBySession"
+      >
+    >,
   sessionId: string,
   messageId: string,
-  trimmedNext: string
+  trimmedNext: string,
+  replayPayload?: RewindReplayPayload | null,
+  set?: (updater: (state: DesktopStoreState) => Partial<DesktopStoreState>) => void
 ): void {
-  if (!trimmedNext) return;
+  const restoredAttachments = restoreComposerAttachmentsFromReplayPayload(replayPayload);
+  const restoredReviewComments = replayPayload?.reviewComments?.length
+    ? [...replayPayload.reviewComments]
+    : [];
+  if (!trimmedNext && restoredAttachments.length === 0 && restoredReviewComments.length === 0) {
+    return;
+  }
   const st = get();
   const isAlive = st.activeSessionId === sessionId || st.sessions.some((s) => s.id === sessionId);
   if (!isAlive) return;
@@ -391,15 +415,40 @@ export function restoreDraftAfterFailedRewind(
     (m) => m.id === messageId || m.entryId === messageId
   );
   if (stillHasMsg) return;
-  const currentDraft =
-    st.activeSessionId === sessionId
-      ? st.composerDraft
-      : st.composerDraftsBySession?.[sessionId] ?? "";
-  const merged =
-    currentDraft.trim().length > 0 && currentDraft.trim() !== trimmedNext
-      ? `${trimmedNext}\n${currentDraft}`
-      : trimmedNext;
-  st.setComposerDraft(merged, sessionId);
+  if (trimmedNext) {
+    const currentDraft =
+      st.activeSessionId === sessionId
+        ? st.composerDraft
+        : st.composerDraftsBySession?.[sessionId] ?? "";
+    const merged =
+      currentDraft.trim().length > 0 && currentDraft.trim() !== trimmedNext
+        ? `${trimmedNext}\n${currentDraft}`
+        : trimmedNext;
+    st.setComposerDraft(merged, sessionId);
+  }
+  if (restoredAttachments.length > 0 && typeof st.setComposerAttachments === "function") {
+    st.setComposerAttachments(
+      (prev) => mergeRestoredComposerAttachments(restoredAttachments, prev),
+      sessionId
+    );
+  }
+  if (restoredReviewComments.length > 0 && typeof set === "function") {
+    set((state) => {
+      const isStillActive = state.activeSessionId === sessionId;
+      const existing = isStillActive
+        ? state.reviewComments
+        : state.reviewCommentsBySession?.[sessionId] ?? [];
+      const mergedComments = mergeReviewComments(restoredReviewComments, existing);
+      return {
+        ...(isStillActive ? { reviewComments: mergedComments } : {}),
+        reviewCommentsBySession: syncSessionReviewComments(
+          state.reviewCommentsBySession,
+          sessionId,
+          mergedComments
+        )
+      };
+    });
+  }
 }
 
 /** 统一封装历史消息行内编辑提交：失败/拒绝/超时且消息仍存在时保留编辑器与改稿 */
