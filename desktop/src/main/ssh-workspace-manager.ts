@@ -1,4 +1,6 @@
-import { sanitizeSshRedacted, validateSshHostAlias } from "#protocol/ssh-core";
+import fs from "node:fs";
+import path from "node:path";
+import { sanitizeSshRedacted, validateSshConfigPath, validateSshHostAlias } from "#protocol/ssh-core";
 import type {
   SshWorkspaceBootstrapProbe,
   SshWorkspaceConnectParams,
@@ -64,6 +66,7 @@ export interface SshWorkspaceManagerOptions {
  */
 export class SshWorkspaceManager {
   private readonly sshConfigFile: string;
+  private readonly forwardConfigFile: string | undefined;
   private readonly transport: SshWorkspaceTransport;
   private readonly maxReconnectAttempts: number;
   private readonly baseReconnectDelayMs: number;
@@ -101,10 +104,25 @@ export class SshWorkspaceManager {
   private operationEpoch = 0;
 
   constructor(options: SshWorkspaceManagerOptions = {}) {
-    this.sshConfigFile = options.sshConfigFile ?? defaultSshConfigPath();
+    const defaultCfg = defaultSshConfigPath();
+    const explicitCfg = validateSshConfigPath(options.sshConfigFile);
+    this.sshConfigFile = explicitCfg ?? defaultCfg;
+    const sameAsDefault =
+      process.platform === "win32"
+        ? path.resolve(this.sshConfigFile).toLowerCase() === path.resolve(defaultCfg).toLowerCase()
+        : path.resolve(this.sshConfigFile) === path.resolve(defaultCfg);
+    // 自定义配置路径始终透传 -F（缺失时 fail-closed）；默认路径仅在文件真实存在时透传以兼容 Windows USERPROFILE 隔离
+    this.forwardConfigFile =
+      explicitCfg !== undefined && (!sameAsDefault || fs.existsSync(this.sshConfigFile))
+        ? this.sshConfigFile
+        : undefined;
     this.transport =
       options.transport ??
-      createDefaultSshTransport({ sshPath: options.sshPath, repoRoot: options.repoRoot });
+      createDefaultSshTransport({
+        sshPath: options.sshPath,
+        sshConfigFile: this.forwardConfigFile,
+        repoRoot: options.repoRoot
+      });
     this.maxReconnectAttempts = Math.max(1, options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS);
     this.baseReconnectDelayMs = Math.max(0, options.baseReconnectDelayMs ?? DEFAULT_BASE_RECONNECT_DELAY_MS);
     this.maxReconnectDelayMs = Math.max(
@@ -248,6 +266,7 @@ export class SshWorkspaceManager {
         host,
         user: params.user,
         port: params.port,
+        sshConfigFile: this.forwardConfigFile,
         connectTimeoutSec,
         defaultConnectTimeoutSec: this.defaultConnectTimeoutSec,
         ports: params.ports

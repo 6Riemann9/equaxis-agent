@@ -382,6 +382,7 @@ function buildInvocationForTier(tier, probe, spec, command, args, options) {
       invocation: buildSshInvocation(spec, command, args, {
         platform: options.platform,
         sshPath: tierInfo.binary ?? "ssh",
+        sshConfigPath: options.sshConfigPath,
         baseEnv,
         rawCommand: Boolean(options.rawCommand)
       })
@@ -484,6 +485,7 @@ export async function executeInSandbox(
       isolatedTempDir: ownedTempDir,
       containerSession,
       rawCommand,
+      sshConfigPath,
       hasCustomSpawn: typeof spawnImpl === "function",
       useNativeWindows
     });

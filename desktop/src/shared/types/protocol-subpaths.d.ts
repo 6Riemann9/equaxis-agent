@@ -426,15 +426,17 @@ declare module "#protocol/ssh-core" {
   export function validateTcpPort(rawPort: unknown, label?: string): number;
   export function validateLoopbackTunnelBindHost(rawBindHost: unknown, label?: string): string;
   export function validateTunnelChannel(rawChannel: unknown): string;
+  export function validateSshConfigPath(rawPath?: unknown): string | undefined;
 
   export function validateSshConnectionOptions(options: {
     host?: unknown;
     user?: unknown;
     port?: unknown;
     identityFile?: unknown;
+    sshConfigPath?: unknown;
     connectTimeoutSec?: number;
     strictHostKeyChecking?: string;
-  }): { validatedAlias: string; sshTarget: ValidatedSshTarget };
+  }): { validatedAlias: string; sshTarget: ValidatedSshTarget; sshConfigPath?: string };
 
   export function buildSshTunnelArgs(
     options?: Record<string, unknown>,
@@ -442,6 +444,7 @@ declare module "#protocol/ssh-core" {
   ): {
     validatedAlias: string;
     sshTarget: ValidatedSshTarget;
+    sshConfigPath?: string;
     channel: string;
     localHost: string;
     localPort: number;
@@ -455,6 +458,7 @@ declare module "#protocol/ssh-core" {
     host?: unknown;
     user?: unknown;
     port?: unknown;
+    sshConfigPath?: unknown;
     ports?: Record<string, { localPort?: number; remotePort?: number; localHost?: string; bindHost?: string; remoteHost?: string }>;
   }): Array<{
     channel: string;

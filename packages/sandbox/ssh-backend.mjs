@@ -2,7 +2,12 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseSshConfigContent, shellQuotePosix, validateSshTarget } from "#protocol/ssh-core";
+import {
+  parseSshConfigContent,
+  shellQuotePosix,
+  validateSshConfigPath,
+  validateSshTarget
+} from "#protocol/ssh-core";
 import { buildToolSubprocessEnv } from "./os-backends.mjs";
 
 export { parseSshConfigContent, shellQuotePosix, validateSshTarget };
@@ -97,12 +102,14 @@ export function buildSshInvocation(
   {
     platform = process.platform,
     sshPath = "ssh",
+    sshConfigPath,
     controlPathDir,
     baseEnv = process.env,
     rawCommand = false
   } = {}
 ) {
   const ssh = validateSshTarget(spec.ssh);
+  const validatedConfigPath = validateSshConfigPath(sshConfigPath);
   const sshArgs = [
     "-T",
     "-o", "BatchMode=yes",
@@ -119,6 +126,9 @@ export function buildSshInvocation(
   }
   if (ssh.identityFile) {
     sshArgs.push("-i", ssh.identityFile);
+  }
+  if (validatedConfigPath) {
+    sshArgs.push("-F", validatedConfigPath);
   }
 
   const persistSec = ssh.controlPersistSec ?? 300;
