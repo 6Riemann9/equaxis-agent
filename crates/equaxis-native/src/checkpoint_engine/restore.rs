@@ -205,8 +205,9 @@ pub fn checkpoint_restore(
     let lock = shadow_repo_lock(&shadow_dir);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-    ensure_shadow_repo(&canon_cwd, &shadow_dir)?;
+    // 先校验目标快照存在再刷新影子仓库，确保对未初始化工作区执行 dryRun/无效 id 查询零落盘副作用
     let target_meta = resolve_checkpoint_target(&canon_cwd, &shadow_dir, &target_raw)?;
+    ensure_shadow_repo(&canon_cwd, &shadow_dir)?;
     let shadow_rel = relative_path_within_root(&canon_cwd, &shadow_dir)
         .map(|p| path_guard::normalize_rel_slashes(&p));
 

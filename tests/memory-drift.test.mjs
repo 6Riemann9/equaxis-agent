@@ -59,3 +59,38 @@ test("batch detection with real Git covers age, dirty, committed, deleted, absen
  fs.unlinkSync(file);
  assert.equal((await get()).drift.status,"missing");
 });
+
+test("detectMemoryDrift does not falsely mark valid notes past 32-commit cap as anchor_unreachable", (t) => {
+  const cwd = temp(t);
+  const git = (...args) =>
+    execFileSync("git", args, { cwd, windowsHide: true, stdio: "pipe", encoding: "utf8" }).trim();
+  git("init");
+  git("config", "user.name", "Equaxis");
+  git("config", "user.email", "test@example.invalid");
+  const file = path.join(cwd, "app.ts");
+  fs.writeFileSync(file, "export const v = 0;\n", "utf8");
+  git("add", "app.ts");
+  git("commit", "-m", "c0");
+  const validHead = git("rev-parse", "--short", "HEAD");
+
+  // 32 distinct dummy SHAs fill the diff budget, followed by note #33 anchored at valid HEAD
+  const notes = [
+    ...Array.from({ length: 32 }, (_, i) => ({
+      name: `note-${i}`,
+      relatedFiles: ["app.ts"],
+      anchorCommit: `dead${String(i).padStart(4, "0")}`
+    })),
+    {
+      name: "note-33-valid",
+      relatedFiles: ["app.ts"],
+      anchorCommit: validHead
+    }
+  ];
+  const checked = detectMemoryDrift(notes, cwd);
+  assert.equal(checked[0].drift.status, "anchor_unreachable");
+  assert.equal(
+    checked[32].drift,
+    undefined,
+    "notes skipped due to the 32-commit diff budget cap must not be falsely stamped anchor_unreachable"
+  );
+});

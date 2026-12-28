@@ -791,4 +791,86 @@ mod suite {
             assert!(fs::symlink_metadata(root.join("slot/a/b/link")).is_ok());
         }
     }
+
+    #[test]
+    fn restore_missing_or_dry_run_on_uninitialized_workspace_has_zero_disk_side_effects() {
+        let ws = TempDirGuard::new("equaxis-chk-dry-nopollute");
+        let cwd_str = ws.path.to_string_lossy().into_owned();
+        let custom_shadow = ".never-create-shadow/repo.git";
+
+        let err = checkpoint_restore(CheckpointRestoreParams {
+            cwd: cwd_str,
+            shadow_dir: Some(custom_shadow.to_string()),
+            id: Some("does-not-exist".to_string()),
+            commit: None,
+            dry_run: Some(true),
+            preview_hash: None,
+            max_file_bytes: None,
+        })
+        .expect_err("missing checkpoint must fail");
+        assert!(err.contains("Checkpoint not found"), "got: {}", err);
+        assert!(
+            !ws.path.join(".never-create-shadow").exists(),
+            "read-only dryRun on uninitialized workspace must not create shadow repo on disk"
+        );
+    }
+
+    #[test]
+    fn snapshot_diff_restore_succeeds_with_deep_long_shadow_path() {
+        let ws = TempDirGuard::new("equaxis-chk-longpath");
+        let cwd_str = ws.path.to_string_lossy().into_owned();
+        fs::write(ws.path.join("hello.txt"), "v1\n").unwrap();
+
+        // Build a nested shadowDir whose absolute path exceeds 225 chars (and index/objects > 260 chars on Windows).
+        let deep_rel = format!(
+            ".sh/{}/{}/{}/7ee4323a39921d01.git",
+            "a".repeat(55),
+            "b".repeat(55),
+            "c".repeat(55),
+        );
+        let snap = checkpoint_snapshot(CheckpointSnapshotParams {
+            cwd: cwd_str.clone(),
+            shadow_dir: Some(deep_rel.clone()),
+            label: Some("deep-long-path".to_string()),
+            max_file_bytes: None,
+        })
+        .expect("snapshot with deep shadowDir > 225 chars must succeed");
+        assert_eq!(snap.file_count, 1);
+        assert!(
+            snap.shadow_dir.len() > 220,
+            "expected >220 char shadow_dir, got {} ({})",
+            snap.shadow_dir.len(),
+            snap.shadow_dir
+        );
+
+        fs::write(ws.path.join("hello.txt"), "v2\n").unwrap();
+        let diff = checkpoint_diff(CheckpointDiffParams {
+            cwd: cwd_str.clone(),
+            shadow_dir: Some(deep_rel.clone()),
+            from: Some(snap.id.clone()),
+            to: None,
+            id: None,
+            max_diff_bytes: None,
+            max_file_bytes: None,
+        })
+        .expect("diff with deep shadowDir must succeed");
+        assert_eq!(diff.files.len(), 1);
+        assert!(diff.unified_diff.contains("+v2"));
+
+        let restored = restore_after_preview(CheckpointRestoreParams {
+            cwd: cwd_str,
+            shadow_dir: Some(deep_rel),
+            id: Some(snap.id),
+            commit: None,
+            dry_run: Some(false),
+            preview_hash: None,
+            max_file_bytes: None,
+        })
+        .expect("restore with deep shadowDir must succeed");
+        assert!(restored.ok);
+        assert_eq!(
+            fs::read_to_string(ws.path.join("hello.txt")).unwrap(),
+            "v1\n"
+        );
+    }
 }

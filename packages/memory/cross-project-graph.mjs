@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { withFileLeaseSync } from "#protocol/file-lease";
 import { isSameOrInside } from "#protocol/path-safety";
 import { hybridSearchEntries } from "./hybrid-search.mjs";
 import { containsSecretInValue } from "./secrets.mjs";
@@ -142,9 +143,19 @@ const hasValidEvidence = (evList) => Array.isArray(evList) && evList.length > 0 
   (ev) => ev && String(ev.sessionId ?? "").trim() && String(ev.projectRoot ?? "").trim() && String(ev.excerptHash ?? "").trim()
 );
 
+function withGraphWriteLock(storeDir, fn) {
+  const lockPath = path.join(path.resolve(String(storeDir || "")), ".graph.lock");
+  return withFileLeaseSync(lockPath, fn, { timeoutMs: 5000, staleTtlMs: 30_000 });
+}
+
 function loadGraphSnapshot(storeDir) {
   const filePath = path.join(path.resolve(String(storeDir || "")), CROSS_PROJECT_GRAPH_FILE);
-  if (!storeDir || !fs.existsSync(filePath)) return { exists: false, filePath, graph: { version: 1, updatedAt: null, nodes: [], edges: [] } };
+  if (!storeDir) return { exists: false, filePath, graph: { version: 1, updatedAt: null, nodes: [], edges: [] } };
+  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!stat) return { exists: false, filePath, graph: { version: 1, updatedAt: null, nodes: [], edges: [] } };
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`Refusing to read cross-project graph through symlink or non-file: ${filePath}`);
+  }
   const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
   return {
     exists: true, filePath,
@@ -216,9 +227,76 @@ function insertOrMergeEdge(graph, edgeInput, projectRoot, evidence, nowMs) {
   return { edge, created: true };
 }
 
+function isBetterConflictWinner(candidate, incumbent, nowMs, halfLifeDays) {
+  const candNonStale = candidate.status !== "stale";
+  const incNonStale = incumbent.status !== "stale";
+  if (candNonStale !== incNonStale) return candNonStale;
+  const candObs = latestObservedMs(candidate);
+  const incObs = latestObservedMs(incumbent);
+  if (candObs !== incObs) return candObs > incObs;
+  const candDecayed = computeDecayedConfidence(candidate, nowMs, { halfLifeDays });
+  const incDecayed = computeDecayedConfidence(incumbent, nowMs, { halfLifeDays });
+  return candDecayed > incDecayed;
+}
+
+function resolveTopicConflicts(graph, targetNode, nowMs, halfLifeDays) {
+  const topicNorm = String(targetNode.topicKey ?? "").trim().toLowerCase();
+  const peers = graph.nodes.filter(
+    (existing) =>
+      existing.id !== targetNode.id &&
+      existing.status !== "superseded" &&
+      existing.category === targetNode.category &&
+      String(existing.topicKey ?? "").trim().toLowerCase() === topicNorm
+  );
+  if (!peers.length) {
+    return { supersededCount: 0, supersededIds: [] };
+  }
+
+  // 与节点存储顺序无关：先在全部竞争节点中选出唯一胜者（平手时优先新写入的 targetNode），再统一下沉其余败者
+  let winner = targetNode;
+  for (const peer of peers) {
+    if (isBetterConflictWinner(peer, winner, nowMs, halfLifeDays)) {
+      winner = peer;
+    }
+  }
+
+  const supersededIds = [];
+  const winnerConf = computeDecayedConfidence(winner, nowMs, { halfLifeDays });
+  for (const node of [targetNode, ...peers]) {
+    if (node.id === winner.id) continue;
+    node.status = "superseded";
+    node.supersededBy = winner.id;
+    node.supersededAt = new Date(nowMs).toISOString();
+    // 清理反向的过期 supersedes 边，保证冲突图谱单向无环
+    graph.edges = graph.edges.filter(
+      (e) => !(e.relation === "supersedes" && e.source === node.id && e.target === winner.id)
+    );
+    supersededIds.push(node.id);
+    insertOrMergeEdge(
+      graph,
+      {
+        source: winner.id,
+        target: node.id,
+        relation: "supersedes",
+        confidence: winnerConf,
+        observedAt: winner.observedAt
+      },
+      winner.projectRoot,
+      winner.evidence,
+      nowMs
+    );
+  }
+
+  return { supersededCount: supersededIds.length, supersededIds };
+}
+
 function applyConflictSupersession(graph, candidateNode, nowMs, halfLifeDays) {
   const byId = graph.nodes.find((e) => e.id === candidateNode.id);
-  if (byId) return { mergedInto: corroborateNode(byId, candidateNode, nowMs, halfLifeDays, true), supersededCount: 0, supersededIds: [] };
+  if (byId) {
+    const merged = corroborateNode(byId, candidateNode, nowMs, halfLifeDays, true);
+    const { supersededCount, supersededIds } = resolveTopicConflicts(graph, merged, nowMs, halfLifeDays);
+    return { mergedInto: merged, supersededCount, supersededIds };
+  }
 
   const topicNorm = candidateNode.topicKey.trim().toLowerCase();
   const contentNorm = candidateNode.content.trim().replace(/\s+/g, " ").toLowerCase();
@@ -232,26 +310,7 @@ function applyConflictSupersession(graph, candidateNode, nowMs, halfLifeDays) {
     }
   }
 
-  let supersededCount = 0;
-  const supersededIds = [];
-
-  for (const existing of graph.nodes) {
-    if (existing.status === "superseded" || existing.category !== candidateNode.category) continue;
-    if (String(existing.topicKey ?? "").trim().toLowerCase() !== topicNorm) continue;
-    const candObs = latestObservedMs(candidateNode);
-    const oldObs = latestObservedMs(existing);
-    const oldDecayed = computeDecayedConfidence(existing, nowMs, { halfLifeDays });
-    const candWins = existing.status === "stale" || candObs > oldObs || (candObs === oldObs && candidateNode.decayedConfidence >= oldDecayed);
-    const winner = candWins ? candidateNode : existing;
-    const loser = candWins ? existing : candidateNode;
-    loser.status = "superseded";
-    loser.supersededBy = winner.id;
-    loser.supersededAt = new Date(nowMs).toISOString();
-    supersededCount += 1;
-    supersededIds.push(loser.id);
-    insertOrMergeEdge(graph, { source: winner.id, target: loser.id, relation: "supersedes", confidence: winner.decayedConfidence, observedAt: winner.observedAt },
-      winner.projectRoot, winner.evidence, nowMs);
-  }
+  const { supersededCount, supersededIds } = resolveTopicConflicts(graph, candidateNode, nowMs, halfLifeDays);
   graph.nodes.push(candidateNode);
   return { mergedInto: candidateNode, supersededCount, supersededIds };
 }
@@ -293,12 +352,17 @@ export function upsertCrossProjectNode(storeDir, nodeInput, { authorizedProjects
   const checked = validateScopeAndEvidence(nodeInput, authorizedProjects, nowMs);
   if (!checked.ok) return checked;
 
-  const { graph } = loadGraphSnapshot(storeDir);
-  const candidate = normalizeNodeRecord(nodeInput, checked.projectRoot, checked.evidence, nowMs, halfLifeDays);
-  const res = applyConflictSupersession(graph, candidate, nowMs, halfLifeDays);
-  saveGraphSnapshot(storeDir, graph, nowMs);
-  if (hybridIndex?.upsertDocuments) hybridIndex.upsertDocuments([res.mergedInto]);
-  return { ok: true, node: res.mergedInto, supersededCount: res.supersededCount, supersededIds: res.supersededIds };
+  return withGraphWriteLock(storeDir, () => {
+    const { graph } = loadGraphSnapshot(storeDir);
+    const candidate = normalizeNodeRecord(nodeInput, checked.projectRoot, checked.evidence, nowMs, halfLifeDays);
+    const res = applyConflictSupersession(graph, candidate, nowMs, halfLifeDays);
+    saveGraphSnapshot(storeDir, graph, nowMs);
+    if (hybridIndex?.upsertDocuments) {
+      const updated = [res.mergedInto, ...graph.nodes.filter((n) => res.supersededIds.includes(n.id))];
+      hybridIndex.upsertDocuments(updated);
+    }
+    return { ok: true, node: res.mergedInto, supersededCount: res.supersededCount, supersededIds: res.supersededIds };
+  });
 }
 
 /** 写入或更新跨项目知识关系边（`depends_on` / `applies_to` / `supersedes`），强制证据链与授权守卫。 */
@@ -311,13 +375,15 @@ export function upsertCrossProjectEdge(storeDir, edgeInput, { authorizedProjects
   const checked = validateScopeAndEvidence(edgeInput, authorizedProjects, nowMs);
   if (!checked.ok) return checked;
 
-  const { graph } = loadGraphSnapshot(storeDir);
-  const nodeIds = new Set(graph.nodes.map((n) => n.id));
-  if (!nodeIds.has(source) || !nodeIds.has(target)) return fail("ENTITY_NOT_FOUND", `Edge endpoint not found in graph (source=${source}, target=${target}).`);
+  return withGraphWriteLock(storeDir, () => {
+    const { graph } = loadGraphSnapshot(storeDir);
+    const nodeIds = new Set(graph.nodes.map((n) => n.id));
+    if (!nodeIds.has(source) || !nodeIds.has(target)) return fail("ENTITY_NOT_FOUND", `Edge endpoint not found in graph (source=${source}, target=${target}).`);
 
-  const { edge } = insertOrMergeEdge(graph, { ...edgeInput, source, target }, checked.projectRoot, checked.evidence, nowMs);
-  saveGraphSnapshot(storeDir, graph, nowMs);
-  return { ok: true, edge };
+    const { edge } = insertOrMergeEdge(graph, { ...edgeInput, source, target }, checked.projectRoot, checked.evidence, nowMs);
+    saveGraphSnapshot(storeDir, graph, nowMs);
+    return { ok: true, edge };
+  });
 }
 
 /**
@@ -331,63 +397,66 @@ export function consolidateCrossProjectDream(storeDir, {
   const authRoots = normalizeAuthorizedProjects(authorizedProjects);
   if (!authRoots.length) return fail("UNAUTHORIZED_PROJECT", "No authorizedProjects configured (fail-closed).");
   const nowMs = resolveNowMs(now);
-  const { graph } = loadGraphSnapshot(storeDir);
 
-  for (const node of graph.nodes) {
-    node.decayedConfidence = computeDecayedConfidence(node, nowMs, { halfLifeDays });
-    if (node.status === "active" && node.decayedConfidence < minConfidence) {
-      node.status = "stale";
-      node.updatedAt = new Date(nowMs).toISOString();
+  return withGraphWriteLock(storeDir, () => {
+    const { graph } = loadGraphSnapshot(storeDir);
+
+    for (const node of graph.nodes) {
+      node.decayedConfidence = computeDecayedConfidence(node, nowMs, { halfLifeDays });
+      if (node.status === "active" && node.decayedConfidence < minConfidence) {
+        node.status = "stale";
+        node.updatedAt = new Date(nowMs).toISOString();
+      }
     }
-  }
 
-  let acceptedCount = 0, rejectedUngrounded = 0, rejectedUnauthorized = 0, rejectedSecret = 0, rejectedLowConfidence = 0, supersededCount = 0;
-  const rejections = [];
-  const touchedIds = new Set();
+    let acceptedCount = 0, rejectedUngrounded = 0, rejectedUnauthorized = 0, rejectedSecret = 0, rejectedLowConfidence = 0, supersededCount = 0;
+    const rejections = [];
+    const touchedIds = new Set();
 
-  for (const raw of Array.isArray(candidates) ? candidates : []) {
-    if (!CATEGORY_SET.has(raw?.category)) { rejections.push({ id: raw?.id ?? null, code: "INVALID_CATEGORY" }); continue; }
-    const checked = validateScopeAndEvidence(raw, authRoots, nowMs);
-    if (!checked.ok) {
-      if (checked.code === "UNGROUNDED_MEMORY") rejectedUngrounded += 1;
-      else if (checked.code === "UNAUTHORIZED_PROJECT") rejectedUnauthorized += 1;
-      else if (checked.code === "SECRET_DETECTED") rejectedSecret += 1;
-      rejections.push({ id: raw?.id ?? null, topicKey: raw?.topicKey ?? null, code: checked.code, error: checked.error });
-      continue;
+    for (const raw of Array.isArray(candidates) ? candidates : []) {
+      if (!CATEGORY_SET.has(raw?.category)) { rejections.push({ id: raw?.id ?? null, code: "INVALID_CATEGORY" }); continue; }
+      const checked = validateScopeAndEvidence(raw, authRoots, nowMs);
+      if (!checked.ok) {
+        if (checked.code === "UNGROUNDED_MEMORY") rejectedUngrounded += 1;
+        else if (checked.code === "UNAUTHORIZED_PROJECT") rejectedUnauthorized += 1;
+        else if (checked.code === "SECRET_DETECTED") rejectedSecret += 1;
+        rejections.push({ id: raw?.id ?? null, topicKey: raw?.topicKey ?? null, code: checked.code, error: checked.error });
+        continue;
+      }
+      const candidateNode = normalizeNodeRecord(raw, checked.projectRoot, checked.evidence, nowMs, halfLifeDays);
+      if (candidateNode.decayedConfidence < minConfidence) {
+        rejectedLowConfidence += 1;
+        rejections.push({ id: candidateNode.id, topicKey: candidateNode.topicKey, code: "LOW_CONFIDENCE" });
+        continue;
+      }
+      const res = applyConflictSupersession(graph, candidateNode, nowMs, halfLifeDays);
+      supersededCount += res.supersededCount;
+      acceptedCount += 1;
+      touchedIds.add(res.mergedInto.id);
+      for (const sid of res.supersededIds) touchedIds.add(sid);
     }
-    const candidateNode = normalizeNodeRecord(raw, checked.projectRoot, checked.evidence, nowMs, halfLifeDays);
-    if (candidateNode.decayedConfidence < minConfidence) {
-      rejectedLowConfidence += 1;
-      rejections.push({ id: candidateNode.id, topicKey: candidateNode.topicKey, code: "LOW_CONFIDENCE" });
-      continue;
+
+    const nodeIds = new Set(graph.nodes.map((n) => n.id));
+    for (const rawEdge of Array.isArray(candidateEdges) ? candidateEdges : []) {
+      if (!RELATION_SET.has(rawEdge?.relation) || !nodeIds.has(rawEdge?.source) || !nodeIds.has(rawEdge?.target)) continue;
+      const checked = validateScopeAndEvidence(rawEdge, authRoots, nowMs);
+      if (checked.ok) insertOrMergeEdge(graph, rawEdge, checked.projectRoot, checked.evidence, nowMs);
     }
-    const res = applyConflictSupersession(graph, candidateNode, nowMs, halfLifeDays);
-    supersededCount += res.supersededCount;
-    acceptedCount += 1;
-    touchedIds.add(res.mergedInto.id);
-    for (const sid of res.supersededIds) touchedIds.add(sid);
-  }
 
-  const nodeIds = new Set(graph.nodes.map((n) => n.id));
-  for (const rawEdge of Array.isArray(candidateEdges) ? candidateEdges : []) {
-    if (!RELATION_SET.has(rawEdge?.relation) || !nodeIds.has(rawEdge?.source) || !nodeIds.has(rawEdge?.target)) continue;
-    const checked = validateScopeAndEvidence(rawEdge, authRoots, nowMs);
-    if (checked.ok) insertOrMergeEdge(graph, rawEdge, checked.projectRoot, checked.evidence, nowMs);
-  }
+    saveGraphSnapshot(storeDir, graph, nowMs);
+    if (hybridIndex?.upsertDocuments && touchedIds.size > 0) {
+      hybridIndex.upsertDocuments(graph.nodes.filter((n) => touchedIds.has(n.id)));
+    }
 
-  saveGraphSnapshot(storeDir, graph, nowMs);
-  if (hybridIndex?.upsertDocuments && touchedIds.size > 0) {
-    hybridIndex.upsertDocuments(graph.nodes.filter((n) => touchedIds.has(n.id)));
-  }
-
-  const persistedUngrounded = graph.nodes.filter((n) => !hasValidEvidence(n.evidence)).length;
-  return {
-    ok: true, acceptedCount, rejectedUngrounded, rejectedUnauthorized, rejectedSecret, rejectedLowConfidence, supersededCount,
-    hallucinationPollutionRate: graph.nodes.length > 0 ? Number((persistedUngrounded / graph.nodes.length).toFixed(4)) : 0,
-    conflictSupersessionAccuracy: measureConflictAccuracy(graph, nowMs, halfLifeDays),
-    totalNodes: graph.nodes.length, activeNodes: graph.nodes.filter((n) => n.status === "active").length, totalEdges: graph.edges.length,
-    rejections
-  };
+    const persistedUngrounded = graph.nodes.filter((n) => !hasValidEvidence(n.evidence)).length;
+    return {
+      ok: true, acceptedCount, rejectedUngrounded, rejectedUnauthorized, rejectedSecret, rejectedLowConfidence, supersededCount,
+      hallucinationPollutionRate: graph.nodes.length > 0 ? Number((persistedUngrounded / graph.nodes.length).toFixed(4)) : 0,
+      conflictSupersessionAccuracy: measureConflictAccuracy(graph, nowMs, halfLifeDays),
+      totalNodes: graph.nodes.length, activeNodes: graph.nodes.filter((n) => n.status === "active").length, totalEdges: graph.edges.length,
+      rejections
+    };
+  });
 }
 
 /** 纯只读获取授权范围内的跨项目图谱快照（目录不存在时零磁盘副作用）。 */
@@ -434,10 +503,43 @@ export function searchCrossProjectMemory(storeDir, query, opts = {}) {
   const filteredNodes = readRes.nodes.filter((n) => (!categorySet || categorySet.has(n.category)) && n.decayedConfidence >= minConfidence);
   if (!filteredNodes.length) return { ok: true, backend: opts.hybridIndex?.backend ?? (opts.forceJsFallback ? "js-bm25" : "sqlite-fts5"), results: [] };
 
-  const idSet = new Set(filteredNodes.map((n) => n.id));
-  const results = opts.hybridIndex?.search
-    ? opts.hybridIndex.search(query, { ...opts, filter: (entry) => idSet.has(entry.id) })
-    : hybridSearchEntries(filteredNodes, query, opts);
+  const nodeById = new Map(filteredNodes.map((n) => [n.id, n]));
+  let results;
+  if (opts.hybridIndex?.search) {
+    const limit = Math.max(1, Number(opts.limit ?? 10) || 10);
+    const minScore = Number(opts.minScore ?? 0);
+    const lw = Number(opts.lexicalWeight ?? 0.55);
+    const vw = Number(opts.vectorWeight ?? 0.45);
+    const wSum = lw + vw > 0 ? lw + vw : 1;
+    const emptyQuery = !String(query ?? "").trim();
+    const rawHits = opts.hybridIndex.search(query, {
+      ...opts,
+      limit: Math.max(limit, filteredNodes.length),
+      minScore: 0,
+      filter: (entry) => nodeById.has(entry.id)
+    });
+    // 始终投影回经过授权过滤与实时半衰期衰减的节点副本，防止持久化 hybridIndex 泄露已撤权证据或返回过期置信度
+    results = rawHits
+      .map((hit) => {
+        const freshNode = nodeById.get(hit.id);
+        if (!freshNode) return null;
+        const freshConf = clamp01(freshNode.decayedConfidence);
+        const freshScore = emptyQuery
+          ? freshConf
+          : ((lw / wSum) * hit.lexicalScore + (vw / wSum) * hit.vectorScore) * (0.4 + 0.6 * freshConf);
+        return {
+          ...hit,
+          entry: freshNode,
+          confidence: Number(freshConf.toFixed(6)),
+          score: Number(freshScore.toFixed(6))
+        };
+      })
+      .filter((hit) => hit && hit.score >= minScore)
+      .sort((a, b) => b.score - a.score || b.lexicalScore - a.lexicalScore || b.vectorScore - a.vectorScore || a.id.localeCompare(b.id))
+      .slice(0, limit);
+  } else {
+    results = hybridSearchEntries(filteredNodes, query, opts);
+  }
   return { ok: true, backend: results[0]?.backend ?? opts.hybridIndex?.backend ?? (opts.forceJsFallback ? "js-bm25" : "sqlite-fts5"), results };
 }
 
@@ -468,41 +570,46 @@ export function forgetSession(storeDir, sessionId, {
 } = {}) {
   const targetSession = String(sessionId ?? "").trim();
   if (!targetSession) return fail("INVALID_ARGUMENT", "sessionId must be a non-empty string.");
-  const snap = loadGraphSnapshot(storeDir);
-  if (!snap.exists) return { ok: true, sessionId: targetSession, removedNodes: [], removedEdges: [], updatedNodes: [] };
+  const preSnap = loadGraphSnapshot(storeDir);
+  if (!preSnap.exists) return { ok: true, sessionId: targetSession, removedNodes: [], removedEdges: [], updatedNodes: [] };
 
-  const nowMs = resolveNowMs(now);
-  const removedNodeSet = new Set();
-  const updatedSet = new Set();
-  for (const node of snap.graph.nodes) {
-    const before = Array.isArray(node.evidence) ? node.evidence : [];
-    const remaining = before.filter((ev) => String(ev?.sessionId ?? "").trim() !== targetSession);
-    if (!remaining.length) removedNodeSet.add(node.id);
-    else if (remaining.length < before.length) {
-      node.evidence = remaining;
-      node.decayedConfidence = computeDecayedConfidence(node, nowMs, { halfLifeDays });
-      node.updatedAt = new Date(nowMs).toISOString();
-      updatedSet.add(node.id);
+  return withGraphWriteLock(storeDir, () => {
+    const snap = loadGraphSnapshot(storeDir);
+    if (!snap.exists) return { ok: true, sessionId: targetSession, removedNodes: [], removedEdges: [], updatedNodes: [] };
+
+    const nowMs = resolveNowMs(now);
+    const removedNodeSet = new Set();
+    const updatedSet = new Set();
+    for (const node of snap.graph.nodes) {
+      const before = Array.isArray(node.evidence) ? node.evidence : [];
+      const remaining = before.filter((ev) => String(ev?.sessionId ?? "").trim() !== targetSession);
+      if (!remaining.length) removedNodeSet.add(node.id);
+      else if (remaining.length < before.length) {
+        node.evidence = remaining;
+        node.decayedConfidence = computeDecayedConfidence(node, nowMs, { halfLifeDays });
+        node.updatedAt = new Date(nowMs).toISOString();
+        updatedSet.add(node.id);
+      }
     }
-  }
 
-  const { removedEdges, updatedNodes: refUpdated } = cascadeRemoveNodeIds(snap.graph, removedNodeSet, nowMs, halfLifeDays, minConfidence);
-  for (const id of refUpdated) updatedSet.add(id);
-  snap.graph.edges = snap.graph.edges.filter((edge) => {
-    const before = Array.isArray(edge.evidence) ? edge.evidence : [];
-    const remaining = before.filter((ev) => String(ev?.sessionId ?? "").trim() !== targetSession);
-    if (!remaining.length) { removedEdges.push(edge.id); return false; }
-    if (remaining.length < before.length) { edge.evidence = remaining; edge.updatedAt = new Date(nowMs).toISOString(); }
-    return true;
+    const { removedEdges, updatedNodes: refUpdated } = cascadeRemoveNodeIds(snap.graph, removedNodeSet, nowMs, halfLifeDays, minConfidence);
+    for (const id of refUpdated) updatedSet.add(id);
+    snap.graph.edges = snap.graph.edges.filter((edge) => {
+      const before = Array.isArray(edge.evidence) ? edge.evidence : [];
+      const remaining = before.filter((ev) => String(ev?.sessionId ?? "").trim() !== targetSession);
+      if (!remaining.length) { removedEdges.push(edge.id); return false; }
+      if (remaining.length < before.length) { edge.evidence = remaining; edge.updatedAt = new Date(nowMs).toISOString(); }
+      return true;
+    });
+
+    const removedNodes = [...removedNodeSet];
+    const updatedNodes = [...updatedSet].filter((id) => !removedNodeSet.has(id));
+    if (removedNodes.length || removedEdges.length || updatedNodes.length) saveGraphSnapshot(storeDir, snap.graph, nowMs);
+    const activeIdx = index ?? hybridIndex;
+    if (activeIdx?.removeByDocIds && removedNodes.length) activeIdx.removeByDocIds(removedNodes);
+    if (activeIdx?.upsertDocuments && updatedNodes.length) activeIdx.upsertDocuments(snap.graph.nodes.filter((n) => updatedNodes.includes(n.id)));
+    return { ok: true, sessionId: targetSession, removedNodes, removedEdges, updatedNodes };
   });
-
-  const removedNodes = [...removedNodeSet];
-  const updatedNodes = [...updatedSet].filter((id) => !removedNodeSet.has(id));
-  if (removedNodes.length || removedEdges.length || updatedNodes.length) saveGraphSnapshot(storeDir, snap.graph, nowMs);
-  const activeIdx = index ?? hybridIndex;
-  if (activeIdx?.removeByDocIds && removedNodes.length) activeIdx.removeByDocIds(removedNodes);
-  if (activeIdx?.upsertDocuments && updatedNodes.length) activeIdx.upsertDocuments(snap.graph.nodes.filter((n) => updatedNodes.includes(n.id)));
-  return { ok: true, sessionId: targetSession, removedNodes, removedEdges, updatedNodes };
 }
 
 /** 一键删除目标知识实体并级联清理以其为端点的边、孤儿引用及检索索引。 */
@@ -511,14 +618,23 @@ export function forgetEntity(storeDir, entityId, {
 } = {}) {
   const targetId = String(entityId ?? "").trim();
   if (!targetId) return fail("INVALID_ARGUMENT", "entityId must be a non-empty string.");
-  const snap = loadGraphSnapshot(storeDir);
-  if (!snap.exists || !snap.graph.nodes.some((n) => n.id === targetId)) {
+  const preSnap = loadGraphSnapshot(storeDir);
+  if (!preSnap.exists || !preSnap.graph.nodes.some((n) => n.id === targetId)) {
     return { ok: true, entityId: targetId, removedNodes: [], removedEdges: [], updatedNodes: [] };
   }
-  const nowMs = resolveNowMs(now);
-  const { removedEdges, updatedNodes } = cascadeRemoveNodeIds(snap.graph, new Set([targetId]), nowMs, halfLifeDays, minConfidence);
-  saveGraphSnapshot(storeDir, snap.graph, nowMs);
-  const activeIdx = index ?? hybridIndex;
-  if (activeIdx?.removeByDocIds) activeIdx.removeByDocIds([targetId]);
-  return { ok: true, entityId: targetId, removedNodes: [targetId], removedEdges, updatedNodes };
+  return withGraphWriteLock(storeDir, () => {
+    const snap = loadGraphSnapshot(storeDir);
+    if (!snap.exists || !snap.graph.nodes.some((n) => n.id === targetId)) {
+      return { ok: true, entityId: targetId, removedNodes: [], removedEdges: [], updatedNodes: [] };
+    }
+    const nowMs = resolveNowMs(now);
+    const { removedEdges, updatedNodes } = cascadeRemoveNodeIds(snap.graph, new Set([targetId]), nowMs, halfLifeDays, minConfidence);
+    saveGraphSnapshot(storeDir, snap.graph, nowMs);
+    const activeIdx = index ?? hybridIndex;
+    if (activeIdx?.removeByDocIds) activeIdx.removeByDocIds([targetId]);
+    if (activeIdx?.upsertDocuments && updatedNodes.length) {
+      activeIdx.upsertDocuments(snap.graph.nodes.filter((n) => updatedNodes.includes(n.id)));
+    }
+    return { ok: true, entityId: targetId, removedNodes: [targetId], removedEdges, updatedNodes };
+  });
 }

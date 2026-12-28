@@ -12,11 +12,20 @@ import equaxisGoalState from "../.pi/extensions/goal-state.ts";
 import equaxisTaskTodos from "../.pi/extensions/task-todos.ts";
 import {
   DEFAULT_IMAGE_TOTAL_BASE64_BYTES,
+  clipLongLines,
   estimateMessagesPayloadBytes,
+  inspectImageBlock,
   projectMultimodalContext,
   truncateToolCallArguments
 } from "../src/context-hygiene-media.mjs";
-import { buildWorkingStateCapsule } from "../src/context-hygiene-state.mjs";
+import {
+  buildWorkingStateCapsule,
+  changeHygieneState,
+  computeBranchTurnOffset,
+  foldDiscarded,
+  restoreHygieneState,
+  stateType
+} from "../src/context-hygiene-state.mjs";
 import { BLIND_REVIEW, lockedCheck } from "../src/double-blind.mjs";
 import { resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 import { createGoalStore } from "../src/goal-state.mjs";
@@ -681,4 +690,441 @@ test("buildWorkingStateCapsule truncates multibyte CJK and emoji text strictly b
   assert.match(inner, /\[capsule truncated to budget\]$/);
   // 确保不含孤立 UTF-16 高/低代理项
   assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(inner), false);
+});
+
+test("Real Pi 1.8.0 AgentSession.compact clamps thinkingLevel=max/xhigh during summarization and restores on success, failure, abort, and cancel", async (t) => {
+  const {
+    SessionManager,
+    SettingsManager,
+    createAgentSessionFromServices,
+    createAgentSessionServices
+  } = await import("@earendil-works/pi-coding-agent");
+
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const ws = mkTempDir(t, "eq-compact-thinking-");
+  const agentDir = path.join(ws, ".agent");
+
+  const createSessionWithModel = async (model, extraExtPaths = []) => {
+    const sm = SettingsManager.inMemory(
+      { quietStartup: true, compaction: { enabled: true, keepRecentTokens: 100, reserveTokens: 1000 } },
+      { projectTrusted: false }
+    );
+    const services = await createAgentSessionServices({
+      cwd: ws,
+      agentDir,
+      settingsManager: sm,
+      modelRuntimeSignal: AbortSignal.timeout(5000),
+      resourceLoaderOptions: {
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        additionalExtensionPaths: [
+          path.join(repoRoot, ".pi", "extensions", "context-hygiene.ts"),
+          ...extraExtPaths
+        ]
+      }
+    });
+    const sessMgr = SessionManager.inMemory(ws);
+    const { session } = await createAgentSessionFromServices({ services, sessionManager: sessMgr });
+    await session.bindExtensions({ mode: "rpc" });
+    session.agent.state.model = model;
+    for (let i = 0; i < 6; i += 1) {
+      sessMgr.appendMessage({ role: "user", content: [{ type: "text", text: `Turn ${i}: ` + "x".repeat(400) }], timestamp: Date.now() + i * 2 });
+      sessMgr.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: `Reply ${i}: ` + "y".repeat(400) }],
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "stop",
+        timestamp: Date.now() + i * 2 + 1
+      });
+    }
+    return { session, services, sessMgr };
+  };
+
+  const solModel = {
+    id: "gpt-5.6-sol",
+    name: "GPT-5.6 Sol",
+    api: "openai-responses",
+    provider: "openai-inprior",
+    baseUrl: "http://127.0.0.1:1",
+    reasoning: true,
+    input: ["text", "image"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 272000,
+    maxTokens: 128000,
+    thinkingLevelMap: { xhigh: "xhigh", max: "max" }
+  };
+
+  // 1) Success path: max -> clamped to medium during summarization -> restored to max
+  {
+    const { session, services } = await createSessionWithModel(solModel);
+    try {
+      session.setThinkingLevel("max");
+      assert.equal(session.thinkingLevel, "max");
+      const seenReasoning = [];
+      session.agent.streamFunction = async (_model, _context, options) => {
+        seenReasoning.push(options?.reasoning);
+        return {
+          result: async () => ({
+            role: "assistant",
+            content: [{ type: "text", text: "## Goal\nTest\n## Constraints & Preferences\n- (none)\n## Progress\n### Done\n- [x] ok\n### In Progress\n- [ ] none\n### Blocked\n- none\n## Key Decisions\n- none\n## Next Steps\n1. done\n## Critical Context\n- none" }],
+            api: solModel.api,
+            provider: solModel.provider,
+            model: solModel.id,
+            usage: { input: 50, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "stop",
+            timestamp: Date.now()
+          })
+        };
+      };
+      await session.compact("test success");
+      assert.ok(seenReasoning.length >= 1);
+      assert.ok(seenReasoning.every((r) => r === "medium"), `expected compaction reasoning="medium", got ${JSON.stringify(seenReasoning)}`);
+      assert.equal(session.thinkingLevel, "max", "thinkingLevel must be restored to max after compaction completes");
+    } finally {
+      await session.dispose();
+      await services.modelRuntime.dispose?.();
+    }
+  }
+
+  // 2) Failure & Abort paths: error or abortCompaction must restore thinkingLevel=max
+  {
+    const { session, services } = await createSessionWithModel(solModel);
+    try {
+      session.setThinkingLevel("max");
+      session.agent.streamFunction = async () => ({
+        result: async () => ({
+          role: "assistant",
+          content: [],
+          api: solModel.api,
+          provider: solModel.provider,
+          model: solModel.id,
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          stopReason: "error",
+          errorMessage: "upstream gateway 502",
+          timestamp: Date.now()
+        })
+      });
+      await assert.rejects(() => session.compact("test error"), /502|failed/i);
+      assert.equal(session.thinkingLevel, "max", "thinkingLevel must be restored after compaction error");
+
+      session.setThinkingLevel("xhigh");
+      session.agent.streamFunction = async (_m, _c, opts) => ({
+        result: () => new Promise((_resolve, reject) => {
+          const onAbort = () => reject(new Error("aborted"));
+          if (opts?.signal?.aborted) onAbort();
+          else opts?.signal?.addEventListener("abort", onAbort, { once: true });
+        })
+      });
+      const p = session.compact("test abort");
+      setTimeout(() => session.abortCompaction(), 25);
+      await assert.rejects(() => p, /abort|cancel/i);
+      assert.equal(session.thinkingLevel, "xhigh", "thinkingLevel must be restored after compaction abort");
+    } finally {
+      await session.dispose();
+      await services.modelRuntime.dispose?.();
+    }
+  }
+
+  // 2b) Extension cancel path: a later session_before_compact returning { cancel: true } must also restore thinkingLevel=max
+  {
+    const cancelExtPath = path.join(ws, "cancel-compact-ext.ts");
+    fs.writeFileSync(
+      cancelExtPath,
+      'export default function(pi: any) { pi.on("session_before_compact", () => ({ cancel: true })); }\n',
+      "utf8"
+    );
+    const { session, services } = await createSessionWithModel(solModel, [cancelExtPath]);
+    try {
+      session.setThinkingLevel("max");
+      await assert.rejects(() => session.compact("test cancel"), /cancel/i);
+      assert.equal(session.thinkingLevel, "max", "thinkingLevel must be restored when a later extension cancels compaction");
+    } finally {
+      await session.dispose();
+      await services.modelRuntime.dispose?.();
+    }
+  }
+
+  // 3) Model with medium: null must clamp max -> low (not stay on max)
+  {
+    const noMediumModel = {
+      ...solModel,
+      id: "custom-no-medium",
+      thinkingLevelMap: { off: null, minimal: null, low: "low", medium: null, high: "high", max: "max" }
+    };
+    const { session, services } = await createSessionWithModel(noMediumModel);
+    try {
+      session.setThinkingLevel("max");
+      const seenReasoning = [];
+      session.agent.streamFunction = async (_model, _context, options) => {
+        seenReasoning.push(options?.reasoning);
+        return {
+          result: async () => ({
+            role: "assistant",
+            content: [{ type: "text", text: "## Goal\nOK" }],
+            api: noMediumModel.api,
+            provider: noMediumModel.provider,
+            model: noMediumModel.id,
+            usage: { input: 20, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 40, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "stop",
+            timestamp: Date.now()
+          })
+        };
+      };
+      await session.compact("test no medium");
+      assert.ok(seenReasoning.every((r) => r === "low"), `expected reasoning="low" when medium=null, got ${JSON.stringify(seenReasoning)}`);
+      assert.equal(session.thinkingLevel, "max");
+    } finally {
+      await session.dispose();
+      await services.modelRuntime.dispose?.();
+    }
+  }
+});
+
+test("Redline #15 & boundaries: user/custom images pruned in compaction, user image bytes budgeted in context, truncateToolCallArguments strictly caps maxChars, and zero lone UTF-16 surrogates", () => {
+  const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+  // 1) Compaction must strip user and custom base64 image blocks (4 MiB gateway limit repro)
+  const userImgPrep = {
+    messagesToSummarize: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "see screenshots" },
+          { type: "image", data: "A".repeat(2_000_000), mimeType: "image/png" },
+          { type: "image_url", image_url: "data:image/jpeg;base64," + "B".repeat(2_000_000) }
+        ]
+      }
+    ],
+    turnPrefixMessages: [
+      {
+        role: "custom",
+        customType: "custom-shot",
+        content: [{ type: "image", data: "C".repeat(500_000), mimeType: "image/webp" }]
+      }
+    ]
+  };
+  const origSnapshot = JSON.stringify(userImgPrep.messagesToSummarize[0]);
+  const pruned = pruneOldCompactionOutputs(userImgPrep, []);
+  assert.equal(pruned.prunedImages, 3, "must prune user and custom image blocks in compaction preparation");
+  assert.equal(userImgPrep.messagesToSummarize[0].content.some((b) => b.type === "image" || b.type === "image_url"), false);
+  assert.equal(userImgPrep.turnPrefixMessages[0].content.some((b) => b.type === "image"), false);
+  assert.ok(estimateMessagesPayloadBytes(userImgPrep.messagesToSummarize) < 10_000);
+  assert.equal(origSnapshot.length > 4_000_000, true);
+
+  // inspectImageBlock handles shorthand string image_url
+  const strImgInfo = inspectImageBlock({ type: "image_url", image_url: "data:image/png;base64,ABCDEFGH" });
+  assert.deepEqual(strImgInfo, { mimeType: "image/png", base64Bytes: 8 });
+
+  // 2) projectMultimodalContext counts user image bytes toward total 2.2 MiB budget when deciding toolResult image eviction
+  const nearLimitMsgs = [
+    { role: "user", content: [{ type: "text", text: "compare with screenshot" }, { type: "image", data: "U".repeat(2_000_000), mimeType: "image/png" }] },
+    ...makeReadImagePair("t-img-1", "out/rendered.png", 1_800_000, "image/png")
+  ];
+  const proj = projectMultimodalContext(nearLimitMsgs);
+  assert.equal(proj.evictedCount, 1, "toolResult 1.8 MiB image must be evicted when combined with 2.0 MiB user image exceeds 2.2 MiB budget");
+  assert.equal(proj.messages[0].content[1].type, "image", "user image remains intact");
+  assert.equal(proj.messages[2].content[1].type, "text");
+  assert.match(proj.messages[2].content[1].text, /reason=budget_exceeded/);
+
+  // 3) truncateToolCallArguments strictly respects maxChars even for giant paths/files/expectedHashes/deep nesting
+  const giantPaths = truncateToolCallArguments(
+    "multi_edit",
+    { paths: ["a".repeat(50_000)], files: [{ path: "b".repeat(50_000), edits: [{ oldText: "x", newText: "y" }] }] },
+    4000
+  );
+  assert.ok(giantPaths && giantPaths.truncated);
+  assert.ok(JSON.stringify(giantPaths.arguments).length <= 4000, `expected <= 4000 chars, got ${giantPaths.finalChars}`);
+
+  const manyFiles = truncateToolCallArguments(
+    "multi_edit",
+    { files: Array.from({ length: 300 }, (_, i) => ({ path: `src/module_${i}/component_${i}.ts`, edits: [{ oldText: "a", newText: "b" }] })) },
+    4000
+  );
+  assert.ok(manyFiles && manyFiles.truncated);
+  assert.ok(JSON.stringify(manyFiles.arguments).length <= 4000, `expected <= 4000 chars for 300 files, got ${manyFiles.finalChars}`);
+
+  const deepNested = truncateToolCallArguments(
+    "custom",
+    { l1: { l2: { l3: { l4: { l5: "z".repeat(20_000) } } } } },
+    1200
+  );
+  assert.ok(deepNested && deepNested.truncated);
+  assert.ok(JSON.stringify(deepNested.arguments).length <= 1200, `expected <= 1200 chars for deep object, got ${deepNested.finalChars}`);
+
+  // 4) Zero lone UTF-16 surrogates from clipLongLines and truncateToolCallArguments
+  const clipped = clipLongLines(["a".repeat(511) + "🚀" + "z".repeat(20)], 512)[0];
+  assert.equal(LONE_SURROGATE_RE.test(clipped), false, "clipLongLines must never emit lone UTF-16 surrogates");
+
+  const truncatedStr = truncateToolCallArguments(
+    "bash",
+    "a".repeat(549) + "🚀" + "b".repeat(5000) + "🚀" + "c".repeat(299),
+    1000
+  );
+  assert.equal(LONE_SURROGATE_RE.test(String(truncatedStr.arguments)), false, "truncateHeadTailText must never emit lone UTF-16 surrogates");
+
+  // Heavy JSON-escaping string (every quote doubles in JSON) must still respect maxChars
+  const escapedStr = truncateToolCallArguments("bash", '"'.repeat(5000), 200);
+  assert.ok(escapedStr && escapedStr.truncated);
+  assert.ok(JSON.stringify(escapedStr.arguments).length <= 200, `expected <= 200 escaped JSON chars, got ${escapedStr.finalChars}`);
+
+  // Null-prototype objects with BigInt / circular refs / throwing toJSON must never crash or underestimate size
+  const nullProtoBigInt = Object.create(null);
+  nullProtoBigInt.pad = "x".repeat(5000);
+  nullProtoBigInt.n = 1n;
+  const truncatedNullProto = truncateToolCallArguments("edit", nullProtoBigInt, 300);
+  assert.ok(truncatedNullProto && truncatedNullProto.truncated);
+  assert.ok(truncatedNullProto.finalChars <= 300, `expected <= 300 chars for null-proto BigInt, got ${truncatedNullProto.finalChars}`);
+  assert.ok(
+    estimateMessagesPayloadBytes([{ role: "assistant", content: [{ type: "toolCall", name: "edit", arguments: nullProtoBigInt }] }]) >= 5000,
+    "estimateMessagesPayloadBytes must not crash or underestimate null-proto BigInt payloads"
+  );
+
+  const nullProtoCyclic = Object.create(null);
+  nullProtoCyclic.self = nullProtoCyclic;
+  nullProtoCyclic.pad = "y".repeat(5000);
+  const truncatedCyclic = truncateToolCallArguments("edit", nullProtoCyclic, 300);
+  assert.ok(truncatedCyclic && truncatedCyclic.truncated);
+  assert.ok(truncatedCyclic.finalChars <= 300, `expected <= 300 chars for null-proto cyclic, got ${truncatedCyclic.finalChars}`);
+  assert.ok(
+    estimateMessagesPayloadBytes([{ role: "assistant", content: [{ type: "toolCall", name: "edit", arguments: nullProtoCyclic }] }]) >= 5000,
+    "estimateMessagesPayloadBytes must not crash or underestimate null-proto cyclic payloads"
+  );
+
+  const throwingNullProto = Object.create(null);
+  Object.defineProperty(throwingNullProto, "toJSON", { value() { throw new Error("boom"); } });
+  assert.doesNotThrow(() =>
+    estimateMessagesPayloadBytes([{ role: "assistant", content: [{ type: "toolCall", name: "edit", arguments: throwingNullProto }] }])
+  );
+});
+
+test("Compaction ordering, split-turn offset/attachment, failed-compaction isolation, resume recite, stale budget reset, and spill I/O fallback", async (t) => {
+  const cwd = mkTempDir(t, "eq-compact-integrity-");
+
+  // 1) Split-turn computeBranchTurnOffset falls back to turnPrefixMessages when messagesToSummarize is empty
+  const u1 = { role: "user", content: [{ type: "text", text: "turn 1" }], timestamp: 100 };
+  const u2 = { role: "user", content: [{ type: "text", text: "turn 2" }], timestamp: 200 };
+  const a2 = { role: "assistant", content: [{ type: "text", text: "dead end" }], timestamp: 201 };
+  const branchEntries = [
+    { id: "e1", type: "message", message: u1 },
+    { id: "e2", type: "message", message: u2 },
+    { id: "e3", type: "message", message: a2 }
+  ];
+  const splitOffset = computeBranchTurnOffset(branchEntries, [], [u2, a2]);
+  assert.equal(splitOffset, 1, "split-turn offset must count prior user turns before turnPrefixMessages[0]");
+  let hygieneState = changeHygieneState(restoreHygieneState([]), {
+    action: "discard",
+    label: "dead",
+    conclusion: "skip approach B",
+    turnRange: [2, 2]
+  });
+  const splitPrep = { isSplitTurn: true, messagesToSummarize: [], turnPrefixMessages: [u2, a2] };
+  assert.equal(foldDiscarded(splitPrep, hygieneState, { turnOffset: splitOffset }), 1);
+
+  // 2) session_before_compact extracts all 35 multi_edit files into fileOps.edited BEFORE truncating toolCall args,
+  //    attaches capsule/directives to turnPrefixMessages on empty-history split-turn, and does not corrupt lastCapsuleContent on failure
+  const { pi, tools, entries, emit } = createFakePi();
+  let compactCalls = 0;
+  const ctx = {
+    cwd,
+    hasUI: false,
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+    getContextUsage: () => ({ percent: 20, tokens: 20_000, contextWindow: 100_000 }),
+    compact: (opts) => { compactCalls += 1; opts?.onComplete?.({ summary: "ok" }); },
+    sessionManager: { getSessionId: () => "sess-integrity", getBranch: () => entries },
+    ui: { setStatus() {}, notify() {} }
+  };
+  contextHygieneExtension(pi, { maxProjectedPayloadBytes: 2048, safeCompactCooldownMs: 0 });
+  await emit("session_start", { reason: "new" }, ctx);
+  await tools.get("context_pin").execute("pin1", { action: "add", text: "Preserve API contract", priority: "critical" }, undefined, undefined, ctx);
+
+  const manyFilesPrep = {
+    isSplitTurn: true,
+    messagesToSummarize: [],
+    turnPrefixMessages: [
+      { role: "user", content: [{ type: "text", text: "batch edit" }] },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "me-35",
+            name: "multi_edit",
+            arguments: {
+              files: Array.from({ length: 35 }, (_, i) => ({
+                path: `src/file_${String(i + 1).padStart(2, "0")}.ts`,
+                edits: [{ oldText: "A".repeat(400), newText: "B".repeat(400) }]
+              }))
+            }
+          }
+        ]
+      }
+    ],
+    fileOps: { read: new Set(), written: new Set(), edited: new Set() }
+  };
+
+  await emit("session_before_compact", { preparation: manyFilesPrep, branchEntries: [] }, ctx);
+  assert.equal(manyFilesPrep.fileOps.edited.has("src/file_35.ts"), true, "all 35 multi_edit files must be captured in fileOps.edited before argument truncation");
+  assert.equal(manyFilesPrep.messagesToSummarize.length, 0, "empty-history split-turn must not populate messagesToSummarize and trigger extra LLM call");
+  assert.ok(
+    manyFilesPrep.turnPrefixMessages.some((m) => m?.customType === "equaxis-working-state-capsule"),
+    "capsule must attach to turnPrefixMessages on empty-history split-turn"
+  );
+
+  // If compaction fails (session_compact_failed), capsule must NOT be promoted into recite state
+  await emit("session_compact_failed", { reason: "manual", aborted: false, errorMessage: "network error" }, ctx);
+  const afterFail = await emit("context", { messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }] }, ctx);
+  assert.equal(afterFail, undefined, "failed compaction must not arm mid-turn recite");
+
+  // 3) Resume / session_tree immediately after a compaction entry must re-arm recite so pinned context is not lost
+  entries.push({ type: "compaction", id: "cmp-1", summary: "compacted summary" });
+  await emit("session_tree", {}, ctx);
+  const resumedStart = await emit("before_agent_start", { messageType: "user", prompt: "continue" }, ctx);
+  assert.equal(resumedStart?.message?.customType, "equaxis-compaction-directives");
+  assert.match(resumedStart.message.content, /Preserve API contract/);
+
+  // 4) Stale pendingSafeCompact must clear when payload drops back below budget
+  await emit("context", { messages: [{ role: "user", content: [{ type: "text", text: "M".repeat(3000) }] }] }, ctx);
+  await emit("context", { messages: [{ role: "user", content: [{ type: "text", text: "small" }] }] }, ctx);
+  await emit("agent_settled", { aborted: false }, ctx);
+  assert.equal(compactCalls, 0, "stale pendingSafeCompact must clear once projected bytes drop under budget");
+
+  // 5) Disk spill write failure (e.g. unwritable path containing $& / $' / $$) must degrade cleanly without
+  //    JS String.replace dollar-pattern expansion or clobbering matching text inside headLines
+  const prevHome = process.env.EQUAXIS_HOME;
+  const blockedHome = path.join(cwd, "blocked-$&-$'-$$-home-file");
+  fs.writeFileSync(blockedHome, "cannot-mkdir", "utf8");
+  process.env.EQUAXIS_HOME = blockedHome;
+  try {
+    const decoyHead = "完整原文已转储至:\n完整路径: /decoy/head.log\n相对路径: decoy.log\n[提示：head-decoy]";
+    const bigLines = [decoyHead, ...Array.from({ length: 400 }, (_, i) => `LINE_${i + 1}_${"Z".repeat(120)}`)].join("\n");
+    const spillRes = await emit(
+      "tool_result",
+      {
+        toolCallId: "spill-io-fail",
+        toolName: "bash",
+        content: [{ type: "text", text: bigLines }],
+        isError: false
+      },
+      ctx
+    );
+    const fallbackText = spillRes?.content?.[0]?.text ?? "";
+    assert.ok(fallbackText, "must still return bounded preview when disk spill fails");
+    assert.ok(fallbackText.length < bigLines.length * 0.5, "fallback preview must remain bounded");
+    assert.equal(spillRes.details?.spilledOutputPath, undefined, "must not claim spilledOutputPath when write failed");
+    const hygieneNoticeLine = fallbackText.split("\n").find((l) => l.includes("[context-hygiene] 工具输出超限"));
+    assert.ok(hygieneNoticeLine, "must contain context-hygiene overflow notice");
+    assert.match(hygieneNoticeLine, /完整原文转储失败/);
+    assert.equal(hygieneNoticeLine.includes("完整原文已转储至"), false, "must not expand $& and splice spilled path notice back in");
+    assert.equal(hygieneNoticeLine.includes("$&"), true, "must preserve literal $& from error path verbatim");
+    assert.equal(fallbackText.includes("完整路径: /decoy/head.log"), true, "headLines content must not be rewritten by notice fallback");
+  } finally {
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+  }
 });

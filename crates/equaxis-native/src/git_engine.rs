@@ -191,6 +191,10 @@ fn build_git_command(cwd: &Path, args: &[&str]) -> Command {
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("LC_ALL", "C");
     cmd.arg("-c").arg("core.quotepath=false");
+    #[cfg(windows)]
+    {
+        cmd.arg("-c").arg("core.longpaths=true");
+    }
     cmd.arg("-c").arg("diff.noprefix=false");
     cmd.arg("-c").arg("diff.mnemonicPrefix=false");
     cmd.arg("-c").arg("diff.relative=false");
@@ -1097,8 +1101,14 @@ pub fn git_worktree_remove(params: GitWorktreeRemoveParams) -> Result<OkResult, 
             let wt_p = Path::new(&wt.path);
             #[cfg(windows)]
             {
-                wt_p.to_string_lossy()
-                    .eq_ignore_ascii_case(&req_norm.to_string_lossy())
+                let norm = |p: &Path| {
+                    let mut s = p.to_string_lossy().replace('/', r"\").to_ascii_lowercase();
+                    while s.len() > 3 && s.ends_with('\\') {
+                        s.pop();
+                    }
+                    s
+                };
+                norm(wt_p) == norm(&req_norm)
             }
             #[cfg(not(windows))]
             {
@@ -2956,6 +2966,47 @@ index 1111111..2222222
         assert_eq!(
             fs::read_to_string(repo.join("ins.txt")).unwrap(),
             "a\nb\nc\n1\n2\n3\n"
+        );
+    }
+
+    #[test]
+    fn git_worktree_remove_handles_prunable_deleted_directory() {
+        let parent = TempDirGuard::new("equaxis-git-wt-prune");
+        let repo = parent.path.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_git_checked(&repo, &["init", "-b", "main"]).unwrap();
+        run_git_checked(&repo, &["config", "user.email", "test@equaxis.local"]).unwrap();
+        run_git_checked(&repo, &["config", "user.name", "Equaxis Test"]).unwrap();
+        fs::write(repo.join("base.txt"), "seed\n").unwrap();
+        run_git_checked(&repo, &["add", "base.txt"]).unwrap();
+        run_git_checked(&repo, &["commit", "-m", "init"]).unwrap();
+
+        let cwd_str = repo.to_string_lossy().into_owned();
+        let created = git_worktree_create(GitWorktreeCreateParams {
+            cwd: cwd_str.clone(),
+            branch: "feat-prunable".to_string(),
+            dir_name: Some("wt-prunable".to_string()),
+            include_sync: Some(false),
+        })
+        .expect("create worktree");
+
+        // Delete the worktree directory externally so Git marks it prunable (causing forward-slash output on Windows).
+        fs::remove_dir_all(&created.path).expect("remove worktree dir");
+
+        let removed = git_worktree_remove(GitWorktreeRemoveParams {
+            cwd: cwd_str.clone(),
+            worktree_path: created.path.clone(),
+            force: Some(true),
+        })
+        .expect("git_worktree_remove must match and remove prunable worktree");
+        assert!(removed.ok);
+
+        let after = git_worktrees(GitCwdParams { cwd: cwd_str }).expect("list worktrees");
+        assert_eq!(
+            after.len(),
+            1,
+            "only main worktree should remain: {:?}",
+            after
         );
     }
 }

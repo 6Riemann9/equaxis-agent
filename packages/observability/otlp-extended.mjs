@@ -59,11 +59,31 @@ export function resolveExtendedOtlpConfig(config = {}, env = process.env) {
   };
 }
 
-function buildResourceBlock(serviceName, serviceVersion) {
+function enforceExtendedRedactionMode(redactionMode) {
+  const normalized = typeof redactionMode === "string" ? redactionMode.trim().toLowerCase() : "";
+  return normalized === "preview" ? "preview" : "full";
+}
+
+function redactMetricTextField(value, mode, statsOut) {
+  const raw = String(value ?? "");
+  if (!raw) return "";
+  const { value: cleaned, stats } = stripSourceBodyAndRedact(raw, { mode });
+  mergeRedactionStats(statsOut, stats);
+  return String(cleaned ?? "");
+}
+
+function redactServiceMetadata(serviceName, serviceVersion, mode = "full", statsOut = null) {
+  return {
+    serviceName: redactMetricTextField(serviceName, mode, statsOut).trim() || "equaxis-agent",
+    serviceVersion: redactMetricTextField(serviceVersion, mode, statsOut).trim() || "0.4.10"
+  };
+}
+
+function buildResourceBlock(safeServiceName, safeServiceVersion) {
   return {
     attributes: toOtlpAttributes({
-      "service.name": serviceName,
-      "service.version": serviceVersion,
+      "service.name": safeServiceName,
+      "service.version": safeServiceVersion,
       "telemetry.sdk.name": "equaxis-observability",
       "telemetry.sdk.language": "nodejs"
     })
@@ -134,15 +154,17 @@ export function buildOtlpMetricsPayload(
   metricsSnapshotOrSeries = [],
   { serviceName = "equaxis-agent", serviceVersion = "0.4.10", redactionMode = "full", timestampMs = Date.now(), _statsOut = null } = {}
 ) {
-  const mode = redactionMode === "disabled" ? "full" : redactionMode;
+  const mode = enforceExtendedRedactionMode(redactionMode);
   const grouped = new Map();
   for (const item of expandMetricsInput(metricsSnapshotOrSeries, timestampMs)) {
-    const name = String(item.name ?? "").trim();
+    const rawName = String(item.name ?? "").trim();
     const numeric = Number(item.value);
-    if (!name || !Number.isFinite(numeric)) continue;
+    if (!rawName || !Number.isFinite(numeric)) continue;
+    const name = redactMetricTextField(rawName, mode, _statsOut).trim();
+    if (!name) continue;
     const type = item.type === "gauge" ? "gauge" : "sum";
-    const unit = String(item.unit ?? "1");
-    const description = String(item.description ?? "");
+    const unit = redactMetricTextField(item.unit ?? "1", mode, _statsOut) || "1";
+    const description = redactMetricTextField(item.description ?? "", mode, _statsOut);
     const timeMs = item.timeMs ?? item.timestampMs ?? timestampMs;
     const startTimeMs = item.startTimeMs ?? timeMs;
     const { value: safeAttrs, stats } = stripSourceBodyAndRedact(item.attributes ?? {}, { mode });
@@ -179,10 +201,11 @@ export function buildOtlpMetricsPayload(
           sum: { aggregationTemporality: e.aggregationTemporality, isMonotonic: e.isMonotonic, dataPoints: e.dataPoints }
         }
   );
+  const safeSvc = redactServiceMetadata(serviceName, serviceVersion, mode, _statsOut);
   return {
     resourceMetrics: [{
-      resource: buildResourceBlock(serviceName, serviceVersion),
-      scopeMetrics: [{ scope: { name: "equaxis.observability", version: serviceVersion }, metrics }]
+      resource: buildResourceBlock(safeSvc.serviceName, safeSvc.serviceVersion),
+      scopeMetrics: [{ scope: { name: "equaxis.observability", version: safeSvc.serviceVersion }, metrics }]
     }]
   };
 }
@@ -202,7 +225,7 @@ export function buildOtlpAuditLogsPayload(
   auditRecords = [],
   { serviceName = "equaxis-agent", serviceVersion = "0.4.10", redactionMode = "full", _statsOut = null } = {}
 ) {
-  const effectiveMode = redactionMode === "disabled" ? "full" : redactionMode;
+  const effectiveMode = enforceExtendedRedactionMode(redactionMode);
   const logRecords = [];
   for (const raw of Array.isArray(auditRecords) ? auditRecords : []) {
     if (!raw || typeof raw !== "object") continue;
@@ -238,10 +261,11 @@ export function buildOtlpAuditLogsPayload(
       ...(spanId ? { spanId } : {})
     });
   }
+  const safeSvc = redactServiceMetadata(serviceName, serviceVersion, effectiveMode, _statsOut);
   return {
     resourceLogs: [{
-      resource: buildResourceBlock(serviceName, serviceVersion),
-      scopeLogs: [{ scope: { name: "equaxis.observability", version: serviceVersion }, logRecords }]
+      resource: buildResourceBlock(safeSvc.serviceName, safeSvc.serviceVersion),
+      scopeLogs: [{ scope: { name: "equaxis.observability", version: safeSvc.serviceVersion }, logRecords }]
     }]
   };
 }

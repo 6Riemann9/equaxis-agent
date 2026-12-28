@@ -26,20 +26,32 @@ interface MemoryModule {
   forgetEntity(dir:string,id:string,opts:Config):{ok:boolean};
 }
 
+const GRAPH_LOCK_TIMEOUT_MS = 10_000;
+const GRAPH_LOCK_STALE_TTL_MS = 30_000;
+
 const configFile=(ctx:SettingsOpsContext)=>path.join(path.dirname(ctx.settingsFile),"config.json");
 
-async function load(ctx:SettingsOpsContext) {
-  const file=configFile(ctx);
+async function loadModules(ctx:SettingsOpsContext) {
   const [config,memory]=await Promise.all([
     importRepoModule<ConfigModule>("src/equaxis-config.mjs",ctx.repoRoot),
     importRepoModule<MemoryModule>("packages/memory/index.mjs",ctx.repoRoot)
   ]);
+  return {config,memory};
+}
+
+function readState(ctx:SettingsOpsContext,config:ConfigModule,memory:MemoryModule) {
+  const file=configFile(ctx);
   const raw=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,"utf8").replace(/^\uFEFF/,"")):{};
   const validate=()=>config.validateEquaxisConfig(config.mergeConfig(config.DEFAULT_EQUAXIS_CONFIG,
     config.migrateEquaxisConfig(structuredClone(raw),file)),file).memory.crossProject;
   const cfg=validate();
   const dir=memory.resolveCrossProjectMemoryRoot({homeDir:path.dirname(path.dirname(file)),storeDir:cfg.storeDir});
   return {raw,cfg,dir,memory,validate};
+}
+
+async function load(ctx:SettingsOpsContext) {
+  const {config,memory}=await loadModules(ctx);
+  return readState(ctx,config,memory);
 }
 
 function overview({cfg,dir,memory}:Awaited<ReturnType<typeof load>>):CrossProjectOverview {
@@ -96,16 +108,17 @@ export async function updateCrossProjectMemorySettings(ctx:SettingsOpsContext,ch
     atomicWriteJsonFile(file,raw);
     ctx.agentBridge.invalidateIdleRuntimes?.();
     return getCrossProjectMemoryOverview(ctx);
-  });
+  },GRAPH_LOCK_TIMEOUT_MS,{staleTtlMs:GRAPH_LOCK_STALE_TTL_MS});
 }
 
 export async function forgetCrossProjectMemoryEntity(ctx:SettingsOpsContext,id:string) {
-  const {dir}=await load(ctx);
+  const {config,memory}=await loadModules(ctx);
+  const {dir}=readState(ctx,config,memory);
   return withFileLease(path.join(dir,".graph.lock"),async()=>{
-    const state=await load(ctx);
+    const state=readState(ctx,config,memory);
     if(dir!==state.dir || !overview(state).entries.some(n=>n.id===id))throw new Error("Unknown or unauthorized entry");
     if(!state.memory.forgetEntity(dir,id,state.cfg).ok)throw new Error("Unable to forget entry");
     ctx.agentBridge.invalidateIdleRuntimes?.();
     return overview(state);
-  });
+  },GRAPH_LOCK_TIMEOUT_MS,{staleTtlMs:GRAPH_LOCK_STALE_TTL_MS});
 }

@@ -4,10 +4,17 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
-// 按异步执行上下文隔离的可重入锁集合：
+// 按异步执行上下文隔离的可重入锁集合（通过进程全局 Symbol 共享单例，避免 esbuild 打包副本与原生 ESM 模块各自持有独立 ALS 导致嵌套自死锁）：
 // - 同一 async/sync 调用链内部嵌套调用 withFileLease / withFileLeaseSync 可安全重入防自死锁；
 // - 同进程两个独立并发异步任务拥有各自独立的 ALS 上下文，严格互斥排队，绝不互相击穿。
-const LEASE_CONTEXT = new AsyncLocalStorage();
+const LEASE_CONTEXT_SYMBOL = Symbol.for("equaxis.protocol.fileLeaseContext");
+const existingLeaseContext = globalThis[LEASE_CONTEXT_SYMBOL];
+const LEASE_CONTEXT =
+  existingLeaseContext &&
+  typeof existingLeaseContext.getStore === "function" &&
+  typeof existingLeaseContext.run === "function"
+    ? existingLeaseContext
+    : (globalThis[LEASE_CONTEXT_SYMBOL] = new AsyncLocalStorage());
 
 function normalizeLeaseKey(file) {
   const resolved = path.resolve(String(file));

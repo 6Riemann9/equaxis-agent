@@ -185,9 +185,10 @@ export function projectHooksWritePath(cwd = process.cwd()) {
 /**
  * 解析用户全局 Hooks 配置文件路径（`~/.equaxis/hooks.json`）。
  * @param {string} [homeDir]
+ * @param {NodeJS.ProcessEnv | Record<string, string | undefined>} [env]
  */
-export function globalHooksConfigPath(homeDir = os.homedir()) {
-  return path.join(path.resolve(String(homeDir || os.homedir())), ".equaxis", "hooks.json");
+export function globalHooksConfigPath(homeDir, env = process.env) {
+  return path.join(resolveHooksUserHomeDir(homeDir, env), ".equaxis", "hooks.json");
 }
 
 /**

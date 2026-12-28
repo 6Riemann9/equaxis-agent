@@ -35,14 +35,21 @@ export function autoAnchor(cwd) {
   return git(cwd,["rev-parse","--short","HEAD"],execFileSync)?.trim();
 }
 
+function normalizePathKey(p) {
+  const clean = String(p ?? "").replaceAll("\\", "/");
+  return process.platform === "win32" ? clean.toLowerCase() : clean;
+}
+
 function changedPaths(raw, status = false, repoPrefix = "") {
   if (raw == null) return null;
   const result = new Set();
   const normPrefix = repoPrefix ? `${repoPrefix.replace(/\/+$/, "")}/` : "";
+  const normPrefixKey = normalizePathKey(normPrefix);
   const stripPrefix = (p) => {
     const clean = String(p ?? "").replaceAll("\\", "/");
-    if (normPrefix && clean.startsWith(normPrefix)) return clean.slice(normPrefix.length);
-    return clean;
+    const key = normalizePathKey(clean);
+    if (normPrefixKey && key.startsWith(normPrefixKey)) return key.slice(normPrefixKey.length);
+    return key;
   };
   const names = raw.split("\0");
   for (let i = 0; i < names.length; i += 1) {
@@ -83,10 +90,14 @@ export function detectMemoryDrift(notes, cwd, run = execFileSync) {
     if(!paths)return note;
     let drift;
     const missing=paths.filter(name=>!fs.existsSync(path.resolve(cwd,name)));
-    const changed=paths.filter(name=>dirty?.has(name) || changes.get(sha)?.has(name));
+    const changed=paths.filter(name=>{
+      const key = normalizePathKey(name);
+      return dirty?.has(key) || changes.get(sha)?.has(key);
+    });
     if(missing.length)drift={status:"missing",stale:true,warning:"MISSING: "+missing.join(", ")};
     else if(changed.length)drift={status:"drifted",stale:true,warning:"DRIFTED: "+changed.join(", ")};
     else if(!tracked || !sha)return note;
+    else if(!changes.has(sha))return note;
     else if(!dirty || !changes.get(sha))drift={status:"anchor_unreachable",stale:note.age?.stale??true,warning:"anchor_unreachable @"+sha};
     else drift={status:"verified",stale:false,warning:"verified @"+sha};
     return {...note,drift};

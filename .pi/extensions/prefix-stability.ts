@@ -5,6 +5,22 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { createPrefixTracker, hashPrompt, stablePrefixStats } from "../../src/prefix-stability.mjs";
 
+function sameFsPath(a: string, b: string): boolean {
+  if (!a || !b) return a === b;
+  const pa = path.resolve(a);
+  const pb = path.resolve(b);
+  return process.platform === "win32" ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+}
+
+function safeSliceHead(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  if (end > 0 && text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
 function readState(filePath: string): { sample?: string } | null {
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf8")) as { sample?: string };
@@ -18,15 +34,15 @@ function writeState(filePath: string, state: { sample: string; at: string }): vo
   const tmpPath = `${filePath}.tmp-${process.pid}-${crypto.randomUUID()}`;
   try {
     fs.mkdirSync(dir, { recursive: true });
-    // 使用 PID + UUID 隔离临时文件并在 Windows EPERM/EEXIST 场景执行安全回退替换
+    // 使用 PID + UUID 隔离临时文件并在 Windows EPERM/EEXIST/EBUSY 场景执行安全回退替换
     fs.writeFileSync(tmpPath, JSON.stringify(state), "utf8");
     try {
       fs.renameSync(tmpPath, filePath);
     } catch (err) {
       const code = (err as { code?: string })?.code;
-      if ((code === "EPERM" || code === "EEXIST" || code === "EBUSY") && fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
-        fs.renameSync(tmpPath, filePath);
+      if (code === "EPERM" || code === "EEXIST" || code === "EBUSY") {
+        // 避免先 unlink 再 rename 失败导致状态文件丢失，直接覆盖写入后清理临时文件
+        fs.copyFileSync(tmpPath, filePath);
       } else {
         throw err;
       }
@@ -54,10 +70,10 @@ function buildToolManifestSummary(pi: ExtensionAPI): {
   }
   try {
     const allTools = pi.getAllTools();
-    const activeNames =
-      typeof pi.getActiveTools === "function" ? new Set(pi.getActiveTools()) : null;
+    const rawActive = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : null;
+    const activeNames = Array.isArray(rawActive) ? new Set(rawActive) : null;
     const selected = (
-      activeNames && activeNames.size > 0
+      activeNames !== null
         ? allTools.filter((tool) => activeNames.has(tool.name))
         : allTools
     )
@@ -120,7 +136,7 @@ export default function equaxisPrefixStability(pi: ExtensionAPI): void {
     ctx?: { cwd?: string; sessionManager?: { getSessionId?: () => string } },
     forceSessionSwitch = false
   ): string {
-    if (ctx?.cwd && path.resolve(ctx.cwd) !== services.cwd) {
+    if (ctx?.cwd && !sameFsPath(ctx.cwd, services.cwd)) {
       services.configure(ctx.cwd);
     }
     const stateFile = path.join(services.paths.telemetryRoot, "prefix-stability.json");
@@ -128,11 +144,12 @@ export default function equaxisPrefixStability(pi: ExtensionAPI): void {
       typeof ctx?.sessionManager?.getSessionId === "function"
         ? String(ctx.sessionManager.getSessionId() ?? "")
         : "";
-    if (loadedStateFile !== stateFile) {
+    if (!loadedStateFile || !sameFsPath(loadedStateFile, stateFile)) {
       loadedStateFile = stateFile;
       lastSessionSample = readState(stateFile)?.sample ?? "";
       currentSessionSample = "";
       lastSystemPrompt = "";
+      tracker = createPrefixTracker({ windowSize: 10 });
       activeSessionId = sessionId;
       return stateFile;
     }
@@ -183,7 +200,7 @@ export default function equaxisPrefixStability(pi: ExtensionAPI): void {
       const { header: toolHeader, toolCount, toolManifestSha } = buildToolManifestSummary(pi);
       // 将活跃工具 Schema 摘要前缀与系统提示词组合纳入一致性统计，使工具抖动可被观测捕获
       const measuredPrompt = toolHeader ? `${toolHeader}${currentSystemPrompt}` : currentSystemPrompt;
-      const sampleSlice = measuredPrompt.slice(0, SAMPLE_CHARS);
+      const sampleSlice = safeSliceHead(measuredPrompt, SAMPLE_CHARS);
 
       const crossSession = lastSessionSample
         ? stablePrefixStats(lastSessionSample, sampleSlice)
@@ -213,6 +230,12 @@ export default function equaxisPrefixStability(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async () => {
+    tracker = createPrefixTracker({ windowSize: 10 });
+    loadedStateFile = "";
+    activeSessionId = "";
+    lastSessionSample = "";
+    currentSessionSample = "";
+    lastSystemPrompt = "";
     await services.dispose();
   });
 

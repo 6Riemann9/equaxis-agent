@@ -123,6 +123,46 @@ test("P1-29: withFileLease enforces mutual exclusion across concurrent async tas
   assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).count, 4, "no read-modify-write lost updates");
 });
 
+test("P1-29b: distinct module instances of file-lease share AsyncLocalStorage for nested async->sync reentrancy while preserving concurrent exclusion", async (t) => {
+  const dir = mkTempDir(t, "eq-als-cross-copy-");
+  const lockFile = path.join(dir, ".graph.lock");
+  const leaseUrl = pathToFileURL(path.join(REPO_ROOT, "packages/protocol/file-lease.mjs")).href;
+  const secondCopy = await import(`${leaseUrl}?bundledCopy=1`);
+
+  // 1) 模拟 esbuild 打包副本 (withFileLease) 内部调用原生 ESM 副本 (withFileLeaseSync)：绝不自死锁
+  const t0 = Date.now();
+  const nestedResult = await withFileLease(
+    lockFile,
+    async () => {
+      await delay(10);
+      return secondCopy.withFileLeaseSync(lockFile, () => "cross-copy-reentrant-ok", { timeoutMs: 1000 });
+    },
+    3000
+  );
+  assert.equal(nestedResult, "cross-copy-reentrant-ok");
+  assert.ok(Date.now() - t0 < 1000, "cross-copy nested async->sync lease must reenter immediately");
+
+  // 2) 独立并发异步任务跨越两个模块副本仍必须严格互斥
+  let active = 0;
+  let peak = 0;
+  const runWorker = (leaseFn) =>
+    leaseFn(
+      lockFile,
+      async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        try {
+          await delay(30);
+        } finally {
+          active -= 1;
+        }
+      },
+      3000
+    );
+  await Promise.all([runWorker(withFileLease), runWorker(secondCopy.withFileLease)]);
+  assert.equal(peak, 1, "concurrent async tasks across separate file-lease module instances must remain mutually exclusive");
+});
+
 // ---------------------------------------------------------------------------
 // 3. [P1-9 + P2-10] Memory Dream anchorCommit / 并发保护 / retriever 门限 / 闭合标签
 // ---------------------------------------------------------------------------

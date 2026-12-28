@@ -2134,3 +2134,52 @@ test("Swarm HTTP 控制面同时允许 GET 与 POST 调用 /swarms/worktree/diff
     await manager.stop().catch(() => {});
   }
 });
+
+test("Campaign P1: PiRpcSessionBackend stop() kills full Windows process tree before destroying stdin", { skip: process.platform !== "win32" }, async (t) => {
+  const { createDefaultPiRpcSessionBackend } = await import("../src/hub-daemon/pi-rpc-backend.mjs");
+  const cwd = makeTempDir(t, "equaxis-hub-tree-kill-");
+  const gcPidFile = path.join(cwd, "gc.pid");
+  const fakeCli = path.join(cwd, "fake-cli-tree.mjs");
+  fs.writeFileSync(
+    fakeCli,
+    `
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import readline from "node:readline";
+const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true, detached: true });
+gc.unref();
+fs.writeFileSync(${JSON.stringify(gcPidFile)}, String(gc.pid), "utf8");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} }) + "\\n");
+});
+`.trim(),
+    "utf8"
+  );
+
+  let gcPid = null;
+  const isAlive = (pid) => {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  };
+  const backend = createDefaultPiRpcSessionBackend({ cliPath: fakeCli });
+  t.after(async () => {
+    await backend.stop().catch(() => {});
+    if (gcPid && isAlive(gcPid)) {
+      try { process.kill(gcPid, "SIGKILL"); } catch { /* catch-ok: cleanup fallback */ }
+    }
+  });
+
+  await backend.start({ cwd, sessionId: "hub-tree-kill-s1" });
+  for (let i = 0; i < 40 && !fs.existsSync(gcPidFile); i += 1) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  gcPid = Number(fs.readFileSync(gcPidFile, "utf8").trim());
+  assert.equal(isAlive(gcPid), true, "grandchild should be alive before backend.stop()");
+
+  await backend.stop();
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(isAlive(gcPid), false, "backend.stop() must kill full Windows process tree before closing stdin");
+});

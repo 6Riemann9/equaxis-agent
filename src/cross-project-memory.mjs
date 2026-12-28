@@ -40,7 +40,7 @@ export async function executeCrossProjectCommand(ctx,input) {
     const result=upsertCrossProjectNode(storeDir,{category,title,content,premise,projectRoot,
       evidence:[{projectRoot,sessionId:ctx.sessionId,excerptHash}]},checked);
     return result.ok?{ok:true,id:result.node.id}:result;
-  });
+  },10_000,{staleTtlMs:30_000});
 }
 
 export function recallCrossProject(ctx,query,maxChars) {

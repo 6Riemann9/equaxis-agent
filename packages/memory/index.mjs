@@ -16,7 +16,9 @@ import {
 import {
   BRANCH_LINEAGE_FILE,
   REWIND_QUARANTINE_DIR,
+  clearNoteProvenance,
   computeBranchVisibility,
+  moveNoteProvenance,
   promoteNoteToProject,
   readBranchLineage,
   recordNoteProvenance,
@@ -40,6 +42,7 @@ import { containsSecretText, redactSecretText } from "./secrets.mjs";
 import {
   atomicWriteFile,
   checkMemoryFileByteLimit,
+  checkMemoryTargetSafety,
   countMemoryFiles,
   ensureMemoryLayout,
   executeMemoryCommand,
@@ -493,7 +496,21 @@ export function createFileMemoryPort(options = {}) {
       const nowIso = new Date(getNowMs()).toISOString().slice(0, 10);
 
       const prechecked = assertMemoryPathInside(memoryRoot, targetRel);
-      if (isProtectedMemoryTarget(prechecked.relPath)) {
+      const isForbiddenRememberPath = (rel) => {
+        const lower = String(rel ?? "").replace(/\\/g, "/").toLowerCase();
+        return (
+          isProtectedMemoryTarget(rel) ||
+          lower === "memory.md" ||
+          lower === "transcripts" ||
+          lower.startsWith("transcripts/")
+        );
+      };
+      const preSafety = checkMemoryTargetSafety(memoryRoot, prechecked, { rejectSymlinkLeaf: true });
+      if (
+        !preSafety.ok ||
+        isForbiddenRememberPath(prechecked.relPath) ||
+        isForbiddenRememberPath(preSafety.realRelPath)
+      ) {
         return { ok: false, stored: false, reason: "forbidden_path" };
       }
 
@@ -502,7 +519,6 @@ export function createFileMemoryPort(options = {}) {
         : "";
       const anchorCommit=entry.anchorCommit??entry.anchor_commit;
       const anchors=cleanAnchors({...entry,anchorCommit:anchorCommit==="auto"?autoAnchor(cwd):anchorCommit},cwd);
-      if(containsSecretText(JSON.stringify(anchors)))return {ok:false,stored:false,reason:"secret_detected"};
       const fileText = [
         "---",
         `name: ${JSON.stringify(title)}`,
@@ -517,6 +533,9 @@ export function createFileMemoryPort(options = {}) {
         content,
         ""
       ].join("\n");
+      if (containsSecretText(fileText)) {
+        return { ok: false, stored: false, reason: "secret_detected" };
+      }
 
       const byteLimit = Number(entry.maxFileBytes ?? maxFileBytes);
       const byteCheck = checkMemoryFileByteLimit(fileText, byteLimit);
@@ -526,15 +545,33 @@ export function createFileMemoryPort(options = {}) {
 
       const fileLimit = Number(entry.maxFiles ?? maxFiles);
       const checked = withMemoryWriteLock(memoryRoot, () => {
-        const alreadyExists = fs.existsSync(prechecked.realPath);
-        if (!alreadyExists && isCountedMemoryPath(prechecked.relPath)) {
+        const lockedPre = assertMemoryPathInside(memoryRoot, prechecked.relPath);
+        const lockedPreSafety = checkMemoryTargetSafety(memoryRoot, lockedPre, { rejectSymlinkLeaf: true });
+        if (
+          !lockedPreSafety.ok ||
+          isForbiddenRememberPath(lockedPre.relPath) ||
+          isForbiddenRememberPath(lockedPreSafety.realRelPath)
+        ) {
+          return { forbidden: true };
+        }
+        const alreadyExists = fs.existsSync(lockedPre.realPath);
+        if (!alreadyExists && isCountedMemoryPath(lockedPre.relPath)) {
           if (countMemoryFiles(memoryRoot) >= fileLimit) {
             return { limitExceeded: true };
           }
         }
         ensureMemoryLayout(memoryRoot);
-        const targetChecked = assertMemoryPathInside(memoryRoot, prechecked.relPath);
+        const targetChecked = assertMemoryPathInside(memoryRoot, lockedPre.relPath);
+        const targetSafety = checkMemoryTargetSafety(memoryRoot, targetChecked, { rejectSymlinkLeaf: true });
+        if (
+          !targetSafety.ok ||
+          isForbiddenRememberPath(targetChecked.relPath) ||
+          isForbiddenRememberPath(targetSafety.realRelPath)
+        ) {
+          return { forbidden: true };
+        }
         atomicWriteFile(targetChecked.realPath, fileText);
+        clearNoteProvenance(memoryRoot, targetChecked.relPath);
         const files = scanMemoryFiles(memoryRoot, { maxFiles: Infinity, includeWiki: true, now: getNowMs() });
         const existingIdx = readMemoryIndex(memoryRoot);
         const nextIndex = buildMemoryIndexContent({
@@ -544,6 +581,9 @@ export function createFileMemoryPort(options = {}) {
         atomicWriteFile(path.join(memoryRoot, "MEMORY.md"), nextIndex);
         return targetChecked;
       });
+      if (checked?.forbidden) {
+        return { ok: false, stored: false, reason: "forbidden_path" };
+      }
       if (checked?.limitExceeded) {
         return { ok: false, stored: false, reason: "limit_exceeded" };
       }
@@ -581,19 +621,21 @@ export function createFileMemoryPort(options = {}) {
         maxFileBytes,
         provenance
       });
-      if (
-        res?.ok &&
-        input?.command === "create" &&
-        typeof provenance?.sourceSession === "string" &&
-        provenance.sourceSession.trim() &&
-        /^(?:notes|wiki)\/.+\.md$/i.test(res.relPath)
-      ) {
-        recordNoteProvenance(memoryRoot, res.relPath, {
-          sourceSession: provenance.sourceSession,
-          sourceEntryId: provenance.sourceEntryId ?? "",
-          createdAtMs: getNowMs(),
-          promoted: Boolean(provenance.promoted)
-        });
+      if (res?.ok && input?.command === "create" && /^(?:notes|wiki)\/.+\.md$/i.test(res.relPath)) {
+        if (typeof provenance?.sourceSession === "string" && provenance.sourceSession.trim()) {
+          recordNoteProvenance(memoryRoot, res.relPath, {
+            sourceSession: provenance.sourceSession,
+            sourceEntryId: provenance.sourceEntryId ?? "",
+            createdAtMs: getNowMs(),
+            promoted: Boolean(provenance.promoted)
+          });
+        } else {
+          clearNoteProvenance(memoryRoot, res.relPath);
+        }
+      } else if (res?.ok && input?.command === "delete" && res.relPath) {
+        clearNoteProvenance(memoryRoot, res.relPath);
+      } else if (res?.ok && input?.command === "rename" && res.oldPath && res.newPath) {
+        moveNoteProvenance(memoryRoot, res.oldPath, res.newPath);
       }
       return res;
     },

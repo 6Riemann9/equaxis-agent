@@ -7,7 +7,17 @@ import { isSameOrInside, assertSafePathSegments, resolveSafeRealPath } from "#pr
 import { ensureGitInfoExcludeRules, migrateLegacyPiAgentDirIfNeeded, resolveEquaxisAgentDir } from "#protocol/equaxis-paths";
 import { PERMISSION_MODES, isValidPermissionMode } from "#protocol/permission";
 import { redactSecretText } from "#protocol/secrets";
+import { detectCurrentSandbox } from "#sandbox/probe";
 import { killProcessTree } from "#sandbox/process-tree";
+import {
+  isAutoApproveAllowed,
+  matchStagedStructuredApproval,
+  resolveExtensionApprovalMeta
+} from "../hub-daemon/pi-rpc-backend-helpers.mjs";
+import {
+  isAskUserDialogRequest,
+  parseEquaxisStatusPayload
+} from "../hub-daemon/rpc-helpers.mjs";
 import { createPiRpcClient } from "../pi-adapter/index.mjs";
 
 export const ACP_PROTOCOL_VERSION = 1;
@@ -175,7 +185,7 @@ function extractPiToolText(result) {
   }
 }
 
-async function stopPiRpcProcessSafe(rpc) {
+export async function stopPiRpcProcessSafe(rpc) {
   if (!rpc) return;
   if (rpc.pendingRequests instanceof Map) {
     const entries = [...rpc.pendingRequests.values()];
@@ -192,16 +202,66 @@ async function stopPiRpcProcessSafe(rpc) {
 
   const proc = rpc.process;
   const pid = proc?.pid;
-  await rpc.stop?.().catch(() => {});
+  let exitTimer = null;
+  let onProcExit = null;
+  const exitObserved =
+    proc && typeof proc.once === "function" && proc.exitCode === null && proc.signalCode === null
+      ? new Promise((resolve) => {
+          onProcExit = () => {
+            if (exitTimer) {
+              clearTimeout(exitTimer);
+              exitTimer = null;
+            }
+            resolve(true);
+          };
+          proc.once("exit", onProcExit);
+        })
+      : Promise.resolve(Boolean(proc));
+  try {
+    rpc.stopReadingStdout?.();
+  } catch {
+    // catch-ok: ignore stdout reader cleanup error during ACP shutdown
+  }
+  if (pid) {
+    // Redline #16: 先按 PID 终止整棵进程树，避免父进程先退出导致 Windows taskkill /T 漏杀孙进程
+    await killProcessTree(pid, { signal: "SIGKILL" }).catch(() => {});
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      // taskkill 退出后 libuv 派发 ChildProcess 'exit' 存在短窗口竞态，等待确认退出避免误入 1s rpc.stop()
+      await Promise.race([
+        exitObserved,
+        new Promise((resolve) => {
+          exitTimer = setTimeout(() => {
+            exitTimer = null;
+            resolve(false);
+          }, 250);
+          exitTimer.unref?.();
+        })
+      ]);
+    }
+  }
+  if (exitTimer) {
+    clearTimeout(exitTimer);
+    exitTimer = null;
+  }
+  if (onProcExit && typeof proc?.off === "function") {
+    proc.off("exit", onProcExit);
+  }
+  if (!proc || (proc.exitCode === null && proc.signalCode === null)) {
+    await rpc.stop?.().catch(() => {});
+  }
+  try {
+    rpc.stopReadingStdout = null;
+    rpc.process = null;
+    rpc.pendingRequests?.clear?.();
+  } catch {
+    // catch-ok: custom rpc wrappers may expose read-only fields
+  }
   try {
     proc?.stdin?.destroy?.();
     proc?.stdout?.destroy?.();
     proc?.stderr?.destroy?.();
   } catch {
     // catch-ok: ignore stream destroy race during ACP shutdown
-  }
-  if (pid) {
-    await killProcessTree(pid, { signal: "SIGKILL" }).catch(() => {});
   }
 }
 
@@ -212,6 +272,10 @@ function createDefaultPiRunner(options = {}) {
   const runtimeProfile = options.runtimeProfile;
   const extraCliArgs = Array.isArray(options.cliArgs) ? options.cliArgs : [];
   const logDiag = options.onDiagnostic ?? ((msg) => process.stderr.write(`${msg}\n`));
+  const isSandboxed =
+    typeof options.isSandboxed === "function"
+      ? () => Boolean(options.isSandboxed())
+      : () => detectCurrentSandbox(process.env);
 
   function startAbortDrain(runnerState, timeoutMs = 5_000) {
     if (!runnerState?.rpc) return Promise.resolve({ settled: true, timedOut: false });
@@ -327,6 +391,8 @@ function createDefaultPiRunner(options = {}) {
         let settled = false;
         let promptAccepted = false;
         let lastErrorMessage = null;
+        const stagedStructuredApprovals = [];
+        const activeToolNames = new Map();
         const runnerState = session.runnerState;
         const proc = rpc.process;
 
@@ -374,24 +440,73 @@ function createDefaultPiRunner(options = {}) {
         const unsubscribe = rpc.onEvent((raw) => {
           if (!raw || typeof raw !== "object") return;
           const type = String(raw.type ?? "");
-          if (type === "agent_start" || type === "turn_start" || type === "message_start") {
+          if (type === "agent_start") {
+            stagedStructuredApprovals.length = 0;
+            promptAccepted = true;
+          } else if (type === "turn_start" || type === "message_start") {
             promptAccepted = true;
           }
 
           if (type === "extension_ui_request") {
             const reqId = String(raw.id ?? "");
             const method = String(raw.method ?? "");
-            if (method === "confirm") {
-              const allowAuto = mode === "auto" || mode === "bypass" || mode === "zen";
-              respondExtensionUi(rpc, reqId, allowAuto ? { confirmed: true } : { cancelled: true });
-            } else if (method === "select") {
-              const opts = Array.isArray(raw.options) ? raw.options.map(String) : [];
-              const allowAuto = mode === "auto" || mode === "bypass" || mode === "zen";
-              if (allowAuto && opts.length > 0) {
-                const chosen = opts.find((o) => /^(approve|allow|yes|once)/i.test(o.trim())) ?? opts[0];
-                respondExtensionUi(rpc, reqId, { value: chosen });
-              } else {
+            if (method === "setStatus" && raw.statusKey === "equaxis.event") {
+              const parsed = parseEquaxisStatusPayload(raw.statusKey, raw.statusText);
+              if (parsed.kind === "clear_approvals") {
+                stagedStructuredApprovals.length = 0;
+              } else if (parsed.kind === "approval_resolved") {
+                for (let i = stagedStructuredApprovals.length - 1; i >= 0; i -= 1) {
+                  if (stagedStructuredApprovals[i].approvalId === parsed.resolved.approvalId) {
+                    stagedStructuredApprovals.splice(i, 1);
+                  }
+                }
+              } else if (parsed.kind === "approval") {
+                stagedStructuredApprovals.push(parsed.structured);
+                if (stagedStructuredApprovals.length > 32) stagedStructuredApprovals.shift();
+              }
+              return;
+            }
+            if (method === "confirm" || method === "select") {
+              const rawTitle = String(raw.title ?? "");
+              const rawMessage = String(raw.message ?? "");
+              const hasRunningAskUser = [...activeToolNames.values()].some((n) => n === "ask_user");
+              if (isAskUserDialogRequest(raw, method, hasRunningAskUser)) {
                 respondExtensionUi(rpc, reqId, { cancelled: true });
+                return;
+              }
+              const staged = matchStagedStructuredApproval(
+                stagedStructuredApprovals,
+                raw,
+                reqId,
+                rawTitle,
+                rawMessage
+              );
+              const isWorkspaceTrustDialog =
+                /(?:workspace\s+trust|工作区信任|untrusted\s+workspace|未受信工作区)/i.test(
+                  `${rawTitle}\n${rawMessage}`
+                );
+
+              let allowAuto = false;
+              if (mode === "plan" || mode === "dontAsk") {
+                allowAuto = false;
+              } else if (isWorkspaceTrustDialog) {
+                allowAuto = mode === "zen" || (mode === "bypass" && isSandboxed());
+              } else {
+                // Redline #3: 与 Hub Daemon 保持一致的 fail-closed 审批判定，未知/无标签/中文弹窗默认按 high-risk 归类
+                const meta = resolveExtensionApprovalMeta(staged, rawTitle, rawMessage, reqId);
+                allowAuto = isAutoApproveAllowed(meta, mode, isSandboxed);
+              }
+
+              if (method === "confirm") {
+                respondExtensionUi(rpc, reqId, allowAuto ? { confirmed: true } : { cancelled: true });
+              } else {
+                const opts = Array.isArray(raw.options) ? raw.options.map(String) : [];
+                if (allowAuto && opts.length > 0) {
+                  const chosen = opts.find((o) => /^(approve|allow|yes|once)/i.test(o.trim())) ?? opts[0];
+                  respondExtensionUi(rpc, reqId, { value: chosen });
+                } else {
+                  respondExtensionUi(rpc, reqId, { cancelled: true });
+                }
               }
             } else if (method === "input" || method === "editor") {
               respondExtensionUi(rpc, reqId, { cancelled: true });
@@ -421,6 +536,7 @@ function createDefaultPiRunner(options = {}) {
           if (type === "tool_execution_start") {
             const toolCallId = String(raw.toolCallId ?? `tool_${Date.now()}`);
             const toolName = String(raw.toolName ?? "tool");
+            activeToolNames.set(toolCallId, toolName);
             emit({
               sessionUpdate: "tool_call",
               toolCallId,
@@ -450,6 +566,7 @@ function createDefaultPiRunner(options = {}) {
 
           if (type === "tool_execution_end") {
             const toolCallId = String(raw.toolCallId ?? "");
+            activeToolNames.delete(toolCallId);
             const outputText = extractPiToolText(raw.result);
             emit({
               sessionUpdate: "tool_call_update",

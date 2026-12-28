@@ -1,6 +1,6 @@
 use super::acl::{
-    apply_ace_for_cap_sid, apply_low_mandatory_label, dacl_contains_sid, normalize_win_path_key,
-    AclCleanupGuard,
+    apply_ace_for_cap_sid, apply_low_mandatory_label, canonical_win_path_key,
+    canonicalize_non_reparse_path, dacl_contains_sid, normalize_win_path_key, AclCleanupGuard,
 };
 use super::ffi::{
     DENY_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DENY_WRITE_RIGHTS, FILE_READ_ONLY_RIGHTS,
@@ -183,7 +183,7 @@ pub(super) fn apply_writable_and_protected_acls(
     let protected_keys: HashSet<String> = params
         .protected_paths
         .iter()
-        .map(|p| normalize_win_path_key(Path::new(p)))
+        .map(|p| canonical_win_path_key(Path::new(p)))
         .collect();
 
     let mut allow_roots: Vec<String> = params.writable_paths.clone();
@@ -192,8 +192,19 @@ pub(super) fn apply_writable_and_protected_acls(
     }
     let mut visited_keys = HashSet::new();
     for root_str in &allow_roots {
+        let raw_root = Path::new(root_str);
+        // 先检查重解析点再规范化，确保 8.3 短路径与 `.`/`..` 全部收敛为唯一规范根而不穿透符号链接或 Junction
+        let Ok(root_meta) = fs::symlink_metadata(raw_root) else {
+            continue;
+        };
+        if root_meta.file_type().is_symlink()
+            || (root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            continue;
+        }
+        let canon_root = canonicalize_non_reparse_path(raw_root);
         let targets = collect_writable_targets(
-            Path::new(root_str),
+            &canon_root,
             &protected_keys,
             MAX_ACL_WALK_ENTRIES,
             MAX_ACL_WALK_DEPTH,
@@ -209,7 +220,7 @@ pub(super) fn apply_writable_and_protected_acls(
                 GRANT_ACCESS,
                 FILE_WRITE_RIGHTS_RWX_DELETE,
             ) {
-                if p == Path::new(root_str) {
+                if p == canon_root {
                     return Err(err);
                 }
                 continue;
@@ -217,7 +228,7 @@ pub(super) fn apply_writable_and_protected_acls(
             acl_guard.track(&p);
             match apply_low_mandatory_label(&p) {
                 Ok(true) => acl_guard.track_label(&p),
-                Err(err) if p == Path::new(root_str) && acl_guard.write_root_warning.is_none() => {
+                Err(err) if p == canon_root && acl_guard.write_root_warning.is_none() => {
                     // A failed label keeps the stricter OS policy. Reads remain possible.
                     acl_guard.write_root_warning = Some(format!(
                         "[SANDBOX_WRITE_ROOT] Windows could not label {} for sandbox writes. Use a workspace owned and fully controlled by your account. {}",
@@ -231,8 +242,8 @@ pub(super) fn apply_writable_and_protected_acls(
     }
 
     for protected in &params.protected_paths {
-        let p = Path::new(protected);
-        let Ok(meta) = fs::symlink_metadata(p) else {
+        let raw_p = Path::new(protected);
+        let Ok(meta) = fs::symlink_metadata(raw_p) else {
             continue;
         };
         if meta.file_type().is_symlink()
@@ -240,8 +251,14 @@ pub(super) fn apply_writable_and_protected_acls(
         {
             continue;
         }
-        acl_guard.track(p);
-        apply_ace_for_cap_sid(p, acl_guard.cap_sid(), DENY_ACCESS, FILE_DENY_WRITE_RIGHTS)?;
+        let canon_p = canonicalize_non_reparse_path(raw_p);
+        acl_guard.track(&canon_p);
+        apply_ace_for_cap_sid(
+            &canon_p,
+            acl_guard.cap_sid(),
+            DENY_ACCESS,
+            FILE_DENY_WRITE_RIGHTS,
+        )?;
     }
 
     Ok((protected_keys, visited_keys))
@@ -297,12 +314,21 @@ pub(super) fn apply_appcontainer_readonly_runtime_acls(
         .map(String::as_str)
         .chain(std::iter::once(params.cwd.as_str()))
     {
-        let ro_path = Path::new(ro_str);
-        if is_windows_system_or_root_path(ro_path) || !ro_path.exists() {
+        let raw_ro = Path::new(ro_str);
+        let Ok(ro_meta) = fs::symlink_metadata(raw_ro) else {
+            continue;
+        };
+        if ro_meta.file_type().is_symlink()
+            || (ro_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            continue;
+        }
+        let ro_path = canonicalize_non_reparse_path(raw_ro);
+        if is_windows_system_or_root_path(&ro_path) {
             continue;
         }
         let targets = collect_writable_targets(
-            ro_path,
+            &ro_path,
             protected_keys,
             MAX_ACL_WALK_ENTRIES,
             MAX_ACL_WALK_DEPTH,

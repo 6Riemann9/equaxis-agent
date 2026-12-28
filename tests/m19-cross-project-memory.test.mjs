@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { spawnManaged } from "#sandbox/spawn-managed";
 import {
   CROSS_PROJECT_CATEGORIES,
   CROSS_PROJECT_GRAPH_FILE,
@@ -657,5 +658,241 @@ test("cross-project regression: exact active match precedes stale supersession a
   assert.equal(staleAfter.supersededBy, null);
   assert.equal(disk.edges.length, 0);
   assert.equal(disk.nodes.some((n) => n.id === "discarded-candidate-id"), false);
+});
+
+test("cross-project hardening: hybridIndex revoked-evidence isolation, fresh time decay, forgetEntity index sync, supersession consistency, and concurrent writes", async (t) => {
+  const root = makeTempDir(t, "equaxis-m19-hardening-");
+  const storeDir = path.join(root, "store");
+  const repoA = path.join(root, "repo-a");
+  const repoB = path.join(root, "repo-b");
+  fs.mkdirSync(repoA, { recursive: true });
+  fs.mkdirSync(repoB, { recursive: true });
+
+  const day0 = Date.UTC(2026, 10, 1, 0, 0, 0);
+  const index = createHybridMemoryIndex({ dbPath: path.join(root, "hybrid.sqlite") });
+  try {
+    // 1) Node corroborated by repoA + repoB; later repoB is revoked from authorizedProjects.
+    //    searchCrossProjectMemory with persistent hybridIndex must NOT leak repoB evidence AND must recompute decayedConfidence for day0 + 30d!
+    const up = upsertCrossProjectNode(
+      storeDir,
+      {
+        id: "multi-ev-node",
+        category: "architecture_constraint",
+        topicKey: "cache-isolation",
+        title: "Cache Isolation Policy",
+        content: "Separate cache namespaces per tenant workspace.",
+        projectRoot: repoA,
+        confidence: 0.8,
+        evidence: [
+          { sessionId: "s-a", projectRoot: repoA, excerptHash: "ha", observedAt: new Date(day0).toISOString() },
+          { sessionId: "s-b-secret", projectRoot: repoB, excerptHash: "hb-secret", observedAt: new Date(day0).toISOString() }
+        ]
+      },
+      { authorizedProjects: [repoA, repoB], halfLifeDays: 15, now: day0, hybridIndex: index }
+    );
+    assert.equal(up.ok, true);
+
+    const day30 = day0 + 30 * DAY_MS;
+    const searchAfterRevoke = searchCrossProjectMemory(storeDir, "cache namespaces tenant", {
+      authorizedProjects: [repoA],
+      halfLifeDays: 15,
+      now: day30,
+      hybridIndex: index
+    });
+    assert.equal(searchAfterRevoke.ok, true);
+    assert.equal(searchAfterRevoke.results.length, 1);
+    const hit = searchAfterRevoke.results[0];
+    assert.deepEqual(
+      hit.entry.evidence.map((e) => e.sessionId),
+      ["s-a"],
+      "revoked repoB evidence must be stripped even when searching through persistent hybridIndex"
+    );
+    // At day30 with halfLifeDays=15 (2 half-lives), 0.8 * 0.25 = 0.2 (single authorized source)
+    assert.ok(
+      hit.confidence <= 0.25,
+      `expected fresh decayed confidence ~0.2 at day30, got stale ${hit.confidence}`
+    );
+    assert.ok(hit.entry.decayedConfidence <= 0.25);
+
+    // 2) forgetEntity must upsert restored previously-superseded nodes into hybridIndex
+    const nOld = upsertCrossProjectNode(
+      storeDir,
+      {
+        id: "rule-v1",
+        category: "team_preference",
+        topicKey: "formatter",
+        title: "Formatter v1",
+        content: "Use biome formatting across workspace.",
+        projectRoot: repoA,
+        confidence: 0.8,
+        evidence: [{ sessionId: "s1", projectRoot: repoA, excerptHash: "h1", observedAt: new Date(day0).toISOString() }]
+      },
+      { authorizedProjects: [repoA], now: day0, hybridIndex: index }
+    );
+    assert.equal(nOld.ok, true);
+    const nNew = upsertCrossProjectNode(
+      storeDir,
+      {
+        id: "rule-v2",
+        category: "team_preference",
+        topicKey: "formatter",
+        title: "Formatter v2",
+        content: "Use prettier formatting across workspace.",
+        projectRoot: repoA,
+        confidence: 0.9,
+        evidence: [{ sessionId: "s2", projectRoot: repoA, excerptHash: "h2", observedAt: new Date(day0 + 1000).toISOString() }]
+      },
+      { authorizedProjects: [repoA], now: day0 + 1000, hybridIndex: index }
+    );
+    assert.equal(nNew.ok, true);
+    const forgotV2 = forgetEntity(storeDir, "rule-v2", { hybridIndex: index, now: day0 + 2000 });
+    assert.equal(forgotV2.ok, true);
+    assert.deepEqual(forgotV2.updatedNodes, ["rule-v1"]);
+    const directIdxHit = index.search("biome formatting").find((h) => h.id === "rule-v1");
+    assert.ok(directIdxHit);
+    assert.equal(directIdxHit.entry.status, "active", "forgetEntity must sync restored node status into hybridIndex");
+    assert.equal(directIdxHit.entry.supersededBy, null);
+
+    // 3) Supersession consistency:
+    //    (a) Losing candidate must NOT supersede a later stale peer
+    const supStore = path.join(root, "sup-store");
+    fs.mkdirSync(supStore, { recursive: true });
+    fs.writeFileSync(
+      path.join(supStore, CROSS_PROJECT_GRAPH_FILE),
+      JSON.stringify({
+        version: 1,
+        updatedAt: new Date(day0).toISOString(),
+        nodes: [
+          {
+            id: "active-newest",
+            category: "architecture_constraint",
+            topicKey: "queue-policy",
+            title: "Queue v3",
+            content: "Use bounded priority queue.",
+            projectRoot: repoA,
+            tags: [],
+            confidence: 0.9,
+            decayedConfidence: 0.9,
+            observedAt: new Date(day0 + 3 * DAY_MS).toISOString(),
+            updatedAt: new Date(day0 + 3 * DAY_MS).toISOString(),
+            status: "active",
+            supersededBy: null,
+            supersededAt: null,
+            evidence: [{ sessionId: "s3", projectRoot: repoA, excerptHash: "h3", observedAt: new Date(day0 + 3 * DAY_MS).toISOString() }]
+          },
+          {
+            id: "stale-oldest",
+            category: "architecture_constraint",
+            topicKey: "queue-policy",
+            title: "Queue v1",
+            content: "Use unbounded FIFO array.",
+            projectRoot: repoA,
+            tags: [],
+            confidence: 0.4,
+            decayedConfidence: 0.15,
+            observedAt: new Date(day0).toISOString(),
+            updatedAt: new Date(day0).toISOString(),
+            status: "stale",
+            supersededBy: null,
+            supersededAt: null,
+            evidence: [{ sessionId: "s1", projectRoot: repoA, excerptHash: "h1", observedAt: new Date(day0).toISOString() }]
+          }
+        ],
+        edges: []
+      }),
+      "utf8"
+    );
+    const midRes = upsertCrossProjectNode(
+      supStore,
+      {
+        id: "cand-mid",
+        category: "architecture_constraint",
+        topicKey: "queue-policy",
+        title: "Queue v2",
+        content: "Use fixed ring buffer.",
+        projectRoot: repoA,
+        confidence: 0.8,
+        evidence: [{ sessionId: "s2", projectRoot: repoA, excerptHash: "h2", observedAt: new Date(day0 + DAY_MS).toISOString() }]
+      },
+      { authorizedProjects: [repoA], now: day0 + 4 * DAY_MS }
+    );
+    assert.equal(midRes.ok, true);
+    const supDisk = JSON.parse(fs.readFileSync(path.join(supStore, CROSS_PROJECT_GRAPH_FILE), "utf8"));
+    const candMid = supDisk.nodes.find((n) => n.id === "cand-mid");
+    const staleOldest = supDisk.nodes.find((n) => n.id === "stale-oldest");
+    assert.equal(candMid.status, "superseded");
+    assert.equal(candMid.supersededBy, "active-newest");
+    assert.notEqual(
+      staleOldest.supersededBy,
+      "cand-mid",
+      "already-superseded candidate must never supersede another peer"
+    );
+
+    //    (b) Re-upserting a previously superseded node by its explicit ID must preserve single-active-winner invariant
+    const reviveRes = upsertCrossProjectNode(
+      supStore,
+      {
+        id: "cand-mid",
+        category: "architecture_constraint",
+        topicKey: "queue-policy",
+        title: "Queue v2 revived",
+        content: "Use fixed ring buffer with backpressure.",
+        projectRoot: repoA,
+        confidence: 0.95,
+        evidence: [{ sessionId: "s4", projectRoot: repoA, excerptHash: "h4", observedAt: new Date(day0 + 5 * DAY_MS).toISOString() }]
+      },
+      { authorizedProjects: [repoA], now: day0 + 5 * DAY_MS }
+    );
+    assert.equal(reviveRes.ok, true);
+    const supAfterRevive = JSON.parse(fs.readFileSync(path.join(supStore, CROSS_PROJECT_GRAPH_FILE), "utf8"));
+    const activeNodes = supAfterRevive.nodes.filter((n) => n.topicKey === "queue-policy" && n.status === "active");
+    assert.equal(activeNodes.length, 1, "at most 1 active node may exist per (category, topicKey) after byId update");
+    assert.equal(activeNodes[0].id, "cand-mid");
+    assert.equal(supAfterRevive.nodes.find((n) => n.id === "active-newest").status, "superseded");
+    assert.equal(
+      supAfterRevive.edges.some((e) => e.relation === "supersedes" && e.source === "active-newest" && e.target === "cand-mid"),
+      false,
+      "obsolete reverse supersedes edge must be removed when revived node becomes winner"
+    );
+
+    // 4) Multi-process concurrent upsertCrossProjectNode must not lose updates
+    const concStore = path.join(root, "conc-store");
+    const workerCode = [
+      `import { upsertCrossProjectNode } from ${JSON.stringify(new URL("../packages/memory/cross-project-graph.mjs", import.meta.url).href)};`,
+      `const storeDir = process.argv[2];`,
+      `const repoA = process.argv[3];`,
+      `const worker = process.argv[4];`,
+      `for (let i = 0; i < 6; i += 1) {`,
+      `  const res = upsertCrossProjectNode(storeDir, {`,
+      `    id: "w" + worker + "-n" + i,`,
+      `    category: "team_preference",`,
+      `    topicKey: "topic-" + worker + "-" + i,`,
+      `    title: "Title " + worker + "-" + i,`,
+      `    content: "Body " + worker + "-" + i,`,
+      `    projectRoot: repoA,`,
+      `    evidence: [{ sessionId: "s-" + worker, projectRoot: repoA, excerptHash: "h-" + worker + "-" + i }]`,
+      `  }, { authorizedProjects: [repoA] });`,
+      `  if (!res.ok) throw new Error(JSON.stringify(res));`,
+      `}`
+    ].join("\n");
+    const workerPath = path.join(root, "cp-worker.mjs");
+    fs.writeFileSync(workerPath, workerCode, "utf8");
+    const runWorker = (w) =>
+      new Promise((resolve, reject) => {
+        const child = spawnManaged(process.execPath, [workerPath, concStore, repoA, String(w)], {
+          stdio: ["ignore", "pipe", "pipe"]
+        });
+        let stderr = "";
+        child.stderr?.on("data", (d) => { stderr += d.toString("utf8"); });
+        child.on("error", reject);
+        child.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`worker ${w} failed (${code}): ${stderr}`))));
+      });
+    await Promise.all([runWorker(1), runWorker(2), runWorker(3)]);
+    const concGraph = readCrossProjectGraph(concStore, { authorizedProjects: [repoA] });
+    assert.equal(concGraph.ok, true);
+    assert.equal(concGraph.nodes.length, 18, "all 18 concurrent cross-project writes must persist without clobbering");
+  } finally {
+    index.close();
+  }
 });
 

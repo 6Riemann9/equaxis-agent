@@ -339,3 +339,48 @@ test("Issue #211 & compact index: tool_search dedup, sentence-boundary summaries
   });
   assert.equal((largeBudget.match(/^  - /gm) ?? []).length, 11);
 });
+
+test("compactColdStartSkillsSection preserves $' / $& / $$ in skill descriptions without String.replace XML corruption and avoids lone UTF-16 surrogates", () => {
+  const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const dollarPrompt = [
+    "<skills>",
+    "<available_skills>",
+    "  <skill>",
+    "    <name>bash-quoting</name>",
+    "    <description>Explain ANSI-C $&apos;\\n&apos; quoting, $&amp; matches, and $$ PID expansion safely.</description>",
+    "    <location>C:/Users/demo/.agents/skills/bash-quoting/SKILL.md</location>",
+    "  </skill>",
+    "  <skill>",
+    "    <name>hindsight-coding-agent</name>",
+    "    <description>How this machine&apos;s Hindsight coding-agent memory works — the plugin behind the 🧠 banner. Use when storing memory.</description>",
+    "    <location>C:/Users/demo/.agents/skills/hindsight-coding-agent/SKILL.md</location>",
+    "  </skill>",
+    "</available_skills>",
+    "</skills>"
+  ].join("\n");
+
+  const compacted = compactColdStartSkillsSection(dollarPrompt, {
+    cwd: "/workspace/other",
+    maxGlobalSkillDescChars: 83
+  });
+  assert.equal((compacted.match(/<available_skills>/g) ?? []).length, 1, "must not duplicate <available_skills> via $& backreference");
+  assert.equal((compacted.match(/<\/available_skills>/g) ?? []).length, 1);
+  assert.match(compacted, /\$&apos;\\n&apos;/);
+  assert.match(compacted, /\$&amp;/);
+  assert.match(compacted, /\$\$ PID/);
+  assert.equal(LONE_SURROGATE_RE.test(compacted), false, "compacted skills prompt must not contain lone UTF-16 surrogates");
+
+  // policy="full" + excludeSkillNames branch also uses replace() and must not corrupt $& / $$
+  const fullFiltered = compactColdStartSkillsSection(dollarPrompt, {
+    cwd: "/workspace/other",
+    globalSkillsPolicy: "full",
+    excludeSkillNames: ["hindsight-coding-agent"]
+  });
+  assert.equal((fullFiltered.match(/<available_skills>/g) ?? []).length, 1);
+  assert.match(fullFiltered, /\$&apos;\\n&apos;/);
+
+  const cut = truncateAtWordBoundary("How this machine's Hindsight coding-agent memory works — the plugin behind the 🧠 banner.", 83);
+  assert.equal(LONE_SURROGATE_RE.test(cut), false, "truncateAtWordBoundary must never emit lone UTF-16 surrogates");
+  const summarized = summarizeSkillDescription("How this machine's Hindsight coding-agent memory works — the plugin behind the 🧠 banner without punctuation", 83);
+  assert.equal(LONE_SURROGATE_RE.test(summarized), false, "summarizeSkillDescription must never emit lone UTF-16 surrogates");
+});

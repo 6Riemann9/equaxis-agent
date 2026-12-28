@@ -3,11 +3,11 @@ import { redactWithStats } from "./redact.mjs";
 
 const HTTP_URL_RE = /^https?:\/\/[^\s/$.?#].[^\s]*$/i;
 const SOURCE_BODY_KEY_RE =
-  /^(?:source_?(?:code|body|text|file)|file_?(?:content|body|text|source)|raw_?(?:content|body|text|source|diff|output|input)|content|patch|diff|unified_?diff|hunks?|std(?:in|out|err)|output_?body|prompt_?(?:body|text)|(?:system|user)_?prompt|prompts?|responses?|assistant_?(?:response|reply)|final_?reply|(?:input|output)_?messages|tool_?(?:arguments?|args|input|result|output)|thinking|reasoning(?:_?content)?|gen_ai\.(?:input\.messages|output\.messages|tool\.call\.(?:arguments|result)|output\.reasoning)|code_?snippet|snippet|code|code_?body|script|script_?body|old_?text|new_?text|old_?str|new_?str)$/i;
+  /^(?:source_?(?:code|body|text|file)|file_?(?:content|body|text|source)|raw_?(?:content|body|text|source|diff|output|input)|content|patch|diff|unified_?diff|hunks?|std(?:in|out|err)|output_?body|prompt_?(?:body|text)|(?:system|user)_?prompt|prompts?|responses?|assistant_?(?:response|reply)|final_?reply|(?:input|output)_?messages|tool_?(?:arguments?|args|input|result|output)|thinking|reasoning(?:_?content)?|gen_ai\.(?:input\.messages|output\.messages|tool\.call\.(?:arguments|result)|output\.reasoning|system_instructions|prompt(?:\.\d+\.(?:content|message|text))?|completion(?:\.\d+\.(?:content|message|text))?|content\.(?:prompt|completion|thinking|reasoning)|(?:user|assistant|system|tool|choice)\.message)|code_?snippet|snippet|code|code_?body|script|script_?body|old_?text|new_?text|old_?str|new_?str)$/i;
 const STRUCTURAL_KEEP_RE =
   /^(?:file_?path|path|tool_?name|exit_?code|rule_?id|duration_?ms|timestamp(?:_?ms)?|trace_?id|span_?id|parent_?span_?id|session_?id|tool_?call_?id|request_?id|response_?id|model|provider|event|source|kind|phase|mode|profile|status|risk|action|decision|outcome|language|task_?kind|model_?slot|file_?name)$/i;
 const COLLAPSE_BODY_KEY_RE =
-  /^(?:patch|diff|unified_?diff|hunks?|gen_ai\.(?:input\.messages|output\.messages|tool\.call\.(?:arguments|result)|output\.reasoning)|(?:input|output)_?messages|prompts?|responses?|assistant_?(?:response|reply)|final_?reply|tool_?(?:arguments?|args|input|result|output)|thinking|reasoning(?:_?content)?)$/i;
+  /^(?:patch|diff|unified_?diff|hunks?|gen_ai\.(?:input\.messages|output\.messages|tool\.call\.(?:arguments|result)|output\.reasoning|system_instructions|prompt(?:\.\d+\.(?:content|message|text))?|completion(?:\.\d+\.(?:content|message|text))?|content\.(?:prompt|completion|thinking|reasoning)|(?:user|assistant|system|tool|choice)\.message)|(?:input|output)_?messages|prompts?|responses?|assistant_?(?:response|reply)|final_?reply|tool_?(?:arguments?|args|input|result|output)|thinking|reasoning(?:_?content)?)$/i;
 const CODE_SYNTAX_RE =
   /\b(?:function\s+[A-Za-z_$][\w$]*\s*\([^)]*\)\s*\{|export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let)\b|import\s+(?:[\w*{}\s,]+\s+from\s+)?['"][^'"]+['"]|def\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:|pub\s+fn\s+\w+|fn\s+[a-z_]\w*\s*\(|class\s+[A-Z]\w*\s*(?:extends|implements|\{))|diff --git\s+a\/|@@\s*-\d+,\d+\s+\+\d+,\d+\s*@@/;
 
@@ -22,6 +22,9 @@ const CONTENT_CAPTURE_SPECS = Object.freeze([
     otelKey: "gen_ai.input.messages",
     inputKeys: Object.freeze([
       "gen_ai.input.messages",
+      "gen_ai.prompt",
+      "gen_ai.content.prompt",
+      "gen_ai.system_instructions",
       "inputMessages",
       "input_messages",
       "prompts",
@@ -39,6 +42,8 @@ const CONTENT_CAPTURE_SPECS = Object.freeze([
     otelKey: "gen_ai.output.messages",
     inputKeys: Object.freeze([
       "gen_ai.output.messages",
+      "gen_ai.completion",
+      "gen_ai.content.completion",
       "outputMessages",
       "output_messages",
       "responses",
@@ -82,6 +87,8 @@ const CONTENT_CAPTURE_SPECS = Object.freeze([
     otelKey: "gen_ai.output.reasoning",
     inputKeys: Object.freeze([
       "gen_ai.output.reasoning",
+      "gen_ai.content.thinking",
+      "gen_ai.content.reasoning",
       "thinking",
       "reasoning",
       "reasoningContent",
@@ -222,7 +229,7 @@ function prepareSpanAttributes(rawAttrs, { redactionMode = "full", contentCaptur
           selectedValue = val;
         }
         delete src[key];
-      } else if (key === spec.otelKey) {
+      } else if (key === spec.otelKey || key.startsWith("gen_ai.")) {
         delete src[key];
       }
     }
@@ -503,13 +510,19 @@ export function buildOtlpTracesPayload(
 ) {
   const effectiveRedactionMode = enforceOtlpRedactionMode(redactionMode);
   const normalizedCapture = normalizeOtlpContentCapture(contentCapture);
+  const safeServiceName =
+    String(stripSourceBodyAndRedact(String(serviceName ?? ""), { mode: effectiveRedactionMode }).value ?? "").trim() ||
+    "equaxis-agent";
+  const safeServiceVersion =
+    String(stripSourceBodyAndRedact(String(serviceVersion ?? ""), { mode: effectiveRedactionMode }).value ?? "").trim() ||
+    "0.4.10";
   return {
     resourceSpans: [
       {
         resource: {
           attributes: toOtlpAttributes({
-            "service.name": serviceName,
-            "service.version": serviceVersion,
+            "service.name": safeServiceName,
+            "service.version": safeServiceVersion,
             "telemetry.sdk.name": "equaxis-observability",
             "telemetry.sdk.language": "nodejs"
           })
@@ -518,7 +531,7 @@ export function buildOtlpTracesPayload(
           {
             scope: {
               name: "equaxis.observability",
-              version: serviceVersion
+              version: safeServiceVersion
             },
             spans: spans.map((span) =>
               spanToOtlpJson(span, {

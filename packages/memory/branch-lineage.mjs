@@ -42,8 +42,19 @@ function normalizeRelPath(rawRelPath) {
   if (clean.startsWith("/memories/")) {
     clean = clean.slice("/memories/".length);
   }
-  clean = clean.replace(/^\.\//, "").replace(/^\/+/, "");
+  clean = clean.replace(/^\.\//, "").replace(/^\/+|\/+$/g, "");
   return clean;
+}
+
+function normalizeLineagePathKey(rawRelPath) {
+  const clean = normalizeRelPath(rawRelPath);
+  return process.platform === "win32" ? clean.toLowerCase() : clean;
+}
+
+function findMatchingNoteKeys(notes, relPath) {
+  const targetKey = normalizeLineagePathKey(relPath);
+  if (!targetKey) return [];
+  return Object.keys(notes).filter((k) => normalizeLineagePathKey(k) === targetKey);
 }
 
 function stripYamlQuotes(value) {
@@ -309,9 +320,125 @@ export function recordNoteProvenance(
 
   return withMemoryWriteLock(resolvedRoot, () => {
     const lineage = readBranchLineage(resolvedRoot);
+    for (const staleKey of findMatchingNoteKeys(lineage.notes, checked.relPath)) {
+      if (staleKey !== checked.relPath) delete lineage.notes[staleKey];
+    }
     lineage.notes[checked.relPath] = entry;
     writeBranchLineage(resolvedRoot, lineage);
     return { ok: true, relPath: checked.relPath, entry };
+  });
+}
+
+/**
+ * 清除指定笔记在 `.branch-lineage.json` 中的陈旧溯源/回滚隔离记录（Windows 上大小写无关匹配）。
+ * 若 `.branch-lineage.json` 不存在或不包含该键，严格保持零磁盘副作用。
+ */
+export function clearNoteProvenance(memoryRoot, relPath) {
+  const resolvedRoot = path.resolve(String(memoryRoot || ""));
+  if (!resolvedRoot || !fs.existsSync(lineageFilePath(resolvedRoot))) {
+    return { ok: true, skipped: true };
+  }
+  const cleanRel = normalizeRelPath(relPath);
+  const targetKey = normalizeLineagePathKey(cleanRel);
+  if (!targetKey) return { ok: true, skipped: true };
+  const dirPrefix = `${targetKey}/`;
+  const matchesTarget = (k) => {
+    const norm = normalizeLineagePathKey(k);
+    return norm === targetKey || norm.startsWith(dirPrefix);
+  };
+  const hasMatch = (notes) => Object.keys(notes).some(matchesTarget);
+  const preLineage = readBranchLineage(resolvedRoot);
+  if (!hasMatch(preLineage.notes)) {
+    return { ok: true, skipped: true };
+  }
+  return withMemoryWriteLock(resolvedRoot, () => {
+    const lineage = readBranchLineage(resolvedRoot);
+    if (!hasMatch(lineage.notes)) {
+      return { ok: true, skipped: true };
+    }
+    for (const key of Object.keys(lineage.notes)) {
+      if (matchesTarget(key)) {
+        delete lineage.notes[key];
+      }
+    }
+    writeBranchLineage(resolvedRoot, lineage);
+    return { ok: true, skipped: false, relPath: cleanRel };
+  });
+}
+
+/**
+ * 在笔记或目录重命名时同步迁移 `.branch-lineage.json` 中的溯源与晋升记录（Windows 上大小写无关匹配）。
+ * 若 `.branch-lineage.json` 不存在或源路径无记录，严格保持零磁盘副作用。
+ */
+export function moveNoteProvenance(memoryRoot, oldRelPath, newRelPath) {
+  const resolvedRoot = path.resolve(String(memoryRoot || ""));
+  if (!resolvedRoot || !fs.existsSync(lineageFilePath(resolvedRoot))) {
+    return { ok: true, skipped: true };
+  }
+  const oldRel = normalizeRelPath(oldRelPath);
+  const newRel = normalizeRelPath(newRelPath);
+  if (!oldRel || !newRel || oldRel === newRel) {
+    return { ok: true, skipped: true };
+  }
+  const oldKey = normalizeLineagePathKey(oldRel);
+  const newKey = normalizeLineagePathKey(newRel);
+  const oldKeyPrefix = `${oldKey}/`;
+  const newKeyPrefix = `${newKey}/`;
+  const newPrefix = `${newRel}/`;
+  const hasAny = (notes) =>
+    Object.keys(notes).some((k) => {
+      const norm = normalizeLineagePathKey(k);
+      return norm === oldKey || norm === newKey || norm.startsWith(oldKeyPrefix) || norm.startsWith(newKeyPrefix);
+    });
+  const preLineage = readBranchLineage(resolvedRoot);
+  if (!hasAny(preLineage.notes)) {
+    return { ok: true, skipped: true };
+  }
+  return withMemoryWriteLock(resolvedRoot, () => {
+    const lineage = readBranchLineage(resolvedRoot);
+    if (!hasAny(lineage.notes)) {
+      return { ok: true, skipped: true };
+    }
+    let changed = false;
+    const oldExactKeys = findMatchingNoteKeys(lineage.notes, oldRel);
+    const newExactKeys = findMatchingNoteKeys(lineage.notes, newRel);
+    if (oldExactKeys.length > 0) {
+      const entry = { ...lineage.notes[oldExactKeys[0]] };
+      for (const k of oldExactKeys) delete lineage.notes[k];
+      for (const k of newExactKeys) delete lineage.notes[k];
+      lineage.notes[newRel] = entry;
+      changed = true;
+    } else if (newExactKeys.length > 0) {
+      for (const k of newExactKeys) delete lineage.notes[k];
+      changed = true;
+    }
+    const movedChildren = [];
+    const oldSegCount = oldRel.split("/").length;
+    for (const key of Object.keys(lineage.notes)) {
+      const norm = normalizeLineagePathKey(key);
+      if (norm.startsWith(oldKeyPrefix)) {
+        const cleanKey = normalizeRelPath(key);
+        const suffix = cleanKey.split("/").slice(oldSegCount).join("/");
+        if (suffix) {
+          movedChildren.push([key, `${newPrefix}${suffix}`, lineage.notes[key]]);
+        }
+      } else if (norm.startsWith(newKeyPrefix)) {
+        delete lineage.notes[key];
+        changed = true;
+      }
+    }
+    for (const [srcKey, dstKey, entry] of movedChildren) {
+      delete lineage.notes[srcKey];
+      for (const clash of findMatchingNoteKeys(lineage.notes, dstKey)) {
+        delete lineage.notes[clash];
+      }
+      lineage.notes[dstKey] = { ...entry };
+      changed = true;
+    }
+    if (changed) {
+      writeBranchLineage(resolvedRoot, lineage);
+    }
+    return { ok: true, skipped: !changed, oldRelPath: oldRel, newRelPath: newRel };
   });
 }
 
@@ -451,7 +578,11 @@ export function promoteNoteToProject(memoryRoot, relPath, { maxFileBytes } = {})
     }
 
     const lineage = readBranchLineage(resolvedRoot);
-    const existing = lineage.notes[checked.relPath];
+    const matchingKeys = findMatchingNoteKeys(lineage.notes, checked.relPath);
+    const existing = matchingKeys.length > 0 ? lineage.notes[matchingKeys[0]] : undefined;
+    for (const k of matchingKeys) {
+      if (k !== checked.relPath) delete lineage.notes[k];
+    }
     lineage.notes[checked.relPath] = {
       sourceSession: existing?.sourceSession || normalizeSessionKey(fileProvenance?.sourceSession),
       sourceEntryId: existing?.sourceEntryId ?? (fileProvenance?.sourceEntryId || null),
@@ -559,23 +690,32 @@ export function computeBranchVisibility(
   const mergedNotes = new Map();
   for (const [relPath, entry] of Object.entries(lineage.notes)) {
     const cleanRel = normalizeRelPath(relPath);
-    if (!cleanRel) continue;
-    mergedNotes.set(cleanRel, {
-      sourceSession: entry.sourceSession || "",
-      sourceEntryId: entry.sourceEntryId || "",
-      promoted: Boolean(entry.promoted),
-      sourceKind: "",
-      quarantinedByRewind: entry.quarantinedByRewind === true
+    const key = normalizeLineagePathKey(cleanRel);
+    if (!key) continue;
+    const prev = mergedNotes.get(key);
+    const paths = prev?.paths ?? new Set();
+    paths.add(cleanRel);
+    mergedNotes.set(key, {
+      paths,
+      sourceSession: entry.sourceSession || prev?.sourceSession || "",
+      sourceEntryId: entry.sourceEntryId || prev?.sourceEntryId || "",
+      promoted: Boolean(entry.promoted || prev?.promoted),
+      sourceKind: prev?.sourceKind || "",
+      quarantinedByRewind: entry.quarantinedByRewind === true || prev?.quarantinedByRewind === true
     });
   }
 
   if (Array.isArray(files)) {
     for (const file of files) {
       const cleanRel = normalizeRelPath(file?.relPath ?? file?.path ?? "");
-      if (!cleanRel) continue;
+      const key = normalizeLineagePathKey(cleanRel);
+      if (!key) continue;
       const fm = resolveFileProvenance(file);
-      const prev = mergedNotes.get(cleanRel);
-      mergedNotes.set(cleanRel, {
+      const prev = mergedNotes.get(key);
+      const paths = prev?.paths ?? new Set();
+      paths.add(cleanRel);
+      mergedNotes.set(key, {
+        paths,
         sourceSession: prev?.sourceSession || fm.sourceSession,
         sourceEntryId: prev?.sourceEntryId || fm.sourceEntryId,
         promoted: Boolean(prev?.promoted || fm.promoted),
@@ -586,26 +726,27 @@ export function computeBranchVisibility(
   }
 
   const hiddenNotePaths = new Set();
-  for (const [relPath, meta] of mergedNotes.entries()) {
+  for (const meta of mergedNotes.values()) {
     if (meta.promoted === true) continue;
     if (meta.sourceKind === "dream") continue;
+    let hide = false;
     if (meta.quarantinedByRewind === true) {
-      hiddenNotePaths.add(relPath);
-      continue;
+      hide = true;
+    } else if (meta.sourceSession) {
+      if (siblingSessions.has(meta.sourceSession)) {
+        hide = true;
+      } else if (
+        safeSessionId &&
+        meta.sourceSession === safeSessionId &&
+        meta.sourceEntryId &&
+        branchSet &&
+        !branchSet.has(meta.sourceEntryId)
+      ) {
+        hide = true;
+      }
     }
-    if (!meta.sourceSession) continue;
-    if (siblingSessions.has(meta.sourceSession)) {
-      hiddenNotePaths.add(relPath);
-      continue;
-    }
-    if (
-      safeSessionId &&
-      meta.sourceSession === safeSessionId &&
-      meta.sourceEntryId &&
-      branchSet &&
-      !branchSet.has(meta.sourceEntryId)
-    ) {
-      hiddenNotePaths.add(relPath);
+    if (hide) {
+      for (const p of meta.paths) hiddenNotePaths.add(p);
     }
   }
 
@@ -625,8 +766,9 @@ function collectRollbackCandidates(resolvedRoot, lineage, safeSession, cutoffTim
     if (entry.sourceSession !== safeSession) continue;
     if (entry.promoted === true || entry.quarantinedByRewind === true) continue;
     const cleanRel = normalizeRelPath(relPath);
-    if (!cleanRel) continue;
-    candidates.set(cleanRel, {
+    const key = normalizeLineagePathKey(cleanRel);
+    if (!key) continue;
+    candidates.set(key, {
       relPath: cleanRel,
       sourceSession: safeSession,
       sourceEntryId: entry.sourceEntryId || "",
@@ -644,20 +786,25 @@ function collectRollbackCandidates(resolvedRoot, lineage, safeSession, cutoffTim
   });
   for (const file of scannedFiles) {
     const cleanRel = normalizeRelPath(file.relPath);
-    if (!cleanRel) continue;
+    const key = normalizeLineagePathKey(cleanRel);
+    if (!key) continue;
     const fm = resolveFileProvenance(file);
-    const prev = candidates.get(cleanRel);
-    const lineageEntry = lineage.notes[cleanRel];
+    const prev = candidates.get(key);
+    const matchingKeys = findMatchingNoteKeys(lineage.notes, cleanRel);
+    const lineageEntries = matchingKeys.map((k) => lineage.notes[k]).filter(Boolean);
+    const lineageEntry = lineageEntries[0];
     const effectiveSession = prev?.sourceSession || lineageEntry?.sourceSession || fm.sourceSession;
     if (effectiveSession !== safeSession) continue;
-    const promoted = Boolean(prev?.promoted || lineageEntry?.promoted || fm.promoted);
+    const promoted = Boolean(
+      prev?.promoted || lineageEntries.some((e) => e.promoted === true) || fm.promoted
+    );
     const sourceKind = fm.sourceKind || prev?.sourceKind || "";
-    const quarantined = lineageEntry?.quarantinedByRewind === true;
+    const quarantined = lineageEntries.some((e) => e.quarantinedByRewind === true);
     if (promoted || sourceKind === "dream" || quarantined) {
-      candidates.delete(cleanRel);
+      candidates.delete(key);
       continue;
     }
-    candidates.set(cleanRel, {
+    candidates.set(key, {
       relPath: cleanRel,
       sourceSession: safeSession,
       sourceEntryId: prev?.sourceEntryId || lineageEntry?.sourceEntryId || fm.sourceEntryId || "",
@@ -819,6 +966,9 @@ export function rollbackSessionMemoryTail(
         continue;
       }
 
+      for (const staleKey of findMatchingNoteKeys(lineage.notes, checked.relPath)) {
+        if (staleKey !== checked.relPath) delete lineage.notes[staleKey];
+      }
       lineage.notes[checked.relPath] = {
         ...(item.existing ?? {
           sourceSession: safeSession,

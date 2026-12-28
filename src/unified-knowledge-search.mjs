@@ -110,14 +110,26 @@ function isCachedDocIndexFresh(cached, files, projectRoot) {
   if (!Number.isFinite(builtMs)) return false;
   if ((cached.stats?.docs ?? -1) !== files.length) return false;
 
+  const fingerprints =
+    cached.fileFingerprints && typeof cached.fileFingerprints === "object" && !Array.isArray(cached.fileFingerprints)
+      ? cached.fileFingerprints
+      : null;
   const indexedPaths = new Set(
     cached.pages.map((page) => normalizePathKey(page?.path))
   );
   for (const absFile of files) {
     const rel = path.relative(projectRoot, absFile).replace(/\\/g, "/");
-    if (!indexedPaths.has(normalizePathKey(rel))) return false;
+    const normRel = normalizePathKey(rel);
+    if (!indexedPaths.has(normRel) && !(fingerprints && Object.prototype.hasOwnProperty.call(fingerprints, normRel))) {
+      return false;
+    }
     try {
-      if (fs.statSync(absFile).mtimeMs > builtMs + 1000) return false;
+      const st = fs.statSync(absFile);
+      if (st.mtimeMs > builtMs) return false;
+      const fp = fingerprints?.[normRel];
+      if (fp && (st.size !== fp.size || Math.abs(st.mtimeMs - fp.mtimeMs) >= 1)) {
+        return false;
+      }
     } catch {
       // catch-ok: 文件 stat 失败视为缓存过期以触发内存安全重建
       return false;
@@ -131,7 +143,10 @@ function isCachedDocIndexFresh(cached, files, projectRoot) {
  * 优先复用运行时缓存目录中未过期的只读索引，否则仅在内存中即时解析工作区 Markdown，
  * 绝不向工作区写入 `.equaxis/` 或任何瞬态文件。
  */
-function loadOrBuildDocIndexInMemory(projectRoot, { includeDirs, extensions, maxFiles, fallbackToWorkspaceRoot }) {
+function loadOrBuildDocIndexInMemory(
+  projectRoot,
+  { includeDirs, extensions, maxFiles, fallbackToWorkspaceRoot, homeDir, env }
+) {
   if (!fs.existsSync(projectRoot)) {
     return { index: null, docsIndexed: 0 };
   }
@@ -146,7 +161,7 @@ function loadOrBuildDocIndexInMemory(projectRoot, { includeDirs, extensions, max
   }
 
   try {
-    const cachedFile = docIndexPath(projectRoot);
+    const cachedFile = docIndexPath(projectRoot, ".equaxis/runtime/wiki", { homeDir, env });
     const cached = loadDocIndex(cachedFile);
     if (isCachedDocIndexFresh(cached, files, projectRoot)) {
       return { index: cached, docsIndexed: files.length };
@@ -286,7 +301,9 @@ export function searchUnifiedKnowledge(options = {}) {
       includeDirs,
       extensions: Array.isArray(safeOpts.extensions) ? safeOpts.extensions : undefined,
       maxFiles,
-      fallbackToWorkspaceRoot
+      fallbackToWorkspaceRoot,
+      homeDir: safeOpts.homeDir,
+      env: safeOpts.env ?? process.env
     });
     docsIndexed = loaded.docsIndexed;
     if (loaded.index) {

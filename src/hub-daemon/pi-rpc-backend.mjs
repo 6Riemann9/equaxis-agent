@@ -1053,17 +1053,18 @@ export function createDefaultPiRpcSessionBackend({
       currentAssistantMessageText = "";
       turnHasTodoPlan = false;
 
-      destroyStreamSafe(target?.stdin);
-      destroyStreamSafe(target?.stdout);
-      destroyStreamSafe(target?.stderr);
-
       if (targetPid && isPidAlive(targetPid)) {
+        // Redline #16: 先终止整棵进程树再销毁 stdin，防止父进程因 EOF 提前退出导致 Windows taskkill /T 漏杀孙进程
         await killProcessTree(targetPid, {
           platform,
           signal: "SIGKILL",
           timeoutMs: 2500
         }).catch(() => false);
       }
+
+      destroyStreamSafe(target?.stdin);
+      destroyStreamSafe(target?.stdout);
+      destroyStreamSafe(target?.stderr);
       stopping = false;
     },
     async prompt(params) {

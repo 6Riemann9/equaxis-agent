@@ -7,7 +7,7 @@ import { MEMORY_LIMITS, validateMemoryCommandInput } from "#protocol/memory-port
 import { isSameOrInside } from "#protocol/path-safety";
 import { assertMemoryPathInside } from "./paths.mjs";
 import { containsSecretText } from "./secrets.mjs";
-import { describeMemoryAge, parseFrontmatter } from "./scanner.mjs";
+import { describeMemoryAge, parseFrontmatter, scanMemoryFiles } from "./scanner.mjs";
 import {
   buildWikiGraph,
   collectFileTargetKeys,
@@ -113,7 +113,7 @@ export function isProtectedMemoryTarget(relPath) {
   return segments.some((seg) => seg.startsWith("."));
 }
 
-function checkMemoryTargetSafety(resolvedRoot, target, { rejectSymlinkLeaf = true } = {}) {
+export function checkMemoryTargetSafety(resolvedRoot, target, { rejectSymlinkLeaf = true } = {}) {
   const realRoot = assertMemoryPathInside(resolvedRoot, "").realPath;
   const realRelPath = path.relative(realRoot, target.realPath).replaceAll("\\", "/");
   const leafStat = fs.lstatSync(target.absPath, { throwIfNoEntry: false });
@@ -265,6 +265,16 @@ export function executeMemoryCommand(
       return fail("INVALID_PATH", err instanceof Error ? err.message : String(err));
     }
     if (target.relPath && target.relPath.split("/").some((seg) => seg.startsWith("."))) {
+      return fail("FORBIDDEN", `Accessing internal dot path /memories/${target.relPath} is forbidden.`);
+    }
+    const realRoot = assertMemoryPathInside(resolvedRoot, "").realPath;
+    const realRelPath = path.relative(realRoot, target.realPath).replaceAll("\\", "/");
+    if (
+      realRelPath === ".." ||
+      realRelPath.startsWith("../") ||
+      path.isAbsolute(realRelPath) ||
+      (realRelPath && realRelPath.split("/").some((seg) => seg.startsWith(".")))
+    ) {
       return fail("FORBIDDEN", `Accessing internal dot path /memories/${target.relPath} is forbidden.`);
     }
 
@@ -561,6 +571,9 @@ export function executeMemoryCommand(
       }
 
       const nextContent = content.replace(input.old_str, () => input.new_str);
+      if (containsSecretText(nextContent)) {
+        return fail("SECRET_DETECTED", "Refused to write plaintext credentials or secrets into memory.");
+      }
       const byteCheck = checkMemoryFileByteLimit(nextContent, maxFileBytes);
       if (!byteCheck.ok) {
         return fail(
@@ -634,6 +647,9 @@ export function executeMemoryCommand(
       const insertedLines = input.insert_text.replace(/\r?\n$/, "").split(/\r?\n/);
       lines.splice(input.insert_line, 0, ...insertedLines);
       const nextContent = lines.length ? `${lines.join("\n")}${hasTrailingNewline || content === "" ? "\n" : ""}` : "";
+      if (containsSecretText(nextContent)) {
+        return fail("SECRET_DETECTED", "Refused to insert plaintext credentials or secrets into memory.");
+      }
       const byteCheck = checkMemoryFileByteLimit(nextContent, maxFileBytes);
       if (!byteCheck.ok) {
         return fail(
@@ -792,8 +808,18 @@ export function executeMemoryCommand(
       if (isMarkdownMove) {
         const oldRaw = fs.readFileSync(lockedSource.realPath, "utf8");
         const parsedOld = parseFrontmatter(oldRaw, source.relPath);
-        oldKeys = collectFileTargetKeys(source.relPath, parsedOld.name);
-        const graph = buildWikiGraph(resolvedRoot, { limit: 1000, maxFiles: Infinity, now: resolveNowMs(now) });
+        const rawOldKeys = collectFileTargetKeys(source.relPath, parsedOld.name);
+        const nowMs = resolveNowMs(now);
+        const otherFiles = scanMemoryFiles(resolvedRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs })
+          .filter((file) => file.relPath !== source.relPath);
+        const survivingTargetKeys = new Set();
+        for (const other of otherFiles) {
+          for (const key of collectFileTargetKeys(other.relPath, other.name)) {
+            survivingTargetKeys.add(key);
+          }
+        }
+        oldKeys = new Set([...rawOldKeys].filter((key) => !survivingTargetKeys.has(key)));
+        const graph = buildWikiGraph(resolvedRoot, { limit: 1000, maxFiles: Infinity, now: nowMs });
         incomingSources = [
           ...new Set(
             graph.edges

@@ -7,7 +7,9 @@ import { withIsolatedHome } from "./helpers/isolated-home.mjs";
 import {
   BRANCH_LINEAGE_FILE,
   REWIND_QUARANTINE_DIR,
+  clearNoteProvenance,
   computeBranchVisibility,
+  moveNoteProvenance,
   promoteNoteToProject,
   readBranchLineage,
   recordNoteProvenance,
@@ -16,6 +18,7 @@ import {
   syncSessionMemoryFork,
   syncSessionMemoryRewind
 } from "../packages/memory/branch-lineage.mjs";
+import { createFileMemoryPort } from "../packages/memory/index.mjs";
 import { resolveMemoryRoot } from "../packages/memory/paths.mjs";
 import {
   appendTranscriptTurn,
@@ -642,4 +645,130 @@ test("syncSessionMemoryFork and syncSessionMemoryRewind respect uninitialized ro
   });
   assert.equal(rewindRes.ok, true);
   assert.equal(rewindRes.transcriptsPruned, 1);
+});
+
+test("recreating a rewind-quarantined path clears stale quarantine, and rename/delete keep .branch-lineage.json in sync", async (t) => {
+  const memRoot = path.join(makeTempDir(t, "eq-lineage-sync-"), "mem");
+  let nowMs = Date.UTC(2026, 11, 26, 14, 0, 0);
+  const port = createFileMemoryPort({ rootDir: memRoot, now: () => nowMs });
+
+  // 1) Session creates note, then rewinds -> note is quarantined
+  const created = port.executeToolCommand(
+    {
+      command: "create",
+      path: "notes/api-contract.md",
+      file_text: "---\nname: API Contract\ntype: project\n---\nOld v1 contract details before rewind."
+    },
+    { provenance: { sourceSession: "sess-1", sourceEntryId: "e-tail" } }
+  );
+  assert.equal(created.ok, true);
+
+  nowMs += 1000;
+  const rewound = port.rewindSession({ sessionId: "sess-1", removedEntryIds: ["e-tail"] });
+  assert.equal(rewound.ok, true);
+  assert.deepEqual(rewound.notesRolledBack, ["notes/api-contract.md"]);
+  assert.equal(readBranchLineage(memRoot).notes["notes/api-contract.md"]?.quarantinedByRewind, true);
+
+  // Recreating notes/api-contract.md via remember() must clear stale quarantinedByRewind so it is recallable!
+  nowMs += 1000;
+  const remembered = await port.remember({
+    path: "notes/api-contract.md",
+    name: "API Contract v2",
+    type: "project",
+    content: "Freshly recreated zephyr_reborn_contract specification."
+  });
+  assert.equal(remembered.ok, true);
+  const visAfterRecreate = computeBranchVisibility(memRoot, { sessionId: "sess-2" });
+  assert.equal(
+    visAfterRecreate.hiddenNotePaths.has("notes/api-contract.md"),
+    false,
+    "recreated note path must not stay permanently hidden by stale rewind quarantine"
+  );
+  const ctxAfterRecreate = await port.loadInjectedContext({
+    prompt: "zephyr_reborn_contract",
+    sessionId: "sess-2"
+  });
+  assert.match(ctxAfterRecreate.text, /zephyr_reborn_contract/);
+
+  // 2) Fork sibling note with full 30-line frontmatter (provenance lives in .branch-lineage.json) renamed -> stays isolated in sibling fork!
+  port.forkSession({ parentSessionId: "root-s", childSessionId: "fork-a" });
+  port.forkSession({ parentSessionId: "root-s", childSessionId: "fork-b" });
+  const fullFmLines = [
+    "---",
+    "name: Fork Secret",
+    "type: project",
+    ...Array.from({ length: 26 }, (_, i) => `k${i}: v${i}`),
+    "---",
+    "Secret branch A marker nebula_fork_rename."
+  ].join("\n");
+  const forkCreated = port.executeToolCommand(
+    { command: "create", path: "notes/fork-secret.md", file_text: fullFmLines },
+    { provenance: { sourceSession: "fork-a", sourceEntryId: "e-fa1" } }
+  );
+  assert.equal(forkCreated.ok, true);
+  const renamed = port.executeToolCommand({
+    command: "rename",
+    old_path: "notes/fork-secret.md",
+    new_path: "notes/fork-secret-renamed.md"
+  });
+  assert.equal(renamed.ok, true);
+  const lineageAfterRename = readBranchLineage(memRoot);
+  assert.equal(lineageAfterRename.notes["notes/fork-secret.md"], undefined);
+  assert.equal(lineageAfterRename.notes["notes/fork-secret-renamed.md"]?.sourceSession, "fork-a");
+
+  const visForkB = computeBranchVisibility(memRoot, { sessionId: "fork-b" });
+  assert.equal(
+    visForkB.hiddenNotePaths.has("notes/fork-secret-renamed.md"),
+    true,
+    "renamed fork-a note must stay isolated from sibling fork-b"
+  );
+
+  // 3) Deleting the renamed note removes its lineage entry cleanly
+  const deleted = port.executeToolCommand({ command: "delete", path: "notes/fork-secret-renamed.md" });
+  assert.equal(deleted.ok, true);
+  assert.equal(readBranchLineage(memRoot).notes["notes/fork-secret-renamed.md"], undefined);
+
+  // 4) Windows case-variant provenance clear/move/record must not leave stale case-variant entries
+  if (process.platform === "win32") {
+    recordNoteProvenance(memRoot, "notes/Auth.md", { sourceSession: "sess-win", sourceEntryId: "e-win1" });
+    const cleared = clearNoteProvenance(memRoot, "notes/auth.md");
+    assert.equal(cleared.skipped, false, "clearNoteProvenance must match case-insensitively on win32");
+    assert.equal(
+      Object.keys(readBranchLineage(memRoot).notes).some((k) => k.toLowerCase() === "notes/auth.md"),
+      false,
+      "stale notes/Auth.md key must be removed on win32"
+    );
+
+    recordNoteProvenance(memRoot, "notes/SubDir/CaseNote.md", { sourceSession: "sess-win", sourceEntryId: "e-win2" });
+    const moved = moveNoteProvenance(memRoot, "notes/subdir/casenote.md", "notes/subdir/renamed.md");
+    assert.equal(moved.skipped, false, "moveNoteProvenance must match case-insensitively on win32");
+    const afterMove = readBranchLineage(memRoot).notes;
+    assert.equal(
+      Object.keys(afterMove).some((k) => k.toLowerCase() === "notes/subdir/casenote.md"),
+      false
+    );
+    assert.equal(afterMove["notes/subdir/renamed.md"]?.sourceSession, "sess-win");
+
+    // Promoted note recorded with uppercase key must NOT be rolled back when disk casing is lowercase
+    const casePromotedPath = writeNote(
+      memRoot,
+      "notes/case-promoted.md",
+      "---\nname: Case Promoted\ntype: project\nsourceSession: sess-win-rb\nsourceEntryId: e-rb\n---\nImportant promoted content.",
+      nowMs
+    );
+    recordNoteProvenance(memRoot, "notes/Case-Promoted.md", {
+      sourceSession: "sess-win-rb",
+      sourceEntryId: "e-rb",
+      createdAtMs: nowMs,
+      promoted: true
+    });
+    const rbWin = rollbackSessionMemoryTail(memRoot, {
+      sessionId: "sess-win-rb",
+      removedEntryIds: ["e-rb"],
+      now: () => nowMs + 500
+    });
+    assert.equal(rbWin.ok, true);
+    assert.equal(fs.existsSync(casePromotedPath), true, "promoted note with case-variant lineage key must survive rewind");
+    assert.deepEqual(rbWin.notesRolledBack, []);
+  }
 });

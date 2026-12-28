@@ -7,8 +7,10 @@ import {
   computeBranchTurnOffset,
   extractTextFromContent,
   foldDiscarded,
+  hasPendingPostCompactRecite,
   protectedCalls,
   pruneOldCompactionOutputs,
+  resolveSafeCompactionThinkingLevel,
   restoreHygieneState,
   stateType
 } from "../../src/context-hygiene-state.mjs";
@@ -194,10 +196,15 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
     const sessPrefix = spillSessionPrefix(sessionId);
     const fileName = sessPrefix ? `${sessPrefix}_${safeId}.log` : `${safeId}.log`;
     const outDir = resolveProjectRuntimeDir(cwd, { defaultSubdir: "tool-outputs" });
-    fs.mkdirSync(outDir, { recursive: true });
     const absPath = path.join(outDir, fileName);
     const relPath = resolveSpillRelPath(cwd, absPath, fileName);
-    fs.writeFileSync(absPath, extracted.text, "utf8");
+    let spillWriteError = "";
+    try {
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(absPath, extracted.text, "utf8");
+    } catch (err) {
+      spillWriteError = services.diagnostics.message(err);
+    }
 
     // 在溢写裁断之前先基于完整未截断原文计算测试裁决，解除大测试输出导致 task-acceptance 一刀切判 inconclusive 的死锁
     let equaxisTestVerdict: Record<string, unknown> | undefined;
@@ -223,22 +230,30 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
           summary: parsedTest.summary,
           exitCode: Number.isSafeInteger(receipt?.exitCode) ? receipt.exitCode : errFlag ? 1 : 0,
           ...(failureDigest ? { failureDigest } : {}),
-          logPath: absPath
+          ...(!spillWriteError ? { logPath: absPath } : {})
         };
       }
     }
 
-    const { preview, previewBytes, indexEntries } = buildSpilledPreview(extracted.text, absPath, relPath, headLines, tailLines, toolName);
+    const { preview, previewBytes, indexEntries } = buildSpilledPreview(
+      extracted.text,
+      absPath,
+      relPath,
+      headLines,
+      tailLines,
+      toolName,
+      spillWriteError
+    );
     const traceCtx = ctx ?? context;
     if (traceCtx) {
-      services.trace.record(traceCtx, "tool_output_spilled", {
+      services.trace.record(traceCtx, spillWriteError ? "tool_output_spill_failed" : "tool_output_spilled", {
+        ...(spillWriteError ? { level: "warn", error: spillWriteError } : { relPath }),
         toolName,
         toolCallId: event.toolCallId,
         bytes: totalBytes,
         previewBytes,
         lines: lines.length,
-        indexEntries,
-        relPath
+        indexEntries
       });
     }
 
@@ -250,8 +265,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
         ...(hint && hintKind === "codeGraph" ? { codeGraphHintAttached: true } : {}),
         ...(hint && hintKind === "document" ? { documentHintAttached: true } : {}),
         ...(equaxisTestVerdict ? { equaxisTestVerdict } : {}),
-        spilledOutputPath: absPath,
-        spilledRelPath: relPath,
+        ...(!spillWriteError ? { spilledOutputPath: absPath, spilledRelPath: relPath } : { spillWriteError }),
         originalBytes: totalBytes,
         originalLines: lines.length
       },
@@ -263,27 +277,50 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
   let state = restoreHygieneState([]);
   let recite = false;
   let lastCapsuleContent = "";
+  let pendingCapsuleContent: string | null = null;
   let pendingSafeCompact: { reason: string; projectedBytes: number; usagePercent: number | null } | null = null;
   let lastBudgetWarnSig = "";
   let compactInFlight = false;
   let lastAutoCompactAt = 0;
+  let compactionThinkingRestore: { previousLevel: string; clampedLevel: string; detachAbort?: () => void } | null = null;
+
+  function restoreCompactionThinkingLevel(applyRestore: boolean) {
+    const pending = compactionThinkingRestore;
+    if (!pending) return;
+    compactionThinkingRestore = null;
+    pending.detachAbort?.();
+    if (!applyRestore) return;
+    if (typeof pi.getThinkingLevel === "function" && typeof pi.setThinkingLevel === "function") {
+      try {
+        if (pi.getThinkingLevel() === pending.clampedLevel) {
+          pi.setThinkingLevel(pending.previousLevel as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
+        }
+      } catch {
+        // catch-ok: 会话已卸载或模型不可用时静默跳过思考等级恢复
+      }
+    }
+  }
 
   function resetCompactionWatch() {
     pendingSafeCompact = null;
     lastBudgetWarnSig = "";
     compactInFlight = false;
     lastAutoCompactAt = 0;
+    pendingCapsuleContent = null;
   }
 
   function restore(ctx: ExtensionContext) {
     resolveCwd(ctx);
-    state = restoreHygieneState(ctx.sessionManager?.getBranch?.() ?? [], limitsForPins());
-    recite = false;
+    restoreCompactionThinkingLevel(false);
+    const branch = ctx.sessionManager?.getBranch?.() ?? [];
+    state = restoreHygieneState(branch, limitsForPins());
+    recite = hasPendingPostCompactRecite(branch, state, COMPACT_DIRECTIVE_CUSTOM_TYPE);
     lastCapsuleContent = "";
     resetCompactionWatch();
   }
 
-  function change(input: { action: string; [key: string]: unknown }) {
+  function change(input: { action: string; [key: string]: unknown }, ctx?: Pick<ExtensionContext, "cwd">) {
+    resolveCwd(ctx);
     if (input.action !== "list") {
       const next = changeHygieneState(state, input, limitsForPins());
       pi.appendEntry(stateType, next);
@@ -303,8 +340,8 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
       keywords: Type.Optional(Type.Array(Type.String())), toolCallIds: Type.Optional(Type.Array(Type.String())),
       turnRange: Type.Optional(Type.Array(Type.Integer({minimum:1}),{minItems:2,maxItems:2}))
     }, { additionalProperties: false }),
-    async execute(_id, input) {
-      const details = change(input);
+    async execute(_id, input, _signal, _onUpdate, ctx) {
+      const details = change(input, ctx);
       return { content: [{type:"text" as const, text:JSON.stringify(details)}], details };
     }
   });
@@ -314,7 +351,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
       const arg = raw.trim();
       const result = change(!arg || arg === "list" ? {action:"list"} : arg.startsWith("remove ")
         ? {action:"remove",id:arg.slice(7).trim()}
-        : {action:"add",text:arg.replace(/^critical +/,""),priority:arg.startsWith("critical ")?"critical":"normal"});
+        : {action:"add",text:arg.replace(/^critical +/,""),priority:arg.startsWith("critical ")?"critical":"normal"}, ctx);
       ctx.ui.notify(JSON.stringify(result),"info");
     }
   });
@@ -322,7 +359,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
     description: "Fold an exploration during compaction <keyword> | <conclusion>",
     async handler(raw, ctx) {
       const [label,...rest] = raw.split("|");
-      const result = change({action:"discard",label,conclusion:rest.join("|")});
+      const result = change({action:"discard",label,conclusion:rest.join("|")}, ctx);
       ctx.ui.notify(JSON.stringify(result.discardedBranches),"info");
     }
   });
@@ -429,9 +466,20 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
   pi.on("session_tree", (_event, ctx) => { cancelReview(); restore(ctx); });
   pi.on("session_compact", () => {
     cancelReview();
+    restoreCompactionThinkingLevel(true);
+    if (pendingCapsuleContent !== null) {
+      lastCapsuleContent = pendingCapsuleContent;
+      pendingCapsuleContent = null;
+    }
+    compactInFlight = false;
     pendingSafeCompact = null;
     lastBudgetWarnSig = "";
     recite = true;
+  });
+  pi.on("session_compact_failed", () => {
+    restoreCompactionThinkingLevel(true);
+    pendingCapsuleContent = null;
+    compactInFlight = false;
   });
 
   function buildPostCompactReciteText(): string {
@@ -517,6 +565,8 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
       pendingSafeCompact = { reason: "payload_bytes", projectedBytes, usagePercent };
     } else if (usagePercent !== null && usagePercent >= settings.thresholdPercent && settings.enabled) {
       pendingSafeCompact = { reason: "threshold_percent", projectedBytes, usagePercent };
+    } else {
+      pendingSafeCompact = null;
     }
 
     if (nextMessages === event.messages) return;
@@ -531,7 +581,11 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
   pi.on("agent_settled", (event, ctx) => {
     cancelReview();
     const lifecycle = extractAgentEndLifecycle(event);
-    if (!lifecycle.aborted && !lifecycle.willRetry) {
+    if (lifecycle.aborted) {
+      pendingSafeCompact = null;
+      return;
+    }
+    if (!lifecycle.willRetry) {
       evaluateSafeCompact(ctx, "agent_settled");
     }
   });
@@ -604,9 +658,21 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
     const cwd = resolveCwd(ctx);
     const limits = resolveHygieneLimits(cwd);
     const sessionId = ctx?.sessionManager?.getSessionId?.() ?? "";
-    const turnOffset = computeBranchTurnOffset(event.branchEntries, event.preparation?.messagesToSummarize);
+    const turnOffset = computeBranchTurnOffset(
+      event.branchEntries,
+      event.preparation?.messagesToSummarize,
+      event.preparation?.turnPrefixMessages
+    );
     const discardedMessages = foldDiscarded(event.preparation, state, { turnOffset });
     const protectedIds = protectedCalls(state) as Set<string>;
+    // 先在参数截断前提取 Working State Capsule 并回补 fileOps.edited，防止 >24 文件 multi_edit 漏记修改清单
+    const capsule = buildWorkingStateCapsule({
+      cwd,
+      sessionId,
+      preparation: event.preparation,
+      traceDir: services.config?.reliability?.traceDir,
+      protectPaths: services.config?.reliability?.protectPaths
+    });
     const { prunedCount, prunedImages = 0, prunedToolCalls = 0 } = pruneOldCompactionOutputs(
       event.preparation,
       event.branchEntries,
@@ -619,13 +685,6 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
         spillLineLimit: limits.effectiveLineLimit
       }
     );
-    const capsule = buildWorkingStateCapsule({
-      cwd,
-      sessionId,
-      preparation: event.preparation,
-      traceDir: services.config?.reliability?.traceDir,
-      protectPaths: services.config?.reliability?.protectPaths
-    });
     // 经防腐层统一提取并回补 Pi fileOps.edited（兼容旧版 modified 字段，确保下游 computeFileLists 永不漏 edited）
     const normalizedFileOps = normalizeCompactionFileOps(event.preparation?.fileOps);
     if (event.preparation?.fileOps?.edited instanceof Set) {
@@ -633,12 +692,50 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
         event.preparation.fileOps.edited.add(editedPath);
       }
     }
-    lastCapsuleContent = capsule?.content ?? "";
+    pendingCapsuleContent = capsule?.content ?? "";
     const directive = compactionDirectives(state);
     const additions = [capsule, directive].filter((m): m is NonNullable<typeof m> => Boolean(m)).map((m) => ({ ...m, role: "custom" as const }));
     if (additions.length > 0) {
-      event.preparation.messagesToSummarize = [...event.preparation.messagesToSummarize, ...additions];
+      const splitWithoutHistory =
+        Boolean(event.preparation.isSplitTurn) &&
+        event.preparation.messagesToSummarize.length === 0 &&
+        Array.isArray(event.preparation.turnPrefixMessages) &&
+        event.preparation.turnPrefixMessages.length > 0;
+      if (splitWithoutHistory) {
+        event.preparation.turnPrefixMessages = [...event.preparation.turnPrefixMessages, ...additions];
+      } else {
+        event.preparation.messagesToSummarize = [...event.preparation.messagesToSummarize, ...additions];
+      }
     }
+
+    // 避免压缩摘要继承 thinkingLevel: max/xhigh 卡死或触发 length 截断；压缩结束/失败/中止后精确恢复
+    let thinkingLevelClampedFrom: string | undefined;
+    let thinkingLevelClampedTo: string | undefined;
+    if (!event.signal?.aborted && typeof pi.getThinkingLevel === "function" && typeof pi.setThinkingLevel === "function") {
+      try {
+        restoreCompactionThinkingLevel(true);
+        const currentLevel = String(pi.getThinkingLevel() ?? "");
+        const safeTarget = resolveSafeCompactionThinkingLevel(currentLevel, ctx?.model);
+        if (safeTarget) {
+          pi.setThinkingLevel(safeTarget as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
+          const actualLevel = String(pi.getThinkingLevel() ?? "");
+          if (actualLevel && actualLevel !== currentLevel) {
+            thinkingLevelClampedFrom = currentLevel;
+            thinkingLevelClampedTo = actualLevel;
+            let detachAbort: (() => void) | undefined;
+            if (event.signal && typeof event.signal.addEventListener === "function") {
+              const onAbort = () => restoreCompactionThinkingLevel(true);
+              event.signal.addEventListener("abort", onAbort, { once: true });
+              detachAbort = () => event.signal?.removeEventListener?.("abort", onAbort);
+            }
+            compactionThinkingRestore = { previousLevel: currentLevel, clampedLevel: actualLevel, detachAbort };
+          }
+        }
+      } catch {
+        // catch-ok: 思考等级钳制失败不影响压缩主链路
+      }
+    }
+
     const traceCtx = ctx ?? context;
     if (traceCtx) {
       services.trace.record(traceCtx, "compact_hygiene_applied", {
@@ -653,7 +750,8 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
         capsuleIncluded: Boolean(capsule),
         fileOpsRead: normalizedFileOps.read.size,
         fileOpsWritten: normalizedFileOps.written.size,
-        fileOpsEdited: normalizedFileOps.edited.size
+        fileOpsEdited: normalizedFileOps.edited.size,
+        ...(thinkingLevelClampedFrom ? { thinkingLevelClampedFrom, thinkingLevelClampedTo } : {})
       });
     }
     if (prunedCount > 0 && traceCtx) {
@@ -672,6 +770,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
 
   pi.on("session_shutdown", async () => {
     cancelReview();
+    restoreCompactionThinkingLevel(true);
     recite = false;
     lastCapsuleContent = "";
     resetCompactionWatch();

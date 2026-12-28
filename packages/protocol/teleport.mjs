@@ -180,15 +180,39 @@ function isSameOrInsideDir(rootDir, targetPath) {
   );
 }
 
+function resolveTeleportUserHomeDir(homeDir, env = process.env, platform = process.platform) {
+  const raw = typeof homeDir === "string" ? homeDir.trim() : "";
+  if (raw) {
+    return path.resolve(raw);
+  }
+  const eqHome =
+    (typeof env?.EQUAXIS_HOME === "string" && env.EQUAXIS_HOME.trim()) ||
+    (typeof env?.EQUAXIS_E2E_HOME === "string" && env.EQUAXIS_E2E_HOME.trim()) ||
+    "";
+  if (eqHome) {
+    return path.resolve(eqHome);
+  }
+  const home = typeof env?.HOME === "string" ? env.HOME.trim() : "";
+  const userProfile = typeof env?.USERPROFILE === "string" ? env.USERPROFILE.trim() : "";
+  if (platform === "win32") {
+    if (home && !home.startsWith("/")) return path.resolve(home);
+    if (userProfile) return path.resolve(userProfile);
+    return os.homedir();
+  }
+  if (home) return path.resolve(home);
+  if (userProfile) return path.resolve(userProfile);
+  return os.homedir();
+}
+
 /**
  * 解析会话接力锁与状态文件的默认存放目录（`~/.equaxis/teleport`）。
  */
-export function resolveDefaultTeleportStateDir(homeDir = os.homedir(), env = process.env) {
+export function resolveDefaultTeleportStateDir(homeDir, env = process.env) {
   const override = typeof env?.EQUAXIS_TELEPORT_DIR === "string" ? env.EQUAXIS_TELEPORT_DIR.trim() : "";
   if (override) {
     return path.resolve(override);
   }
-  return path.join(path.resolve(String(homeDir || os.homedir())), ".equaxis", "teleport");
+  return path.join(resolveTeleportUserHomeDir(homeDir, env), ".equaxis", "teleport");
 }
 
 function ensurePrivateDir(dirPath) {

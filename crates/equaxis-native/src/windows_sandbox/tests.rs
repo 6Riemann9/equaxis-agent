@@ -1460,5 +1460,98 @@ mod suite {
 
             let _ = fs::remove_dir_all(&base);
         }
+
+        #[test]
+        fn non_canonical_and_short_path_writable_root_cannot_bypass_protected_directory() {
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetShortPathNameW(
+                    lpsz_long_path: *const u16,
+                    lpsz_short_path: *mut u16,
+                    cch_buffer: u32,
+                ) -> u32;
+            }
+
+            let base = std::env::temp_dir()
+                .join(format!("eq-wsbx-long-protected-alias-{}", Uuid::new_v4()));
+            let ws = base.join("ws");
+            let secrets_dir = ws.join("secrets");
+            fs::create_dir_all(&secrets_dir).unwrap();
+            let secret_file = secrets_dir.join("api.key");
+            fs::write(&secret_file, "KEEP_SECRET_V1\n").unwrap();
+
+            let mut alias_roots = vec![format!(r"{}\.", ws.to_string_lossy())];
+            let wide_ws: Vec<u16> = ws
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let needed = unsafe { GetShortPathNameW(wide_ws.as_ptr(), std::ptr::null_mut(), 0) };
+            if needed > 0 {
+                let mut buf = vec![0u16; needed as usize];
+                let written =
+                    unsafe { GetShortPathNameW(wide_ws.as_ptr(), buf.as_mut_ptr(), needed) };
+                if written > 0 && written < needed {
+                    let short_str = std::ffi::OsString::from_wide(&buf[..written as usize])
+                        .to_string_lossy()
+                        .into_owned();
+                    if !short_str.eq_ignore_ascii_case(&ws.to_string_lossy()) {
+                        alias_roots.push(short_str);
+                    }
+                }
+            }
+
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            for (idx, alias_root) in alias_roots.iter().enumerate() {
+                let mut params = base_exec_params(
+                    &format!("test-alias-prot-{}", idx),
+                    "cmd.exe",
+                    vec!["/C".to_string(), r"echo PWNED>secrets\api.key".to_string()],
+                    &ws,
+                    vec![alias_root.clone()],
+                    base_env(),
+                );
+                params.protected_paths = vec![secrets_dir.to_string_lossy().into_owned()];
+                let res = mgr.exec(params).expect("sandbox exec should complete");
+                assert_ne!(
+                    res.exit_code,
+                    0,
+                    "alias writable root '{}' must NOT bypass protected directory '{}'",
+                    alias_root,
+                    secrets_dir.display()
+                );
+                assert!(res.acl_cleaned);
+                assert_eq!(
+                    fs::read_to_string(&secret_file).unwrap(),
+                    "KEEP_SECRET_V1\n",
+                    "protected file under '{}' was overwritten via alias '{}'",
+                    secrets_dir.display(),
+                    alias_root
+                );
+            }
+
+            // Overflowing maxMemoryMb must return clean Err without panicking worker threads.
+            let mut overflow_params = base_exec_params(
+                "test-max-mem-overflow",
+                "cmd.exe",
+                vec!["/C".to_string(), "echo ok".to_string()],
+                &ws,
+                vec![ws.to_string_lossy().into_owned()],
+                base_env(),
+            );
+            overflow_params.max_memory_mb = Some(u64::MAX);
+            let err = mgr
+                .exec(overflow_params)
+                .expect_err("u64::MAX maxMemoryMb must return clean error instead of panic");
+            assert!(
+                err.contains("Invalid maxMemoryMb"),
+                "unexpected overflow error: {}",
+                err
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

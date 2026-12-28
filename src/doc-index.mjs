@@ -18,6 +18,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
+import { assertPathInsideBase } from "#protocol/path-safety";
 
 const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
 const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
@@ -107,16 +108,50 @@ export function parseDocFrontmatter(text) {
   return { meta, body: (match[2] ?? "").trim() };
 }
 
+// CommonMark §4.5: backtick code fences cannot contain backticks in their info string (prevents inline ```foo``` opening a fence)
+const FENCE_OPEN_RE = /^\s{0,3}(?:(`{3,})[^`]*|(~{3,}).*)$/;
+
+function matchFenceOpen(line) {
+  const match = FENCE_OPEN_RE.exec(line);
+  if (!match) return null;
+  const token = match[1] || match[2];
+  return { char: token[0], len: token.length };
+}
+
+function matchFenceClose(line, fenceChar, fenceLen) {
+  const match = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
+  return Boolean(match && match[1][0] === fenceChar && match[1].length >= fenceLen);
+}
+
 /**
- * Split markdown body into pages at heading boundaries. Returns
- * [{ title, level, body }]; content before the first heading becomes a
+ * Split markdown body into pages at heading boundaries (skipping fenced code blocks).
+ * Returns [{ title, level, body }]; content before the first heading becomes a
  * preamble page titled from `fallbackTitle`.
  */
 export function splitDocPages(body, fallbackTitle) {
   const pages = [];
   let current = null;
+  let fenceChar = "";
+  let fenceLen = 0;
   const lines = String(body ?? "").split(/\r?\n/);
   for (const line of lines) {
+    if (fenceChar) {
+      if (matchFenceClose(line, fenceChar, fenceLen)) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      if (!current) current = { title: fallbackTitle, level: 0, body: [] };
+      current.body.push(line);
+      continue;
+    }
+    const fenceOpen = matchFenceOpen(line);
+    if (fenceOpen) {
+      fenceChar = fenceOpen.char;
+      fenceLen = fenceOpen.len;
+      if (!current) current = { title: fallbackTitle, level: 0, body: [] };
+      current.body.push(line);
+      continue;
+    }
     HEADING_RE.lastIndex = 0;
     const heading = HEADING_RE.exec(line);
     if (heading) {
@@ -133,34 +168,70 @@ export function splitDocPages(body, fallbackTitle) {
   return pages.map((page) => ({ title: page.title, level: page.level, body: page.body.join("\n").trim() }));
 }
 
-/** Extract [[wikilink]] targets from page body (dangling links kept, resolved later). */
+/** Extract [[wikilink]] targets from page body outside fenced code blocks (dangling links kept, resolved later). */
 export function extractWikiLinks(body) {
   const links = [];
-  LINK_RE.lastIndex = 0;
-  let match;
-  while ((match = LINK_RE.exec(String(body ?? ""))) !== null) {
-    links.push(match[1].trim());
+  let fenceChar = "";
+  let fenceLen = 0;
+  for (const line of String(body ?? "").split(/\r?\n/)) {
+    if (fenceChar) {
+      if (matchFenceClose(line, fenceChar, fenceLen)) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const fenceOpen = matchFenceOpen(line);
+    if (fenceOpen) {
+      fenceChar = fenceOpen.char;
+      fenceLen = fenceOpen.len;
+      continue;
+    }
+    LINK_RE.lastIndex = 0;
+    let match;
+    while ((match = LINK_RE.exec(line)) !== null) {
+      links.push(match[1].trim());
+    }
   }
   return links;
 }
 
-/** Recursively collect doc files under includeDirs (sorted, capped). */
+/** Recursively collect doc files strictly inside cwd under includeDirs (blocking traversal & symlink/junction escapes). */
 export function collectDocFiles(
   cwd,
   { includeDirs = ["docs"], extensions = DEFAULT_EXTENSIONS, maxFiles = 2000, fallbackToWorkspaceRoot = false } = {}
 ) {
+  const resolvedCwd = path.resolve(String(cwd || process.cwd()));
+  if (!fs.existsSync(resolvedCwd)) return [];
   const extSet = new Set(extensions.map((ext) => ext.toLowerCase()));
-  const existingRoots = includeDirs.length
-    ? includeDirs.map((dir) => path.resolve(cwd, dir)).filter((dir) => fs.existsSync(dir))
-    : [cwd];
-  const roots = existingRoots.length > 0 ? existingRoots : (fallbackToWorkspaceRoot ? [cwd] : []);
+  const existingRoots = [];
+  if (includeDirs.length) {
+    for (const dir of includeDirs) {
+      if (typeof dir !== "string" || !dir.trim()) continue;
+      let checked;
+      try {
+        checked = assertPathInsideBase(dir, resolvedCwd);
+      } catch {
+        // catch-ok: 跳过越界或含符号链接逃逸的 includeDirs 配置项（fail-closed）
+        continue;
+      }
+      const st = fs.lstatSync(checked.absPath, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink() || !st.isDirectory()) continue;
+      existingRoots.push(checked.absPath);
+    }
+  } else {
+    existingRoots.push(resolvedCwd);
+  }
+  const roots = existingRoots.length > 0 ? existingRoots : (fallbackToWorkspaceRoot ? [resolvedCwd] : []);
   const files = [];
   const ignored = new Set([".git", "node_modules", ".pi", ".equaxis", "dist", "build", "coverage", "vendor"]);
   const visit = (directory) => {
     let entries;
     try { entries = fs.readdirSync(directory, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
       if (files.length >= maxFiles) return;
+      if (entry.isSymbolicLink()) continue;
       const full = path.join(directory, entry.name);
       if (entry.isDirectory()) {
         if (!ignored.has(entry.name)) visit(full);
@@ -169,7 +240,14 @@ export function collectDocFiles(
       if (entry.isFile() && extSet.has(path.extname(full).toLowerCase())) files.push(full);
     }
   };
-  for (const root of roots) if (fs.existsSync(root)) visit(root);
+  for (const root of roots) {
+    try {
+      const st = root === resolvedCwd ? fs.statSync(root) : fs.lstatSync(root, { throwIfNoEntry: false });
+      if (st && (root === resolvedCwd || !st.isSymbolicLink()) && st.isDirectory()) visit(root);
+    } catch {
+      // catch-ok: 根目录不可读或瞬时不存在时跳过
+    }
+  }
   return [...new Set(files)].sort().slice(0, maxFiles);
 }
 
@@ -220,6 +298,8 @@ export function ingestDoc(text, { path: docPath, source = "" } = {}) {
 export function buildDocIndex(docs, { now = () => new Date().toISOString() } = {}) {
   const rawPages = [];
   const rawLinks = [];
+  const fileFingerprints = {};
+  let hasFingerprints = false;
   let danglingCount = 0;
   for (const doc of docs ?? []) {
     const ingested = ingestDoc(doc.text, { path: doc.path, source: doc.source });
@@ -228,6 +308,17 @@ export function buildDocIndex(docs, { now = () => new Date().toISOString() } = {
     ingested.links.forEach((link, idx) => {
       rawLinks.push({ pageIndex: pageOffset + idx, targets: link.targets });
     });
+    if (
+      typeof doc.path === "string" &&
+      Number.isFinite(doc.size) &&
+      Number.isFinite(doc.mtimeMs)
+    ) {
+      fileFingerprints[doc.path.replaceAll("\\", "/").toLowerCase()] = {
+        size: doc.size,
+        mtimeMs: doc.mtimeMs
+      };
+      hasFingerprints = true;
+    }
   }
   // global unique ids
   const seen = new Set();
@@ -261,6 +352,7 @@ export function buildDocIndex(docs, { now = () => new Date().toISOString() } = {
     pages: finalPages,
     linkEdges,
     danglingCount,
+    ...(hasFingerprints ? { fileFingerprints } : {}),
     stats: { pages: finalPages.length, docs: docs?.length ?? 0, linkEdges: linkEdges.length, dangling: danglingCount }
   };
 }
@@ -368,10 +460,12 @@ export function docGraphSearch(index, seeds, { maxHops = 2, hopDecay = 0.5, minS
   };
 }
 
-export function docIndexPath(projectRoot, rootDir = ".equaxis/runtime/wiki") {
+export function docIndexPath(projectRoot, rootDir = ".equaxis/runtime/wiki", { homeDir, env } = {}) {
   const dir = resolveProjectRuntimeDir(path.resolve(projectRoot), {
     rawDir: rootDir,
-    defaultSubdir: "wiki"
+    defaultSubdir: "wiki",
+    ...(homeDir !== undefined ? { homeDir } : {}),
+    ...(env !== undefined ? { env } : {})
   });
   return path.join(dir, "index.json");
 }

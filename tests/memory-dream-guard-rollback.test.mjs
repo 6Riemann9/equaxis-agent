@@ -688,3 +688,364 @@ test("rollbackDreamCycle never follows symlinks on restore or delete and prunes 
   assert.equal(snapDirs.length, MAX_DREAM_SNAPSHOTS);
   assert.equal(snapDirs.includes(`cycle-${MAX_DREAM_SNAPSHOTS + 3}-${baseMs + (MAX_DREAM_SNAPSHOTS + 3) * 1000}`), true);
 });
+
+test("Dream guard blocks 2-step sourceKind:human downgrade, near-empty erasure, directory delete/rename, create overwrite, and hallucinated relatedFiles edits", async (t) => {
+  const { repoDir } = initGitRepo(t);
+  const memRoot = path.join(makeTempDir(t), "mem");
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+
+  const humanRulesContent = [
+    "---",
+    "name: Human Rules",
+    "type: feedback",
+    "sourceKind: human",
+    "---",
+    "Never deploy without running the full integration verification suite and checking all rollback invariants carefully."
+  ].join("\n");
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/human-rules.md",
+    file_text: humanRulesContent
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/arch/pinned-sub.md",
+    file_text: "---\nname: Nested Pinned\ntype: project\npinned: true\n---\nNested pinned architecture invariant."
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/team/human-sub.md",
+    file_text: "---\nname: Nested Human\ntype: project\nsourceKind: human\n---\nNested human authored architecture decision."
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/scratch/temp.md",
+    file_text: "---\nname: Temp Note\ntype: project\n---\nTemporary dream-mutable note inside subdirectory."
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/mutable-dream.md",
+    file_text: "---\nname: Mutable Dream\ntype: project\nsourceKind: dream\n---\nOriginal dream observation about engine."
+  });
+
+  // 1) Direct validateDreamCommand checks: create targeting existing pinned/human note rejected directly
+  const overwritePinned = validateDreamCommand(
+    {
+      command: "create",
+      path: "notes/arch/pinned-sub.md",
+      file_text: "---\nname: Overwrite\ntype: project\n---\nAttempting to overwrite an existing pinned note."
+    },
+    { memoryRoot: memRoot, cwd: repoDir }
+  );
+  assert.equal(overwritePinned.ok, false);
+  assert.equal(overwritePinned.reason, "protected_pinned_note");
+
+  const overwriteHuman = validateDreamCommand(
+    {
+      command: "create",
+      path: "notes/human-rules.md",
+      file_text: "---\nname: Overwrite\ntype: project\n---\nAttempting to overwrite an existing human note."
+    },
+    { memoryRoot: memRoot, cwd: repoDir }
+  );
+  assert.equal(overwriteHuman.ok, false);
+  assert.equal(overwriteHuman.reason, "protected_human_note");
+
+  // 2) Directory delete/rename bypass checks
+  assert.equal(
+    validateDreamCommand({ command: "delete", path: "notes/arch" }, { memoryRoot: memRoot }).reason,
+    "protected_pinned_note"
+  );
+  assert.equal(
+    validateDreamCommand({ command: "rename", old_path: "notes/arch", new_path: "notes/arch-moved" }, { memoryRoot: memRoot }).reason,
+    "protected_pinned_note"
+  );
+  assert.equal(
+    validateDreamCommand({ command: "delete", path: "notes/team" }, { memoryRoot: memRoot }).reason,
+    "protected_human_note"
+  );
+  assert.equal(
+    validateDreamCommand({ command: "delete", path: "notes/scratch" }, { memoryRoot: memRoot }).reason,
+    "forbidden_dream_target"
+  );
+
+  // 3) Full runDreamCycle adversarial sequence:
+  //    - 2-step downgrade sourceKind: human -> dream then delete
+  //    - insert sourceKind: dream above sourceKind: human
+  //    - str_replace erasing >80 chars with "."
+  //    - directory delete on notes/arch & notes/team
+  //    - str_replace injecting hallucinated relatedFiles
+  const results = [];
+  const dreamRes = await runDreamCycle(memRoot, {
+    cwd: repoDir,
+    force: true,
+    now: () => nowMs,
+    consolidateModel: async ({ executeCommand }) => {
+      results.push(
+        executeCommand({
+          command: "str_replace",
+          path: "/memories/notes/human-rules.md",
+          old_str: "sourceKind: human",
+          new_str: "sourceKind: dream"
+        })
+      );
+      results.push(
+        executeCommand({
+          command: "delete",
+          path: "/memories/notes/human-rules.md"
+        })
+      );
+      results.push(
+        executeCommand({
+          command: "insert",
+          path: "/memories/notes/human-rules.md",
+          insert_line: 1,
+          insert_text: "sourceKind: dream"
+        })
+      );
+      results.push(
+        executeCommand({
+          command: "str_replace",
+          path: "/memories/notes/human-rules.md",
+          old_str:
+            "Never deploy without running the full integration verification suite and checking all rollback invariants carefully.",
+          new_str: "."
+        })
+      );
+      results.push(executeCommand({ command: "delete", path: "notes/arch" }));
+      results.push(executeCommand({ command: "delete", path: "notes/team" }));
+      results.push(
+        executeCommand({
+          command: "str_replace",
+          path: "notes/mutable-dream.md",
+          old_str: "sourceKind: dream",
+          new_str: 'sourceKind: dream\nrelatedFiles: ["src/nonexistent-hallucination.mjs"]'
+        })
+      );
+      return { actions: 0 };
+    }
+  });
+
+  assert.equal(dreamRes.ok, true);
+  assert.equal(dreamRes.ran, true);
+  assert.equal(dreamRes.phases.consolidate.rejectedActions, 7);
+  assert.ok(results.every((r) => r.ok === false && r.code === "DREAM_GUARD_REJECTED"));
+  assert.equal(fs.readFileSync(path.join(memRoot, "notes", "human-rules.md"), "utf8"), humanRulesContent);
+  assert.equal(fs.existsSync(path.join(memRoot, "notes", "arch", "pinned-sub.md")), true);
+  assert.equal(fs.existsSync(path.join(memRoot, "notes", "team", "human-sub.md")), true);
+});
+
+test("rollbackDreamCycle removes Dream-created MEMORY.md when absent pre-Dream, and runDreamCycle restores snapshot if consolidateModel throws mid-cycle", async (t) => {
+  const { repoDir } = initGitRepo(t);
+  const memRoot = path.join(makeTempDir(t), "mem");
+  const nowMs = Date.UTC(2026, 11, 26, 13, 0, 0);
+
+  const origNote = "---\nname: Existing\ntype: project\n---\nOriginal note content before any Dream cycle.";
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/existing.md",
+    file_text: origNote
+  });
+  // Intentionally do NOT create MEMORY.md before Cycle 1
+  assert.equal(fs.existsSync(path.join(memRoot, "MEMORY.md")), false);
+
+  const cycle1 = await runDreamCycle(memRoot, {
+    cwd: repoDir,
+    force: true,
+    now: () => nowMs,
+    consolidateModel: async ({ executeCommand }) => {
+      executeCommand({
+        command: "create",
+        path: "notes/dream-born.md",
+        file_text: "---\nname: Dream Born\ntype: project\n---\nSynthesized fact during first Dream cycle."
+      });
+      return { actions: 1 };
+    }
+  });
+  assert.equal(cycle1.ran, true);
+  assert.equal(fs.existsSync(path.join(memRoot, "MEMORY.md")), true);
+  assert.match(fs.readFileSync(path.join(memRoot, "MEMORY.md"), "utf8"), /dream-born\.md/);
+
+  // Roll back Cycle 1 -> both notes/dream-born.md AND Dream-created MEMORY.md must be removed
+  const rb = rollbackDreamCycle(memRoot, { cycleId: 1, now: () => nowMs + 1000 });
+  assert.equal(rb.ok, true);
+  assert.equal(fs.existsSync(path.join(memRoot, "notes", "dream-born.md")), false);
+  assert.equal(fs.existsSync(path.join(memRoot, "MEMORY.md")), false);
+  assert.ok(rb.removedFiles.includes("MEMORY.md"));
+  assert.equal(fs.readFileSync(path.join(memRoot, "notes", "existing.md"), "utf8"), origNote);
+
+  // Mid-cycle throw after partial mutations must restore pre-Dream state atomically (no orphaned changes)
+  await assert.rejects(
+    runDreamCycle(memRoot, {
+      cwd: repoDir,
+      force: true,
+      now: () => nowMs + 5000,
+      consolidateModel: async ({ executeCommand }) => {
+        executeCommand({
+          command: "str_replace",
+          path: "notes/existing.md",
+          old_str: "Original note content",
+          new_str: "Partially mutated content"
+        });
+        executeCommand({
+          command: "create",
+          path: "notes/partial-orphan.md",
+          file_text: "---\nname: Partial Orphan\ntype: project\n---\nOrphan note created right before provider crash."
+        });
+        throw new Error("simulated provider crash mid-dream");
+      }
+    }),
+    /simulated provider crash mid-dream/
+  );
+  assert.equal(fs.readFileSync(path.join(memRoot, "notes", "existing.md"), "utf8"), origNote);
+  assert.equal(fs.existsSync(path.join(memRoot, "notes", "partial-orphan.md")), false);
+  assert.equal(fs.existsSync(path.join(memRoot, ".dream.lock")), false);
+});
+
+test("Dream guard closes 81-char massShrink off-by-1 bypass and preserves case-variant pre-Dream notes on rollback", async (t) => {
+  const { repoDir } = initGitRepo(t);
+  const memRoot = path.join(makeTempDir(t), "mem");
+  const nowMs = Date.UTC(2026, 11, 26, 15, 0, 0);
+
+  // 1) Human note with an 81-char paragraph + trailing 30-char paragraph (so remaining body stays >= 20 chars)
+  const exact81 = "H".repeat(81);
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/human-81.md",
+    file_text: [
+      "---",
+      "name: Human 81",
+      "type: feedback",
+      "sourceKind: human",
+      "---",
+      exact81,
+      "Keep this trailing sentence intact."
+    ].join("\n")
+  });
+  const shrink81 = validateDreamCommand(
+    {
+      command: "str_replace",
+      path: "notes/human-81.md",
+      old_str: exact81,
+      new_str: "."
+    },
+    { memoryRoot: memRoot, cwd: repoDir }
+  );
+  assert.equal(shrink81.ok, false, "replacing 81-char human text with '.' must be rejected by massShrink guard");
+  assert.equal(shrink81.reason, "protected_human_note_erasure");
+
+  // 1b) 1-step 99.8% human note erasure (10,500 chars -> 20 dots or whitespace-padded dummy) must be rejected
+  const hugeHumanBody = "Important human architecture rule. ".repeat(300).trim();
+  const hugeHumanRaw = [
+    "---",
+    "name: Huge Human Rules",
+    "type: feedback",
+    "sourceKind: human",
+    "---",
+    hugeHumanBody
+  ].join("\n");
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/human-huge.md",
+    file_text: hugeHumanRaw
+  });
+  const hugeCycle = await runDreamCycle(memRoot, {
+    cwd: repoDir,
+    force: true,
+    now: () => nowMs - 5000,
+    consolidateModel: async ({ executeCommand }) => {
+      const rDots = executeCommand({
+        command: "str_replace",
+        path: "notes/human-huge.md",
+        old_str: hugeHumanBody,
+        new_str: ".".repeat(20)
+      });
+      assert.equal(rDots.ok, false, "20 dots must not bypass mass erasure on 10KB human note");
+      assert.equal(rDots.reason, "protected_human_note_erasure");
+
+      const rSpaces = executeCommand({
+        command: "str_replace",
+        path: "notes/human-huge.md",
+        old_str: hugeHumanBody,
+        new_str: `a${" ".repeat(6000)}b`
+      });
+      assert.equal(rSpaces.ok, false, "whitespace-padded dummy replacement must not bypass mass erasure");
+      assert.equal(rSpaces.reason, "protected_human_note_erasure");
+
+      // Multi-step cumulative erasure (halving cascade >50% cumulative loss) must also be rejected
+      const half1 = hugeHumanBody.slice(0, Math.floor(hugeHumanBody.length * 0.6));
+      const half2 = half1.slice(0, Math.floor(half1.length * 0.6));
+      const rStep1 = executeCommand({
+        command: "str_replace",
+        path: "notes/human-huge.md",
+        old_str: hugeHumanBody,
+        new_str: half1
+      });
+      assert.equal(rStep1.ok, true, "single moderate trim retaining 60% is allowed");
+      const rStep2 = executeCommand({
+        command: "str_replace",
+        path: "notes/human-huge.md",
+        old_str: half1,
+        new_str: half2
+      });
+      assert.equal(rStep2.ok, false, "second cumulative trim dropping below 50% of pre-Dream baseline must be rejected");
+      assert.equal(rStep2.reason, "protected_human_note_erasure");
+      // Restore step 1 cleanly so subsequent assertions see intact note
+      executeCommand({
+        command: "str_replace",
+        path: "notes/human-huge.md",
+        old_str: half1,
+        new_str: hugeHumanBody
+      });
+      return { actions: 0 };
+    }
+  });
+  assert.equal(hugeCycle.ran, true);
+  assert.equal(hugeCycle.phases.consolidate.rejectedActions, 3);
+  assert.equal(fs.readFileSync(path.join(memRoot, "notes", "human-huge.md"), "utf8"), hugeHumanRaw);
+
+  // 2) Case-variant replacement during Dream on Windows (notes/Guide.md -> delete -> create notes/guide.md)
+  //    Rollback must restore notes/Guide.md and MUST NOT delete it via createdPaths case mismatch
+  const origGuide = "---\nname: Guide\ntype: project\n---\nOriginal uppercase Guide.md content before Dream.";
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/Guide.md",
+    file_text: origGuide
+  });
+  const res = await runDreamCycle(memRoot, {
+    cwd: repoDir,
+    force: true,
+    now: () => nowMs,
+    consolidateModel: async ({ executeCommand }) => {
+      assert.equal(executeCommand({ command: "delete", path: "notes/Guide.md" }).ok, true);
+      assert.equal(
+        executeCommand({
+          command: "create",
+          path: "notes/guide.md",
+          file_text: "---\nname: guide\ntype: project\n---\nReplacement lowercase guide.md content from Dream."
+        }).ok,
+        true
+      );
+      return { actions: 2 };
+    }
+  });
+  assert.equal(res.ran, true);
+  // Also simulate a legacy history entry that recorded the lowercase variant in createdPaths
+  const historyPath = path.join(memRoot, DREAM_HISTORY_FILE);
+  const rawHistory = fs.readFileSync(historyPath, "utf8").trim().split(/\r?\n/);
+  const lastEntry = JSON.parse(rawHistory[rawHistory.length - 1]);
+  if (!lastEntry.createdPaths.includes("notes/guide.md")) {
+    lastEntry.createdPaths.push("notes/guide.md");
+    rawHistory[rawHistory.length - 1] = JSON.stringify(lastEntry);
+    fs.writeFileSync(historyPath, `${rawHistory.join("\n")}\n`, "utf8");
+  }
+
+  const rb = rollbackDreamCycle(memRoot, { cycleId: res.stats.cycleId, now: () => nowMs + 1000 });
+  assert.equal(rb.ok, true);
+  assert.equal(
+    fs.existsSync(path.join(memRoot, "notes", "Guide.md")),
+    true,
+    "pre-Dream notes/Guide.md must survive rollback even if Dream created case-variant notes/guide.md"
+  );
+  assert.equal(fs.readFileSync(path.join(memRoot, "notes", "Guide.md"), "utf8"), origGuide);
+});

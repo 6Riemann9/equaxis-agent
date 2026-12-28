@@ -14,13 +14,110 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 use super::types::CREATE_NO_WINDOW;
 #[cfg(windows)]
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const WIN_VERBATIM_THRESHOLD: usize = 200;
+#[cfg(windows)]
+const WIN_GIT_SHORTEN_THRESHOLD: usize = 180;
+
+/// Windows 长路径（>=240 字符）自动附加 `\\?\` 前缀供 Rust `std::fs` 突破 260 字符 MAX_PATH；非 Windows 原样返回。
+pub(super) fn win_fs_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if raw.len() >= WIN_VERBATIM_THRESHOLD && !raw.starts_with(r"\\?\") {
+            let norm = raw.replace('/', r"\");
+            if let Some(rest) = norm.strip_prefix(r"\\") {
+                return PathBuf::from(format!(r"\\?\UNC\{}", rest));
+            }
+            let bytes = norm.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                return PathBuf::from(format!(r"\\?\{}", norm));
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn win_short_path(path: &Path) -> Option<PathBuf> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetShortPathNameW(
+            lpsz_long_path: *const u16,
+            lpsz_short_path: *mut u16,
+            cch_buffer: u32,
+        ) -> u32;
+    }
+
+    let query_path = win_fs_path(path);
+    let wide: Vec<u16> = query_path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return None;
+    }
+    let os = std::ffi::OsString::from_wide(&buf[..written as usize]);
+    let clean = path_guard::strip_windows_verbatim(Path::new(&os));
+    if clean.to_string_lossy().len() < path.to_string_lossy().len() {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+/// 将传给 `git.exe` 的长路径在 Windows 上尽量压缩为 8.3 短路径，避免触发 Git `'$GIT_DIR' too big` 或 `MAX_PATH` 报错。
+#[cfg(windows)]
+fn to_git_safe_path(path: &Path) -> PathBuf {
+    let clean = path_guard::strip_windows_verbatim(path);
+    if clean.to_string_lossy().len() < WIN_GIT_SHORTEN_THRESHOLD {
+        return clean;
+    }
+    if let Some(short) = win_short_path(&clean) {
+        return short;
+    }
+    if let (Some(parent), Some(name)) = (clean.parent(), clean.file_name()) {
+        if let Some(short_parent) = win_short_path(parent) {
+            return short_parent.join(name);
+        }
+    }
+    clean
+}
+
+#[cfg(not(windows))]
+fn to_git_safe_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
 
 /// 每个影子仓库对应一把互斥锁，避免并发快照/恢复竞争同一引用与排除配置
 pub(super) fn shadow_repo_lock(shadow_dir: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = path_guard::strip_windows_verbatim(shadow_dir);
+    let clean = path_guard::strip_windows_verbatim(shadow_dir);
+    #[cfg(windows)]
+    let key = PathBuf::from(
+        clean
+            .to_string_lossy()
+            .replace('/', r"\")
+            .to_ascii_lowercase(),
+    );
+    #[cfg(not(windows))]
+    let key = clean;
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
@@ -514,8 +611,9 @@ pub(super) fn prepare_shadow_git_command(
     index_file: Option<&Path>,
     args: &[&str],
 ) -> Command {
+    let safe_cwd = to_git_safe_path(current_dir);
     let mut cmd = Command::new("git");
-    cmd.current_dir(current_dir);
+    cmd.current_dir(&safe_cwd);
 
     // 彻底剥离宿主进程可能继承的 GIT_* 环境变量，确保绝对不触碰用户真实 .git
     for key in [
@@ -541,19 +639,26 @@ pub(super) fn prepare_shadow_git_command(
     cmd.env("GIT_COMMITTER_EMAIL", "checkpoint@equaxis.local");
 
     if let Some(gd) = shadow_dir {
-        cmd.env("GIT_DIR", gd);
-        cmd.arg("--git-dir").arg(gd);
+        let safe_gd = to_git_safe_path(gd);
+        cmd.env("GIT_DIR", &safe_gd);
+        cmd.arg("--git-dir").arg(&safe_gd);
     }
     if let Some(wt) = work_tree {
-        cmd.env("GIT_WORK_TREE", wt);
-        cmd.arg("--work-tree").arg(wt);
+        let safe_wt = to_git_safe_path(wt);
+        cmd.env("GIT_WORK_TREE", &safe_wt);
+        cmd.arg("--work-tree").arg(&safe_wt);
     }
     if let Some(idx) = index_file {
-        cmd.env("GIT_INDEX_FILE", idx);
+        let safe_idx = to_git_safe_path(idx);
+        cmd.env("GIT_INDEX_FILE", &safe_idx);
     }
 
     cmd.arg("-c").arg("core.quotepath=false");
     cmd.arg("-c").arg("core.autocrlf=false");
+    #[cfg(windows)]
+    {
+        cmd.arg("-c").arg("core.longpaths=true");
+    }
     cmd.arg("-c").arg("diff.noprefix=false");
     cmd.arg("-c").arg("diff.mnemonicPrefix=false");
     cmd.arg("-c").arg("diff.relative=false");
@@ -690,7 +795,7 @@ fn escape_gitignore_pattern(rel: &str) -> String {
 }
 
 fn write_shadow_exclude(canon_cwd: &Path, shadow_dir: &Path) -> Result<(), String> {
-    let info_dir = shadow_dir.join("info");
+    let info_dir = win_fs_path(&shadow_dir.join("info"));
     fs::create_dir_all(&info_dir)
         .map_err(|e| format!("Failed to create shadow info directory: {}", e))?;
 
@@ -714,20 +819,57 @@ fn write_shadow_exclude(canon_cwd: &Path, shadow_dir: &Path) -> Result<(), Strin
 }
 
 pub(super) fn is_shadow_repo_initialized(shadow_dir: &Path) -> bool {
-    shadow_dir.join("HEAD").is_file() && shadow_dir.join("objects").is_dir()
+    let fs_shadow = win_fs_path(shadow_dir);
+    fs_shadow.join("HEAD").is_file() && fs_shadow.join("objects").is_dir()
+}
+
+#[cfg(windows)]
+fn init_bare_repo_via_fs_longpath(fs_shadow: &Path) -> Result<(), String> {
+    for sub in ["objects/info", "objects/pack", "refs/heads", "refs/tags"] {
+        fs::create_dir_all(fs_shadow.join(sub))
+            .map_err(|e| format!("Failed to create shadow git dir '{}': {}", sub, e))?;
+    }
+    fs::write(
+        fs_shadow.join("HEAD"),
+        format!("ref: {}\n", CHECKPOINT_BRANCH_REF),
+    )
+    .map_err(|e| format!("Failed to write shadow git HEAD: {}", e))?;
+    let config = "\
+[core]
+\trepositoryformatversion = 0
+\tfilemode = false
+\tbare = true
+\tautocrlf = false
+\tsafecrlf = false
+\tquotepath = false
+\tfsmonitor = false
+\tlongpaths = true
+[gc]
+\tauto = 0
+[commit]
+\tgpgsign = false
+";
+    fs::write(fs_shadow.join("config"), config)
+        .map_err(|e| format!("Failed to write shadow git config: {}", e))?;
+    Ok(())
 }
 
 /// 初始化或刷新独立影子 Bare Git 仓库（写入严格 exclude 与无干扰 config）
 pub(super) fn ensure_shadow_repo(canon_cwd: &Path, shadow_dir: &Path) -> Result<(), String> {
     if !is_shadow_repo_initialized(shadow_dir) {
-        if let Some(parent) = shadow_dir.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create shadow parent directory: {}", e))?;
+        let fs_shadow = win_fs_path(shadow_dir);
+        fs::create_dir_all(&fs_shadow)
+            .map_err(|e| format!("Failed to create shadow directory: {}", e))?;
+        #[cfg(windows)]
+        if shadow_dir.to_string_lossy().len() >= WIN_GIT_SHORTEN_THRESHOLD {
+            init_bare_repo_via_fs_longpath(&fs_shadow)?;
+            return write_shadow_exclude(canon_cwd, shadow_dir);
         }
-        let shadow_str = shadow_dir.to_string_lossy().into_owned();
-        let init_dir = shadow_dir.parent().unwrap_or(canon_cwd);
+
+        let git_shadow = to_git_safe_path(shadow_dir);
+        let shadow_str = git_shadow.to_string_lossy().into_owned();
         let init_args = ["init", "--bare", shadow_str.as_str()];
-        let cmd = prepare_shadow_git_command(init_dir, None, None, None, &init_args);
+        let cmd = prepare_shadow_git_command(canon_cwd, None, None, None, &init_args);
         let out = execute_git(cmd, None, MAX_META_OUTPUT_BYTES, &init_args)?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -749,6 +891,8 @@ pub(super) fn ensure_shadow_repo(canon_cwd: &Path, shadow_dir: &Path) -> Result<
             ("core.fsmonitor", "false"),
             ("gc.auto", "0"),
             ("commit.gpgsign", "false"),
+            #[cfg(windows)]
+            ("core.longpaths", "true"),
         ] {
             run_shadow_checked(canon_cwd, shadow_dir, None, None, &["config", k, v], None)?;
         }

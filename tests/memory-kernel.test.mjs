@@ -39,6 +39,7 @@ import {
   scanMemoryFiles,
   searchMemories
 } from "#memory";
+import { spawnManaged } from "#sandbox/spawn-managed";
 import { tokenizeText } from "../packages/memory/retriever.mjs";
 
 const FAKE_SECRET_SK = ["sk", "proj", "abcdefghijklmnop123456"].join("-");
@@ -691,6 +692,32 @@ test("memory regression: .dream.lock token ownership, transcript JWT/PAT/URI red
   assert.equal(fs.existsSync(lockPath), true, "mismatching lock token must not be unlinked");
   assert.equal(JSON.parse(fs.readFileSync(lockPath, "utf8")).token, "foreign-active-token");
   fs.unlinkSync(lockPath);
+
+  // 4. 空/损坏 .dream.lock（新鲜 mtime）与悬空符号链接 .dream.lock 不得导致 1 小时或永久死锁
+  fs.writeFileSync(lockPath, "", "utf8");
+  const emptyGate = checkDreamGates(memRoot, { force: true, now: nowMs });
+  assert.equal(emptyGate.lockOk, true, "empty corrupt .dream.lock must be recoverable immediately");
+  assert.equal(emptyGate.staleLock, true);
+  const afterEmpty = await runDreamCycle(memRoot, { force: true, now: () => nowMs });
+  assert.equal(afterEmpty.ran, true);
+  assert.equal(fs.existsSync(lockPath), false);
+
+  fs.writeFileSync(lockPath, "{truncated-json", "utf8");
+  const corruptGate = checkDreamGates(memRoot, { force: true, now: nowMs + 100 });
+  assert.equal(corruptGate.lockOk, true, "corrupt JSON .dream.lock must be recoverable immediately");
+  const afterCorrupt = await runDreamCycle(memRoot, { force: true, now: () => nowMs + 100 });
+  assert.equal(afterCorrupt.ran, true);
+  assert.equal(fs.existsSync(lockPath), false);
+
+  // 悬空符号链接/junction 位于 .dream.lock（Windows 用 junction 无需管理员权限）
+  const danglingTarget = path.join(root, "never-existing-lock-target");
+  fs.symlinkSync(danglingTarget, lockPath, process.platform === "win32" ? "junction" : "file");
+  const symlinkGate = checkDreamGates(memRoot, { force: true, now: nowMs + 200 });
+  assert.equal(symlinkGate.lockOk, true, "dangling symlink at .dream.lock must not permanently deadlock Dream");
+  assert.equal(symlinkGate.staleLock, true);
+  const afterSymlink = await runDreamCycle(memRoot, { force: true, now: () => nowMs + 200 });
+  assert.equal(afterSymlink.ran, true);
+  assert.equal(fs.lstatSync(lockPath, { throwIfNoEntry: false }), undefined);
 });
 
 test("memory regression: searchMemories and findRelevantMemories surpass 200-file mtime truncation with stopwords/IDF", async (t) => {
@@ -1401,5 +1428,206 @@ test("memory regression: symlink leaf/protected target guards, numeric now, CRLF
   } finally {
     fs.realpathSync.native = origRealpathNative;
   }
+});
+
+test("memory security & consistency: transcript lock/symlink/sessionId, remember metadata secrets, view dot-symlink, split-secret edits, and rename backlink collision", async (t) => {
+  const root = tempDir(t, "equaxis-mem-hardening-");
+  const memRoot = path.join(root, "mem");
+  const port = createFileMemoryPort({ rootDir: memRoot });
+
+  // 1) sanitizeSessionId must never create dot-prefixed hidden files or Windows reserved device names
+  for (const weirdId of ["..", ".", ".hidden-session", "CON", "NUL"]) {
+    const res = appendTranscriptTurn(memRoot, {
+      sessionId: weirdId,
+      userPrompt: `Turn for ${weirdId}`,
+      assistantSummary: "Recorded safely"
+    });
+    assert.equal(res.ok, true);
+    assert.equal(path.basename(res.filePath).startsWith("."), false, `sessionId=${weirdId} produced hidden file ${res.filePath}`);
+    assert.equal(/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(res.sessionId), false, `sessionId=${weirdId} hit reserved name`);
+  }
+  const listedIds = new Set(listTranscriptSessions(memRoot).sessions.map((s) => s.sessionId));
+  assert.ok(listedIds.size >= 3, "sanitized weird session IDs must be visible to listTranscriptSessions");
+
+  // 2) Multi-process concurrent appendTranscriptTurn with rotation must not corrupt JSONL or drop archives
+  const concRoot = path.join(root, "conc-mem");
+  const workerScript = [
+    `import { appendTranscriptTurn } from ${JSON.stringify(new URL("../packages/memory/transcripts.mjs", import.meta.url).href)};`,
+    `const root = process.argv[2];`,
+    `const workerId = process.argv[3];`,
+    `for (let i = 0; i < 12; i += 1) {`,
+    `  appendTranscriptTurn(root, {`,
+    `    sessionId: "shared-swarm-sess",`,
+    `    userPrompt: "worker-" + workerId + "-turn-" + i + "-" + "x".repeat(120),`,
+    `    assistantSummary: "reply-" + workerId + "-" + i,`,
+    `    maxFileBytes: 900,`,
+    `    maxArchives: 3`,
+    `  });`,
+    `}`
+  ].join("\n");
+  const workerFile = path.join(root, "transcript-worker.mjs");
+  fs.writeFileSync(workerFile, workerScript, "utf8");
+  const spawnWorker = (id) =>
+    new Promise((resolve, reject) => {
+      const child = spawnManaged(process.execPath, [workerFile, concRoot, String(id)], {
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let stderr = "";
+      child.stderr?.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`worker ${id} exited ${code}: ${stderr}`));
+      });
+    });
+  await Promise.all([spawnWorker(1), spawnWorker(2), spawnWorker(3), spawnWorker(4)]);
+  const txDir = path.join(concRoot, "transcripts");
+  const txFiles = fs.readdirSync(txDir).filter((f) => f.startsWith("shared-swarm-sess.jsonl"));
+  assert.ok(txFiles.includes("shared-swarm-sess.jsonl"), "active transcript file must exist");
+  assert.ok(txFiles.includes("shared-swarm-sess.jsonl.1"), "rotated archive .jsonl.1 must survive concurrent rotation");
+  let totalValidLines = 0;
+  for (const fname of txFiles) {
+    const raw = fs.readFileSync(path.join(txDir, fname), "utf8");
+    for (const line of raw.split(/\r?\n/).filter(Boolean)) {
+      const parsed = JSON.parse(line);
+      assert.equal(parsed.sessionId, "shared-swarm-sess");
+      totalValidLines += 1;
+    }
+  }
+  assert.ok(totalValidLines >= 10, `expected valid non-corrupt lines across active+archives, got ${totalValidLines}`);
+
+  // 3) appendTranscriptTurn must refuse writing through a junction/symlink transcripts/ directory
+  const symTxRoot = path.join(root, "sym-tx-mem");
+  const outsideVictim = path.join(root, "outside-tx-victim");
+  fs.mkdirSync(symTxRoot, { recursive: true });
+  fs.mkdirSync(outsideVictim, { recursive: true });
+  fs.symlinkSync(outsideVictim, path.join(symTxRoot, "transcripts"), process.platform === "win32" ? "junction" : "dir");
+  assert.throws(
+    () => appendTranscriptTurn(symTxRoot, { sessionId: "escape", userPrompt: "hi", assistantSummary: "bye" }),
+    /symlink|forbidden|transcript/i
+  );
+  assert.deepEqual(fs.readdirSync(outsideVictim), []);
+
+  // 4) remember() rejects MEMORY.md, transcripts/*, and plaintext secrets hidden in name/description/tags
+  const memMdRes = await port.remember({ path: "MEMORY.md", content: "trying to overwrite index" });
+  assert.equal(memMdRes.ok, false);
+  assert.equal(memMdRes.reason, "forbidden_path");
+
+  const txRememberRes = await port.remember({ path: "transcripts/s1.jsonl", content: "trying to overwrite transcript" });
+  assert.equal(txRememberRes.ok, false);
+  assert.equal(txRememberRes.reason, "forbidden_path");
+
+  const secretInName = await port.remember({ name: `Key ${FAKE_SECRET_SK}`, content: "harmless note body" });
+  assert.equal(secretInName.ok, false);
+  assert.equal(secretInName.reason, "secret_detected");
+
+  const secretInDesc = await port.remember({
+    name: "Auth Note",
+    description: `Token ${FAKE_BEARER}`,
+    content: "harmless note body"
+  });
+  assert.equal(secretInDesc.ok, false);
+  assert.equal(secretInDesc.reason, "secret_detected");
+
+  // 5) view must block reading internal dot-files through an internal junction/symlink
+  const dotDir = path.join(memRoot, ".internal-secret");
+  fs.mkdirSync(dotDir, { recursive: true });
+  fs.mkdirSync(path.join(memRoot, "notes"), { recursive: true });
+  fs.writeFileSync(path.join(dotDir, "state.md"), "INTERNAL_DOT_STATE_SECRET\n", "utf8");
+  const dotJunction = path.join(memRoot, "notes", "dot-alias");
+  fs.symlinkSync(dotDir, dotJunction, process.platform === "win32" ? "junction" : "dir");
+  const viewDotViaLink = executeMemoryCommand(memRoot, { command: "view", path: "notes/dot-alias/state.md" });
+  assert.equal(viewDotViaLink.ok, false);
+  assert.equal(viewDotViaLink.code, "FORBIDDEN");
+
+  // 6) readMemoryIndex must never read through a symlink at MEMORY.md
+  const outsideIndexSecret = path.join(root, "outside-index-secret.txt");
+  fs.writeFileSync(outsideIndexSecret, "OUTSIDE_SECRET_INDEX_LEAK\n", "utf8");
+  const symIdxRoot = path.join(root, "sym-idx-mem");
+  fs.mkdirSync(symIdxRoot, { recursive: true });
+  const symIdxPath = path.join(symIdxRoot, "MEMORY.md");
+  let idxSymlinkCreated = false;
+  try {
+    fs.symlinkSync(outsideIndexSecret, symIdxPath);
+    idxSymlinkCreated = true;
+  } catch (err) {
+    if (process.platform !== "win32" || (err?.code !== "EPERM" && err?.code !== "EACCES")) throw err;
+  }
+  if (idxSymlinkCreated) {
+    const idx = readMemoryIndex(symIdxRoot);
+    assert.equal(idx.exists, false);
+    assert.equal(idx.content, "");
+  }
+
+  // 7) str_replace & insert must block assembling a plaintext secret across edit boundaries
+  const seedSplit = executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/split-secret.md",
+    file_text: "---\nname: Split\ntype: project\n---\nPrefix sk-pr\n"
+  });
+  assert.equal(seedSplit.ok, true);
+  const assembled = executeMemoryCommand(memRoot, {
+    command: "str_replace",
+    path: "notes/split-secret.md",
+    old_str: "sk-pr",
+    new_str: "sk-proj-X"
+  });
+  assert.equal(assembled.ok, true, "short non-secret placeholder edit still allowed");
+  const assembledSecret = executeMemoryCommand(memRoot, {
+    command: "str_replace",
+    path: "notes/split-secret.md",
+    old_str: "X",
+    new_str: "abcdefghijklmnop123456"
+  });
+  assert.equal(assembledSecret.ok, false);
+  assert.equal(assembledSecret.code, "SECRET_DETECTED");
+
+  // Also test insert assembling secret header/body across lines
+  const seedPem = executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/split-pem.md",
+    file_text: "---\nname: SplitPem\ntype: project\n---\nMIIEvQIBADANBgkqhkiG\n-----END PRIVATE KEY-----\n"
+  });
+  assert.equal(seedPem.ok, true);
+  const insertedPem = executeMemoryCommand(memRoot, {
+    command: "insert",
+    path: "notes/split-pem.md",
+    insert_line: 4,
+    insert_text: ["-----BEGIN", "PRIVATE", "KEY-----"].join(" ")
+  });
+  assert.equal(insertedPem.ok, false);
+  assert.equal(insertedPem.code, "SECRET_DETECTED");
+
+  // 8) rename must not hijack bare [[auth]] pointing to surviving wiki/auth.md when renaming notes/auth.md
+  const linkMem = path.join(root, "link-collision-mem");
+  executeMemoryCommand(linkMem, {
+    command: "create",
+    path: "notes/auth.md",
+    file_text: "---\nname: Auth\ntype: project\n---\nNotes auth."
+  });
+  executeMemoryCommand(linkMem, {
+    command: "create",
+    path: "wiki/auth.md",
+    file_text: "---\nname: Auth\ntype: project\n---\nWiki auth canonical."
+  });
+  // Ensure wiki/auth.md is newer so bare [[auth]] resolves to wiki/auth.md
+  const tOld = new Date(1_700_000_000_000);
+  const tNew = new Date(1_700_000_100_000);
+  fs.utimesSync(path.join(linkMem, "notes", "auth.md"), tOld, tOld);
+  fs.utimesSync(path.join(linkMem, "wiki", "auth.md"), tNew, tNew);
+  executeMemoryCommand(linkMem, {
+    command: "create",
+    path: "notes/sub/overview.md",
+    file_text: "---\nname: Overview\ntype: project\n---\nSee [Notes Auth](../auth.md) and canonical [[auth]].\n"
+  });
+  const renameRes = executeMemoryCommand(linkMem, {
+    command: "rename",
+    old_path: "notes/auth.md",
+    new_path: "notes/auth-v2.md"
+  });
+  assert.equal(renameRes.ok, true);
+  const overviewAfter = fs.readFileSync(path.join(linkMem, "notes", "sub", "overview.md"), "utf8");
+  assert.match(overviewAfter, /\[Notes Auth\]\(\.\.\/auth-v2\.md\)/, "relative link to renamed notes/auth.md must update");
+  assert.match(overviewAfter, /\[\[auth\]\]/, "bare [[auth]] targeting surviving wiki/auth.md must NOT be hijacked");
 });
 

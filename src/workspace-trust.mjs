@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveUserHomeDir } from "#protocol/equaxis-paths";
 import { renameSyncWithRetry } from "#sandbox/workspace-guard";
 
 const TRUST_SCHEMA_VERSION = 1;
@@ -46,14 +46,7 @@ const BUILTIN_EXTENSION_NAMES = new Set([
 ]);
 
 function resolveEffectiveHomeDir({ homeDir, env } = {}) {
-  if (typeof homeDir === "string" && homeDir.trim()) {
-    return path.resolve(homeDir.trim());
-  }
-  const activeEnv = env ?? process.env;
-  if (typeof activeEnv?.EQUAXIS_HOME === "string" && activeEnv.EQUAXIS_HOME.trim()) {
-    return path.resolve(activeEnv.EQUAXIS_HOME.trim());
-  }
-  return os.homedir();
+  return resolveUserHomeDir(homeDir, env ?? process.env);
 }
 
 /**
@@ -228,14 +221,15 @@ function resolveGitHeadState(gitDir, commonDir) {
   return { valid: true, headRaw, headTipSha: "", headSig: `${headInfo.sig}|unborn` };
 }
 
-function hasComplexGlobalGitDirectives() {
-  if (process.env.GIT_CONFIG_COUNT || process.env.GIT_CONFIG_PARAMETERS) {
-    return { complex: true, sig: `env:${process.env.GIT_CONFIG_COUNT ?? ""}:${process.env.GIT_CONFIG_PARAMETERS ?? ""}` };
+function hasComplexGlobalGitDirectives(env = process.env) {
+  const activeEnv = env ?? process.env;
+  if (activeEnv.GIT_CONFIG_COUNT || activeEnv.GIT_CONFIG_PARAMETERS) {
+    return { complex: true, sig: `env:${activeEnv.GIT_CONFIG_COUNT ?? ""}:${activeEnv.GIT_CONFIG_PARAMETERS ?? ""}` };
   }
-  const home = os.homedir();
-  const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(home, ".config");
+  const home = resolveUserHomeDir(undefined, activeEnv);
+  const xdgConfig = activeEnv.XDG_CONFIG_HOME || path.join(home, ".config");
   const candidates = [
-    process.env.GIT_CONFIG_GLOBAL || path.join(home, ".gitconfig"),
+    activeEnv.GIT_CONFIG_GLOBAL || path.join(home, ".gitconfig"),
     path.join(xdgConfig, "git", "config")
   ];
   const sigParts = [];
@@ -327,7 +321,7 @@ export function clearWorkspaceTrustCaches() {
  * @param {string} cwd
  * @returns {string | null}
  */
-export function computeWorkspaceGitFingerprint(cwd) {
+export function computeWorkspaceGitFingerprint(cwd, options = {}) {
   const { canonicalPath, storageKey: cwdKey } = normalizeWorkspaceTrustPath(cwd);
   if (!fs.existsSync(canonicalPath)) return null;
 
@@ -340,7 +334,7 @@ export function computeWorkspaceGitFingerprint(cwd) {
   const configPath = path.join(gitDirs.commonDir, "config");
   const configInfo = readSmallTextCached(configPath, 128 * 1024);
   const headState = resolveGitHeadState(gitDirs.gitDir, gitDirs.commonDir);
-  const globalCheck = hasComplexGlobalGitDirectives();
+  const globalCheck = hasComplexGlobalGitDirectives(options?.env);
   const configHash =
     typeof configInfo.text === "string"
       ? crypto.createHash("sha1").update(configInfo.text).digest("hex")
@@ -583,7 +577,7 @@ export function isWorkspaceTrusted(cwd, options = {}) {
 
   const { canonicalPath, storageKey } = normalizeWorkspaceTrustPath(cwd);
   const currentFingerprint =
-    options.gitFingerprint !== undefined ? options.gitFingerprint : computeWorkspaceGitFingerprint(canonicalPath);
+    options.gitFingerprint !== undefined ? options.gitFingerprint : computeWorkspaceGitFingerprint(canonicalPath, { env: options.env });
   const store = readTrustStore(storePath);
   let record = store.entries[storageKey] ?? null;
   let inheritedFrom = null;

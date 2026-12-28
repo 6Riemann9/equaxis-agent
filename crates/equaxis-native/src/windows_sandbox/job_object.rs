@@ -30,8 +30,17 @@ pub(super) fn create_configured_job(
     }
     if let Some(max_mem_mb) = max_memory_mb {
         if max_mem_mb > 0 {
+            let bytes = usize::try_from(max_mem_mb)
+                .ok()
+                .and_then(|mb| mb.checked_mul(1024 * 1024))
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid maxMemoryMb ({}): exceeds addressable memory limit",
+                        max_mem_mb
+                    )
+                })?;
             flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
-            ext_limits.job_memory_limit = (max_mem_mb as usize) * 1024 * 1024;
+            ext_limits.job_memory_limit = bytes;
         }
     }
     ext_limits.basic_limit_information.limit_flags = flags;

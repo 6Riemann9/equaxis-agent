@@ -4,7 +4,8 @@ import {
   PERMISSION_MODES,
   RISK,
   evaluateDesktopPermissionMode,
-  hasMutatingShellSyntaxForPlan
+  hasMutatingShellSyntaxForPlan,
+  isReadOnlyGitArgs
 } from "#protocol/permission";
 import {
   TOOL_CLASSIFIER_REGISTRY,
@@ -858,4 +859,141 @@ test("P0-1 & P0-2: 成对反引号命令替换与危险 Git 全局选项/config/
 
   // 合法 PowerShell 行尾续行在 Plan Mode 下不回归
   assert.equal(hasMutatingShellSyntaxForPlan("Get-ChildItem `\n  -Path src", { dialect: "powershell" }), false);
+});
+
+test("Campaign P0: Git 长选项前缀 RCE/变更、Bash $((...)) 与 GNU sort 前缀绕过严格拦截（fail-closed）", () => {
+  // 1) Git grep --open-files-in-pager 前缀 RCE（含 = 与空格分离形式）与全局/diff 危险前缀
+  const rceGitCommands = [
+    'git grep --open-files-in-p="touch /tmp/rce #" hello',
+    'git grep --op="touch /tmp/rce #" hello',
+    "git grep --open echo hello",
+    "git grep --open-files-in-pager=sh hello",
+    "git diff --ext-d",
+    "git diff --ext-diff",
+    "git --config-e=diff.external=sh diff",
+    "git --exec-p=/tmp/evil status"
+  ];
+  for (const cmd of rceGitCommands) {
+    assert.equal(hasMutatingShellSyntaxForPlan(cmd, { dialect: "auto" }), true, `plan guard must block RCE git: ${cmd}`);
+    const plan = evaluateDesktopPermissionMode({
+      mode: "plan",
+      toolName: "bash",
+      input: { command: cmd },
+      classification: { risk: RISK.LOW, reason: "test", approval: false }
+    });
+    assert.equal(plan.decision, "deny", `plan must deny: ${cmd}`);
+    const autoVerdict = evaluateDesktopPermissionMode({
+      mode: "auto",
+      toolName: "bash",
+      input: { command: cmd },
+      classification: { risk: RISK.LOW, reason: "test", approval: false }
+    });
+    assert.equal(autoVerdict.decision, "ask", `auto must ask (unsafe git): ${cmd}`);
+    const sandboxDefault = evaluateDesktopPermissionMode({
+      mode: "default",
+      toolName: "bash",
+      input: { command: cmd },
+      classification: { risk: RISK.LOW, reason: "test", approval: false },
+      sandboxed: true,
+      shellSandboxed: true
+    });
+    assert.equal(sandboxDefault.decision, "ask", `sandboxed default must ask (unsafe git): ${cmd}`);
+  }
+
+  // 2) git branch / tag 严格只读白名单（阻断 --unset-u / --edit-d / --cr / --for / --ann / --del 等所有前缀与未知写选项）
+  const mutatingBranchTagArgs = [
+    ["branch", "--unset-u"],
+    ["branch", "--edit-d"],
+    ["branch", "--cr"],
+    ["branch", "--de", "feat"],
+    ["branch", "--fo", "feat"],
+    ["branch", "--tr", "origin/main"],
+    ["branch", "--set-u=origin/main"],
+    ["branch", "-l", "--unset-u"],
+    ["tag", "--for"],
+    ["tag", "--for", "-l"],
+    ["tag", "--ann", "v1"],
+    ["tag", "--de", "v1"],
+    ["tag", "--si", "v1"],
+    ["tag", "--cr", "-l"],
+    ["tag", "-a", "v1"],
+    ["diff", "--out=pwned.txt"],
+    ["diff", "--outp=pwned.txt"],
+    ["log", "--out=.env"]
+  ];
+  for (const args of mutatingBranchTagArgs) {
+    assert.equal(isReadOnlyGitArgs(args), false, `isReadOnlyGitArgs must reject: git ${args.join(" ")}`);
+    const cmd = `git ${args.join(" ")}`;
+    assert.equal(hasMutatingShellSyntaxForPlan(cmd, { dialect: "auto" }), true, `plan guard must reject: ${cmd}`);
+    const plan = evaluateDesktopPermissionMode({
+      mode: "plan",
+      toolName: "bash",
+      input: { command: cmd },
+      classification: { risk: RISK.LOW, reason: "test", approval: false }
+    });
+    assert.equal(plan.decision, "deny", `plan must deny: ${cmd}`);
+  }
+
+  // 正向验证：常用合法只读 git branch / tag 查询仍放行
+  const safeBranchTagArgs = [
+    ["branch"],
+    ["branch", "-a"],
+    ["branch", "-r"],
+    ["branch", "-v"],
+    ["branch", "-vv"],
+    ["branch", "--show-current"],
+    ["branch", "--list", "feat/*"],
+    ["branch", "--merged", "HEAD"],
+    ["branch", "--no-merged", "main"],
+    ["branch", "--contains", "HEAD"],
+    ["branch", "--sort=-committerdate", "--format=%(refname:short)"],
+    ["tag"],
+    ["tag", "-l", "v*"],
+    ["tag", "--list", "--sort=-creatordate"],
+    ["tag", "-n", "5", "-l"],
+    ["tag", "-n5", "-l"],
+    ["tag", "--verify", "v1.0.0"],
+    ["tag", "-v", "v1.0.0"],
+    ["diff", "--output-indicator-new=+"]
+  ];
+  for (const args of safeBranchTagArgs) {
+    assert.equal(isReadOnlyGitArgs(args), true, `isReadOnlyGitArgs should allow: git ${args.join(" ")}`);
+  }
+
+  // 3) Plan Mode Bash $((...)) 算术展开与 GNU sort --compress-program / --out 前缀绕过
+  const planBypassShells = [
+    "echo $((true + '$(echo hacked > .env)'))",
+    'echo $(( "$(rm -rf /tmp/victim)" ))',
+    "echo $(( a[$(id)] ))",
+    "echo $((x))",
+    "sort --compress-program=sh input.txt",
+    "sort --compress-program sh input.txt",
+    "sort --comp=sh input.txt",
+    "sort --co=sh input.txt",
+    "sort --out=.env input.txt",
+    "sort --outp=.env input.txt",
+    "sort --o=.env input.txt",
+    "sort --o .env input.txt",
+    "sort -uo.env input.txt"
+  ];
+  for (const cmd of planBypassShells) {
+    assert.equal(hasMutatingShellSyntaxForPlan(cmd, { dialect: "auto" }), true, `plan guard must block: ${cmd}`);
+    const plan = evaluateDesktopPermissionMode({
+      mode: "plan",
+      toolName: "bash",
+      input: { command: cmd },
+      classification: { risk: RISK.LOW, reason: "test", approval: false }
+    });
+    assert.equal(plan.decision, "deny", `plan must deny: ${cmd}`);
+  }
+
+  // 正向验证：常规只读 sort 选项仍放行
+  for (const safeSort of [
+    "sort input.txt",
+    "sort -u -r -n input.txt",
+    "sort --unique --reverse --numeric-sort --ignore-case input.txt",
+    "sort --key=2,2 --field-separator=, input.txt"
+  ]) {
+    assert.equal(hasMutatingShellSyntaxForPlan(safeSort, { dialect: "auto" }), false, `plan should allow: ${safeSort}`);
+  }
 });

@@ -180,3 +180,75 @@ test("Wave1 regression: buildDocIndex preserves distinct linkEdges when multiple
   assert.deepEqual(edges, ["overview->alpha-target", "overview-2->beta-target"]);
 });
 
+test("splitDocPages and extractWikiLinks ignore headings and [[...]] inside fenced code blocks", () => {
+  const md = [
+    "# Deployment Guide",
+    "",
+    "See [[Runbook]] before running.",
+    "",
+    "```bash",
+    "# Not a markdown heading inside bash fence",
+    "if [[ -f /etc/hosts ]]; then",
+    "  echo ok",
+    "fi",
+    "```",
+    "",
+    "~~~python",
+    "# Also not a markdown heading inside tilde fence",
+    "x = arr[[0]]",
+    "~~~",
+    "",
+    "## Runbook",
+    "",
+    "Actual second section."
+  ].join("\n");
+
+  const pages = splitDocPages(md, "fallback");
+  assert.deepEqual(pages.map((p) => p.title), ["Deployment Guide", "Runbook"]);
+  assert.match(pages[0].body, /# Not a markdown heading inside bash fence/);
+  assert.deepEqual(extractWikiLinks(pages[0].body), ["Runbook"]);
+  const idx = buildDocIndex([{ path: "docs/deploy.md", text: md }]);
+  assert.equal(idx.stats.pages, 2);
+  assert.equal(idx.stats.dangling, 0);
+
+  // CommonMark §4.5: inline triple-backtick code span at start of line must NOT open a fenced code block
+  const inlineTriple = [
+    "# Intro",
+    "",
+    "```foo``` mentions [[Target]] inline.",
+    "",
+    "## Target",
+    "",
+    "Body after inline triple-backtick."
+  ].join("\n");
+  const inlinePages = splitDocPages(inlineTriple, "fallback");
+  assert.deepEqual(inlinePages.map((p) => p.title), ["Intro", "Target"]);
+  assert.deepEqual(extractWikiLinks(inlinePages[0].body), ["Target"]);
+});
+
+test("collectDocFiles blocks traversal includeDirs and symlink/junction escapes outside cwd", (t) => {
+  const root = workspace(t);
+  const ws = path.join(root, "ws");
+  const outside = path.join(root, "outside-secret");
+  fs.mkdirSync(path.join(ws, "docs"), { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(ws, "docs", "safe.md"), "# Safe\nInside workspace.\n", "utf8");
+  fs.writeFileSync(path.join(outside, "leak.md"), "# Leak\nTOP_SECRET_OUTSIDE_WORKSPACE\n", "utf8");
+
+  // 1) Traversal includeDirs must be ignored
+  assert.deepEqual(collectDocFiles(ws, { includeDirs: ["../outside-secret"] }), []);
+
+  // 2) Junction/symlink dir inside workspace pointing outside must not be traversed
+  const junctionDir = path.join(ws, "docs-link");
+  fs.symlinkSync(outside, junctionDir, process.platform === "win32" ? "junction" : "dir");
+  assert.deepEqual(collectDocFiles(ws, { includeDirs: ["docs-link"] }), []);
+
+  const nestedJunction = path.join(ws, "docs", "nested-link");
+  fs.symlinkSync(outside, nestedJunction, process.platform === "win32" ? "junction" : "dir");
+  const collected = collectDocFiles(ws, { includeDirs: ["docs"] });
+  assert.deepEqual(
+    collected.map((f) => path.relative(ws, f).replaceAll("\\", "/")),
+    ["docs/safe.md"]
+  );
+});
+

@@ -7,6 +7,7 @@ import {
   appendDreamHistoryEntry,
   capturePreDreamSnapshot,
   listDreamHistory,
+  restorePreDreamSnapshot,
   rollbackDreamCycle,
   validateDreamCommand
 } from "./dream-guard.mjs";
@@ -51,28 +52,36 @@ function isPidAlive(pid) {
 
 function inspectDreamLock(memoryRoot, staleLockMs, nowMs) {
   const lockPath = path.join(memoryRoot, DREAM_LOCK_FILE);
-  if (!fs.existsSync(lockPath)) {
-    return { exists: false, locked: false, stale: false, holder: null, lockPath };
+  const stat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+  if (!stat) {
+    return { exists: false, locked: false, stale: false, isSymlink: false, holder: null, lockPath };
+  }
+  if (stat.isSymbolicLink()) {
+    return { exists: true, locked: false, stale: true, isSymlink: true, holder: null, lockPath };
+  }
+  if (!stat.isFile()) {
+    return { exists: true, locked: false, stale: true, isSymlink: false, holder: null, lockPath };
   }
 
   const parsed = readJsonFileSafe(lockPath);
-  let startedMs = Number(parsed?.startedMs ?? 0);
-  if (!startedMs) {
-    try {
-      startedMs = fs.statSync(lockPath).mtimeMs;
-    } catch {
-      startedMs = nowMs;
-    }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    // 活跃锁通过原子 linkSync 完整发布；空文件或损坏 JSON 视为崩溃残留，立即允许回收
+    return { exists: true, locked: false, stale: true, isSymlink: false, holder: null, lockPath };
+  }
+  const startedMs = Number(parsed.startedMs ?? 0);
+  const pid = Number(parsed.pid ?? 0);
+  if (!Number.isFinite(startedMs) || startedMs <= 0 || !Number.isInteger(pid) || pid <= 0) {
+    return { exists: true, locked: false, stale: true, isSymlink: false, holder: parsed, lockPath };
   }
   const ageMs = Math.max(0, nowMs - startedMs);
-  const pid = Number(parsed?.pid ?? 0);
   const pidAlive = isPidAlive(pid);
-  const stale = ageMs >= staleLockMs || (pid > 0 && !pidAlive);
+  const stale = ageMs >= staleLockMs || !pidAlive;
 
   return {
     exists: true,
     locked: !stale,
     stale,
+    isSymlink: false,
     holder: parsed,
     lockPath
   };
@@ -139,75 +148,111 @@ function acquireDreamLock(memoryRoot, staleLockMs, nowMs) {
   ensureMemoryLayout(memoryRoot);
   const lockPath = path.join(memoryRoot, DREAM_LOCK_FILE);
   const lockToken = crypto.randomUUID();
+  const payload = JSON.stringify({
+    pid: process.pid,
+    token: lockToken,
+    startedAt: new Date(nowMs).toISOString(),
+    startedMs: nowMs
+  });
 
-  const tryCreate = () => {
-    const fd = fs.openSync(lockPath, "wx");
+  // 原子发布完整锁文件（先写入同目录临时文件再 linkSync 原子链接），消除空/半写 .dream.lock 竞态窗口
+  const tryPublish = () => {
+    const tmpPath = path.join(memoryRoot, `.dream.lock.tmp-${process.pid}-${crypto.randomUUID()}`);
+    fs.writeFileSync(tmpPath, payload, { flag: "wx", encoding: "utf8" });
     try {
-      const payload = JSON.stringify({
-        pid: process.pid,
-        token: lockToken,
-        startedAt: new Date(nowMs).toISOString(),
-        startedMs: nowMs
-      });
-      fs.writeFileSync(fd, payload, "utf8");
+      fs.linkSync(tmpPath, lockPath);
     } finally {
-      fs.closeSync(fd);
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // catch-ok: 清理临时锁文件尽力而为，不影响已发布的硬链接锁
+      }
     }
   };
 
-  try {
-    tryCreate();
-  } catch (err) {
-    if (err?.code !== "EEXIST") throw err;
-    const lockInfo = inspectDreamLock(memoryRoot, staleLockMs, nowMs);
-    if (!lockInfo.stale) {
-      return { acquired: false, lockPath };
-    }
-    const staleClaimPath = path.join(
-      memoryRoot,
-      `.dream.lock.stale-${process.pid}-${crypto.randomUUID()}`
-    );
+  let acquired = false;
+  for (let attempt = 0; attempt < 3 && !acquired; attempt += 1) {
     try {
-      // 使用 renameSync 原子夺取过期锁的所有权，消除双进程同时 unlink + wx 创建的 TOCTOU 竞态
-      fs.renameSync(lockPath, staleClaimPath);
-      const claimed = readJsonFileSafe(staleClaimPath);
-      const claimedStarted = Number(claimed?.startedMs ?? 0);
-      const claimedPid = Number(claimed?.pid ?? 0);
-      const claimedStillStale =
-        !claimed ||
-        !claimedStarted ||
-        Math.max(0, nowMs - claimedStarted) >= staleLockMs ||
-        (claimedPid > 0 && !isPidAlive(claimedPid));
-
-      if (!claimedStillStale) {
-        // 极端竞态下另一进程刚接管并写入新锁，尝试原位归还并主动退避
-        try {
-          if (!fs.existsSync(lockPath)) {
-            fs.renameSync(staleClaimPath, lockPath);
-          }
-        } catch {
-          // catch-ok: 抢占过期锁竞态失败时归还尽力而为，安全退让即可
+      tryPublish();
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== "EEXIST") {
+        if (process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES")) {
+          const checkStat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+          if (!checkStat) return { acquired: false, lockPath };
+        } else {
+          throw err;
         }
+      }
+      const lockInfo = inspectDreamLock(memoryRoot, staleLockMs, nowMs);
+      if (!lockInfo.exists) continue;
+      if (!lockInfo.stale) {
         return { acquired: false, lockPath };
       }
-
-      try {
-        fs.unlinkSync(staleClaimPath);
-      } catch {
-        // catch-ok: 清理过期锁声明失败交由 tryCreate 兜底判定
-      }
-      tryCreate();
-    } catch {
-      return { acquired: false, lockPath };
-    } finally {
-      if (fs.existsSync(staleClaimPath)) {
+      if (lockInfo.isSymlink) {
+        // 绝不跟随或重命名读取符号链接目标，直接解除链接自身后重试原子发布
         try {
-          fs.unlinkSync(staleClaimPath);
+          fs.unlinkSync(lockPath);
+        } catch (unlinkErr) {
+          if (unlinkErr?.code !== "ENOENT") return { acquired: false, lockPath };
+        }
+        continue;
+      }
+      const staleClaimPath = path.join(
+        memoryRoot,
+        `.dream.lock.stale-${process.pid}-${crypto.randomUUID()}`
+      );
+      try {
+        // 使用 renameSync 原子夺取过期/损坏锁的所有权，消除双进程同时 unlink + 发布 的 TOCTOU 竞态
+        fs.renameSync(lockPath, staleClaimPath);
+        const claimed = readJsonFileSafe(staleClaimPath);
+        const claimedStarted = Number(claimed?.startedMs ?? 0);
+        const claimedPid = Number(claimed?.pid ?? 0);
+        const claimedStillStale =
+          !claimed ||
+          typeof claimed !== "object" ||
+          Array.isArray(claimed) ||
+          !Number.isFinite(claimedStarted) ||
+          claimedStarted <= 0 ||
+          !Number.isInteger(claimedPid) ||
+          claimedPid <= 0 ||
+          Math.max(0, nowMs - claimedStarted) >= staleLockMs ||
+          !isPidAlive(claimedPid);
+
+        if (!claimedStillStale) {
+          // 极端竞态下另一进程刚接管并写入新锁，尝试原位归还并主动退避
+          try {
+            if (!fs.lstatSync(lockPath, { throwIfNoEntry: false })) {
+              fs.renameSync(staleClaimPath, lockPath);
+            }
+          } catch {
+            // catch-ok: 抢占过期锁竞态失败时归还尽力而为，安全退让即可
+          }
+          return { acquired: false, lockPath };
+        }
+
+        try {
+          fs.rmSync(staleClaimPath, { recursive: true, force: true });
         } catch {
-          // catch-ok: 退出抢占流程时尽力清理残留 staleClaim 文件
+          // catch-ok: 清理过期锁声明失败交由下一轮 tryPublish 兜底判定
+        }
+      } catch {
+        return { acquired: false, lockPath };
+      } finally {
+        if (fs.lstatSync(staleClaimPath, { throwIfNoEntry: false })) {
+          try {
+            fs.rmSync(staleClaimPath, { recursive: true, force: true });
+          } catch {
+            // catch-ok: 退出抢占流程时尽力清理残留 staleClaim 文件
+          }
         }
       }
     }
+  }
+
+  if (!acquired) {
+    return { acquired: false, lockPath };
   }
 
   return {
@@ -216,7 +261,9 @@ function acquireDreamLock(memoryRoot, staleLockMs, nowMs) {
     token: lockToken,
     release() {
       try {
-        // 仅当锁文件内容中的 token 与当前持有者一致时才删除，防止慢退出进程误删新持锁者的锁
+        // 仅当锁为常规文件且内容中的 token 与当前持有者一致时才删除，防止跟随符号链接或误删新持锁者的锁
+        const st = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink() || !st.isFile()) return;
         const current = readJsonFileSafe(lockPath);
         if (current && current.token === lockToken) {
           fs.unlinkSync(lockPath);
@@ -571,8 +618,32 @@ export async function runDreamCycle(
     const allowedSessionIds = transcripts
       .map((t) => t.sessionId)
       .filter((id) => typeof id === "string" && id.trim().length > 0);
+    const normalizeRelKey = (rel) => {
+      const clean = String(rel ?? "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+      return process.platform === "win32" ? clean.toLowerCase() : clean;
+    };
+    const deleteFileMapKey = (map, rel) => {
+      if (map.delete(rel) || process.platform !== "win32") return;
+      const targetKey = normalizeRelKey(rel);
+      for (const k of map.keys()) {
+        if (normalizeRelKey(k) === targetKey) {
+          map.delete(k);
+          break;
+        }
+      }
+    };
+    const getFileMapEntry = (map, rel) => {
+      const direct = map.get(rel);
+      if (direct !== undefined || process.platform !== "win32") return direct;
+      const targetKey = normalizeRelKey(rel);
+      for (const [k, v] of map.entries()) {
+        if (normalizeRelKey(k) === targetKey) return v;
+      }
+      return undefined;
+    };
+    const baselineFilesByPath = new Map(initialFiles.map((f) => [f.relPath, f]));
     const existingFilesByPath = new Map(initialFiles.map((f) => [f.relPath, f]));
-    const preExistingPaths = new Set(initialFiles.map((f) => f.relPath));
+    const preExistingPaths = new Set(initialFiles.map((f) => normalizeRelKey(f.relPath)));
     const appliedCommands = [];
     const rejectedCommands = [];
     const createdPathsSet = new Set();
@@ -587,6 +658,7 @@ export async function runDreamCycle(
           cycleId,
           allowedSessionIds,
           existingFilesByPath,
+          baselineFilesByPath,
           nowMs
         });
         if (!verdict.ok) {
@@ -607,12 +679,13 @@ export async function runDreamCycle(
         if (res.ok) {
           if (verdict.command.command === "create") {
             const parsed = parseFrontmatter(verdict.command.file_text, verdict.relPath);
+            deleteFileMapKey(existingFilesByPath, verdict.relPath);
             existingFilesByPath.set(verdict.relPath, {
               ...parsed,
               relPath: verdict.relPath,
               raw: verdict.command.file_text
             });
-            if (!preExistingPaths.has(verdict.relPath)) {
+            if (!preExistingPaths.has(normalizeRelKey(verdict.relPath))) {
               createdPathsSet.add(verdict.relPath);
             }
             appliedCommands.push({
@@ -621,15 +694,16 @@ export async function runDreamCycle(
               dreamVerified: verdict.dreamVerified
             });
           } else if (verdict.command.command === "delete") {
-            existingFilesByPath.delete(verdict.relPath);
+            deleteFileMapKey(existingFilesByPath, verdict.relPath);
             appliedCommands.push({ command: "delete", path: verdict.relPath });
           } else if (verdict.command.command === "rename") {
-            const prevEntry = existingFilesByPath.get(verdict.oldRelPath);
-            existingFilesByPath.delete(verdict.oldRelPath);
+            const prevEntry = getFileMapEntry(existingFilesByPath, verdict.oldRelPath);
+            deleteFileMapKey(existingFilesByPath, verdict.oldRelPath);
+            deleteFileMapKey(existingFilesByPath, verdict.relPath);
             if (prevEntry) {
               existingFilesByPath.set(verdict.relPath, { ...prevEntry, relPath: verdict.relPath });
             }
-            if (!preExistingPaths.has(verdict.relPath)) {
+            if (!preExistingPaths.has(normalizeRelKey(verdict.relPath))) {
               createdPathsSet.add(verdict.relPath);
             }
             appliedCommands.push({
@@ -642,6 +716,7 @@ export async function runDreamCycle(
               const target = assertMemoryPathInside(resolvedRoot, verdict.relPath);
               const freshRaw = fs.readFileSync(target.realPath, "utf8");
               const parsed = parseFrontmatter(freshRaw, verdict.relPath);
+              deleteFileMapKey(existingFilesByPath, verdict.relPath);
               existingFilesByPath.set(verdict.relPath, {
                 ...parsed,
                 relPath: verdict.relPath,
@@ -655,22 +730,34 @@ export async function runDreamCycle(
         }
         return res;
       };
-      const modelResult = await consolidateModel({
-        orient,
-        files: initialFiles.map((f) => ({
-          path: f.relPath,
-          name: f.name,
-          type: f.type,
-          area: f.area,
-          hasFrontmatter: f.hasFrontmatter,
-          description: f.description,
-          backlinks: backlinksByPath.get(f.relPath) ?? [],
-          bodyPreview: String(f.body ?? "").replace(/\s+/g, " ").trim().slice(0, 240),
-          age: f.age
-        })),
-        transcripts,
-        executeCommand: boundExecute
-      });
+      let modelResult;
+      try {
+        modelResult = await consolidateModel({
+          orient,
+          files: initialFiles.map((f) => ({
+            path: f.relPath,
+            name: f.name,
+            type: f.type,
+            area: f.area,
+            hasFrontmatter: f.hasFrontmatter,
+            description: f.description,
+            backlinks: backlinksByPath.get(f.relPath) ?? [],
+            bodyPreview: String(f.body ?? "").replace(/\s+/g, " ").trim().slice(0, 240),
+            age: f.age
+          })),
+          transcripts,
+          executeCommand: boundExecute
+        });
+      } catch (modelErr) {
+        if (appliedCommands.length > 0) {
+          try {
+            restorePreDreamSnapshot(resolvedRoot, snapshot.snapshotId, [...createdPathsSet]);
+          } catch {
+            // catch-ok: 尽力回滚半成品快照，保留原始模型异常上抛
+          }
+        }
+        throw modelErr;
+      }
       modelApplied = modelResult !== null && modelResult !== false;
       if (typeof modelResult?.actions === "number") {
         modelActions = modelResult.actions;

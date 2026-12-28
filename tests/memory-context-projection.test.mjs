@@ -428,5 +428,136 @@ test("memory.ts extension context hook projects before_agent_start memory and mi
   );
   assert.equal(afterNextTurnPlain, undefined, "mid-turn reinject flag must be cleared after before_agent_start");
 
+  // 6) agent_end(willRetry: true) preserves mid-turn compact reinject, while final agent_end clears it
+  const onAgentEnd = (memExt.handlers.get("agent_end") ?? [])[0];
+  await onCompact({}, ctx);
+  await onAgentEnd({ type: "agent_end", willRetry: true, messages: [] }, ctx);
+  const duringRetry = await onContext(
+    { type: "context", messages: [{ role: "user", content: [{ type: "text", text: "retry step" }], timestamp: 1700000306000 }] },
+    ctx
+  );
+  assert.ok(duringRetry?.messages?.[0]?.content?.[0]?.text?.startsWith("<equaxis_memory>"));
+
+  await onAgentEnd({ type: "agent_end", willRetry: false, messages: [] }, ctx);
+  const afterFinalEnd = await onContext(
+    { type: "context", messages: [{ role: "user", content: [{ type: "text", text: "post-turn internal" }], timestamp: 1700000307000 }] },
+    ctx
+  );
+  assert.equal(afterFinalEnd, undefined, "final agent_end must clear pendingMidTurnCompactReinject");
+
+  // 7) /memory-search syncs ctx.cwd when called on a different workspace
+  const ws2 = path.join(root, "ws2");
+  const ws2MemRoot = path.join(ws2, ".equaxis", "memory");
+  fs.mkdirSync(path.join(ws2, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws2, ".pi", "equaxis.json"),
+    JSON.stringify({
+      memory: { enabled: true, backend: "file", storage: "workspace", rootDir: ".equaxis/memory", autoRecall: true }
+    }),
+    "utf8"
+  );
+  executeMemoryCommand(ws2MemRoot, {
+    command: "create",
+    path: "notes/ws2-unique.md",
+    file_text: "---\nname: WS2 Marker\ndescription: Distinct ws2 marker\ntype: project\n---\nUnique marker: orion_ws2_search_token."
+  });
+  const notifications = [];
+  const ws2Ctx = {
+    cwd: ws2,
+    hasUI: true,
+    sessionManager: { getSessionId: () => "ws2-sess", getBranch: () => [] },
+    ui: { setStatus() {}, notify(msg, level) { notifications.push({ msg, level }); } }
+  };
+  const searchCmd = memExt.commands.get("memory-search");
+  await searchCmd.handler("orion_ws2_search_token", ws2Ctx);
+  assert.match(notifications.at(-1)?.msg ?? "", /ws2-unique\.md/, "/memory-search must sync ctx.cwd before searching");
+
+  // 8) Switched ctx.cwd with autoRecall: false must still write agent_end transcript into the NEW workspace
+  const ws3 = path.join(root, "ws3");
+  const ws3MemRoot = path.join(ws3, ".equaxis", "memory");
+  fs.mkdirSync(path.join(ws3, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws3, ".pi", "equaxis.json"),
+    JSON.stringify({
+      memory: { enabled: true, backend: "file", storage: "workspace", rootDir: ".equaxis/memory", autoRecall: false }
+    }),
+    "utf8"
+  );
+  const ws3Ctx = {
+    cwd: ws3,
+    hasUI: false,
+    sessionManager: { getSessionId: () => "ws3-no-recall-sess", getBranch: () => [] },
+    ui: { setStatus() {}, notify() {} }
+  };
+  await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "ws3 task prompt", systemPrompt: "static" },
+    ws3Ctx
+  );
+  await onAgentEnd(
+    {
+      type: "agent_end",
+      willRetry: false,
+      messages: [
+        { role: "user", content: [{ type: "text", text: "ws3 task prompt" }] },
+        { role: "assistant", content: [{ type: "text", text: "ws3 assistant reply" }] }
+      ]
+    },
+    ws3Ctx
+  );
+  assert.equal(
+    fs.existsSync(path.join(ws3MemRoot, "transcripts", "ws3-no-recall-sess.jsonl")),
+    true,
+    "agent_end must write transcript to switched ctx.cwd workspace even when autoRecall is false"
+  );
+  assert.equal(
+    fs.existsSync(path.join(ws2MemRoot, "transcripts", "ws3-no-recall-sess.jsonl")),
+    false,
+    "agent_end must not write ws3 transcript into previous ws2 memory store"
+  );
+
+  // Switch AGAIN from ws3 (where autoRecall is ALREADY false!) to ws4:
+  // before_agent_start would hit early return before syncing ctx.cwd unless synced upfront and in agent_end
+  const ws4 = path.join(root, "ws4");
+  const ws4MemRoot = path.join(ws4, ".equaxis", "memory");
+  fs.mkdirSync(path.join(ws4, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws4, ".pi", "equaxis.json"),
+    JSON.stringify({
+      memory: { enabled: true, backend: "file", storage: "workspace", rootDir: ".equaxis/memory", autoRecall: false }
+    }),
+    "utf8"
+  );
+  const ws4Ctx = {
+    cwd: ws4,
+    hasUI: false,
+    sessionManager: { getSessionId: () => "ws4-no-recall-sess", getBranch: () => [] },
+    ui: { setStatus() {}, notify() {} }
+  };
+  await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "ws4 task prompt", systemPrompt: "static" },
+    ws4Ctx
+  );
+  await onAgentEnd(
+    {
+      type: "agent_end",
+      willRetry: false,
+      messages: [
+        { role: "user", content: [{ type: "text", text: "ws4 task prompt" }] },
+        { role: "assistant", content: [{ type: "text", text: "ws4 assistant reply" }] }
+      ]
+    },
+    ws4Ctx
+  );
+  assert.equal(
+    fs.existsSync(path.join(ws4MemRoot, "transcripts", "ws4-no-recall-sess.jsonl")),
+    true,
+    "agent_end must write ws4 transcript into ws4 when switching away from a workspace with autoRecall=false"
+  );
+  assert.equal(
+    fs.existsSync(path.join(ws3MemRoot, "transcripts", "ws4-no-recall-sess.jsonl")),
+    false,
+    "agent_end must not leak ws4 transcript into ws3 memory store"
+  );
+
   for (const h of memExt.handlers.get("session_shutdown") ?? []) await h({}, ctx);
 });

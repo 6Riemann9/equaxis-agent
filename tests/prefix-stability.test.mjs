@@ -370,3 +370,108 @@ test("P0-6: prefix-stability does not overwrite lastSessionSample within the sam
 
   for (const h of ext.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, ctx);
 });
+
+test("prefix-stability resets tracker on workspace switch, honors empty activeTools=[], keeps warm state after empty prompt, and avoids lone UTF-16 surrogates", async (t) => {
+  // 1) Pure tracker: after a warm turn and an empty turn, the next non-empty turn must NOT reset to isBaseline=true
+  const tracker = createPrefixTracker({ windowSize: 5 });
+  const t0 = tracker.snapshot("WARM_BASE");
+  assert.equal(t0.isBaseline, true);
+  const t1 = tracker.snapshot("");
+  assert.equal(t1.isBaseline, false);
+  assert.equal(t1.stableRatio, 0);
+  const t2 = tracker.snapshot("WARM_BASE");
+  assert.equal(t2.isBaseline, false, "warm turn after empty prompt must not silently reset baseline");
+  assert.equal(t2.stableRatio, 0);
+  assert.equal(tracker.history().length, 2);
+
+  // Surrogate pair boundary in longestCommonPrefixLength must not split a shared high surrogate
+  assert.equal(longestCommonPrefixLength("😀", "😁"), 0);
+  assert.equal(longestCommonPrefixLength("ok😀", "ok😁"), 2);
+
+  // 2) Real extension: workspace switch resets tracker, empty activeTools=[] reports toolCount=0, Windows drive case stays same workspace
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-prefix-ws-switch-"));
+  const wsA = path.join(root, "wsA");
+  const wsB = path.join(root, "wsB");
+  fs.mkdirSync(wsA, { recursive: true });
+  fs.mkdirSync(wsB, { recursive: true });
+  const homeDir = path.join(root, ".equaxis-home");
+  const prevHome = process.env.EQUAXIS_HOME;
+  const prevCwd = process.cwd();
+  process.env.EQUAXIS_HOME = homeDir;
+  process.chdir(wsA);
+
+  t.after(async () => {
+    await resetTelemetryHubs();
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    process.chdir(prevCwd);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "prefix-stability.ts")],
+    wsA,
+    path.join(repoRoot, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+
+  loaded.runtime.getAllTools = () => [
+    { name: "read", description: "Read file", parameters: { type: "object" } },
+    { name: "bash", description: "Run shell", parameters: { type: "object" } }
+  ];
+  loaded.runtime.getActiveTools = () => [];
+
+  const ext = loaded.extensions.find((e) => path.basename(e.path) === "prefix-stability.ts");
+  const beforeStart = ext.handlers.get("before_agent_start")[0];
+
+  const ctxA = {
+    cwd: wsA,
+    hasUI: false,
+    sessionManager: { getSessionId: () => "sess-ws-A" },
+    ui: { setStatus: () => {}, notify: () => {} }
+  };
+  await beforeStart({ systemPrompt: "PROMPT_A_".padEnd(119999, "x") + "🚀TAIL" }, ctxA);
+  const eventsA1 = getWorkspaceTelemetryHub(wsA).query({ source: "prefix-stability", event: "prefix_stability" });
+  assert.equal(eventsA1.length, 1);
+  assert.equal(eventsA1[0].data.toolCount, 0, "empty activeTools=[] must report toolCount=0 instead of falling back to allTools");
+  assert.equal(eventsA1[0].data.isBaseline, true);
+
+  // Verify persisted prefix-stability.json sample slice contains no lone UTF-16 surrogates
+  const projectDirs = fs.readdirSync(path.join(homeDir, ".equaxis", "projects"));
+  const stateJsonPath = projectDirs
+    .map((slug) => path.join(homeDir, ".equaxis", "projects", slug, "telemetry", "prefix-stability.json"))
+    .find((p) => fs.existsSync(p));
+  assert.ok(stateJsonPath);
+  const savedSample = JSON.parse(fs.readFileSync(stateJsonPath, "utf8")).sample;
+  assert.equal(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(savedSample),
+    false,
+    "persisted prefix-stability.json sample must not split UTF-16 surrogate pairs"
+  );
+
+  // On Windows, same workspace with toggled drive-letter casing must NOT reset tracker
+  if (process.platform === "win32" && /^[A-Za-z]:/.test(wsA)) {
+    const toggledDrive = (wsA[0] === wsA[0].toUpperCase() ? wsA[0].toLowerCase() : wsA[0].toUpperCase()) + wsA.slice(1);
+    const ctxAToggled = { ...ctxA, cwd: toggledDrive };
+    await beforeStart({ systemPrompt: "PROMPT_A_".padEnd(119999, "x") + "🚀TAIL" }, ctxAToggled);
+    const eventsA2 = getWorkspaceTelemetryHub(wsA).query({ source: "prefix-stability", event: "prefix_stability" });
+    assert.equal(eventsA2.length, 2);
+    assert.equal(eventsA2[1].data.isBaseline, false, "drive-letter case change on same Windows workspace must not reset baseline");
+    assert.equal(eventsA2[1].data.stableRatio, 1);
+  }
+
+  // Switch to a different workspace wsB -> tracker MUST reset so wsB Turn 0 is a clean baseline
+  const ctxB = {
+    cwd: wsB,
+    hasUI: false,
+    sessionManager: { getSessionId: () => "sess-ws-B" },
+    ui: { setStatus: () => {}, notify: () => {} }
+  };
+  await beforeStart({ systemPrompt: "COMPLETELY_DIFFERENT_WORKSPACE_B_PROMPT" }, ctxB);
+  const eventsB = getWorkspaceTelemetryHub(wsB).query({ source: "prefix-stability", event: "prefix_stability" });
+  assert.equal(eventsB.length, 1);
+  assert.equal(eventsB[0].data.isBaseline, true, "first turn after switching workspace must be baseline");
+  assert.equal(eventsB[0].data.stableRatio, null, "workspace switch Turn 0 must not inherit previous workspace tracker");
+
+  for (const h of ext.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, ctxB);
+});
