@@ -474,6 +474,7 @@ export const ShortcutsTab: React.FC = () => {
                     aria-label={t("shortcuts.unbindShortcut")}
                     onClick={() => {
                       setRecordingActionId(null);
+                      setRecorderHint(null);
                       setAttempt(undefined);
                       void updateSettings(
                         { shortcuts: { [action.id]: "" } },
@@ -496,6 +497,7 @@ export const ShortcutsTab: React.FC = () => {
                     aria-label={t("shortcuts.resetToDefault", { combo: formatShortcutForDisplay(action.defaultCombo) })}
                     onClick={() => {
                       setRecordingActionId(null);
+                      setRecorderHint(null);
                       setAttempt(undefined);
                       if (rejectConflict(action.id, action.defaultCombo)) return;
                       void updateSettings(

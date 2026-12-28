@@ -365,6 +365,8 @@ test("UX-B2-3: UI-05 Settings save failures surface errors without false Saved s
     "utf8"
   );
   assert.match(shortcutsSrc, /DEFAULT_WORKBENCH_SHORTCUTS[\s\S]{0,100}throwOnError:\s*true/);
+  assert.match(shortcutsSrc, /shortcut-clear-[\s\S]{0,450}setRecorderHint\(null\)/);
+  assert.match(shortcutsSrc, /shortcut-reset-[\s\S]{0,450}setRecorderHint\(null\)/);
   assert.match(shortcutsSrc, /role="alert"/);
 
   const modelControlsSrc = fs.readFileSync(

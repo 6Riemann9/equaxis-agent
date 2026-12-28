@@ -696,4 +696,104 @@ test("restoreComposerAttachmentsFromReplayPayload round-trips all attachment kin
   assert.equal(imgOnly[0].kind, "image");
   assert.equal(imgOnly[0].name, "photo.jpg");
   assert.equal(imgOnly[0].previewUrl, "data:image/jpeg;base64,WFlZ");
+
+  // Counterexample 1: file-ref BEFORE inline file (both without path and with path) must never swallow /> or corrupt body
+  const refBeforeInline = [
+    {
+      id: "ref-1",
+      kind: "file-ref",
+      name: "archive.zip",
+      mimeType: "application/zip",
+      size: 2048,
+      path: "C:\\proj\\archive.zip",
+      reason: "binary"
+    },
+    {
+      id: "inline-1",
+      kind: "file",
+      name: "notes.txt",
+      mimeType: "text/plain",
+      size: 23,
+      content: "CRITICAL_USER_BODY_1234"
+    },
+    {
+      id: "ref-2",
+      kind: "file-ref",
+      name: "big.bin",
+      mimeType: "application/octet-stream",
+      size: 4096,
+      path: "C:\\proj\\big.bin",
+      reason: "binary"
+    },
+    {
+      id: "inline-2",
+      kind: "file",
+      name: "app.ts",
+      mimeType: "text/typescript",
+      size: 32,
+      path: "C:\\proj\\src\\app.ts",
+      content: 'const ref = "<attached_file path=\\"x\\" />";'
+    }
+  ];
+  const refBeforePayload = {
+    attachments: m.toChatMessageAttachments(refBeforeInline),
+    images: m.extractPromptImages(refBeforeInline),
+    promptPrefix: m.formatAttachmentPromptPrefix(refBeforeInline)
+  };
+  const restoredOrder = m.restoreComposerAttachmentsFromReplayPayload(refBeforePayload);
+  assert.equal(restoredOrder.length, 4, "file-ref 前置于内联文件时不得生成幽灵附件或丢正文");
+  assert.equal(restoredOrder[0].kind, "file-ref");
+  assert.equal(restoredOrder[0].name, "archive.zip");
+  assert.equal(restoredOrder[1].kind, "file");
+  assert.equal(restoredOrder[1].name, "notes.txt");
+  assert.equal(restoredOrder[1].content, "CRITICAL_USER_BODY_1234");
+  assert.equal(restoredOrder[2].kind, "file-ref");
+  assert.equal(restoredOrder[2].name, "big.bin");
+  assert.equal(restoredOrder[3].kind, "file");
+  assert.equal(restoredOrder[3].name, "app.ts");
+  assert.equal(restoredOrder[3].path, "C:\\proj\\src\\app.ts");
+  assert.equal(restoredOrder[3].content, 'const ref = "<attached_file path=\\"x\\" />";');
+  assert.equal(m.formatAttachmentPromptPrefix(restoredOrder), refBeforePayload.promptPrefix);
+
+  // Counterexample 2: distinct same-length files/images sharing identical 64+ char prefix must NOT collide on merge
+  const sharedHeader = "// " + "A".repeat(80) + "\n";
+  const cfgA = {
+    id: "cfg-a",
+    kind: "file",
+    name: "config.ts",
+    mimeType: "text/typescript",
+    size: sharedHeader.length + 18,
+    content: `${sharedHeader}export const port = 8080;`
+  };
+  const cfgB = {
+    id: "cfg-b",
+    kind: "file",
+    name: "config.ts",
+    mimeType: "text/typescript",
+    size: sharedHeader.length + 18,
+    content: `${sharedHeader}export const port = 9090;`
+  };
+  const imgPrefix = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQ==";
+  const imgA = {
+    id: "img-a",
+    kind: "image",
+    name: "same.png",
+    mimeType: "image/png",
+    size: 120,
+    data: `${imgPrefix}AAAA`,
+    previewUrl: `data:image/png;base64,${imgPrefix}AAAA`
+  };
+  const imgB = {
+    id: "img-b",
+    kind: "image",
+    name: "same.png",
+    mimeType: "image/png",
+    size: 120,
+    data: `${imgPrefix}BBBB`,
+    previewUrl: `data:image/png;base64,${imgPrefix}BBBB`
+  };
+  const mergedNoCollision = m.mergeRestoredComposerAttachments([cfgA, imgA], [cfgB, imgB]);
+  assert.equal(mergedNoCollision.length, 4, "相同 64 字符前缀且等长的不同文件与图片绝不可误判重复丢弃");
+  assert.ok(mergedNoCollision.some((a) => a.id === "cfg-b" && a.content.includes("9090")));
+  assert.ok(mergedNoCollision.some((a) => a.id === "img-b" && a.data.endsWith("BBBB")));
 });

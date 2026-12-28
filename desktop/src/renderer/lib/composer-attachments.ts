@@ -854,10 +854,8 @@ export interface RewindReplayPayload {
 }
 
 const REPLAY_XML_ATTR_RE = /([a-zA-Z_][\w-]*)=(?:"([^"]*)"|'([^']*)')/g;
-const REPLAY_ATTACHED_FILE_PAIRED_RE = /<attached_file\s+([^>]*)>([\s\S]*?)<\/attached_file>/gi;
-const REPLAY_ATTACHED_FILE_SELF_CLOSING_RE = /<attached_file\s+([^>]*?)\s*\/>/gi;
-const REPLAY_ATTACHED_FOLDER_RE = /<attached_folder\s+path="([^"]*)"\s*\/>/gi;
-const REPLAY_QUOTE_BLOCK_RE = /<equaxis_quote>([\s\S]*?)<\/equaxis_quote>/gi;
+const REPLAY_BLOCK_SCANNER_RE =
+  /<equaxis_quote>([\s\S]*?)<\/equaxis_quote>|<attached_folder\s+path="([^"]*)"\s*\/>|<attached_file\s+((?:(?!\/>)[^>])*)\/>|<attached_file\s+((?:(?!\/>)[^>])*)>([\s\S]*?)<\/attached_file>/gi;
 
 function unescapeXmlAttr(value: string): string {
   return value
@@ -944,23 +942,6 @@ export function restoreComposerAttachmentsFromReplayPayload(
     content: string;
     used: boolean;
   }> = [];
-  REPLAY_ATTACHED_FILE_PAIRED_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = REPLAY_ATTACHED_FILE_PAIRED_RE.exec(rawPrefix)) !== null) {
-    const attrs = parseXmlAttrs(match[1] ?? "");
-    const filePath = attrs.path?.trim() || undefined;
-    const name = attrs.name?.trim() || (filePath ? extractBasename(filePath) : "file");
-    inlineFileBlocks.push({
-      name,
-      path: filePath,
-      mimeType: attrs.mime?.trim() || undefined,
-      sizeAttr: attrs.size?.trim() || undefined,
-      truncated: attrs.truncated === "true",
-      content: stripSingleEdgeNewlines(match[2] ?? ""),
-      used: false
-    });
-  }
-
   const fileRefBlocks: Array<{
     name: string;
     path: string;
@@ -968,35 +949,46 @@ export function restoreComposerAttachmentsFromReplayPayload(
     sizeAttr?: string;
     used: boolean;
   }> = [];
-  REPLAY_ATTACHED_FILE_SELF_CLOSING_RE.lastIndex = 0;
-  while ((match = REPLAY_ATTACHED_FILE_SELF_CLOSING_RE.exec(rawPrefix)) !== null) {
-    const attrs = parseXmlAttrs(match[1] ?? "");
-    const filePath = attrs.path?.trim();
-    if (!filePath) continue;
-    fileRefBlocks.push({
-      name: attrs.name?.trim() || extractBasename(filePath),
-      path: filePath,
-      mimeType: attrs.mime?.trim() || undefined,
-      sizeAttr: attrs.size?.trim() || undefined,
-      used: false
-    });
-  }
-
   const folderBlocks: Array<{ path: string; used: boolean }> = [];
-  REPLAY_ATTACHED_FOLDER_RE.lastIndex = 0;
-  while ((match = REPLAY_ATTACHED_FOLDER_RE.exec(rawPrefix)) !== null) {
-    const folderPath = unescapeXmlAttr(match[1] ?? "").trim();
-    if (folderPath) folderBlocks.push({ path: folderPath, used: false });
-  }
-
   const quoteBlocks: Array<{ content: string; used: boolean }> = [];
-  REPLAY_QUOTE_BLOCK_RE.lastIndex = 0;
-  while ((match = REPLAY_QUOTE_BLOCK_RE.exec(rawPrefix)) !== null) {
-    const content = (match[1] ?? "")
-      .replace(/\r\n/g, "\n")
-      .replace(/<\\\/equaxis_quote>/gi, "</equaxis_quote>")
-      .trim();
-    if (content) quoteBlocks.push({ content, used: false });
+
+  REPLAY_BLOCK_SCANNER_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = REPLAY_BLOCK_SCANNER_RE.exec(rawPrefix)) !== null) {
+    if (match[1] !== undefined) {
+      const content = match[1]
+        .replace(/\r\n/g, "\n")
+        .replace(/<\\\/equaxis_quote>/gi, "</equaxis_quote>")
+        .trim();
+      if (content) quoteBlocks.push({ content, used: false });
+    } else if (match[2] !== undefined) {
+      const folderPath = unescapeXmlAttr(match[2]).trim();
+      if (folderPath) folderBlocks.push({ path: folderPath, used: false });
+    } else if (match[3] !== undefined) {
+      const attrs = parseXmlAttrs(match[3]);
+      const filePath = attrs.path?.trim();
+      if (!filePath) continue;
+      fileRefBlocks.push({
+        name: attrs.name?.trim() || extractBasename(filePath),
+        path: filePath,
+        mimeType: attrs.mime?.trim() || undefined,
+        sizeAttr: attrs.size?.trim() || undefined,
+        used: false
+      });
+    } else if (match[4] !== undefined) {
+      const attrs = parseXmlAttrs(match[4]);
+      const filePath = attrs.path?.trim() || undefined;
+      const name = attrs.name?.trim() || (filePath ? extractBasename(filePath) : "file");
+      inlineFileBlocks.push({
+        name,
+        path: filePath,
+        mimeType: attrs.mime?.trim() || undefined,
+        sizeAttr: attrs.size?.trim() || undefined,
+        truncated: attrs.truncated === "true",
+        content: stripSingleEdgeNewlines(match[5] ?? ""),
+        used: false
+      });
+    }
   }
 
   const restored: ComposerAttachment[] = [];
@@ -1267,9 +1259,9 @@ export function restoreComposerAttachmentsFromReplayPayload(
 function composerAttachmentSemanticKey(att: ComposerAttachment): string {
   switch (att.kind) {
     case "image":
-      return `image:${att.mimeType}:${att.name}:${att.data.length}:${att.data.slice(0, 64)}`;
+      return `image:${att.mimeType}:${att.name}:${att.data.length}:${att.data}`;
     case "file":
-      return `file:${att.name}:${(att.path ?? "").toLowerCase()}:${att.content.length}:${att.content.slice(0, 64)}`;
+      return `file:${att.name}:${(att.path ?? "").toLowerCase()}:${att.content.length}:${att.content}`;
     case "file-ref":
       return `file-ref:${att.path.toLowerCase()}`;
     case "folder":
