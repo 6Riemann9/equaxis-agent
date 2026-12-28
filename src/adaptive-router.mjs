@@ -37,14 +37,22 @@ function normalizeModelRef(provider, model) {
   const m = String(model ?? "").trim();
   const p = String(provider ?? "").trim();
   if (!m) return p || "unknown";
-  return m.includes("/") || !p ? m : `${p}/${m}`;
+  if (!p) return m;
+  return m.startsWith(`${p}/`) ? m : `${p}/${m}`;
 }
 
 function normalizeSlotMap(slots = {}) {
   const out = {};
   for (const [slot, val] of Object.entries(slots ?? {})) {
-    if (typeof val === "string" && val.trim()) out[slot] = val.trim();
-    else if (val && typeof val === "object" && (val.provider || val.model)) out[slot] = normalizeModelRef(val.provider, val.model);
+    if (typeof val === "string" && val.trim()) {
+      out[slot] = val.trim();
+    } else if (val && typeof val === "object") {
+      if (val.provider || val.model || val.modelId) {
+        out[slot] = normalizeModelRef(val.provider, val.model ?? val.modelId);
+      } else if (typeof val.resolved === "string" && val.resolved.trim()) {
+        out[slot] = val.resolved.trim();
+      }
+    }
   }
   return out;
 }
@@ -170,11 +178,19 @@ function extractBenchModelPriors(evalBenchSnapshot) {
   const globalScore = Number(evalBenchSnapshot?.summary?.score);
   if (evalBenchSnapshot?.models && typeof evalBenchSnapshot.models === "object" && !Array.isArray(evalBenchSnapshot.models)) {
     for (const [model, info] of Object.entries(evalBenchSnapshot.models)) {
-      if (info && typeof info === "object") priors.set(model, info);
+      if (info && typeof info === "object") {
+        const key = normalizeModelRef(info.provider, model);
+        priors.set(key, info);
+        if (key !== model) priors.set(model, info);
+      }
     }
   }
   for (const item of Array.isArray(evalBenchSnapshot?.candidates) ? evalBenchSnapshot.candidates : []) {
-    if (item?.model) priors.set(String(item.model), item);
+    const rawModel = item?.model ?? item?.modelId;
+    if (rawModel) {
+      const key = normalizeModelRef(item.provider, rawModel);
+      priors.set(key, item);
+    }
   }
   return { globalScore: Number.isFinite(globalScore) ? globalScore : 1, priors };
 }
@@ -208,7 +224,11 @@ export function recommendModelRouting({ stats, evalBenchSnapshot = null, current
       }
     }
     for (const cand of Array.isArray(candidates) ? candidates : []) {
-      const m = typeof cand === "string" ? cand : cand?.model;
+      const m = typeof cand === "string"
+        ? cand.trim()
+        : (cand && typeof cand === "object" && (cand.provider || cand.model || cand.modelId)
+            ? normalizeModelRef(cand.provider, cand.model ?? cand.modelId)
+            : "");
       if (m && !pool.has(m) && priors.has(m)) {
         const p = priors.get(m);
         pool.set(m, {
