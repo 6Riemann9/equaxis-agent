@@ -1,10 +1,160 @@
 import { execFile, spawn } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
 
 const MAX_VALID_PID = 2_147_483_647;
 const DEFAULT_KILL_TIMEOUT_MS = 5000;
+const POSIX_REAP_POLL_MS = 15;
+const POSIX_MAX_REAP_WAIT_MS = 1500;
 
 const children = new Map();
+
+function readLinuxProcState(pid) {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeParen = stat.lastIndexOf(")");
+    if (closeParen < 0) return null;
+    const fields = stat.slice(closeParen + 1).trim().split(/\s+/);
+    if (fields.length < 3) return null;
+    const state = fields[0];
+    const ppid = Number(fields[1]);
+    const pgrp = Number(fields[2]);
+    if (!Number.isInteger(ppid) || !Number.isInteger(pgrp)) return null;
+    return { state, ppid, pgrp };
+  } catch {
+    return null;
+  }
+}
+
+function buildDescendantList(rootPid, procMap) {
+  const ownPgrp = procMap.get(process.pid)?.pgrp ?? null;
+  const childrenByPpid = new Map();
+  const groupMembers = [];
+  for (const [pid, info] of procMap.entries()) {
+    let list = childrenByPpid.get(info.ppid);
+    if (!list) {
+      list = [];
+      childrenByPpid.set(info.ppid, list);
+    }
+    list.push(pid);
+    if (info.pgrp === rootPid && pid !== rootPid) {
+      groupMembers.push(pid);
+    }
+  }
+
+  const visited = new Set([rootPid]);
+  const queue = [rootPid];
+  const descendants = [];
+  const enqueue = (candidate) => {
+    if (visited.has(candidate)) return;
+    visited.add(candidate);
+    queue.push(candidate);
+    if (isValidTargetPid(candidate) && candidate !== rootPid && candidate !== process.ppid) {
+      descendants.push({ pid: candidate, pgrp: procMap.get(candidate)?.pgrp ?? -1 });
+    }
+  };
+
+  for (const member of groupMembers) {
+    enqueue(member);
+  }
+  while (queue.length > 0) {
+    const current = queue.shift();
+    for (const childPid of childrenByPpid.get(current) ?? []) {
+      enqueue(childPid);
+    }
+  }
+  return { descendants, ownPgrp };
+}
+
+async function collectPosixDescendants(rootPid, { platform, timeoutMs, execFileImpl }) {
+  if (platform === "linux") {
+    try {
+      const entries = fs.readdirSync("/proc");
+      const procMap = new Map();
+      for (const entry of entries) {
+        if (!/^\d+$/.test(entry)) continue;
+        const pid = Number(entry);
+        const info = readLinuxProcState(pid);
+        if (info) procMap.set(pid, info);
+      }
+      return buildDescendantList(rootPid, procMap);
+    } catch {
+      return { descendants: [], ownPgrp: null };
+    }
+  }
+
+  return await new Promise((resolve) => {
+    try {
+      execFileImpl(
+        "ps",
+        ["-axo", "pid=,ppid=,pgid="],
+        { timeout: Math.min(timeoutMs, 1000), windowsHide: true },
+        (err, stdout) => {
+          if (err || typeof stdout !== "string") {
+            resolve({ descendants: [], ownPgrp: null });
+            return;
+          }
+          const procMap = new Map();
+          for (const line of stdout.split(/\r?\n/)) {
+            const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line);
+            if (!m) continue;
+            procMap.set(Number(m[1]), { ppid: Number(m[2]), pgrp: Number(m[3]) });
+          }
+          resolve(buildDescendantList(rootPid, procMap));
+        }
+      );
+    } catch {
+      resolve({ descendants: [], ownPgrp: null });
+    }
+  });
+}
+
+function isPosixPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && typeof err === "object" && err.code === "EPERM";
+  }
+}
+
+function isPosixRootActive(pid, platform) {
+  if (!isPosixPidAlive(pid)) return false;
+  if (platform === "linux") {
+    const info = readLinuxProcState(pid);
+    if (!info || info.state === "Z") return false;
+  }
+  return true;
+}
+
+async function waitForPosixTermination(rootPid, descendants, { platform, timeoutMs, signal, processKillImpl, ownPgrp }) {
+  const deadline = Date.now() + Math.min(timeoutMs, POSIX_MAX_REAP_WAIT_MS);
+  const descList = [...descendants].reverse();
+  while (Date.now() < deadline) {
+    let anyAlive = isPosixRootActive(rootPid, platform);
+    for (const entry of descList) {
+      if (isPosixPidAlive(entry.pid)) {
+        anyAlive = true;
+        if (signal === "SIGKILL") {
+          try {
+            if (entry.pgrp === entry.pid && entry.pid !== ownPgrp && isValidTargetPid(entry.pid)) {
+              processKillImpl(-entry.pid, "SIGKILL");
+            }
+          } catch {
+            // catch-ok: 后代进程组可能已在轮询期间退出
+          }
+          try {
+            processKillImpl(entry.pid, "SIGKILL");
+          } catch {
+            // catch-ok: 后代进程可能已在轮询期间退出
+          }
+        }
+      }
+    }
+    if (!anyAlive) return;
+    await new Promise((r) => setTimeout(r, POSIX_REAP_POLL_MS));
+  }
+}
 
 /**
  * 校验目标 PID 是否安全可杀：拒绝 <= 1（防 POSIX kill(-1) 群杀）、自身 PID 与溢出值。
@@ -118,25 +268,71 @@ export async function killProcessTree(pid, options = {}) {
     });
   }
 
+  const useCustomKill = typeof options.processKillImpl === "function";
+  const shouldWalkDescendants = !useCustomKill || typeof options.collectDescendantsImpl === "function";
+  let descendants = [];
+  let ownPgrp = null;
+
+  if (shouldWalkDescendants) {
+    const collected = typeof options.collectDescendantsImpl === "function"
+      ? await options.collectDescendantsImpl(pid)
+      : await collectPosixDescendants(pid, { platform, timeoutMs, execFileImpl });
+    descendants = Array.isArray(collected?.descendants) ? collected.descendants : [];
+    ownPgrp = typeof collected?.ownPgrp === "number" ? collected.ownPgrp : null;
+
+    // 逆序先终止最深层/脱离进程组的孙进程，避免父进程先退出后孤儿进程脱离追踪
+    for (const entry of [...descendants].reverse()) {
+      const targetPid = entry?.pid;
+      const targetPgrp = entry?.pgrp;
+      if (!isValidTargetPid(targetPid) || targetPid === pid || targetPid === process.ppid) continue;
+      if (targetPgrp === targetPid && targetPid !== ownPgrp) {
+        try {
+          processKillImpl(-targetPid, signal);
+        } catch {
+          // catch-ok: 脱离进程组可能已提前退出或无权限
+        }
+      }
+      try {
+        processKillImpl(targetPid, signal);
+      } catch {
+        // catch-ok: 后代进程可能已随进程组退出
+      }
+    }
+  }
+
+  let result;
   try {
     processKillImpl(-pid, signal);
-    return { pid, killed: true, reason: null };
+    result = { pid, killed: true, reason: null };
   } catch {
     try {
       processKillImpl(pid, signal);
-      return { pid, killed: true, reason: "fallback-single-pid" };
+      result = { pid, killed: true, reason: "fallback-single-pid" };
     } catch (err) {
       const code = err && typeof err === "object" ? err.code : "";
       if (code === "ESRCH") {
-        return { pid, killed: true, reason: "already-exited" };
+        result = { pid, killed: true, reason: "already-exited" };
+      } else {
+        result = {
+          pid,
+          killed: false,
+          reason: err instanceof Error ? err.message : String(err)
+        };
       }
-      return {
-        pid,
-        killed: false,
-        reason: err instanceof Error ? err.message : String(err)
-      };
     }
   }
+
+  if ((!useCustomKill && signal === "SIGKILL") || options.waitForExit === true) {
+    await waitForPosixTermination(pid, descendants, {
+      platform,
+      timeoutMs,
+      signal,
+      processKillImpl,
+      ownPgrp
+    });
+  }
+
+  return result;
 }
 
 /**
