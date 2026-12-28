@@ -363,18 +363,27 @@ test("AT-CLI-08 回归：equaxis-product.mjs --help / -h 与未知参数在真�
     assert.match(sub.stdout, /equaxis-product\.mjs update/);
   }
 
-  // 3) 未知 flag（如拼错 --dryrun）必须 fail-closed 退出 1 且绝不触发破坏性 git pull
-  const badOut = [];
-  const badErr = [];
-  const badCode = runEquaxisProductCli(["update", "--dryrun"], {
-    projectRoot: cloneDir,
-    cwd: cloneDir,
-    env: gitEnv,
-    stdout: (m) => badOut.push(m),
-    stderr: (m) => badErr.push(m)
-  });
-  assert.equal(badCode, 1);
-  assert.match(badErr.join("\n"), /Unknown option\(s\): --dryrun/);
+  // 3) 未知 flag、不支持的 `--` 分隔符与多余位置参数均必须 fail-closed 退出 1 且绝不触发破坏性 git pull
+  for (const [badArgs, expectedErrRe] of [
+    [["update", "--dryrun"], /Unknown option\(s\): --dryrun/],
+    [["update", "--", "--help"], /Unexpected argument separator "--"/],
+    [["update", "--", "--dry-run"], /Unexpected argument separator "--"/],
+    [["--", "update"], /Unexpected argument separator "--"/],
+    [["update", "unexpected"], /Unexpected argument\(s\): unexpected/],
+    [["help", "update", "extra"], /Unexpected argument\(s\): extra/]
+  ]) {
+    const badOut = [];
+    const badErr = [];
+    const badCode = runEquaxisProductCli(badArgs, {
+      projectRoot: cloneDir,
+      cwd: cloneDir,
+      env: gitEnv,
+      stdout: (m) => badOut.push(m),
+      stderr: (m) => badErr.push(m)
+    });
+    assert.equal(badCode, 1, `args=${JSON.stringify(badArgs)} must fail closed with exit 1`);
+    assert.match(badErr.join("\n"), expectedErrRe);
+  }
 
   // 4) 验证隔离 git clone 的 HEAD、package.json 与工作树完好无损（未被拉进 v2）
   assert.equal(runGit(["rev-parse", "HEAD"], cloneDir), v1Commit);

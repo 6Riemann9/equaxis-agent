@@ -943,14 +943,38 @@ test("Windows busybox-w32 支持打包 resources/native 解析与双重 SHA-256 
 });
 
 test("AT-SBX-02: wrapCommandForWindowsSandboxPowerShell rescues AppContainer CWD under C:\\Users while preserving kernel-none and ACL boundaries", async (t) => {
-  // 1) Pure unit check: single-quote escaping on explicit cwd & PSDrive rescue preamble
-  const wrappedExplicit = wrapCommandForWindowsSandboxPowerShell("Set-Content -LiteralPath 'rel.txt' -Value 'OK'", {
-    cwd: "C:\\Users\\O'Neil\\my [app]\\ws"
+  // 1) Pure unit check + live PowerShell 5.1 Unicode smart-quote RCE defense (Base64 CWD transport)
+  const adversarialCwd = "C:\\Users\\O'Neil\\my [app]\\o\u2018\u2019\u201A\u201B;Write-Output PWNED_SMART_QUOTE_RCE;#\\$env:USERNAME";
+  const wrappedExplicit = wrapCommandForWindowsSandboxPowerShell("Write-Output ('DECODED=' + $__eqxCwd); Write-Output 'USER_OK'", {
+    cwd: adversarialCwd
   });
-  assert.ok(wrappedExplicit.includes("$__eqxCwd = 'C:\\Users\\O''Neil\\my [app]\\ws';"));
+  const expectedB64 = Buffer.from(adversarialCwd, "utf8").toString("base64");
+  assert.ok(wrappedExplicit.includes(`FromBase64String('${expectedB64}')`));
   assert.ok(wrappedExplicit.includes("New-PSDrive -Name $__eqxDrv -PSProvider FileSystem -Root $__eqxCwd"));
+  assert.ok(!wrappedExplicit.includes("PWNED_SMART_QUOTE_RCE"), "raw explicit cwd must never be interpolated into PowerShell syntax");
 
   if (process.platform !== "win32") return;
+
+  const { spawnSync } = await import("node:child_process");
+  const psExe = path.join(
+    process.env.SystemRoot || "C:\\Windows",
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe"
+  );
+  const injCheck = spawnSync(
+    psExe,
+    ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", wrappedExplicit],
+    { encoding: "utf8", windowsHide: true, timeout: 15_000 }
+  );
+  assert.equal(injCheck.status, 0, `stderr=${injCheck.stderr}`);
+  assert.ok(
+    !injCheck.stdout.split(/\r?\n/).some((line) => line.trim() === "PWNED_SMART_QUOTE_RCE"),
+    `Unicode smart quote triggered PowerShell command injection! stdout=${injCheck.stdout}`
+  );
+  assert.ok(injCheck.stdout.includes(`DECODED=${adversarialCwd}`), `Base64 CWD round-trip mismatch: ${injCheck.stdout}`);
+  assert.ok(injCheck.stdout.includes("USER_OK"));
 
   const { execInWindowsNativeSandbox, probeWindowsNativeSandbox } = await import("#sandbox/windows-sandbox");
   const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -995,13 +1019,6 @@ test("AT-SBX-02: wrapCommandForWindowsSandboxPowerShell rescues AppContainer CWD
   ].join("\n");
 
   const wrappedCmd = wrapCommandForWindowsSandboxPowerShell(userCmd);
-  const psExe = path.join(
-    process.env.SystemRoot || "C:\\Windows",
-    "System32",
-    "WindowsPowerShell",
-    "v1.0",
-    "powershell.exe"
-  );
   const res = await execInWindowsNativeSandbox(
     {
       projectRoot: ws,

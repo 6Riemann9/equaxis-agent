@@ -47,10 +47,13 @@ function normalizeSlotMap(slots = {}) {
     if (typeof val === "string" && val.trim()) {
       out[slot] = val.trim();
     } else if (val && typeof val === "object") {
-      if (val.provider || val.model || val.modelId) {
-        out[slot] = normalizeModelRef(val.provider, val.model ?? val.modelId);
+      const modelValue = String(val.model ?? val.modelId ?? "").trim();
+      if (modelValue) {
+        out[slot] = normalizeModelRef(val.provider, modelValue);
       } else if (typeof val.resolved === "string" && val.resolved.trim()) {
         out[slot] = val.resolved.trim();
+      } else if (val.provider) {
+        out[slot] = normalizeModelRef(val.provider, "");
       }
     }
   }

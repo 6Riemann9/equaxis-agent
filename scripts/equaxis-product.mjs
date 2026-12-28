@@ -106,7 +106,10 @@ export function runEquaxisProductCli(argv = process.argv.slice(2), options = {})
   const positionals = [];
   const flags = [];
   for (const arg of args) {
-    if (arg === "--") break;
+    if (arg === "--") {
+      stderr(`Unexpected argument separator "--"\n\n${formatProductCliUsage()}`);
+      return 1;
+    }
     if (arg.startsWith("-")) flags.push(arg);
     else positionals.push(arg);
   }
@@ -114,6 +117,16 @@ export function runEquaxisProductCli(argv = process.argv.slice(2), options = {})
   const command = positionals[0];
   const wantsHelp = flags.includes("--help") || flags.includes("-h") || command === "help";
   if (wantsHelp) {
+    const unknownHelpFlags = flags.filter((flag) => !VALID_FLAGS.has(flag));
+    if (unknownHelpFlags.length > 0) {
+      stderr(`Unknown option(s): ${unknownHelpFlags.join(", ")}\n\n${formatProductCliUsage()}`);
+      return 1;
+    }
+    const maxPos = command === "help" ? 2 : 1;
+    if (positionals.length > maxPos) {
+      stderr(`Unexpected argument(s): ${positionals.slice(maxPos).join(" ")}\n\n${formatProductCliUsage()}`);
+      return 1;
+    }
     const topic = command === "help" ? positionals[1] : command;
     if (topic && !VALID_COMMANDS.has(topic)) {
       stderr(`Unknown Equaxis productization command: ${topic}\n\n${formatProductCliUsage()}`);
@@ -139,6 +152,10 @@ export function runEquaxisProductCli(argv = process.argv.slice(2), options = {})
   }
   if (!VALID_COMMANDS.has(command)) {
     stderr(`Equaxis ${command} failed: Unknown Equaxis productization command: ${command}`);
+    return 1;
+  }
+  if (positionals.length > 1) {
+    stderr(`Unexpected argument(s): ${positionals.slice(1).join(" ")}\n\n${formatProductCliUsage(command)}`);
     return 1;
   }
 

@@ -616,12 +616,12 @@ export function wrapCommandForWindowsSandboxPowerShell(command, options = {}) {
     return adaptedCommand;
   }
   const rawExplicitCwd = typeof options?.cwd === "string" ? options.cwd.trim() : "";
-  const explicitCwd =
+  const explicitCwdB64 =
     rawExplicitCwd && !/[\r\n\0]/.test(rawExplicitCwd)
-      ? rawExplicitCwd.replaceAll("'", "''")
+      ? Buffer.from(rawExplicitCwd, "utf8").toString("base64")
       : "";
-  const cwdInit = explicitCwd
-    ? `$__eqxCwd = '${explicitCwd}';`
+  const cwdInit = explicitCwdB64
+    ? `$__eqxCwd = [System.Text.UTF8Encoding]::new($false).GetString([System.Convert]::FromBase64String('${explicitCwdB64}'));`
     : "$__eqxCwd = [System.Environment]::CurrentDirectory;";
   // AppContainer 下若 C:\Users 缺少 ALL APPLICATION PACKAGES，PowerShell 5.1 启动时会把 Get-Location 退回 C:\；
   // 通过进程内临时 FileSystem PSDrive 将相对路径安全锚定回目标工作区，同时保持 kernel-none 零降级。
