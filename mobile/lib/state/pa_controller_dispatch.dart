@@ -9,10 +9,16 @@ extension PaControllerDispatch on PaController {
     final myAuthGen = _authGen;
     final myNavGen = _navGen;
     final originDraftKey = _draftContextKey();
+    final draftBefore = _drafts[originDraftKey];
     final submittedTrimmed = text;
 
     if (_outbox.length >= PaLocalStore.maxOutboxItems) {
-      await _preserveDraftIfAbsent(originDraftKey, text, expectedAuthGen: myAuthGen);
+      await _preserveDraftIfUnchanged(
+        originDraftKey,
+        text,
+        snapshotBefore: draftBefore,
+        expectedAuthGen: myAuthGen,
+      );
       _showNotice(
         '待发队列已达上限（${PaLocalStore.maxOutboxItems} 条），已保留输入内容；请等待任务完成、或点击重试/删除待办后再发送',
         isError: true,
@@ -66,7 +72,12 @@ extension PaControllerDispatch on PaController {
     }
     if (!persisted) {
       _outbox.removeWhere((x) => x.cmdId == cmdId);
-      await _preserveDraftIfAbsent(originDraftKey, text, expectedAuthGen: myAuthGen);
+      await _preserveDraftIfUnchanged(
+        originDraftKey,
+        text,
+        snapshotBefore: draftBefore,
+        expectedAuthGen: myAuthGen,
+      );
       _showNotice(
         threw
             ? '待发队列写入异常，已保留输入内容；请检查存储空间或清理待办后重试'
@@ -321,7 +332,7 @@ extension PaControllerDispatch on PaController {
     }
 
     if (turnId.isNotEmpty) {
-      final buffered = _preBindBuffer.remove(turnId);
+      final buffered = _preBindBuffer.remove('$nodeId:$turnId');
       if (buffered != null) {
         for (final ev in buffered) {
           onNodeEvent(
@@ -332,12 +343,13 @@ extension PaControllerDispatch on PaController {
       }
     }
 
+    final activeCwdKey = normalizeWorkspacePathKey(currentCwd);
     final stayOnDraft = dt != null
-        ? (dt.navGen == _navGen && dt.cwd.toLowerCase() == currentCwd.toLowerCase())
+        ? (dt.navGen == _navGen && normalizeWorkspacePathKey(dt.cwd) == activeCwdKey)
         : (activeSessionId.isEmpty &&
             ob != null &&
             ob.nodeId == nodeId &&
-            ob.cwd.toLowerCase() == currentCwd.toLowerCase());
+            normalizeWorkspacePathKey(ob.cwd) == activeCwdKey);
     if (stayOnDraft && nodeId == _activeNodeId) {
       _sessionByNode[nodeId] = sessionId;
       unawaited(store.saveSessionByNode(_sessionByNode));
@@ -363,17 +375,21 @@ extension PaControllerDispatch on PaController {
 
     final cmdId = _nextCmdId();
     final myAuthGen = _authGen;
-    _busyApprovalIds.add(cleanApprovalId);
+    final busyKey = PaController._approvalKey(cleanNodeId, cleanApprovalId);
+    _busyApprovalIds.add(busyKey);
     _safeNotify();
 
     final tmr = Timer(commandTimeout, () {
       final p = _pendingCmds.remove(cmdId);
       if (p == null || p.authGen != _authGen) return;
       final stillPending = _pendingCmds.values.any(
-        (other) => other.action == 'resolve_approval' && other.approvalId == cleanApprovalId,
+        (other) =>
+            other.action == 'resolve_approval' &&
+            other.nodeId == cleanNodeId &&
+            other.approvalId == cleanApprovalId,
       );
       if (!stillPending) {
-        _busyApprovalIds.remove(cleanApprovalId);
+        _busyApprovalIds.remove(busyKey);
       }
       _showNotice('审批响应超时，请重试', isError: true);
       _safeNotify();
@@ -401,22 +417,46 @@ extension PaControllerDispatch on PaController {
     if (!sent) {
       _pendingCmds.remove(cmdId)?.timer?.cancel();
       final stillPending = _pendingCmds.values.any(
-        (other) => other.action == 'resolve_approval' && other.approvalId == cleanApprovalId,
+        (other) =>
+            other.action == 'resolve_approval' &&
+            other.nodeId == cleanNodeId &&
+            other.approvalId == cleanApprovalId,
       );
       if (!stillPending) {
-        _busyApprovalIds.remove(cleanApprovalId);
+        _busyApprovalIds.remove(busyKey);
       }
       _showNotice('审批发送失败，请检查网络连接后重试', isError: true);
       _safeNotify();
     }
   }
 
-  void flushOfflineItem(String id) {
-    transport.sendFrame({'type': 'flush_offline_item', 'id': id});
+  String _resolveOfflineTargetNodeId(String id, String? explicitNodeId) {
+    final cleanExplicit = explicitNodeId?.trim() ?? '';
+    if (cleanExplicit.isNotEmpty) return cleanExplicit;
+    final ob = findOutbox(id);
+    if (ob != null && ob.nodeId.isNotEmpty) return ob.nodeId;
+    for (final q in _fleet.offlineQueue) {
+      if (q.id == id && q.nodeId.isNotEmpty) return q.nodeId;
+    }
+    return _activeNodeId;
   }
 
-  void dropOfflineItem(String id) {
-    transport.sendFrame({'type': 'drop_offline_item', 'id': id});
+  void flushOfflineItem(String id, {String? nodeId}) {
+    final targetNodeId = _resolveOfflineTargetNodeId(id, nodeId);
+    transport.sendFrame({
+      'type': 'flush_offline_item',
+      'id': id,
+      if (targetNodeId.isNotEmpty) 'nodeId': targetNodeId,
+    });
+  }
+
+  void dropOfflineItem(String id, {String? nodeId}) {
+    final targetNodeId = _resolveOfflineTargetNodeId(id, nodeId);
+    transport.sendFrame({
+      'type': 'drop_offline_item',
+      'id': id,
+      if (targetNodeId.isNotEmpty) 'nodeId': targetNodeId,
+    });
     _pendingCmds.remove(id)?.timer?.cancel();
     _cancelStatusPoll(id);
     _statusPollAttempts.remove(id);
@@ -431,7 +471,9 @@ extension PaControllerDispatch on PaController {
     _draftTurns.removeWhere((t) => t.cmdId == id);
     _fleet = PaFleetState(
       nodes: _fleet.nodes,
-      offlineQueue: _fleet.offlineQueue.where((q) => q.id != id).toList(),
+      offlineQueue: _fleet.offlineQueue
+          .where((q) => !(q.id == id && (targetNodeId.isEmpty || q.nodeId == targetNodeId)))
+          .toList(),
     );
     unawaited(_persistOutbox());
     _safeNotify();

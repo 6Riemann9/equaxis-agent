@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { withFileLeaseSync } from "#protocol/file-lease";
 import { assertPathInsideBase, assertSafePathSegments } from "#protocol/path-safety";
 import { CompanionCredentialsStore } from "./companion-store/credentials.mjs";
 import {
@@ -8,8 +9,11 @@ import {
   MAX_ATTEMPTS,
   MIN_ROUTINE_INTERVAL_MS,
   TASK_STATUSES,
+  assertValidTaskId,
   atomicWriteJson,
+  cleanStaleWorkerPidFile,
   fileStamp,
+  hasLiveCompanionWorker,
   nowIso,
   readJson,
   sanitizeBudget,
@@ -41,6 +45,7 @@ export class CompanionStore {
     this.routinesFile = path.join(this.rootDir, "routines.json");
     this.budgetFile = path.join(this.rootDir, "budget.json");
     this.feedFile = path.join(this.rootDir, "feed.jsonl");
+    this.lockFile = path.join(this.rootDir, ".store.lock");
     this.teammates = null;
     this.queue = null;
     this.messages = null;
@@ -50,13 +55,13 @@ export class CompanionStore {
     this.#credentialsStore = new CompanionCredentialsStore(this.rootDir);
   }
 
-  static open(rootDir) {
+  static open(rootDir, options = {}) {
     const store = new CompanionStore(rootDir);
-    store.load();
+    store.load(options);
     return store;
   }
 
-  load() {
+  #readAllState() {
     const teammatesState = readJson(this.teammatesFile, { teammates: [] });
     const queueState = readJson(this.queueFile, { tasks: [] });
     const messagesState = readJson(this.messagesFile, { messages: [] });
@@ -67,41 +72,79 @@ export class CompanionStore {
     this.messages = (messagesState.messages ?? []).map((m) => sanitizeMessage(m));
     this.routines = (routinesState.routines ?? []).map((r) => sanitizeRoutine(r, null));
     this.budget = sanitizeBudget(budgetState);
-
-    this.recoveredOnOpen = [];
-    for (const task of this.queue) {
-      if (task.status !== "running") continue;
-      task.attempts += 1;
-      task.startedAt = null;
-      if (task.attempts >= MAX_ATTEMPTS) {
-        task.status = "failed";
-        task.finishedAt = nowIso();
-        task.error = `worker crashed after ${task.attempts} attempts (recovery on load)`;
-      } else {
-        task.status = "pending";
-        task.error = `worker crash recovered; attempt ${task.attempts}/${MAX_ATTEMPTS}`;
-      }
-      this.recoveredOnOpen.push(task.id);
-    }
-    if (this.recoveredOnOpen.length) this.flush();
     this.#markStamps();
-    return this.recoveredOnOpen;
+  }
+
+  #withMutationLock(fn) {
+    return withFileLeaseSync(this.lockFile, () => {
+      this.sync({ force: true });
+      return fn();
+    });
+  }
+
+  load({ recoverRunning = true } = {}) {
+    this.recoveredOnOpen = [];
+    if (!recoverRunning || hasLiveCompanionWorker(this.rootDir)) {
+      this.#readAllState();
+      return this.recoveredOnOpen;
+    }
+
+    // 仅在不存在存活 Worker 时执行崩溃恢复，并在跨进程文件租约下操作，防止多客户端并发撕裂队列。
+    return withFileLeaseSync(this.lockFile, () => {
+      this.#readAllState();
+      if (hasLiveCompanionWorker(this.rootDir)) {
+        return this.recoveredOnOpen;
+      }
+      cleanStaleWorkerPidFile(this.rootDir);
+
+      for (const task of this.queue) {
+        if (task.status === "running") {
+          task.attempts += 1;
+          task.startedAt = null;
+          if (task.attempts >= MAX_ATTEMPTS) {
+            task.status = "failed";
+            task.finishedAt = nowIso();
+            task.error = `worker crashed after ${task.attempts} attempts (recovery on load)`;
+          } else {
+            task.status = "pending";
+            task.error = `worker crash recovered; attempt ${task.attempts}/${MAX_ATTEMPTS}`;
+          }
+          this.recoveredOnOpen.push(task.id);
+        } else if (task.status === "cancelling") {
+          task.status = "cancelled";
+          task.finishedAt = nowIso();
+          task.error = "cancelled (worker crashed while cancelling)";
+          this.recoveredOnOpen.push(task.id);
+        }
+      }
+      if (this.recoveredOnOpen.length) this.flushQueue();
+      return this.recoveredOnOpen;
+    });
+  }
+
+  flushTeammates() {
+    atomicWriteJson(this.teammatesFile, { teammates: this.teammates });
+    this.#stamps.teammates = fileStamp(this.teammatesFile);
+  }
+
+  flushQueue() {
+    atomicWriteJson(this.queueFile, { tasks: this.queue });
+    this.#stamps.queue = fileStamp(this.queueFile);
   }
 
   flush() {
-    atomicWriteJson(this.teammatesFile, { teammates: this.teammates });
-    atomicWriteJson(this.queueFile, { tasks: this.queue });
-    this.#markStamps();
+    this.flushTeammates();
+    this.flushQueue();
   }
 
   flushMessages() {
-    this.#stamps.messages = undefined;
     atomicWriteJson(this.messagesFile, { messages: this.messages });
+    this.#stamps.messages = fileStamp(this.messagesFile);
   }
 
   flushRoutines() {
-    this.#stamps.routines = undefined;
     atomicWriteJson(this.routinesFile, { routines: this.routines });
+    this.#stamps.routines = fileStamp(this.routinesFile);
   }
 
   flushBudget() {
@@ -109,7 +152,7 @@ export class CompanionStore {
     this.#stamps.budget = fileStamp(this.budgetFile);
   }
 
-  sync() {
+  sync({ force = false } = {}) {
     const files = [
       ["teammates", this.teammatesFile, () => {
         const state = readJson(this.teammatesFile, { teammates: [] });
@@ -134,7 +177,7 @@ export class CompanionStore {
     ];
     for (const [key, file, reload] of files) {
       const stamp = fileStamp(file);
-      if (this.#stamps[key] === stamp) continue;
+      if (!force && this.#stamps[key] === stamp) continue;
       this.#stamps[key] = stamp;
       try {
         reload();
@@ -178,38 +221,41 @@ export class CompanionStore {
   }
 
   createTeammate(input) {
-    this.sync();
-    const existing = this.teammates.find((t) => t.name === input.name);
-    if (existing) throw new Error(`teammate "${input.name}" already exists`);
-    const teammate = sanitizeTeammate(input);
-    this.teammates.push(teammate);
-    this.flush();
-    return teammate;
+    return this.#withMutationLock(() => {
+      const existing = this.teammates.find((t) => t.name === input.name);
+      if (existing) throw new Error(`teammate "${input.name}" already exists`);
+      const teammate = sanitizeTeammate(input);
+      this.teammates.push(teammate);
+      this.flushTeammates();
+      return teammate;
+    });
   }
 
   updateTeammate(name, patch) {
-    this.sync();
-    const idx = this.teammates.findIndex((t) => t.name === name);
-    if (idx === -1) throw new Error(`teammate "${name}" not found`);
-    const merged = sanitizeTeammate({ ...this.teammates[idx], ...patch }, this.teammates[idx]);
-    this.teammates[idx] = merged;
-    this.flush();
-    return merged;
+    return this.#withMutationLock(() => {
+      const idx = this.teammates.findIndex((t) => t.name === name);
+      if (idx === -1) throw new Error(`teammate "${name}" not found`);
+      const merged = sanitizeTeammate({ ...this.teammates[idx], ...patch }, this.teammates[idx]);
+      this.teammates[idx] = merged;
+      this.flushTeammates();
+      return merged;
+    });
   }
 
   deleteTeammate(name) {
-    this.sync();
-    const idx = this.teammates.findIndex((t) => t.name === name);
-    if (idx === -1) throw new Error(`teammate "${name}" not found`);
-    const [removed] = this.teammates.splice(idx, 1);
-    this.queue = this.queue.filter((t) => t.teammateId !== removed.id || t.status === "running");
-    const prevRoutinesCount = this.routines.length;
-    this.routines = this.routines.filter((r) => r.teammate !== removed.name);
-    if (this.routines.length !== prevRoutinesCount) {
-      this.flushRoutines();
-    }
-    this.flush();
-    return removed;
+    return this.#withMutationLock(() => {
+      const idx = this.teammates.findIndex((t) => t.name === name);
+      if (idx === -1) throw new Error(`teammate "${name}" not found`);
+      const [removed] = this.teammates.splice(idx, 1);
+      this.queue = this.queue.filter((t) => t.teammateId !== removed.id || t.status === "running");
+      const prevRoutinesCount = this.routines.length;
+      this.routines = this.routines.filter((r) => r.teammate !== removed.name);
+      if (this.routines.length !== prevRoutinesCount) {
+        this.flushRoutines();
+      }
+      this.flush();
+      return removed;
+    });
   }
 
   getTeammate(name) {
@@ -218,26 +264,28 @@ export class CompanionStore {
   }
 
   ensureTeammateSession(name) {
-    this.sync();
-    const teammate = this.getTeammate(name);
-    if (!teammate) throw new Error(`teammate "${name}" not found`);
-    if (!teammate.sessionId) {
-      teammate.sessionId = randomUUID();
-      teammate.updatedAt = nowIso();
-      this.flush();
-    }
-    return teammate.sessionId;
+    return this.#withMutationLock(() => {
+      const teammate = this.teammates.find((t) => t.name === name) ?? null;
+      if (!teammate) throw new Error(`teammate "${name}" not found`);
+      if (!teammate.sessionId) {
+        teammate.sessionId = randomUUID();
+        teammate.updatedAt = nowIso();
+        this.flushTeammates();
+      }
+      return teammate.sessionId;
+    });
   }
 
   resetTeammateSession(name) {
-    this.sync();
-    const teammate = this.getTeammate(name);
-    if (!teammate) throw new Error(`teammate "${name}" not found`);
-    const previous = teammate.sessionId;
-    teammate.sessionId = null;
-    teammate.updatedAt = nowIso();
-    this.flush();
-    return previous;
+    return this.#withMutationLock(() => {
+      const teammate = this.teammates.find((t) => t.name === name) ?? null;
+      if (!teammate) throw new Error(`teammate "${name}" not found`);
+      const previous = teammate.sessionId;
+      teammate.sessionId = null;
+      teammate.updatedAt = nowIso();
+      this.flushTeammates();
+      return previous;
+    });
   }
 
   listTeammates() {
@@ -291,7 +339,7 @@ export class CompanionStore {
   }
 
   taskLogFile(taskId) {
-    return path.join(this.rootDir, "logs", `${String(taskId).replace(/[^a-zA-Z0-9-]/g, "")}.log`);
+    return path.join(this.rootDir, "logs", `${assertValidTaskId(taskId)}.log`);
   }
 
   readTaskLog(taskId, { lines = 100, maxBytes = 256 * 1024 } = {}) {
@@ -347,108 +395,125 @@ export class CompanionStore {
   }
 
   enqueue(teammateName, instruction, options = {}) {
-    this.sync();
-    const teammate = this.getTeammate(teammateName);
-    if (!teammate) throw new Error(`teammate "${teammateName}" not found`);
-    const task = sanitizeTask({
-      teammateId: teammate.id,
-      instruction,
-      runSource: options.runSource ?? "user",
-      priority: options.priority,
-      handoff: options.handoff,
-      parentTaskId: options.parentTaskId ?? options.handoff?.fromTaskId ?? null,
-      delegatedFrom: options.delegatedFrom ?? options.handoff?.from ?? null
+    return this.#withMutationLock(() => {
+      const teammate = this.teammates.find((t) => t.name === teammateName) ?? null;
+      if (!teammate) throw new Error(`teammate "${teammateName}" not found`);
+      const task = sanitizeTask({
+        teammateId: teammate.id,
+        instruction,
+        runSource: options.runSource ?? "user",
+        priority: options.priority,
+        handoff: options.handoff,
+        delegationDepth: options.delegationDepth,
+        parentTaskId: options.parentTaskId ?? options.handoff?.fromTaskId ?? null,
+        delegatedFrom: options.delegatedFrom ?? options.handoff?.from ?? null
+      });
+      this.queue.push(task);
+      this.flushQueue();
+      return task;
     });
-    this.queue.push(task);
-    this.flush();
-    return task;
   }
 
   next() {
-    this.sync();
-    const pending = this.queue.filter((t) => t.status === "pending");
-    if (!pending.length) return null;
-    pending.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.priority - b.priority);
-    const task = pending[0];
-    task.status = "running";
-    task.startedAt = nowIso();
-    task.attempts += 1;
-    task.error = null;
-    this.flush();
-    return task;
+    return this.#withMutationLock(() => {
+      const pending = this.queue.filter((t) => t.status === "pending");
+      if (!pending.length) return null;
+      pending.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.priority - b.priority);
+      const task = pending[0];
+      task.status = "running";
+      task.startedAt = nowIso();
+      task.attempts += 1;
+      task.error = null;
+      this.flushQueue();
+      return task;
+    });
   }
 
   recordArtifacts(taskId, artifacts) {
-    this.sync();
-    const task = this.getTask(taskId);
-    if (!task || !artifacts) return null;
-    task.artifacts = artifacts;
-    this.flush();
-    return task;
+    if (!artifacts) return null;
+    return this.#withMutationLock(() => {
+      const task = this.queue.find((t) => t.id === taskId) ?? null;
+      if (!task) return null;
+      task.artifacts = artifacts;
+      this.flushQueue();
+      return task;
+    });
   }
 
   recordUsage(taskId, usage) {
-    this.sync();
-    const task = this.getTask(taskId);
-    if (!task || !usage) return null;
-    task.usage = usage;
-    const teammate = this.teammates.find((t) => t.id === task.teammateId);
-    if (teammate) {
-      teammate.stats.totalTokens = (teammate.stats.totalTokens ?? 0) + (Number(usage.totalTokens) || 0);
-      teammate.stats.totalCostUsd = Number(((teammate.stats.totalCostUsd ?? 0) + (Number(usage.costUsd) || 0)).toFixed(6));
-    }
-    this.flush();
-    return task;
+    if (!usage) return null;
+    return this.#withMutationLock(() => {
+      const task = this.queue.find((t) => t.id === taskId) ?? null;
+      if (!task) return null;
+      const safeTokens = Math.max(0, Number(usage.totalTokens) || 0);
+      const safeCost = Math.max(0, Number(usage.costUsd) || 0);
+      task.usage = { ...usage, totalTokens: safeTokens, costUsd: Number(safeCost.toFixed(6)) };
+      const teammate = this.teammates.find((t) => t.id === task.teammateId);
+      if (teammate) {
+        teammate.stats.totalTokens = (teammate.stats.totalTokens ?? 0) + safeTokens;
+        teammate.stats.totalCostUsd = Number(((teammate.stats.totalCostUsd ?? 0) + safeCost).toFixed(6));
+      }
+      this.flush();
+      return task;
+    });
   }
 
   complete(taskId, result) {
-    this.sync();
-    const task = this.requireTask(taskId);
-    task.status = "done";
-    task.finishedAt = nowIso();
-    task.result = typeof result === "string" ? result : JSON.stringify(result ?? null);
-    this.bumpTeammateStats(task.teammateId, "completed", { skipSync: true });
-    this.flush();
-    return task;
+    return this.#withMutationLock(() => {
+      const task = this.queue.find((t) => t.id === taskId);
+      if (!task) throw new Error(`task ${taskId} not found`);
+      task.status = "done";
+      task.finishedAt = nowIso();
+      task.result = typeof result === "string" ? result : JSON.stringify(result ?? null);
+      this.bumpTeammateStats(task.teammateId, "completed", { skipSync: true });
+      this.flush();
+      return task;
+    });
   }
 
   fail(taskId, error) {
-    this.sync();
-    const task = this.requireTask(taskId);
-    task.status = "failed";
-    task.finishedAt = nowIso();
-    task.error = String(error?.message ?? error ?? "unknown error").slice(0, 2000);
-    this.bumpTeammateStats(task.teammateId, "failed", { skipSync: true });
-    this.flush();
-    return task;
+    return this.#withMutationLock(() => {
+      const task = this.queue.find((t) => t.id === taskId);
+      if (!task) throw new Error(`task ${taskId} not found`);
+      task.status = "failed";
+      task.finishedAt = nowIso();
+      task.error = String(error?.message ?? error ?? "unknown error").slice(0, 2000);
+      this.bumpTeammateStats(task.teammateId, "failed", { skipSync: true });
+      this.flush();
+      return task;
+    });
   }
 
   cancel(taskId, reason = "cancelled by user") {
-    this.sync();
-    const task = this.requireTask(taskId);
-    if (task.status === "done" || task.status === "failed") return task;
-    if (task.status === "running") {
-      task.status = "cancelling";
-      task.cancelRequestedAt = nowIso();
-      this.flush();
+    return this.#withMutationLock(() => {
+      const task = this.queue.find((t) => t.id === taskId);
+      if (!task) throw new Error(`task ${taskId} not found`);
+      if (task.status === "done" || task.status === "failed") return task;
+      if (task.status === "running") {
+        task.status = "cancelling";
+        task.cancelRequestedAt = nowIso();
+        this.flushQueue();
+        return task;
+      }
+      task.status = "cancelled";
+      task.finishedAt = nowIso();
+      task.error = reason;
+      this.flushQueue();
       return task;
-    }
-    task.status = "cancelled";
-    task.finishedAt = nowIso();
-    task.error = reason;
-    this.flush();
-    return task;
+    });
   }
 
   finishCancellation(taskId, reason = "cancelled while running") {
-    this.sync();
-    const task = this.requireTask(taskId);
-    if (task.status === "done" || task.status === "failed") return task;
-    task.status = "cancelled";
-    task.finishedAt = nowIso();
-    task.error = reason;
-    this.flush();
-    return task;
+    return this.#withMutationLock(() => {
+      const task = this.queue.find((t) => t.id === taskId);
+      if (!task) throw new Error(`task ${taskId} not found`);
+      if (task.status === "done" || task.status === "failed") return task;
+      task.status = "cancelled";
+      task.finishedAt = nowIso();
+      task.error = reason;
+      this.flushQueue();
+      return task;
+    });
   }
 
   requireTask(taskId) {
@@ -481,12 +546,13 @@ export class CompanionStore {
   }
 
   sendMessage({ from = "human", to, text }) {
-    this.sync();
-    if (!this.getTeammate(to)) throw new Error(`teammate "${to}" not found`);
-    const message = sanitizeMessage({ from, to, text });
-    this.messages.push(message);
-    this.flushMessages();
-    return message;
+    return this.#withMutationLock(() => {
+      if (!this.teammates.some((t) => t.name === to)) throw new Error(`teammate "${to}" not found`);
+      const message = sanitizeMessage({ from, to, text });
+      this.messages.push(message);
+      this.flushMessages();
+      return message;
+    });
   }
 
   unreadMessages(teammateName) {
@@ -495,21 +561,23 @@ export class CompanionStore {
   }
 
   drainInbox(teammateName) {
-    this.sync();
-    const unread = this.unreadMessages(teammateName);
-    if (!unread.length) return [];
-    const at = nowIso();
-    for (const message of unread) message.readAt = at;
-    this.flushMessages();
-    return unread;
+    return this.#withMutationLock(() => {
+      const unread = this.messages.filter((m) => m.to === teammateName && m.readAt === null);
+      if (!unread.length) return [];
+      const at = nowIso();
+      for (const message of unread) message.readAt = at;
+      this.flushMessages();
+      return unread;
+    });
   }
 
   addRoutine({ teammate, instruction, everyMs }) {
-    this.sync();
-    const routine = sanitizeRoutine({ teammate, instruction, everyMs }, this.teammates);
-    this.routines.push(routine);
-    this.flushRoutines();
-    return routine;
+    return this.#withMutationLock(() => {
+      const routine = sanitizeRoutine({ teammate, instruction, everyMs }, this.teammates);
+      this.routines.push(routine);
+      this.flushRoutines();
+      return routine;
+    });
   }
 
   listRoutines() {
@@ -518,12 +586,22 @@ export class CompanionStore {
   }
 
   removeRoutine(routineId) {
-    this.sync();
-    const idx = this.routines.findIndex((r) => r.id === routineId || r.id.startsWith(routineId));
-    if (idx === -1) throw new Error(`routine "${routineId}" not found`);
-    const [removed] = this.routines.splice(idx, 1);
-    this.flushRoutines();
-    return removed;
+    return this.#withMutationLock(() => {
+      const needle = String(routineId ?? "").trim();
+      if (!needle) throw new Error("routine id is required");
+      let idx = this.routines.findIndex((r) => r.id === needle);
+      if (idx === -1) {
+        const matches = this.routines
+          .map((r, i) => ({ r, i }))
+          .filter(({ r }) => r.id.startsWith(needle));
+        if (matches.length === 0) throw new Error(`routine "${routineId}" not found`);
+        if (matches.length > 1) throw new Error(`ambiguous routine prefix "${routineId}" (${matches.length} matches)`);
+        idx = matches[0].i;
+      }
+      const [removed] = this.routines.splice(idx, 1);
+      this.flushRoutines();
+      return removed;
+    });
   }
 
   dueRoutines(now = Date.now()) {
@@ -536,13 +614,14 @@ export class CompanionStore {
   }
 
   markRoutineRun(routineId, taskId, at = nowIso()) {
-    this.sync();
-    const routine = this.routines.find((r) => r.id === routineId);
-    if (!routine) return null;
-    routine.lastRunAt = at;
-    routine.lastTaskId = taskId;
-    this.flushRoutines();
-    return routine;
+    return this.#withMutationLock(() => {
+      const routine = this.routines.find((r) => r.id === routineId);
+      if (!routine) return null;
+      routine.lastRunAt = at;
+      routine.lastTaskId = taskId;
+      this.flushRoutines();
+      return routine;
+    });
   }
 
   getBudgetConfig() {
@@ -551,37 +630,38 @@ export class CompanionStore {
   }
 
   setBudgetConfig(patch = {}) {
-    this.sync();
-    let changedBudget = false;
-    let changedTeammates = false;
+    return this.#withMutationLock(() => {
+      let changedBudget = false;
+      let changedTeammates = false;
 
-    if (Object.prototype.hasOwnProperty.call(patch, "teamBudgetUsd")) {
-      this.budget = sanitizeBudget({
-        teamBudgetUsd: patch.teamBudgetUsd,
-        updatedAt: nowIso()
-      });
-      changedBudget = true;
-    }
-
-    const teammateUpdates = [];
-    if (typeof patch.teammate === "string" && patch.teammate.trim()) {
-      teammateUpdates.push([patch.teammate.trim(), patch.budgetUsd ?? null]);
-    }
-    if (patch.teammates && typeof patch.teammates === "object" && !Array.isArray(patch.teammates)) {
-      for (const [name, limit] of Object.entries(patch.teammates)) {
-        teammateUpdates.push([name, limit]);
+      if (Object.prototype.hasOwnProperty.call(patch, "teamBudgetUsd")) {
+        this.budget = sanitizeBudget({
+          teamBudgetUsd: patch.teamBudgetUsd,
+          updatedAt: nowIso()
+        });
+        changedBudget = true;
       }
-    }
-    for (const [name, limit] of teammateUpdates) {
-      const idx = this.teammates.findIndex((entry) => entry.name === name);
-      if (idx === -1) throw new Error(`teammate "${name}" not found`);
-      this.teammates[idx] = sanitizeTeammate({ ...this.teammates[idx], budgetUsd: limit }, this.teammates[idx]);
-      changedTeammates = true;
-    }
 
-    if (changedBudget) this.flushBudget();
-    if (changedTeammates) this.flush();
-    return this.getBudgetConfig();
+      const teammateUpdates = [];
+      if (typeof patch.teammate === "string" && patch.teammate.trim()) {
+        teammateUpdates.push([patch.teammate.trim(), patch.budgetUsd ?? null]);
+      }
+      if (patch.teammates && typeof patch.teammates === "object" && !Array.isArray(patch.teammates)) {
+        for (const [name, limit] of Object.entries(patch.teammates)) {
+          teammateUpdates.push([name, limit]);
+        }
+      }
+      for (const [name, limit] of teammateUpdates) {
+        const idx = this.teammates.findIndex((entry) => entry.name === name);
+        if (idx === -1) throw new Error(`teammate "${name}" not found`);
+        this.teammates[idx] = sanitizeTeammate({ ...this.teammates[idx], budgetUsd: limit }, this.teammates[idx]);
+        changedTeammates = true;
+      }
+
+      if (changedBudget) this.flushBudget();
+      if (changedTeammates) this.flushTeammates();
+      return buildBudgetSummary(this.teammates, this.budget);
+    });
   }
 
   checkBudget(teammateOrName) {

@@ -226,9 +226,13 @@ export function cleanupExpiredPairings(sql: SqlStorage, nowMs = Date.now()): voi
     .toArray();
   for (const row of rows) {
     const exp = Date.parse(row.expires_at);
-    if ((row.status === "open" || row.status === "pending_approval") && Number.isFinite(exp) && nowMs > exp) {
+    if (
+      (row.status === "open" || row.status === "pending_approval" || row.status === "approved") &&
+      Number.isFinite(exp) &&
+      nowMs > exp
+    ) {
       sql.exec(
-        "UPDATE pairings SET status = 'expired', pending_device_token = NULL WHERE pair_id = ?",
+        "UPDATE pairings SET status = 'expired', pending_device_token = NULL, pending_approval_secret = NULL WHERE pair_id = ?",
         row.pair_id
       );
     }
@@ -511,7 +515,7 @@ export function rejectCloudPairTicket(sql: SqlStorage, pairId: string) {
     return { ok: false, statusCode: 409, error: "pair_already_closed" };
   }
   sql.exec(
-    "UPDATE pairings SET status = 'rejected', pending_device_token = NULL WHERE pair_id = ?",
+    "UPDATE pairings SET status = 'rejected', pending_device_token = NULL, pending_approval_secret = NULL WHERE pair_id = ?",
     target.pair_id
   );
   return { ok: true, pairId: target.pair_id, status: "rejected" };
@@ -545,6 +549,19 @@ export async function readAndConsumeCloudPairStatus(
   if (target.status === "approved" && target.pending_device_token && target.claimed_device_id) {
     if (!cleanDeviceId || cleanDeviceId !== target.claimed_device_id) {
       return { ok: false, statusCode: 403, error: "device_id_required" };
+    }
+    const devRow = sql
+      .exec<{ revoked_at?: string | null }>(
+        "SELECT revoked_at FROM devices WHERE device_id = ?",
+        target.claimed_device_id
+      )
+      .toArray()[0];
+    if (devRow?.revoked_at) {
+      sql.exec(
+        "UPDATE pairings SET status = 'rejected', pending_device_token = NULL, pending_approval_secret = NULL WHERE pair_id = ?",
+        target.pair_id
+      );
+      return { ok: false, statusCode: 403, error: "device_revoked" };
     }
     const token = target.pending_device_token;
     const approvalSecret = target.pending_approval_secret || null;
@@ -626,5 +643,9 @@ export function revokeCloudDevice(sql: SqlStorage, deviceId: string) {
   if (rows.length === 0) return { ok: false, statusCode: 404, error: "device_not_found" };
   const revokedAt = new Date().toISOString();
   sql.exec("UPDATE devices SET revoked_at = ? WHERE device_id = ?", revokedAt, cleanId);
+  sql.exec(
+    "UPDATE pairings SET status = 'rejected', pending_device_token = NULL, pending_approval_secret = NULL WHERE claimed_device_id = ? AND status IN ('approved', 'pending_approval')",
+    cleanId
+  );
   return { ok: true, deviceId: cleanId, revokedAt };
 }

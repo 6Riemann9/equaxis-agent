@@ -900,3 +900,169 @@ test("B-P1-7: openWorkspaceTunnels 失败回滚前序隧道、启动探测轮询
   assert.equal(recovered.reconnectAttempts, 0);
   await autoMgr.dispose();
 });
+
+test("SSH 远端工作区加固：reconnect 切换主机重解 ssh_config、跨主机 listRemoteFiles 不串用旧凭据、启动探测可立即中断与隧道 stdout 排空", async (t) => {
+  const { sshMod } = await loadM18Modules();
+  const { SshWorkspaceManager } = sshMod;
+  const { createSshTunnelManager } = await import(
+    new URL("../../src/ssh-remote-workspace.mjs", import.meta.url).href
+  );
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ssh-p5-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sshConfig = path.join(root, "ssh_config");
+  fs.writeFileSync(
+    sshConfig,
+    [
+      "Host box-a",
+      "  HostName 10.0.0.1",
+      "  User alice",
+      "  Port 2201",
+      "",
+      "Host box-b",
+      "  HostName 10.0.0.2",
+      "  User bob",
+      "  Port 2222",
+      ""
+    ].join("\n"),
+    "utf8"
+  );
+
+  // 1) reconnect({ host: "box-b" }) 必须重新解析 box-b 的 user/port 并更新快照，不得沿用 box-a 的 alice:2201
+  const execCalls = [];
+  const fake = createFakeSshTransport();
+  const spyTransport = {
+    ...fake.transport,
+    async execSsh(params) {
+      execCalls.push({ host: params.host, user: params.user, port: params.port, cmd: params.remoteCommand });
+      return await fake.transport.execSsh(params);
+    }
+  };
+  const mgr = new SshWorkspaceManager({
+    sshConfigFile: sshConfig,
+    transport: spyTransport,
+    tunnelReadyMaxAttempts: 2,
+    tunnelReadyIntervalMs: 5
+  });
+  t.after(() => mgr.dispose());
+
+  const snapA = await mgr.connect({ host: "box-a", remoteDir: "/srv/box-a-only", autoReconnect: false });
+  assert.equal(snapA.state, "connected");
+  assert.equal(snapA.host, "box-a");
+  assert.equal(snapA.user, "alice");
+  assert.equal(snapA.port, 2201);
+
+  // 2) listRemoteFiles 指定不同 host 时不得携带 box-a 的 alice/2201
+  const beforeLs = execCalls.length;
+  await mgr.listRemoteFiles({ host: "box-b", path: "~/work" });
+  const lsCall = execCalls.slice(beforeLs)[0];
+  assert.equal(lsCall?.host, "box-b");
+  assert.equal(lsCall?.user, undefined, "cross-host listRemoteFiles must not reuse currentHost user");
+  assert.equal(lsCall?.port, undefined, "cross-host listRemoteFiles must not reuse currentHost port");
+
+  // 切换到 box-b 重连：不得继承 box-a 的 remoteDir (/srv/box-a-only)
+  const beforeRec = execCalls.length;
+  const snapB = await mgr.reconnect({ host: "box-b", immediate: true, resetAttempts: true });
+  assert.equal(snapB.state, "connected");
+  assert.equal(snapB.host, "box-b", "reconnect({ host }) must update manager host");
+  assert.equal(snapB.user, "bob", "reconnect({ host }) must resolve new host user from ssh_config");
+  assert.equal(snapB.port, 2222, "reconnect({ host }) must resolve new host port from ssh_config");
+  assert.notEqual(snapB.remoteDir, "/srv/box-a-only", "cross-host reconnect must not inherit previous host remoteDir");
+  const recCalls = execCalls.slice(beforeRec);
+  assert.ok(recCalls.length > 0 && recCalls.every((c) => c.host === "box-b" && c.user === "bob" && c.port === 2222));
+  assert.equal(recCalls.some((c) => c.cmd.includes("/srv/box-a-only")), false, "cross-host reconnect bootstrap must not target old host remoteDir");
+
+  // 2b) 当 reconnectAttempts >= maxReconnectAttempts 时调用 reconnect({ host: "box-b" }) 必须先拒绝且绝不篡改当前 host-a 状态
+  let failExhExec = false;
+  const exhFake = createFakeSshTransport();
+  const exhMgr = new SshWorkspaceManager({
+    sshConfigFile: sshConfig,
+    transport: {
+      ...exhFake.transport,
+      async execSsh(params) {
+        if (failExhExec) throw new Error("network unreachable");
+        return await exhFake.transport.execSsh(params);
+      }
+    },
+    maxReconnectAttempts: 1,
+    baseReconnectDelayMs: 5,
+    maxReconnectDelayMs: 10,
+    tunnelReadyMaxAttempts: 2,
+    tunnelReadyIntervalMs: 5
+  });
+  t.after(() => exhMgr.dispose());
+  const exhInit = await exhMgr.connect({ host: "box-a", remoteDir: "/srv/box-a-only", autoReconnect: false });
+  assert.equal(exhInit.state, "connected");
+  failExhExec = true;
+  const firstFail = await exhMgr.reconnect({ immediate: true });
+  assert.equal(firstFail.state, "error");
+  assert.equal(firstFail.reconnectAttempts, 1);
+  // 此时已耗尽 1/1 次重连额度，再传 host: "box-b" (未 resetAttempts) 必须拒收且保留 box-a 元数据
+  const exhausted = await exhMgr.reconnect({ host: "box-b", immediate: true });
+  assert.equal(exhausted.state, "error");
+  assert.match(exhausted.lastError ?? "", /Max reconnect attempts/);
+  assert.equal(exhausted.host, "box-a", "exhausted reconnect({ host }) must not mutate host before attempt guard");
+  assert.equal(exhausted.user, "alice", "exhausted reconnect({ host }) must not mutate user before attempt guard");
+  assert.equal(exhausted.port, 2201, "exhausted reconnect({ host }) must not mutate port before attempt guard");
+  assert.equal(exhausted.remoteDir, exhInit.remoteDir, "exhausted reconnect({ host }) must not mutate remoteDir before attempt guard");
+
+  // 3) 启动探测等待期间调用 disconnect() 必须立即中止，不得死等完整 tunnelReadyIntervalMs
+  let probeAttempt = 0;
+  let probeEnteredResolve;
+  const probeEntered = new Promise((resolve) => { probeEnteredResolve = resolve; });
+  const slowProbeFake = createFakeSshTransport();
+  const slowMgr = new SshWorkspaceManager({
+    sshConfigFile: sshConfig,
+    transport: {
+      ...slowProbeFake.transport,
+      async probeLoopbackPort() {
+        probeAttempt += 1;
+        if (probeAttempt === 1) probeEnteredResolve();
+        return { ok: false, latencyMs: null, detail: "not_ready" };
+      }
+    },
+    tunnelReadyMaxAttempts: 3,
+    tunnelReadyIntervalMs: 5_000
+  });
+  t.after(() => slowMgr.dispose());
+
+  const connectPromise = slowMgr.connect({ host: "box-a", autoReconnect: false });
+  await probeEntered;
+  await new Promise((r) => setTimeout(r, 30));
+  const tDisconnect = Date.now();
+  await slowMgr.disconnect({ reason: "abort_slow_startup" });
+  await connectPromise;
+  const abortElapsedMs = Date.now() - tDisconnect;
+  assert.ok(abortElapsedMs < 500, `disconnect during startup tunnel probe must abort immediately, got ${abortElapsedMs}ms`);
+
+  // 4) src/ssh-remote-workspace/tunnels.mjs 必须排空 child.stdout 防止长期 ssh -N 隧道写满管道阻塞
+  let stdoutResumed = false;
+  const tunnelMgr = createSshTunnelManager({
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.pid = 61234;
+      child.exitCode = null;
+      child.signalCode = null;
+      child.stdout = new PassThrough();
+      const origResume = child.stdout.resume.bind(child.stdout);
+      child.stdout.resume = () => {
+        stdoutResumed = true;
+        return origResume();
+      };
+      child.stderr = new PassThrough();
+      child.kill = () => {
+        child.exitCode = 0;
+        child.emit("exit", 0, null);
+        return true;
+      };
+      return child;
+    },
+    probeImpl: async () => ({ ok: true, latencyMs: 1 })
+  });
+  t.after(() => tunnelMgr.stopAll());
+
+  await tunnelMgr.openTunnel({ channel: "file", host: "box-a", localPort: 45123, remotePort: 30241 });
+  assert.equal(stdoutResumed, true, "tunnels.mjs must drain child.stdout via resume()");
+});

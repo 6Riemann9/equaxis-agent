@@ -64,7 +64,12 @@ class PaController extends ChangeNotifier {
   int _fileReadReqGen = 0;
   int _draftInjectVersion = 0;
   bool _pairPollInFlight = false;
-  bool _archiveCheckedForSession = false;
+  final Set<String> _checkedArchiveNodeIds = {};
+  final Set<String> _staleAuthCmdIds = {};
+  Future<void> _pendingAccountReset = Future<void>.value();
+  Future<void> _pendingDraftWrite = Future<void>.value();
+  Future<void> _pendingOutboxWrite = Future<void>.value();
+  void Function()? _draftFlushHandler;
   Map<String, String> _recoverableDrafts = {};
   List<PaOutboxItem> _recoverableOutbox = [];
   String _recoverableRelayUrl = '';
@@ -207,12 +212,12 @@ class PaController extends ChangeNotifier {
 
   List<PaDraftTurn> get activeDraftTurns {
     if (activeSessionId.isNotEmpty) return const [];
-    final cwdLower = currentCwd.toLowerCase();
+    final cwdKey = normalizeWorkspacePathKey(currentCwd);
     return _draftTurns
         .where(
           (t) =>
               t.nodeId == _activeNodeId &&
-              (cwdLower.isEmpty || t.cwd.toLowerCase() == cwdLower),
+              (cwdKey.isEmpty || normalizeWorkspacePathKey(t.cwd) == cwdKey),
         )
         .toList();
   }
@@ -264,7 +269,11 @@ class PaController extends ChangeNotifier {
 
   bool get isActiveSessionRunning {
     if (activeThread?.isRunning == true) return true;
-    if (activeDraftTurns.any((t) => t.stage != 'failed' && t.stage != 'unknown')) return true;
+    if (activeDraftTurns.any(
+      (t) => t.stage != 'failed' && t.stage != 'unknown' && t.stage != 'queued',
+    )) {
+      return true;
+    }
     final sid = activeSessionId;
     final node = currentNode;
     if (sid.isNotEmpty && node != null) {
@@ -276,18 +285,34 @@ class PaController extends ChangeNotifier {
   List<PaModelDescriptor> get currentModels =>
       _modelsByNode[_activeNodeId]?.models ?? const [];
 
+  String nodeNameFor(String nodeId) {
+    for (final n in _fleet.nodes) {
+      if (n.nodeId == nodeId) return n.name;
+    }
+    return nodeId;
+  }
+
+  static String _approvalKey(String nodeId, String approvalId) =>
+      nodeId.isEmpty ? approvalId : '$nodeId:$approvalId';
+
   List<PaApprovalItem> approvalsForNode(PaNodeInfo node) {
     if (!node.online) return const [];
     final now = DateTime.now().millisecondsSinceEpoch;
     final byId = <String, PaApprovalItem>{};
     for (final a in node.pendingApprovals) {
-      final resolvedAt = _resolvedApprovalAt[a.id];
+      final scopedResolvedAt = _resolvedApprovalAt[_approvalKey(node.nodeId, a.id)];
+      final legacyResolvedAt = _resolvedApprovalAt[a.id];
+      final resolvedAt = scopedResolvedAt ?? legacyResolvedAt;
       if (resolvedAt != null && now - resolvedAt <= 3000) continue;
       byId[a.id] = a;
     }
     final live = _liveApprovals[node.nodeId];
     if (live != null) {
       live.forEach((id, item) {
+        final scopedResolvedAt = _resolvedApprovalAt[_approvalKey(node.nodeId, id)];
+        final legacyResolvedAt = _resolvedApprovalAt[id];
+        final resolvedAt = scopedResolvedAt ?? legacyResolvedAt;
+        if (resolvedAt != null && now - resolvedAt <= 3000) return;
         byId.putIfAbsent(id, () => item);
       });
     }
@@ -302,16 +327,29 @@ class PaController extends ChangeNotifier {
     return out;
   }
 
-  bool isApprovalBusy(String approvalId) => _busyApprovalIds.contains(approvalId);
+  bool isApprovalBusy(String approvalId, {String? nodeId}) {
+    if (nodeId != null && nodeId.isNotEmpty) {
+      return _busyApprovalIds.contains(_approvalKey(nodeId, approvalId)) ||
+          _busyApprovalIds.contains(approvalId);
+    }
+    if (_busyApprovalIds.contains(approvalId)) return true;
+    final suffix = ':$approvalId';
+    return _busyApprovalIds.any((k) => k.endsWith(suffix));
+  }
+
+  /// 注册前台草稿编辑框的同步刷盘钩子，确保退出登录或被 1008 吊销前不丢防抖中的文字
+  void setDraftFlushHandler(void Function()? handler) {
+    _draftFlushHandler = handler;
+  }
 
   List<PaSessionSummary> get mergedSessions {
     final node = currentNode;
     if (node == null) return const [];
     final list = <PaSessionSummary>[];
     final byId = <String, int>{};
-    final activeCwdLower = currentCwd.toLowerCase();
+    final activeCwdKey = normalizeWorkspacePathKey(currentCwd);
     bool matchesCwd(String sCwd) =>
-        activeCwdLower.isEmpty || sCwd.isEmpty || sCwd.toLowerCase() == activeCwdLower;
+        activeCwdKey.isEmpty || sCwd.isEmpty || normalizeWorkspacePathKey(sCwd) == activeCwdKey;
 
     for (final s in _sessionsByNode[node.nodeId] ?? const <PaSessionSummary>[]) {
       if (!matchesCwd(s.cwd)) continue;

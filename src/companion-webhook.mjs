@@ -87,7 +87,6 @@ export function startCompanionWebhook({
 
   const server = http.createServer(async (req, res) => {
     try {
-      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
       const allowed = allowedHosts(server.address()?.port ?? port, extraHosts);
 
       if (req.headers.origin) {
@@ -103,6 +102,17 @@ export function startCompanionWebhook({
       }
       if (req.headers.host && !hostAllowed(allowed, req.headers.host)) {
         return sendJson(res, 403, { error: "unexpected Host header" });
+      }
+
+      const rawReqUrl = String(req.url ?? "/");
+      if (!rawReqUrl.startsWith("/")) {
+        return sendJson(res, 400, { error: "invalid request path" });
+      }
+      let url;
+      try {
+        url = new URL(rawReqUrl, "http://127.0.0.1");
+      } catch {
+        return sendJson(res, 400, { error: "invalid request URL" });
       }
 
       if (req.method === "GET" && url.pathname === "/healthz") {
@@ -140,6 +150,34 @@ export function startCompanionWebhook({
         setRouting
       });
     } catch (error) {
+      if (res.headersSent || res.writableEnded) {
+        try {
+          if (!res.writableEnded) res.end();
+        } catch {
+          // catch-ok: 响应头已发送或连接已关闭后兜底结束流失败可忽略
+        }
+        return;
+      }
+      if (error?.statusCode === 413) {
+        sendJson(res, 413, { error: "request body too large" }, { connection: "close" });
+        res.once("finish", () => {
+          if (!req.complete) {
+            const sock = req.socket;
+            if (sock && !sock.destroyed) {
+              const closeTimer = setTimeout(() => {
+                if (!sock.destroyed) sock.destroy();
+              }, 100);
+              sock.once("close", () => clearTimeout(closeTimer));
+              try {
+                sock.end();
+              } catch {
+                // catch-ok: 响应写完后半关闭连接失败时交由 closeTimer 兜底销毁
+              }
+            }
+          }
+        });
+        return res;
+      }
       log?.(`companion webhook: ${error?.message ?? error}`);
       return sendJson(res, 500, { error: "internal error" });
     }

@@ -256,9 +256,10 @@ export function scrubValueSecrets(
   value: unknown,
   activeToken: string | readonly string[] = "",
   depth = 0,
-  structuralKey = false
+  structuralKey = false,
+  seen: WeakSet<object> = new WeakSet()
 ): unknown {
-  if (depth > 8 || value === null || value === undefined) return value;
+  if (value === null || value === undefined) return value;
   const extraSecrets = Array.isArray(activeToken)
     ? activeToken.filter((item): item is string => typeof item === "string" && item.length >= 8)
     : typeof activeToken === "string" && activeToken.length >= 8
@@ -272,22 +273,29 @@ export function scrubValueSecrets(
     return out;
   }
   if (typeof value === "number" || typeof value === "boolean") return value;
-  if (Array.isArray(value)) {
-    return value
-      .slice(0, 200)
-      .map((item) => scrubValueSecrets(item, activeToken, depth + 1, false));
-  }
   if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      const isStructural = STRUCTURAL_METADATA_KEYS.has(k);
-      if (!isStructural && !NON_SECRET_TOKEN_COUNT_KEY_RE.test(k) && SENSITIVE_KEY_RE.test(k)) {
-        out[k] = "[REDACTED]";
-      } else {
-        out[k] = scrubValueSecrets(v, activeToken, depth + 1, isStructural);
+    // 超过最大深度或循环引用时强制 fail-closed 截断，避免未脱敏嵌套泄漏或 JSON 序列化崩溃
+    if (depth >= 8 || seen.has(value)) return "[TRUNCATED]";
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value
+          .slice(0, 200)
+          .map((item) => scrubValueSecrets(item, activeToken, depth + 1, false, seen));
       }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value)) {
+        const isStructural = STRUCTURAL_METADATA_KEYS.has(k);
+        if (!isStructural && !NON_SECRET_TOKEN_COUNT_KEY_RE.test(k) && SENSITIVE_KEY_RE.test(k)) {
+          out[k] = "[REDACTED]";
+        } else {
+          out[k] = scrubValueSecrets(v, activeToken, depth + 1, isStructural, seen);
+        }
+      }
+      return out;
+    } finally {
+      seen.delete(value);
     }
-    return out;
   }
   return String(value);
 }

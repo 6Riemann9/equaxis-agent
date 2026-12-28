@@ -6,7 +6,7 @@ import { CompanionStore } from "../../src/companion-store.mjs";
 import { parseDurationMs } from "../../src/duration.mjs";
 import { probeSandboxEnvironments } from "#sandbox/probe";
 import { applyTemplate, buildTemplate, formatTemplateReport, parseTemplate } from "../../src/companion-templates.mjs";
-import { listPendingApprovals, writeApprovalDecision } from "../../src/approval-queue.mjs";
+import { listPendingApprovals, readApprovalDecision, writeApprovalDecision } from "../../src/approval-queue.mjs";
 import { artifactDiff, buildTaskPatch, readManifest, revertTask } from "../../src/companion-artifacts.mjs";
 import { loadEquaxisConfigLayers } from "../../src/equaxis-config.mjs";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
@@ -52,13 +52,25 @@ function findProjectRoot(start: string): string {
 function openStore(cwd: string): CompanionStore {
   const projectRoot = findProjectRoot(cwd);
   const primary = resolveProjectCompanionDir(projectRoot);
-  if (fs.existsSync(primary)) return CompanionStore.open(primary);
+  if (fs.existsSync(primary)) return CompanionStore.open(primary, { recoverRunning: false });
   for (const cand of listProjectCompanionCandidateDirs(projectRoot)) {
     if (fs.existsSync(path.join(cand, "teammates.json"))) {
-      return CompanionStore.open(cand);
+      return CompanionStore.open(cand, { recoverRunning: false });
     }
   }
-  return CompanionStore.open(primary);
+  return CompanionStore.open(primary, { recoverRunning: false });
+}
+
+function findTaskByIdOrPrefix(store: CompanionStore, rawId: string | undefined): { task: TaskRecord | null; error?: string } {
+  const needle = String(rawId ?? "").trim();
+  if (!needle) return { task: null, error: "Task id or prefix is required." };
+  const exact = store.getTask(needle) as TaskRecord | null;
+  if (exact) return { task: exact };
+  const tasks = store.listTasks({}) as TaskRecord[];
+  const matches = tasks.filter((entry: TaskRecord) => entry.id.startsWith(needle));
+  if (matches.length === 0) return { task: null, error: `No task matches "${needle}".` };
+  if (matches.length > 1) return { task: null, error: `Ambiguous task prefix "${needle}" (${matches.length} matches).` };
+  return { task: matches[0] };
 }
 
 interface TeammateRecord {
@@ -356,9 +368,8 @@ export default function companionExtension(pi: ExtensionAPI): void {
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
       const store = openStore(resolveCwd(ctx));
-      const tasks = store.listTasks({}) as TaskRecord[];
-      const task = (store.getTask(params.taskId) as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(params.taskId));
-      if (!task) return { content: [{ type: "text", text: `No task matches "${params.taskId}".` }], details: { found: false } };
+      const { task, error } = findTaskByIdOrPrefix(store, params.taskId);
+      if (!task) return { content: [{ type: "text", text: error ?? `No task matches "${params.taskId}".` }], details: { found: false } };
       const tail = store.readTaskLog(task.id, { lines: params.lines ?? 80 });
       if (!tail.exists) return { content: [{ type: "text", text: `No log for ${task.id.slice(0, 8)} (status: ${task.status}).` }], details: { found: false, taskId: task.id } };
       return {
@@ -380,9 +391,8 @@ export default function companionExtension(pi: ExtensionAPI): void {
       const cwd = resolveCwd(ctx);
       const root = findProjectRoot(cwd);
       const store = openStore(cwd);
-      const tasks = store.listTasks({}) as TaskRecord[];
-      const task = (store.getTask(params.taskId) as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(params.taskId));
-      if (!task) return { content: [{ type: "text", text: `No task matches "${params.taskId}".` }], details: { found: false } };
+      const { task, error } = findTaskByIdOrPrefix(store, params.taskId);
+      if (!task) return { content: [{ type: "text", text: error ?? `No task matches "${params.taskId}".` }], details: { found: false } };
       const manifest = readManifest(store.rootDir, task.id);
       if (!manifest) return { content: [{ type: "text", text: `Task ${task.id.slice(0, 8)} has no artifact manifest (it may predate artifact capture).` }], details: { found: false, taskId: task.id } };
 
@@ -617,10 +627,9 @@ export default function companionExtension(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
       const cwd = resolveCwd(ctx);
       const store = openStore(cwd);
-      const tasks = store.listTasks({}) as TaskRecord[];
-      const task = (store.getTask(params.taskId) as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(params.taskId));
+      const { task, error } = findTaskByIdOrPrefix(store, params.taskId);
       if (!task) {
-        return { content: [{ type: "text", text: `No task matches "${params.taskId}".` }], details: patchDetails({ ok: false }) };
+        return { content: [{ type: "text", text: error ?? `No task matches "${params.taskId}".` }], details: patchDetails({ ok: false }) };
       }
       const root = findProjectRoot(cwd);
       const teammate = (store.teammates as TeammateRecord[]).find((entry: TeammateRecord) => entry.id === task.teammateId);
@@ -662,9 +671,9 @@ export default function companionExtension(pi: ExtensionAPI): void {
       const cwd = resolveCwd(ctx);
       const store = openStore(cwd);
       const tasks = store.listTasks({}) as TaskRecord[];
-      const task = (store.getTask(params.taskId) as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(params.taskId));
+      const { task, error } = findTaskByIdOrPrefix(store, params.taskId);
       if (!task) {
-        return { content: [{ type: "text", text: `No task matches "${params.taskId}".` }], details: revertDetails({ ok: false }) };
+        return { content: [{ type: "text", text: error ?? `No task matches "${params.taskId}".` }], details: revertDetails({ ok: false }) };
       }
       const root = findProjectRoot(cwd);
       const teammate = (store.teammates as TeammateRecord[]).find((entry: TeammateRecord) => entry.id === task.teammateId);
@@ -779,17 +788,15 @@ export default function companionExtension(pi: ExtensionAPI): void {
             return;
           }
           case "logs": {
-            const tasks = store.listTasks({}) as TaskRecord[];
-            const task = (store.getTask(rest[0] ?? "") as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(rest[0] ?? ""));
-            if (!task) { notify(ctx, `No task matches "${rest[0] ?? ""}".`); return; }
+            const { task, error } = findTaskByIdOrPrefix(store, rest[0]);
+            if (!task) { notify(ctx, error ?? `No task matches "${rest[0] ?? ""}".`); return; }
             const tail = store.readTaskLog(task.id, { lines: Number(rest[1] ?? 40) });
             notify(ctx, tail.exists ? tail.lines.join("\n") : `No log for ${task.id.slice(0, 8)} (${task.status}).`);
             return;
           }
           case "files": {
-            const tasks = store.listTasks({}) as TaskRecord[];
-            const task = (store.getTask(rest[0] ?? "") as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(rest[0] ?? ""));
-            if (!task) { notify(ctx, `No task matches "${rest[0] ?? ""}".`); return; }
+            const { task, error } = findTaskByIdOrPrefix(store, rest[0]);
+            if (!task) { notify(ctx, error ?? `No task matches "${rest[0] ?? ""}".`); return; }
             const manifest = readManifest(store.rootDir, task.id);
             if (!manifest) { notify(ctx, `No artifact manifest for ${task.id.slice(0, 8)}.`); return; }
             if (rest[1]) {
@@ -872,8 +879,39 @@ export default function companionExtension(pi: ExtensionAPI): void {
             }
             const action = rest[0] ?? "list";
             if (action === "approve" || action === "deny") {
-              writeApprovalDecision(root, traceDir, rest[1] ?? "", action === "approve" ? "approve" : "deny");
-              notify(ctx, `${action}d ${rest[1] ?? ""}.`);
+              const reqId = String(rest[1] ?? "").trim();
+              if (!reqId) {
+                notify(ctx, `Usage: /companion approvals ${action} <requestId>`);
+                return;
+              }
+              const existing = readApprovalDecision(root, traceDir, reqId) as { decision?: string } | null;
+              if (existing) {
+                notify(ctx, `Approval ${reqId} already decided (${existing.decision ?? "unknown"}).`);
+                return;
+              }
+              const isPending = (listPendingApprovals(root, traceDir) as ApprovalRequestRecord[]).some((r) => r.requestId === reqId);
+              if (!isPending) {
+                notify(ctx, `Approval request "${reqId}" not found or expired.`);
+                return;
+              }
+              const writeDecisionFn = writeApprovalDecision as unknown as (
+                projectRoot: string,
+                traceDir: string,
+                requestId: string,
+                decision: "approve" | "deny",
+                meta?: { exclusive?: boolean } | null
+              ) => string;
+              try {
+                writeDecisionFn(root, traceDir, reqId, action === "approve" ? "approve" : "deny", { exclusive: true });
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+                  const winner = readApprovalDecision(root, traceDir, reqId) as { decision?: string } | null;
+                  notify(ctx, `Approval ${reqId} already decided (${winner?.decision ?? "unknown"}).`);
+                  return;
+                }
+                throw err;
+              }
+              notify(ctx, `${action}d ${reqId}.`);
               return;
             }
             const pending = listPendingApprovals(root, traceDir) as ApprovalRequestRecord[];
@@ -902,10 +940,8 @@ export default function companionExtension(pi: ExtensionAPI): void {
             return;
           }
           case "patch": {
-            const taskId = rest[0] ?? "";
-            const tasks = store.listTasks({}) as TaskRecord[];
-            const task = (store.getTask(taskId) as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(taskId));
-            if (!task) { notify(ctx, `No task matches "${taskId}".`); return; }
+            const { task, error } = findTaskByIdOrPrefix(store, rest[0]);
+            if (!task) { notify(ctx, error ?? `No task matches "${rest[0] ?? ""}".`); return; }
             const root = findProjectRoot(cwd);
             const teammate = (store.teammates as TeammateRecord[]).find((entry: TeammateRecord) => entry.id === task.teammateId);
             const workspace = teammate ? store.teammateDirectory(teammate, root) : root;
@@ -918,8 +954,8 @@ export default function companionExtension(pi: ExtensionAPI): void {
             const taskId = rest.find((arg) => !arg.startsWith("--")) ?? "";
             const force = rest.includes("--force");
             const tasks = store.listTasks({}) as TaskRecord[];
-            const task = (store.getTask(taskId) as TaskRecord | null) ?? tasks.find((entry: TaskRecord) => entry.id.startsWith(taskId));
-            if (!task) { notify(ctx, `No task matches "${taskId}".`); return; }
+            const { task, error } = findTaskByIdOrPrefix(store, taskId);
+            if (!task) { notify(ctx, error ?? `No task matches "${taskId}".`); return; }
             const root = findProjectRoot(cwd);
             const teammate = (store.teammates as TeammateRecord[]).find((entry: TeammateRecord) => entry.id === task.teammateId);
             const workspace = teammate ? store.teammateDirectory(teammate, root) : root;

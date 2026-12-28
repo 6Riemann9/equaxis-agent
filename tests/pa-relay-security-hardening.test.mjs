@@ -870,3 +870,207 @@ test("ws-server 严格校验 RSV/保留操作码/控制帧/分片状态机与 UT
   assert.equal(reasonBytes.toString("utf8").includes("\ufffd"), false, "UTF-8 close reason must not split characters");
   cOk.socket.destroy();
 });
+
+test("Local Relay 安全加固回归：已批准未消费票据超时/吊销清理、同节点离线 cmdId 载荷冲突拒收与 persist 失败仍踢断吊销连接", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-pa-hardening-p2-"));
+  const stateFile = path.join(tmpDir, "relay-state.json");
+  const masterToken = generateRelayToken();
+  const relay = await startLocalPaRelay({
+    host: "127.0.0.1",
+    port: 0,
+    token: masterToken,
+    stateFile
+  });
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const createClaimApprove = async (deviceId, role) => {
+    const tkt = await (
+      await fetch(`${relay.baseUrl}/api/pair/create`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ ttlMs: 30_000 })
+      })
+    ).json();
+    const clm = await (
+      await fetch(`${relay.baseUrl}/api/pair/claim`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pairCode: tkt.pairCode, deviceId, deviceName: deviceId, role, platform: "win32" })
+      })
+    ).json();
+    const app = await (
+      await fetch(`${relay.baseUrl}/api/pair/approve`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ pairId: tkt.pairId })
+      })
+    ).json();
+    assert.equal(app.ok, true);
+    return { pairId: tkt.pairId, claimSecret: clm.claimSecret };
+  };
+
+  // 1) 已批准但未消费票据在 expiresAt 后必须过期并清零 pendingDeviceToken/pendingApprovalSecret
+  const expTicket = await createClaimApprove("exp-node-1", "node");
+  const realNow = Date.now();
+  const nowMock = t.mock.method(Date, "now", () => realNow + 120_000);
+  const expStatus = await (
+    await fetch(
+      `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(expTicket.pairId)}&deviceId=exp-node-1`,
+      { headers: { "X-Equaxis-Claim-Secret": expTicket.claimSecret } }
+    )
+  ).json();
+  nowMock.mock.restore();
+  assert.equal(expStatus.status, "expired", "approved ticket past expiresAt must expire");
+  assert.equal(expStatus.deviceToken, undefined, "expired approved ticket must never dispense deviceToken");
+  assert.equal(expStatus.approvalSecret, undefined, "expired approved ticket must never dispense approvalSecret");
+
+  // 2) 设备在票据被消费前遭吊销，后续 /api/pair/status 不得继续下发凭据
+  const revTicket = await createClaimApprove("rev-before-consume-node", "node");
+  const revEarlyRes = await fetch(`${relay.baseUrl}/api/devices/revoke`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ deviceId: "rev-before-consume-node" })
+  });
+  assert.equal(revEarlyRes.status, 200);
+  const afterRevStatusRes = await fetch(
+    `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(revTicket.pairId)}&deviceId=rev-before-consume-node`,
+    { headers: { "X-Equaxis-Claim-Secret": revTicket.claimSecret } }
+  );
+  const afterRevStatus = await afterRevStatusRes.json();
+  assert.equal(afterRevStatus.deviceToken, undefined, "revoked device ticket must never dispense deviceToken");
+  assert.equal(afterRevStatus.approvalSecret, undefined, "revoked device ticket must never dispense approvalSecret");
+  assert.notEqual(afterRevStatus.status, "approved");
+
+  // 3) 同节点离线队列重复 cmdId：载荷一致保持幂等，载荷冲突必须返回 cmd_id_conflict 且不丢弃首条任务
+  const pairAndConsume = async (deviceId, role) => {
+    const info = await createClaimApprove(deviceId, role);
+    const st = await (
+      await fetch(
+        `${relay.baseUrl}/api/pair/status?pairId=${encodeURIComponent(info.pairId)}&deviceId=${encodeURIComponent(deviceId)}`,
+        { headers: { "X-Equaxis-Claim-Secret": info.claimSecret } }
+      )
+    ).json();
+    assert.ok(st.deviceToken);
+    return st.deviceToken;
+  };
+  const tokNode = await pairAndConsume("oq-node-1", "node");
+  const tokCli = await pairAndConsume("oq-cli-1", "client");
+  const wsBase = relay.baseUrl.replace("http://", "ws://");
+  const openWs = async (pathWithQuery) => {
+    const ws = new globalThis.WebSocket(`${wsBase}${pathWithQuery}`);
+    const msgs = [];
+    const closed = new Promise((resolve) => {
+      ws.addEventListener("close", (ev) => resolve({ code: ev.code, reason: ev.reason }), { once: true });
+    });
+    ws.addEventListener("message", (e) => msgs.push(JSON.parse(String(e.data))));
+    await new Promise((resolve, reject) => {
+      ws.addEventListener("open", resolve, { once: true });
+      ws.addEventListener("error", reject, { once: true });
+    });
+    return { ws, msgs, closed };
+  };
+
+  const cli = await openWs(`/ws/client?token=${encodeURIComponent(tokCli)}`);
+  const node = await openWs(`/ws/node?nodeId=oq-node-1&token=${encodeURIComponent(tokNode)}`);
+  t.after(() => {
+    for (const s of [cli, node]) {
+      try { s.ws.close(); } catch { /* catch-ok: 测试清理 */ }
+    }
+  });
+
+  // 让节点离线，触发离线队列
+  node.ws.close();
+  await waitForMsg(cli.msgs, (m) => m.type === "fleet_state" && m.nodes?.some((n) => n.nodeId === "oq-node-1" && !n.online), "oq-node-1 offline");
+
+  cli.ws.send(JSON.stringify({
+    type: "client_cmd",
+    cmdId: "same-node-cmd-1",
+    nodeId: "oq-node-1",
+    action: "dispatch_task",
+    payload: { prompt: "Task A", cwd: "/work/a" }
+  }));
+  const firstRes = await waitForMsg(cli.msgs, (m) => m.type === "cmd_result" && m.cmdId === "same-node-cmd-1", "first offline queue");
+  assert.equal(firstRes.ok, true);
+  assert.equal(firstRes.queuedOffline, true);
+
+  // 相同载荷（不同键顺序）重发 -> 幂等成功
+  const idxBeforeDup = cli.msgs.length;
+  cli.ws.send(JSON.stringify({
+    type: "client_cmd",
+    cmdId: "same-node-cmd-1",
+    nodeId: "oq-node-1",
+    action: "dispatch_task",
+    payload: { cwd: "/work/a", prompt: "Task A" }
+  }));
+  const dupRes = await waitForMsg(
+    cli.msgs,
+    (m) => cli.msgs.indexOf(m) >= idxBeforeDup && m.type === "cmd_result" && m.cmdId === "same-node-cmd-1",
+    "idempotent offline queue"
+  );
+  assert.equal(dupRes.ok, true);
+  assert.equal(dupRes.queuedOffline, true);
+
+  // 同节点同 cmdId 不同载荷 -> 必须拒收 cmd_id_conflict 且不发 dispatch_ack
+  const idxBeforeConflict = cli.msgs.length;
+  cli.ws.send(JSON.stringify({
+    type: "client_cmd",
+    cmdId: "same-node-cmd-1",
+    nodeId: "oq-node-1",
+    action: "dispatch_task",
+    payload: { prompt: "Task B DIFFERENT", cwd: "/work/a" }
+  }));
+  const conflictRes = await waitForMsg(
+    cli.msgs,
+    (m) => cli.msgs.indexOf(m) >= idxBeforeConflict && m.type === "cmd_result" && m.cmdId === "same-node-cmd-1",
+    "same-node conflict"
+  );
+  assert.equal(conflictRes.ok, false);
+  assert.equal(conflictRes.error, "cmd_id_conflict");
+  assert.equal(
+    cli.msgs.slice(idxBeforeConflict).some((m) => m.type === "dispatch_ack" && m.cmdId === "same-node-cmd-1"),
+    false,
+    "conflicting offline cmdId must not emit dispatch_ack"
+  );
+  const queuedItem = relay.getFleetState().offlineQueue.find((x) => x.id === "same-node-cmd-1");
+  assert.equal(queuedItem?.payload?.prompt, "Task A");
+
+  // 4) persist() 失败时吊销设备仍必须立即踢断该设备的活跃 WebSocket (1008)
+  const tokVictim = await pairAndConsume("victim-cli-1", "client");
+  const victim = await openWs(`/ws/client?token=${encodeURIComponent(tokVictim)}`);
+  t.after(() => { try { victim.ws.close(); } catch { /* catch-ok: 测试清理 */ } });
+
+  // 用同名目录占位 stateFile，确定性触发 fs.renameSync 失败
+  fs.rmSync(stateFile, { force: true });
+  fs.mkdirSync(stateFile, { recursive: true });
+
+  const failPersistRevoke = await fetch(`${relay.baseUrl}/api/devices/revoke`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${masterToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ deviceId: "victim-cli-1" })
+  });
+  assert.equal(failPersistRevoke.status, 500);
+  const closeEvt = await Promise.race([
+    victim.closed,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("victim socket stayed open after revoke")), 1500))
+  ]);
+  assert.equal(closeEvt.code, 1008, "revoked device active WS must still close 1008 even when persist fails");
+
+  // 5) WS device_revoke 同样在 persist 失败时必须立即踢断活跃连接 (1008)
+  const tokWsVictim = await pairAndConsume("victim-ws-cli-2", "client");
+  const wsVictim = await openWs(`/ws/client?token=${encodeURIComponent(tokWsVictim)}`);
+  t.after(() => { try { wsVictim.ws.close(); } catch { /* catch-ok: 测试清理 */ } });
+  const masterWs = await openWs(`/ws/client?token=${encodeURIComponent(masterToken)}`);
+  t.after(() => { try { masterWs.ws.close(); } catch { /* catch-ok: 测试清理 */ } });
+  masterWs.ws.send(JSON.stringify({ type: "device_revoke", cmdId: "ws-rev-fail-1", deviceId: "victim-ws-cli-2" }));
+  const wsRevRes = await waitForMsg(masterWs.msgs, (m) => m.cmdId === "ws-rev-fail-1", "ws revoke persist_failed");
+  assert.equal(wsRevRes.ok, false);
+  assert.equal(wsRevRes.error, "persist_failed");
+  const wsCloseEvt = await Promise.race([
+    wsVictim.closed,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("ws victim stayed open after ws revoke")), 1500))
+  ]);
+  assert.equal(wsCloseEvt.code, 1008);
+});

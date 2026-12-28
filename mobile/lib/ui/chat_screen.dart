@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 import '../models/pa_protocol.dart';
 import '../state/pa_controller.dart';
@@ -6,6 +7,8 @@ import '../theme/equaxis_theme.dart';
 import '../transport/pa_transport.dart';
 import 'diff_screen.dart';
 import 'files_screen.dart';
+
+part 'chat_screen_drawer.dart';
 
 class ChatScreen extends StatefulWidget {
   const ChatScreen({super.key, required this.controller});
@@ -15,7 +18,7 @@ class ChatScreen extends StatefulWidget {
   State<ChatScreen> createState() => _ChatScreenState();
 }
 
-class _ChatScreenState extends State<ChatScreen> {
+class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final _promptCtrl = TextEditingController();
   final _searchCtrl = TextEditingController();
   final _scrollCtrl = ScrollController();
@@ -28,21 +31,64 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _sending = false;
   int _lastMsgCount = 0;
   int _lastDraftInjectVersion = 0;
+  int _lastAuthGen = 0;
   String _lastDraftKey = '';
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _lastAuthGen = widget.controller.authGen;
     _lastDraftKey = widget.controller.currentDraftContextKey;
     _lastDraftInjectVersion = widget.controller.draftInjectVersion;
     _promptCtrl.text = widget.controller.currentDraftText;
     _scrollCtrl.addListener(_handleScroll);
+    widget.controller.setDraftFlushHandler(() => _flushPendingDraftSync(persist: false));
     widget.controller.addListener(_onControllerUpdated);
   }
 
   @override
-  void dispose() {
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _flushPendingDraftSync();
+    }
+  }
+
+  void _flushPendingDraftSync({bool persist = true}) {
+    final hadPending = _draftDebounce?.isActive == true;
     _draftDebounce?.cancel();
+    if (widget.controller.authGen != _lastAuthGen) return;
+    if (!hadPending && _promptCtrl.text == widget.controller.currentDraftText) {
+      return;
+    }
+    final key = _lastDraftKey.isNotEmpty
+        ? _lastDraftKey
+        : widget.controller.currentDraftContextKey;
+    if (!persist) {
+      widget.controller.syncDraftInMemory(
+        key,
+        _promptCtrl.text,
+        expectedAuthGen: _lastAuthGen,
+      );
+      return;
+    }
+    unawaited(
+      widget.controller.saveDraftForKey(
+        key,
+        _promptCtrl.text,
+        expectedAuthGen: _lastAuthGen,
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _flushPendingDraftSync();
+    widget.controller.setDraftFlushHandler(null);
+    WidgetsBinding.instance.removeObserver(this);
     widget.controller.removeListener(_onControllerUpdated);
     _scrollCtrl.removeListener(_handleScroll);
     _scrollCtrl.dispose();
@@ -64,12 +110,51 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _onControllerUpdated() {
+    final nextAuthGen = widget.controller.authGen;
     final nextDraftKey = widget.controller.currentDraftContextKey;
     final nextInjectVer = widget.controller.draftInjectVersion;
-    if (nextDraftKey != _lastDraftKey || nextInjectVer != _lastDraftInjectVersion) {
+    if (nextAuthGen != _lastAuthGen) {
+      _draftDebounce?.cancel();
+      _lastAuthGen = nextAuthGen;
       _lastDraftKey = nextDraftKey;
       _lastDraftInjectVersion = nextInjectVer;
       _syncDraftBoxFromController();
+    } else if (nextDraftKey != _lastDraftKey || nextInjectVer != _lastDraftInjectVersion) {
+      final hadPending = _draftDebounce?.isActive == true;
+      _draftDebounce?.cancel();
+      var carriedNewTurnDraft = false;
+      if (hadPending && nextDraftKey != _lastDraftKey) {
+        final fromNew = _lastDraftKey.endsWith(':__new__');
+        final prefix = fromNew
+            ? _lastDraftKey.substring(0, _lastDraftKey.length - '__new__'.length)
+            : '';
+        if (fromNew &&
+            nextDraftKey.startsWith(prefix) &&
+            widget.controller.currentDraftText.isEmpty &&
+            _promptCtrl.text.isNotEmpty) {
+          carriedNewTurnDraft = true;
+          unawaited(
+            widget.controller.saveDraftForKey(
+              nextDraftKey,
+              _promptCtrl.text,
+              expectedAuthGen: nextAuthGen,
+            ),
+          );
+        } else {
+          unawaited(
+            widget.controller.saveDraftForKey(
+              _lastDraftKey,
+              _promptCtrl.text,
+              expectedAuthGen: nextAuthGen,
+            ),
+          );
+        }
+      }
+      _lastDraftKey = nextDraftKey;
+      _lastDraftInjectVersion = nextInjectVer;
+      if (!carriedNewTurnDraft) {
+        _syncDraftBoxFromController();
+      }
     }
     final activeAskIds = widget.controller.currentApprovals
         .where((a) => a.isAskUser)
@@ -152,44 +237,50 @@ class _ChatScreenState extends State<ChatScreen> {
         return Scaffold(
           appBar: AppBar(
             titleSpacing: 4,
-            title: Row(
-              children: [
-                const EquaxisMark(size: 20),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              node?.name ?? 'Equaxis PA',
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w600,
-                                color: p.textStrong,
+            title: MediaQuery.withClampedTextScaling(
+              maxScaleFactor: 1.25,
+              child: Row(
+                children: [
+                  const EquaxisMark(size: 20),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                node?.name ?? 'Equaxis PA',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                  color: p.textStrong,
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 5),
-                          _badge(
-                            c.transportBadge,
-                            p,
-                            color: phase == PaConnectionPhase.open ? p.ok : p.warn,
-                          ),
-                        ],
-                      ),
-                      Text(
-                        '${_phaseShortLabel(phase, syncing: c.isSyncing, revoked: c.isConnectionRevoked)} · ${cwdName.isEmpty ? '默认目录' : cwdName}',
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 10.5, color: p.textMuted),
-                      ),
-                    ],
+                            const SizedBox(width: 5),
+                            _badge(
+                              c.transportBadge,
+                              p,
+                              color: phase == PaConnectionPhase.open ? p.ok : p.warn,
+                            ),
+                          ],
+                        ),
+                        Text(
+                          '${_phaseShortLabel(phase, syncing: c.isSyncing, revoked: c.isConnectionRevoked)} · ${cwdName.isEmpty ? '默认目录' : cwdName}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 10.5, color: p.textMuted),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
             actions: [
               IconButton(
@@ -239,114 +330,139 @@ class _ChatScreenState extends State<ChatScreen> {
           drawer: _buildDrawer(context, c, p),
           body: SafeArea(
             top: false,
-            child: Column(
-              children: [
-                if (phase != PaConnectionPhase.open || c.isConnectionRevoked)
-                  _buildConnectionBanner(c, p),
-                if (c.noticeText.isNotEmpty)
-                  Container(
-                    key: const Key('chat_notice_banner'),
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    color: (c.noticeIsError ? p.danger : p.accent).withValues(alpha: 0.14),
-                    child: Text(
-                      c.noticeText,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: c.noticeIsError ? p.danger : p.textStrong,
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final bodyH = constraints.maxHeight.isFinite ? constraints.maxHeight : 600.0;
+                final maxTopHeight = math.max(0.0, math.min(240.0, bodyH - 188.0));
+                final topBanners = <Widget>[
+                  if (phase != PaConnectionPhase.open || c.isConnectionRevoked)
+                    _buildConnectionBanner(c, p),
+                  if (c.noticeText.isNotEmpty)
+                    Container(
+                      key: const Key('chat_notice_banner'),
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      color: (c.noticeIsError ? p.danger : p.accent).withValues(alpha: 0.14),
+                      child: Text(
+                        c.noticeText,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: c.noticeIsError ? p.danger : p.textStrong,
+                        ),
                       ),
                     ),
-                  ),
-                if (c.hasRecoverableUnsent)
-                  Container(
-                    key: const Key('recoverable_unsent_banner'),
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    color: p.warn.withValues(alpha: 0.14),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
+                  if (c.hasRecoverableUnsent)
+                    Container(
+                      key: const Key('recoverable_unsent_banner'),
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      color: p.warn.withValues(alpha: 0.14),
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
                             '发现当前设备之前有 ${c.recoverableUnsentCount} 条未发草稿/待发消息',
                             style: TextStyle(fontSize: 12, color: p.textStrong),
                           ),
-                        ),
-                        TextButton(
-                          key: const Key('recover_unsent_btn'),
-                          onPressed: () => unawaited(c.restoreRecoverableUnsent()),
-                          child: const Text('恢复'),
-                        ),
-                        TextButton(
-                          key: const Key('discard_unsent_btn'),
-                          onPressed: () => unawaited(c.discardRecoverableUnsent()),
-                          child: const Text('忽略'),
-                        ),
-                      ],
+                          TextButton(
+                            key: const Key('recover_unsent_btn'),
+                            onPressed: () => unawaited(c.restoreRecoverableUnsent()),
+                            child: const Text('恢复'),
+                          ),
+                          TextButton(
+                            key: const Key('discard_unsent_btn'),
+                            onPressed: () => unawaited(c.discardRecoverableUnsent()),
+                            child: const Text('忽略'),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                if (approvals.isNotEmpty)
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 240),
-                    child: Container(
+                  if (approvals.isNotEmpty)
+                    Container(
                       width: double.infinity,
                       color: p.warn.withValues(alpha: 0.12),
-                      child: ListView(
-                        shrinkWrap: true,
-                        padding: const EdgeInsets.all(10),
+                      padding: const EdgeInsets.all(10),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
                         children: approvals.map((a) => _buildApprovalCard(c, a, p)).toList(),
                       ),
                     ),
-                  ),
-                if (c.permissionMode == 'plan')
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    color: p.warn.withValues(alpha: 0.14),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
+                  if (c.permissionMode == 'plan')
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      color: p.warn.withValues(alpha: 0.14),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
                             '只读规划模式 · 仅探索与制定方案',
                             style: TextStyle(fontSize: 12, color: p.warn),
                           ),
-                        ),
-                        TextButton(
-                          onPressed: () => c.setPermissionMode('default'),
-                          child: const Text('退出 Plan'),
-                        ),
-                      ],
+                          TextButton(
+                            onPressed: () => c.setPermissionMode('default'),
+                            child: const Text('退出 Plan'),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                Expanded(
-                  child: Stack(
-                    children: [
-                      msgs.isEmpty
-                          ? _buildWelcome(c, p)
-                          : ListView.builder(
-                              controller: _scrollCtrl,
-                              padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
-                              itemCount: msgs.length,
-                              itemBuilder: (context, index) => _buildMessageRow(c, msgs[index], p),
-                            ),
-                      if (!_followBottom && msgs.isNotEmpty)
-                        Positioned(
-                          right: 14,
-                          bottom: 10,
-                          child: FloatingActionButton.small(
-                            backgroundColor: p.elevated,
-                            foregroundColor: p.textStrong,
-                            onPressed: () {
-                              setState(() => _followBottom = true);
-                              _scrollToBottom();
-                            },
-                            child: const Icon(Icons.arrow_downward, size: 18),
+                ];
+
+                final composerWidget = _buildComposer(c, p);
+                return Column(
+                  children: [
+                    if (topBanners.isNotEmpty && maxTopHeight > 0)
+                      ConstrainedBox(
+                        constraints: BoxConstraints(maxHeight: maxTopHeight),
+                        child: SingleChildScrollView(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: topBanners,
                           ),
                         ),
-                    ],
-                  ),
-                ),
-                _buildComposer(c, p),
-              ],
+                      ),
+                    Expanded(
+                      child: Stack(
+                        children: [
+                          msgs.isEmpty
+                              ? _buildWelcome(c, p)
+                              : ListView.builder(
+                                  controller: _scrollCtrl,
+                                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 20),
+                                  itemCount: msgs.length,
+                                  itemBuilder: (context, index) => _buildMessageRow(c, msgs[index], p),
+                                ),
+                          if (!_followBottom && msgs.isNotEmpty)
+                            Positioned(
+                              right: 14,
+                              bottom: 10,
+                              child: FloatingActionButton.small(
+                                backgroundColor: p.elevated,
+                                foregroundColor: p.textStrong,
+                                onPressed: () {
+                                  setState(() => _followBottom = true);
+                                  _scrollToBottom();
+                                },
+                                child: const Icon(Icons.arrow_downward, size: 18),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (bodyH < 200)
+                      ConstrainedBox(
+                        constraints: BoxConstraints(maxHeight: bodyH * 0.72),
+                        child: SingleChildScrollView(child: composerWidget),
+                      )
+                    else
+                      composerWidget,
+                  ],
+                );
+              },
             ),
           ),
         );
@@ -394,6 +510,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       label: Text(s.$1),
                       onPressed: () {
                         _promptCtrl.text = s.$2;
+                        unawaited(c.saveCurrentDraft(s.$2));
                       },
                     ),
                   )
@@ -471,28 +588,35 @@ class _ChatScreenState extends State<ChatScreen> {
             left: BorderSide(color: m.isError ? p.danger : p.warn, width: 3),
           ),
         ),
-        child: Row(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Expanded(
-              child: Text(
-                m.text,
-                style: TextStyle(fontSize: 12.5, color: m.isError ? p.danger : p.textPrimary),
-              ),
+            Text(
+              m.text,
+              style: TextStyle(fontSize: 12.5, color: m.isError ? p.danger : p.textPrimary),
             ),
             if (m.retryCmdId.isNotEmpty) ...[
-              TextButton(
-                onPressed: () => c.checkDispatchStatus(m.retryCmdId),
-                child: const Text('核对'),
-              ),
-              FilledButton.tonal(
-                onPressed: () => c.retryOutboxCommand(m.retryCmdId),
-                child: const Text('重试'),
-              ),
-              IconButton(
-                tooltip: '删除待办',
-                visualDensity: VisualDensity.compact,
-                icon: Icon(Icons.delete_outline, size: 18, color: p.textMuted),
-                onPressed: () => c.dropOfflineItem(m.retryCmdId),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  TextButton(
+                    onPressed: () => c.checkDispatchStatus(m.retryCmdId),
+                    child: const Text('核对'),
+                  ),
+                  FilledButton.tonal(
+                    onPressed: () => c.retryOutboxCommand(m.retryCmdId),
+                    child: const Text('重试'),
+                  ),
+                  IconButton(
+                    tooltip: '删除待办',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(Icons.delete_outline, size: 18, color: p.textMuted),
+                    onPressed: () => c.dropOfflineItem(m.retryCmdId),
+                  ),
+                ],
               ),
             ],
           ],
@@ -506,19 +630,15 @@ class _ChatScreenState extends State<ChatScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               const EquaxisMark(size: 16),
-              const SizedBox(width: 6),
               Text('Equaxis', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: p.textStrong)),
-              if (m.modelLabel.isNotEmpty) ...[
-                const SizedBox(width: 6),
-                _badge(m.modelLabel, p),
-              ],
-              if (m.aborted) ...[
-                const SizedBox(width: 6),
-                _badge('已中止', p, color: p.warn),
-              ],
+              if (m.modelLabel.isNotEmpty) _badge(m.modelLabel, p),
+              if (m.aborted) _badge('已中止', p, color: p.warn),
             ],
           ),
           if (m.thinking.trim().isNotEmpty) ...[
@@ -626,8 +746,14 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Widget _buildApprovalCard(PaController c, PaApprovalItem a, EquaxisPalette p) {
-    final busy = c.isApprovalBusy(a.id);
     final nodeId = a.nodeId.isNotEmpty ? a.nodeId : (c.currentNode?.nodeId ?? c.activeNodeId);
+    final busy = c.isApprovalBusy(a.id, nodeId: nodeId);
+    final canSubmit = !busy && c.connectionPhase == PaConnectionPhase.open;
+    final nodeLabel = c.nodeNameFor(nodeId);
+    final projLabel = _basename(a.cwd);
+    final targetMeta = projLabel.isNotEmpty
+        ? (nodeLabel.isNotEmpty ? '$nodeLabel · $projLabel' : projLabel)
+        : nodeLabel;
     if (a.isAskUser) {
       final askCtrl = _askInputs.putIfAbsent(a.id, () => TextEditingController());
       return Container(
@@ -641,6 +767,10 @@ class _ChatScreenState extends State<ChatScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (targetMeta.isNotEmpty) ...[
+              _badge(targetMeta, p, color: p.accent),
+              const SizedBox(height: 6),
+            ],
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -657,7 +787,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                     minimumSize: Size.zero,
                   ),
-                  onPressed: busy
+                  onPressed: !canSubmit
                       ? null
                       : () => c.resolveApproval(
                             nodeId: nodeId,
@@ -678,7 +808,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     .map(
                       (opt) => ActionChip(
                         label: Text(opt),
-                        onPressed: busy
+                        onPressed: !canSubmit
                             ? null
                             : () => c.resolveApproval(
                                   nodeId: nodeId,
@@ -709,7 +839,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     builder: (_, val, _) {
                       final trimmed = val.text.trim();
                       return FilledButton(
-                        onPressed: busy || trimmed.isEmpty
+                        onPressed: !canSubmit || trimmed.isEmpty
                             ? null
                             : () => c.resolveApproval(
                                   nodeId: nodeId,
@@ -718,7 +848,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                   decision: 'approve',
                                   responseValue: trimmed,
                                 ),
-                        child: const Text('提交'),
+                        child: Text(busy ? '确认中…' : '提交'),
                       );
                     },
                   ),
@@ -744,10 +874,12 @@ class _ChatScreenState extends State<ChatScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
             children: [
+              if (targetMeta.isNotEmpty) _badge(targetMeta, p, color: p.accent),
               _badge('审批 · ${a.toolName}', p, color: isBlocked ? p.danger : p.warn),
-              const SizedBox(width: 6),
               _badge(a.risk.toUpperCase(), p, color: riskColor),
             ],
           ),
@@ -758,6 +890,7 @@ class _ChatScreenState extends State<ChatScreen> {
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,
+            runSpacing: 6,
             children: [
               FilledButton.tonal(
                 style: isBlocked
@@ -766,7 +899,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         disabledForegroundColor: p.danger,
                       )
                     : null,
-                onPressed: (busy || isBlocked)
+                onPressed: (!canSubmit || isBlocked)
                     ? null
                     : () => c.resolveApproval(
                           nodeId: nodeId,
@@ -774,10 +907,10 @@ class _ChatScreenState extends State<ChatScreen> {
                           approvalId: a.id,
                           decision: 'approve',
                         ),
-                child: const Text('允许一次'),
+                child: Text(busy ? '确认中…' : '允许一次'),
               ),
               OutlinedButton(
-                onPressed: busy
+                onPressed: !canSubmit
                     ? null
                     : () => c.resolveApproval(
                           nodeId: nodeId,
@@ -915,338 +1048,6 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
           ),
         ],
-      ),
-    );
-  }
-
-  Widget _buildDrawer(BuildContext context, PaController c, EquaxisPalette p) {
-    final nodes = c.fleet.nodes;
-    final projs = c.currentNode?.projects ?? const <PaNodeProject>[];
-    final sessions = c.mergedSessions;
-
-    return Drawer(
-      child: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(12),
-          children: [
-            Row(
-              children: [
-                const EquaxisMark(size: 22),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '多机舰队与会话',
-                    style: TextStyle(fontWeight: FontWeight.w600, color: p.textStrong),
-                  ),
-                ),
-                IconButton(
-                  tooltip: '断开登录',
-                  icon: const Icon(Icons.logout, size: 18),
-                  onPressed: () {
-                    Navigator.pop(context);
-                    c.logout();
-                  },
-                ),
-              ],
-            ),
-            const Divider(),
-            Text('界面主题', style: TextStyle(fontSize: 11.5, color: p.textMuted)),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 6,
-              children: EquaxisThemeMode.values.map((m) {
-                return ChoiceChip(
-                  label: Text(m.label),
-                  selected: c.themeMode == m,
-                  onSelected: (_) => c.setThemeMode(m),
-                );
-              }).toList(),
-            ),
-            const SizedBox(height: 10),
-            Container(
-              key: const Key('drawer_wss_status_card'),
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: p.surface,
-                borderRadius: BorderRadius.circular(kEquaxisCardRadius),
-                border: Border.all(color: p.borderSubtle),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.lock_outline,
-                        size: 15,
-                        color: c.isConnectionRevoked
-                            ? p.danger
-                            : (c.connectionPhase == PaConnectionPhase.open ? p.ok : p.warn),
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          '加密 WSS 中继通道',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w600,
-                            color: p.textStrong,
-                          ),
-                        ),
-                      ),
-                      _badge(
-                        _phaseShortLabel(
-                          c.connectionPhase,
-                          syncing: c.isSyncing,
-                          revoked: c.isConnectionRevoked,
-                        ),
-                        p,
-                        color: c.isConnectionRevoked
-                            ? p.danger
-                            : (c.connectionPhase == PaConnectionPhase.open ? p.ok : p.warn),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          c.isConnectionRevoked
-                              ? '当前设备凭据已失效，请重新配对'
-                              : '重连次数: ${c.reconnectAttemptCount}',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: c.isConnectionRevoked ? p.danger : p.textMuted,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ),
-                      if (c.isConnectionRevoked)
-                        TextButton(
-                          key: const Key('drawer_repair_btn'),
-                          style: TextButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                            minimumSize: Size.zero,
-                          ),
-                          onPressed: () {
-                            Navigator.pop(context);
-                            unawaited(c.logout());
-                          },
-                          child: Text('重新配对', style: TextStyle(fontSize: 11.5, color: p.danger)),
-                        )
-                      else
-                        TextButton(
-                          key: const Key('drawer_reconnect_btn'),
-                          style: TextButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                            minimumSize: Size.zero,
-                          ),
-                          onPressed: () => unawaited(c.reconnectNow()),
-                          child: const Text('立即重连', style: TextStyle(fontSize: 11.5)),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
-            Text('在线设备 (${nodes.where((n) => n.online).length}/${nodes.length})',
-                style: TextStyle(fontSize: 11.5, color: p.textMuted)),
-            const SizedBox(height: 6),
-            for (final n in nodes)
-              ListTile(
-                dense: true,
-                selected: n.nodeId == c.activeNodeId,
-                leading: Icon(
-                  Icons.computer,
-                  size: 18,
-                  color: n.online ? p.ok : p.textMuted,
-                ),
-                title: Text(n.name, overflow: TextOverflow.ellipsis),
-                subtitle: Text(
-                  '${n.online ? '在线' : '离线'}${n.warmPool.ready ? ' · ⚡热' : ''}',
-                  style: const TextStyle(fontSize: 11),
-                ),
-                onTap: () async {
-                  _draftDebounce?.cancel();
-                  await c.saveCurrentDraft(_promptCtrl.text);
-                  await c.selectNode(n.nodeId);
-                  if (!mounted) return;
-                  _lastDraftKey = c.currentDraftContextKey;
-                  _syncDraftBoxFromController();
-                  if (context.mounted) Navigator.pop(context);
-                },
-              ),
-            if (projs.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              DropdownButtonFormField<String>(
-                key: ValueKey('${c.activeNodeId}:${c.currentCwd}'),
-                initialValue: projs.any((pr) => pr.path == c.currentCwd) ? c.currentCwd : projs.first.path,
-                decoration: const InputDecoration(labelText: '目标项目'),
-                items: projs
-                    .map((pr) => DropdownMenuItem(value: pr.path, child: Text(pr.name, overflow: TextOverflow.ellipsis)))
-                    .toList(),
-                onChanged: (val) async {
-                  if (val != null) {
-                    _draftDebounce?.cancel();
-                    await c.saveCurrentDraft(_promptCtrl.text);
-                    await c.selectProject(val);
-                    if (!mounted) return;
-                    _lastDraftKey = c.currentDraftContextKey;
-                    _syncDraftBoxFromController();
-                  }
-                },
-              ),
-            ],
-            const Divider(),
-            TextField(
-              controller: _searchCtrl,
-              decoration: const InputDecoration(hintText: '搜索历史会话…'),
-              onChanged: c.setSearchQuery,
-            ),
-            const SizedBox(height: 8),
-            for (final s in sessions)
-              ListTile(
-                dense: true,
-                selected: s.sessionId == c.activeSessionId,
-                title: Text(s.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                subtitle: Text('${_basename(s.cwd)} · ${s.status}', maxLines: 1),
-                onTap: () async {
-                  _draftDebounce?.cancel();
-                  await c.saveCurrentDraft(_promptCtrl.text);
-                  await c.selectSession(s);
-                  if (!mounted) return;
-                  _lastDraftKey = c.currentDraftContextKey;
-                  _syncDraftBoxFromController();
-                  if (context.mounted) Navigator.pop(context);
-                },
-              ),
-            if (c.outbox.isNotEmpty) ...[
-              const Divider(),
-              Text(
-                '本地待发队列 (${c.outbox.length}/${c.maxOutboxItems})',
-                style: TextStyle(
-                  fontSize: 11.5,
-                  color: c.isOutboxFull ? p.danger : p.warn,
-                ),
-              ),
-              for (final ob in c.outbox)
-                ListTile(
-                  dense: true,
-                  title: Text(ob.prompt, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text(
-                    stageDisplayLabel(ob.stage),
-                    maxLines: 1,
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: ob.stage == 'failed' ? p.danger : p.textMuted,
-                    ),
-                  ),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (ob.stage == 'failed' || ob.stage == 'unknown')
-                        IconButton(
-                          tooltip: '重试待发',
-                          icon: const Icon(Icons.replay, size: 18),
-                          onPressed: () => c.retryOutboxCommand(ob.cmdId),
-                        ),
-                      IconButton(
-                        tooltip: '删除待办',
-                        icon: const Icon(Icons.delete_outline, size: 18),
-                        onPressed: () => c.dropOfflineItem(ob.cmdId),
-                      ),
-                    ],
-                  ),
-                ),
-            ],
-            if (c.fleet.offlineQueue.isNotEmpty) ...[
-              const Divider(),
-              Text('离线待办队列 (${c.fleet.offlineQueue.length})',
-                  style: TextStyle(fontSize: 11.5, color: p.warn)),
-              for (final q in c.fleet.offlineQueue)
-                ListTile(
-                  dense: true,
-                  title: Text(q.prompt, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      IconButton(
-                        tooltip: '执行待办',
-                        icon: const Icon(Icons.play_arrow, size: 18),
-                        onPressed: () => c.flushOfflineItem(q.id),
-                      ),
-                      IconButton(
-                        tooltip: '删除待办',
-                        icon: const Icon(Icons.delete_outline, size: 18),
-                        onPressed: () => c.dropOfflineItem(q.id),
-                      ),
-                    ],
-                  ),
-                ),
-            ],
-            const Divider(),
-            ExpansionTile(
-              title: const Text('设备配对与授权管理', style: TextStyle(fontSize: 13)),
-              onExpansionChanged: (open) {
-                if (open) c.refreshDevices();
-              },
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: FilledButton.tonal(
-                        onPressed: c.generatePairCodeForOtherDevice,
-                        child: const Text('生成 6 位配对码'),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    IconButton(
-                      tooltip: '刷新设备列表',
-                      icon: const Icon(Icons.refresh),
-                      onPressed: c.refreshDevices,
-                    ),
-                  ],
-                ),
-                if (c.issuedTicket != null)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Text(
-                      '6 位配对码: ${c.issuedTicket!.pairCode}',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: p.textStrong),
-                    ),
-                  ),
-                for (final req in c.pendingPairs)
-                  ListTile(
-                    dense: true,
-                    title: Text('${req.deviceName} · 核对码 ${req.verifyCode}'),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        TextButton(onPressed: () => c.approvePendingPair(req.pairId), child: const Text('批准')),
-                        TextButton(onPressed: () => c.rejectPendingPair(req.pairId), child: const Text('拒绝')),
-                      ],
-                    ),
-                  ),
-                for (final dev in c.devices)
-                  ListTile(
-                    dense: true,
-                    title: Text('${dev.name} (${dev.role})'),
-                    subtitle: Text(dev.deviceId, style: const TextStyle(fontSize: 10.5)),
-                    trailing: dev.revokedAt != null
-                        ? Text('已撤销', style: TextStyle(color: p.danger, fontSize: 11))
-                        : TextButton(
-                            onPressed: () => c.revokeAuthorizedDevice(dev.deviceId),
-                            child: Text('撤销', style: TextStyle(color: p.danger)),
-                          ),
-                  ),
-              ],
-            ),
-          ],
-        ),
       ),
     );
   }

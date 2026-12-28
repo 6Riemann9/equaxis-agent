@@ -142,18 +142,28 @@ class _DiffScreenState extends State<DiffScreen> {
 
         return Scaffold(
           appBar: AppBar(
-            title: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('变更审查 (Diff)', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
-                Text(
-                  ov.branch.isNotEmpty
-                      ? '分支: ${ov.branch}'
-                      : (c.currentCwd.isEmpty ? '默认工作区' : c.currentCwd),
-                  style: TextStyle(fontSize: 11, color: p.textMuted),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
+            title: MediaQuery.withClampedTextScaling(
+              maxScaleFactor: 1.25,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '变更审查 (Diff)',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                  ),
+                  Text(
+                    ov.branch.isNotEmpty
+                        ? '分支: ${ov.branch}'
+                        : (c.currentCwd.isEmpty ? '默认工作区' : c.currentCwd),
+                    maxLines: 1,
+                    style: TextStyle(fontSize: 11, color: p.textMuted),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
             ),
             actions: [
               IconButton(
@@ -164,9 +174,15 @@ class _DiffScreenState extends State<DiffScreen> {
             ],
           ),
           body: SafeArea(
-            child: Column(
-              children: [
-                Container(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final bodyH = constraints.maxHeight.isFinite ? constraints.maxHeight : 600.0;
+                final isCompactHeight = bodyH < 340.0;
+                final fileListHeight = isCompactHeight
+                    ? 110.0
+                    : (bodyH * 0.26).clamp(96.0, 185.0);
+
+                final controlsBar = Container(
                   width: double.infinity,
                   padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
                   decoration: BoxDecoration(
@@ -176,7 +192,11 @@ class _DiffScreenState extends State<DiffScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Row(
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Container(
                             padding: const EdgeInsets.all(2),
@@ -205,7 +225,6 @@ class _DiffScreenState extends State<DiffScreen> {
                               ],
                             ),
                           ),
-                          const Spacer(),
                           Container(
                             key: const Key('diff_totals_pill'),
                             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -273,16 +292,10 @@ class _DiffScreenState extends State<DiffScreen> {
                       ),
                     ],
                   ),
-                ),
-                if (ov.error.isNotEmpty)
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(10),
-                    color: p.danger.withValues(alpha: 0.12),
-                    child: Text(ov.error, style: TextStyle(color: p.danger, fontSize: 12.5)),
-                  ),
-                SizedBox(
-                  height: 185,
+                );
+
+                final fileListBox = SizedBox(
+                  height: fileListHeight,
                   child: c.diffLoading && ov.files.isEmpty
                       ? const Center(child: CircularProgressIndicator())
                       : ov.files.isEmpty
@@ -304,132 +317,181 @@ class _DiffScreenState extends State<DiffScreen> {
                                     p: p,
                                   ),
                                 ),
-                ),
-                Divider(height: 1, color: p.borderSubtle),
-                if (sf.isNotEmpty)
-                  Container(
-                    key: const Key('diff_patch_header'),
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: p.chrome,
-                      border: Border(bottom: BorderSide(color: p.borderSubtle)),
-                    ),
-                    child: Row(
+                );
+
+                final patchHeader = sf.isNotEmpty
+                    ? Container(
+                        key: const Key('diff_patch_header'),
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: p.chrome,
+                          border: Border(bottom: BorderSide(color: p.borderSubtle)),
+                        ),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    sf,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontFamily: 'monospace',
+                                      color: p.textStrong,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                  decoration: BoxDecoration(
+                                    color: p.accent.withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(99),
+                                  ),
+                                  child: Text(
+                                    staged ? '已暂存' : '未暂存',
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w600,
+                                      color: p.accent,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                TextButton.icon(
+                                  key: const Key('diff_open_source_btn'),
+                                  style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                    minimumSize: Size.zero,
+                                  ),
+                                  onPressed: () => _openSourceFile(sf),
+                                  icon: const Icon(Icons.description_outlined, size: 14),
+                                  label: const Text('原文件', style: TextStyle(fontSize: 11.5)),
+                                ),
+                                TextButton.icon(
+                                  key: const Key('diff_quote_chat_btn'),
+                                  style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                    minimumSize: Size.zero,
+                                  ),
+                                  onPressed: () => unawaited(_quoteToChat(sf)),
+                                  icon: const Icon(Icons.alternate_email, size: 14),
+                                  label: const Text('引用', style: TextStyle(fontSize: 11.5)),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      )
+                    : null;
+
+                final patchBody = Container(
+                  width: double.infinity,
+                  color: p.input,
+                  child: patchInfo == null
+                      ? Center(
+                          child: Text('点击上方文件查看代码变更', style: TextStyle(color: p.textMuted)),
+                        )
+                      : patchInfo.loading
+                          ? const Center(child: CircularProgressIndicator())
+                          : patchInfo.error.isNotEmpty
+                              ? Center(
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(16),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          patchInfo.error,
+                                          textAlign: TextAlign.center,
+                                          style: TextStyle(color: p.danger),
+                                        ),
+                                        const SizedBox(height: 8),
+                                        OutlinedButton(
+                                          onPressed: () => c.loadDiffFile(
+                                            sf,
+                                            staged: staged,
+                                            forceRefresh: true,
+                                          ),
+                                          child: const Text('重试'),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                )
+                              : patchInfo.patch.trim().isEmpty
+                                  ? Center(
+                                      child: Text(
+                                        staged
+                                            ? '该文件当前无已暂存变更 (Staged)'
+                                            : '该文件当前无未暂存变更 (Working)',
+                                        style: TextStyle(color: p.textMuted, fontSize: 12.5),
+                                      ),
+                                    )
+                                  : _buildVirtualizedPatchView(
+                                      filePath: sf,
+                                      staged: staged,
+                                      patchInfo: patchInfo,
+                                      p: p,
+                                    ),
+                );
+
+                if (isCompactHeight) {
+                  return SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Expanded(
-                          child: Row(
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  sf,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontFamily: 'monospace',
-                                    color: p.textStrong,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                                decoration: BoxDecoration(
-                                  color: p.accent.withValues(alpha: 0.14),
-                                  borderRadius: BorderRadius.circular(99),
-                                ),
-                                child: Text(
-                                  staged ? '已暂存' : '未暂存',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w600,
-                                    color: p.accent,
-                                  ),
-                                ),
-                              ),
-                            ],
+                        controlsBar,
+                        if (ov.error.isNotEmpty)
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(10),
+                            color: p.danger.withValues(alpha: 0.12),
+                            child: Text(ov.error, style: TextStyle(color: p.danger, fontSize: 12.5)),
                           ),
-                        ),
-                        const SizedBox(width: 6),
-                        TextButton.icon(
-                          key: const Key('diff_open_source_btn'),
-                          style: TextButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                            minimumSize: Size.zero,
-                          ),
-                          onPressed: () => _openSourceFile(sf),
-                          icon: const Icon(Icons.description_outlined, size: 14),
-                          label: const Text('原文件', style: TextStyle(fontSize: 11.5)),
-                        ),
-                        TextButton.icon(
-                          key: const Key('diff_quote_chat_btn'),
-                          style: TextButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                            minimumSize: Size.zero,
-                          ),
-                          onPressed: () => unawaited(_quoteToChat(sf)),
-                          icon: const Icon(Icons.alternate_email, size: 14),
-                          label: const Text('引用', style: TextStyle(fontSize: 11.5)),
+                        fileListBox,
+                        Divider(height: 1, color: p.borderSubtle),
+                        ?patchHeader,
+                        SizedBox(
+                          height: math.max(160.0, bodyH * 0.65),
+                          child: patchBody,
                         ),
                       ],
                     ),
-                  ),
-                Expanded(
-                  child: Container(
-                    width: double.infinity,
-                    color: p.input,
-                    child: patchInfo == null
-                        ? Center(
-                            child: Text('点击上方文件查看代码变更', style: TextStyle(color: p.textMuted)),
-                          )
-                        : patchInfo.loading
-                            ? const Center(child: CircularProgressIndicator())
-                            : patchInfo.error.isNotEmpty
-                                ? Center(
-                                    child: Padding(
-                                      padding: const EdgeInsets.all(16),
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(
-                                            patchInfo.error,
-                                            textAlign: TextAlign.center,
-                                            style: TextStyle(color: p.danger),
-                                          ),
-                                          const SizedBox(height: 8),
-                                          OutlinedButton(
-                                            onPressed: () => c.loadDiffFile(
-                                              sf,
-                                              staged: staged,
-                                              forceRefresh: true,
-                                            ),
-                                            child: const Text('重试'),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  )
-                                : patchInfo.patch.trim().isEmpty
-                                    ? Center(
-                                        child: Text(
-                                          staged
-                                              ? '该文件当前无已暂存变更 (Staged)'
-                                              : '该文件当前无未暂存变更 (Working)',
-                                          style: TextStyle(color: p.textMuted, fontSize: 12.5),
-                                        ),
-                                      )
-                                    : _buildVirtualizedPatchView(
-                                        filePath: sf,
-                                        staged: staged,
-                                        patchInfo: patchInfo,
-                                        p: p,
-                                      ),
-                  ),
-                ),
-              ],
+                  );
+                }
+
+                return Column(
+                  children: [
+                    controlsBar,
+                    if (ov.error.isNotEmpty)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        color: p.danger.withValues(alpha: 0.12),
+                        child: Text(ov.error, style: TextStyle(color: p.danger, fontSize: 12.5)),
+                      ),
+                    fileListBox,
+                    Divider(height: 1, color: p.borderSubtle),
+                    ?patchHeader,
+                    Expanded(child: patchBody),
+                  ],
+                );
+              },
             ),
           ),
         );
@@ -493,7 +555,7 @@ class _DiffScreenState extends State<DiffScreen> {
               padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
               decoration: BoxDecoration(
                 color: p.elevated,
-                borderRadius: BorderRadius.circular(4),
+                borderRadius: BorderRadius.circular(kEquaxisCtrlRadius),
               ),
               child: Text(
                 f.status,

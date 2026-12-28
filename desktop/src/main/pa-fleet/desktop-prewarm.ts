@@ -19,6 +19,7 @@ import type { PaFleetRuntimeHost } from "./shared.js";
 const DEFAULT_PREWARM_TTL_MS = 10 * 60_000;
 const DEFAULT_REFILL_DELAY_MS = 20;
 const MAX_TRACKED_UNCLAIMED_IDS = 32;
+const UNSAFE_PREWARM_PERMISSION_MODES = new Set<PermissionMode>(["zen", "bypass"]);
 
 function appendFileToHash(hash: crypto.Hash, label: string, filePath: string | undefined): void {
   hash.update(`FILE:${label}\0`);
@@ -240,6 +241,16 @@ export class DesktopPrewarmManager {
       };
     }
 
+    if (target.permissionMode && UNSAFE_PREWARM_PERMISSION_MODES.has(target.permissionMode)) {
+      return {
+        ok: false,
+        warmPool: this.getStatus(),
+        cwd: path.resolve(target.cwd),
+        reusedWarm: false,
+        error: `Refusing to prewarm elevated permissionMode: ${target.permissionMode}`
+      };
+    }
+
     this.evictExpired();
     this.clearRefillTimer();
 
@@ -346,7 +357,8 @@ export class DesktopPrewarmManager {
     this.unclaimedSessionIds.delete(entry.sessionId);
     this.hits += 1;
     this.onStatusChange?.();
-    this.scheduleRefill(target);
+    // Redline #18: 自动补温始终锁定安全 default 权限模式，严禁沿用上一会话的宽松权限模式
+    this.scheduleRefill({ ...target, permissionMode: "default" });
 
     return {
       sessionId: entry.sessionId,

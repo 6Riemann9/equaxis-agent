@@ -184,6 +184,8 @@ export function createSshTunnelManager({
         }
       };
 
+      // 持续排空 stdout，防止长期运行的 ssh -N 隧道输出写满管道后阻塞
+      child?.stdout?.resume?.();
       child?.stderr?.on?.("data", (chunk) => {
         record.stderrTail = `${record.stderrTail}${String(chunk ?? "")}`.slice(-1024);
       });
@@ -355,17 +357,20 @@ export function createSshTunnelManager({
         child.once?.("close", finish);
       });
 
-      try {
-        child.kill?.("SIGTERM");
-      } catch {
-        // catch-ok: 已退出子进程 kill 抛错属于竞态常态，继续后续等待与清理
+      // Redline #16: 真实子进程必须先 killProcessTree 再清理父句柄，防止 taskkill /T 漏杀孙进程
+      if (!isMockSpawn && record.pid) {
+        await killProcessTree(record.pid, { platform, timeoutMs: waitMs });
+      }
+
+      if (isMockSpawn || (child.exitCode === null && child.signalCode === null)) {
+        try {
+          child.kill?.("SIGTERM");
+        } catch {
+          // catch-ok: 已退出子进程 kill 抛错属于竞态常态，继续后续等待与清理
+        }
       }
 
       await waitExit;
-
-      if (!isMockSpawn && record.status === "active" && record.pid) {
-        await killProcessTree(record.pid, { platform, timeoutMs: waitMs });
-      }
     }
 
     if (record.status === "active") {

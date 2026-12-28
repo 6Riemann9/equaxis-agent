@@ -36,28 +36,54 @@ export function hostAllowed(allowed, rawHost) {
   return allowed.has(`${hostname}:*`);
 }
 
-export function sendJson(res, status, payload) {
+export function sendJson(res, status, payload, extraHeaders = null) {
   const body = JSON.stringify(payload);
-  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "content-length": Buffer.byteLength(body),
+    ...(extraHeaders ?? {})
+  });
   res.end(body);
   return res;
 }
 
 export function readBody(req) {
   return new Promise((resolve, reject) => {
+    const declaredLen = Number(req.headers?.["content-length"]);
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_BODY_BYTES) {
+      const err = new Error("request body too large");
+      err.statusCode = 413;
+      req.pause();
+      reject(err);
+      return;
+    }
     let size = 0;
+    let settled = false;
     const chunks = [];
     req.on("data", (chunk) => {
+      if (settled) return;
       size += chunk.length;
       if (size > MAX_BODY_BYTES) {
-        reject(new Error("request body too large"));
-        req.destroy();
+        settled = true;
+        chunks.length = 0;
+        const err = new Error("request body too large");
+        err.statusCode = 413;
+        req.pause();
+        reject(err);
         return;
       }
       chunks.push(chunk);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 

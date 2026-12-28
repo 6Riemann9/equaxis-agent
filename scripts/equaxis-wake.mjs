@@ -20,10 +20,25 @@ import { createGoalStore } from "../src/goal-state.mjs";
 import { buildWakePlan, runScheduledWake } from "../src/wake-scheduler.mjs";
 
 const args = process.argv.slice(2);
-const cwdIdx = args.indexOf("--cwd");
-const explicitCwd = cwdIdx >= 0 && typeof args[cwdIdx + 1] === "string" && args[cwdIdx + 1].trim()
-  ? path.resolve(args[cwdIdx + 1].trim())
-  : null;
+function parseExplicitCwd(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--cwd") {
+      const next = argv[i + 1];
+      if (typeof next === "string" && next.trim() && !next.startsWith("--")) {
+        return path.resolve(next.trim());
+      }
+      return null;
+    }
+    if (token.startsWith("--cwd=")) {
+      const val = token.slice("--cwd=".length).trim();
+      if (val) return path.resolve(val);
+      return null;
+    }
+  }
+  return null;
+}
+const explicitCwd = parseExplicitCwd(args);
 const projectRoot = explicitCwd ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const asJson = args.includes("--json");
 const scheduled = args.includes("--scheduled");

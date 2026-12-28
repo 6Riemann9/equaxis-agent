@@ -31,52 +31,26 @@ import type {
 import { DESKTOP_RPC_METHODS, type DesktopRpcApi } from "@shared/rpc/registry";
 import { createWebBridgeUnsupportedError } from "../renderer/lib/client";
 import { DEFAULT_CLIENT_SETTINGS } from "../renderer/store/slices/governance-slice";
+import {
+  PA_WEB_STORAGE_KEYS,
+  buildClientWsUrl,
+  createRandomDeviceId,
+  dedupPaStreamEvents,
+  normalizeHttpOrigin,
+  normalizeResumedStreamEvents,
+  parseBootstrapUrlParams,
+  type OfflineWaiterEntry,
+  type PendingRpcEntry,
+  type StorageLike,
+  type StreamCursorEntry,
+  type WebConnStatus,
+  type WebPendingPairState,
+  type WebSocketLike,
+  type WebUiSnapshot
+} from "./pa-relay-helpers";
 import { PaWebRtcController } from "./pa-relay-rtc";
 
-export const PA_WEB_STORAGE_KEYS = {
-  token: "eq.pa.token",
-  relay: "eq.pa.relay",
-  deviceId: "eq.pa.devId",
-  rtcEnabled: "eq.pa.rtc",
-  activeNodeId: "eq.pa.node",
-  sidebarCollapsed: "eq.pa.web.sbCollapsed"
-} as const;
-
-export type WebConnStatus = "disconnected" | "connecting" | "open";
-
-export interface WebPendingPairState {
-  pairId: string;
-  verifyCode: string;
-  expiresAt: string;
-  statusText: string;
-}
-
-export interface WebUiSnapshot {
-  authenticated: boolean;
-  connStatus: WebConnStatus;
-  relayUrl: string;
-  deviceId: string;
-  rtcEnabled: boolean;
-  rtcDirectNodeId: string | null;
-  pendingPair: WebPendingPairState | null;
-  authError: string | null;
-}
-
-interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
-}
-
-interface WebSocketLike {
-  readyState: number;
-  onopen: ((ev: unknown) => void) | null;
-  onmessage: ((ev: { data: unknown }) => void) | null;
-  onclose: ((ev: { code?: number; reason?: string }) => void) | null;
-  onerror: ((ev: unknown) => void) | null;
-  send(data: string): void;
-  close(code?: number, reason?: string): void;
-}
+export { PA_WEB_STORAGE_KEYS, type WebConnStatus, type WebPendingPairState, type WebUiSnapshot };
 
 export interface PaRelayWebClientOptions {
   storage?: StorageLike | null;
@@ -89,81 +63,9 @@ export interface PaRelayWebClientOptions {
   cmdTimeoutMs?: number;
 }
 
-interface PendingRpcEntry {
-  action: string;
-  nodeId: string;
-  timer: ReturnType<typeof setTimeout>;
-  resolve: (frame: Record<string, unknown>) => void;
-  reject: (err: Error) => void;
-}
-
-interface OfflineWaiterEntry {
-  itemId: string;
-  timer: ReturnType<typeof setTimeout>;
-  resolve: () => void;
-}
-
 const DEFAULT_CMD_TIMEOUT_MS = 30_000;
 const KEEPALIVE_INTERVAL_MS = 15_000;
 const PAIR_POLL_INTERVAL_MS = 1_500;
-
-function normalizeHttpOrigin(raw: string): string {
-  return String(raw || "")
-    .trim()
-    .replace(/\/+$/, "");
-}
-
-function buildClientWsUrl(baseHttp: string, token: string, deviceId: string): string {
-  const url = new URL(baseHttp);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.pathname = `${url.pathname.replace(/\/+$/, "")}/ws/client`;
-  url.searchParams.set("token", token);
-  if (deviceId) {
-    url.searchParams.set("deviceId", deviceId);
-  }
-  return url.toString();
-}
-
-function createRandomDeviceId(): string {
-  return `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function parseBootstrapUrlParams(rawHref: string): {
-  token?: string;
-  relay?: string;
-  pairId?: string;
-  cleanedHref?: string;
-} {
-  if (!rawHref) return {};
-  try {
-    const parsed = new URL(rawHref);
-    const hashRaw = parsed.hash.startsWith("#") ? parsed.hash.slice(1) : "";
-    const hashParams = hashRaw.includes("=") ? new URLSearchParams(hashRaw) : new URLSearchParams();
-    const relay = normalizeHttpOrigin(hashParams.get("relay") ?? parsed.searchParams.get("relay") ?? "");
-    const token = (hashParams.get("token") ?? "").trim();
-    const pairId = (hashParams.get("pair") ?? hashParams.get("pairId") ?? parsed.searchParams.get("pair") ?? "").trim();
-
-    if (!relay && !token && !pairId) return {};
-
-    hashParams.delete("relay");
-    hashParams.delete("token");
-    hashParams.delete("pair");
-    hashParams.delete("pairId");
-    parsed.searchParams.delete("relay");
-    parsed.searchParams.delete("pair");
-    const nextHash = hashParams.toString();
-    parsed.hash = nextHash ? `#${nextHash}` : "";
-    return {
-      ...(token ? { token } : {}),
-      ...(relay ? { relay } : {}),
-      ...(pairId ? { pairId } : {}),
-      cleanedHref: `${parsed.pathname}${parsed.search}${parsed.hash}`
-    };
-  } catch {
-    // catch-ok: URL 解析异常时跳过 hash 提取
-    return {};
-  }
-}
 
 /**
  * 纯浏览器端 PA Relay 传输客户端：
@@ -193,6 +95,9 @@ export class PaRelayWebClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private missedPongs = 0;
+  private readonly pendingResumeKeys = new Set<string>();
+  private readonly lastNodeOnline = new Map<string, boolean>();
+  private readonly visibilityHandler: (() => void) | null = null;
   private disposed = false;
 
   private pendingPair: WebPendingPairState | null = null;
@@ -211,7 +116,7 @@ export class PaRelayWebClient {
     offlineQueue: []
   };
 
-  private readonly streamCursors = new Map<string, { streamId: string; lastSeq: number }>();
+  private readonly streamCursors = new Map<string, StreamCursorEntry>();
   private readonly pendingCommands = new Map<string, PendingRpcEntry>();
   private readonly offlineWaiters = new Set<OfflineWaiterEntry>();
   private readonly paListeners = new Set<(event: PaEventPayload) => void>();
@@ -291,6 +196,18 @@ export class PaRelayWebClient {
           // catch-ok: history.replaceState 在受限环境下忽略
         }
       }
+    }
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      this.visibilityHandler = () => {
+        if (this.disposed || !this.token || document.visibilityState !== "visible") return;
+        if (!this.ws || (this.ws.readyState !== 1 && this.ws.readyState !== 0)) {
+          this.connectWs();
+        } else if (this.ws.readyState === 1) {
+          this.sendWsFrame({ type: "ping", ts: Date.now() });
+        }
+      };
+      document.addEventListener("visibilitychange", this.visibilityHandler);
     }
 
     this.api = this.buildDesktopApi();
@@ -602,6 +519,8 @@ export class PaRelayWebClient {
 
       if (ev?.code === 1008) {
         this.token = "";
+        this.pendingResumeKeys.clear();
+        this.lastNodeOnline.clear();
         this.streamCursors.clear();
         this.writeStore(PA_WEB_STORAGE_KEYS.token, "");
         this.authError = "设备授权已失效或被撤销，请重新配对";
@@ -609,6 +528,10 @@ export class PaRelayWebClient {
         this.emitUiState();
         this.emitPaEvent({ type: "state_changed", state: this.buildStateSnapshot() });
         return;
+      }
+
+      for (const key of this.streamCursors.keys()) {
+        this.pendingResumeKeys.add(key);
       }
 
       this.emitUiState();
@@ -631,32 +554,67 @@ export class PaRelayWebClient {
   }
 
   private dedupNodeEvents(nodeId: string, events: PaStreamEvent[]): PaStreamEvent[] {
-    if (!nodeId || events.length === 0) return events;
-    const out: PaStreamEvent[] = [];
-    for (const ev of events) {
-      if (!ev || typeof ev !== "object") continue;
-      const raw = ev as unknown as Record<string, unknown>;
-      const streamId = typeof raw.streamId === "string" ? raw.streamId.trim() : "";
-      const seq = raw.seq;
-      if (streamId && typeof seq === "number" && Number.isFinite(seq)) {
-        const rawSid = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
-        const sid = rawSid || "__node__";
-        const key = `${nodeId}\0${sid}`;
-        const prev = this.streamCursors.get(key);
-        if (prev && prev.streamId === streamId && seq <= prev.lastSeq) {
-          continue;
-        }
-        this.streamCursors.delete(key);
-        this.streamCursors.set(key, { streamId, lastSeq: seq });
-        while (this.streamCursors.size > 256) {
-          const oldest = this.streamCursors.keys().next().value;
-          if (oldest === undefined) break;
-          this.streamCursors.delete(oldest);
-        }
-      }
-      out.push(ev);
+    return dedupPaStreamEvents(this.streamCursors, nodeId, events);
+  }
+
+  private resumeTrackedStreamsAfterReconnect(nodes: PaNodeSummary[]): void {
+    const myGen = this.wsGen;
+    const onlineNodes = new Map<string, PaNodeSummary>();
+    for (const n of nodes) {
+      if (n.online) onlineNodes.set(n.nodeId, n);
     }
-    return out;
+    for (const key of [...this.pendingResumeKeys]) {
+      const cursor = this.streamCursors.get(key);
+      if (!cursor) {
+        this.pendingResumeKeys.delete(key);
+        continue;
+      }
+      const sep = key.indexOf("\0");
+      if (sep <= 0) {
+        this.pendingResumeKeys.delete(key);
+        continue;
+      }
+      const nodeId = key.slice(0, sep);
+      const sessionId = key.slice(sep + 1);
+      if (!sessionId || sessionId === "__node__") {
+        this.pendingResumeKeys.delete(key);
+        continue;
+      }
+      const node = onlineNodes.get(nodeId);
+      if (!node) continue;
+      this.pendingResumeKeys.delete(key);
+      if (
+        Array.isArray(node.capabilities) &&
+        node.capabilities.length > 0 &&
+        !node.capabilities.includes("stream_seq_v1")
+      ) {
+        continue;
+      }
+      void this.sendRemoteCommand(nodeId, "resume_session", {
+        sessionId,
+        streamId: cursor.streamId,
+        lastSeq: cursor.lastSeq
+      })
+        .then((res) => {
+          if (this.disposed || myGen !== this.wsGen) return;
+          const data = (res.data ?? {}) as Partial<PaResumeSessionResult>;
+          if (!res.ok || data.snapshotRequired === true) {
+            this.streamCursors.delete(key);
+            this.emitPaEvent({ type: "state_changed", state: this.buildStateSnapshot() });
+            return;
+          }
+          const rawEvents = Array.isArray(data.events) ? (data.events as PaStreamEvent[]) : [];
+          if (rawEvents.length === 0) return;
+          const normalized = normalizeResumedStreamEvents(rawEvents, sessionId);
+          const deduped = this.dedupNodeEvents(nodeId, normalized);
+          if (deduped.length > 0) {
+            this.emitPaEvent({ type: "node_events", nodeId, events: deduped });
+          }
+        })
+        .catch(() => {
+          // catch-ok: 重连补帧失败时不阻断主通道，等待下次快照或用户刷新恢复
+        });
+    }
   }
 
   private handleRelayFrame(frame: Record<string, unknown>): void {
@@ -705,12 +663,26 @@ export class PaRelayWebClient {
         localStatus: snapshot.localStatus
       });
 
+      for (const n of nodes) {
+        const prevOnline = this.lastNodeOnline.get(n.nodeId);
+        if (prevOnline === false && n.online) {
+          const prefix = `${n.nodeId}\0`;
+          for (const key of this.streamCursors.keys()) {
+            if (key.startsWith(prefix)) this.pendingResumeKeys.add(key);
+          }
+        }
+        this.lastNodeOnline.set(n.nodeId, Boolean(n.online));
+      }
+
       const savedId = this.getSavedNodeId();
       const targetNode =
         nodes.find((n) => n.nodeId === savedId && n.online) ??
         nodes.find((n) => n.online) ??
         null;
       void this.rtc.maybeStart(targetNode, this.connStatus === "open", this.rtcEnabled);
+      if (this.connStatus === "open" && this.pendingResumeKeys.size > 0) {
+        this.resumeTrackedStreamsAfterReconnect(nodes);
+      }
       this.emitUiState();
       return;
     }
@@ -757,7 +729,7 @@ export class PaRelayWebClient {
       const cmdId = typeof frame.cmdId === "string" ? frame.cmdId : "";
       let entry = cmdId ? this.pendingCommands.get(cmdId) : undefined;
       let resolvedKey = cmdId;
-      if (!entry && frame.action === "resolve_approval") {
+      if (!entry && frame.action === "resolve_approval" && (!cmdId || cmdId.startsWith("app_"))) {
         const nodeId = String(frame.nodeId ?? "");
         for (const [k, cand] of this.pendingCommands.entries()) {
           if (cand.action === "resolve_approval" && cand.nodeId === nodeId) {
@@ -958,6 +930,8 @@ export class PaRelayWebClient {
         // catch-ok: 退出登录关闭 WebSocket 忽略异常
       }
     }
+    this.pendingResumeKeys.clear();
+    this.lastNodeOnline.clear();
     this.streamCursors.clear();
     this.rejectPendingCommands(new Error("Logged out"));
     this.token = "";
@@ -998,6 +972,11 @@ export class PaRelayWebClient {
 
   dispose(): void {
     this.disposed = true;
+    this.pendingResumeKeys.clear();
+    this.lastNodeOnline.clear();
+    if (this.visibilityHandler && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.visibilityHandler);
+    }
     this.pairGen += 1;
     this.pairClaimInFlight = false;
     this.stopPairPolling();
@@ -1278,7 +1257,8 @@ export class PaRelayWebClient {
         }
         const id = String(params.id ?? "").trim();
         const frameType = params.action === "flush" ? "flush_offline_item" : "drop_offline_item";
-        const alreadyGone = !this.fleetState.offlineQueue.some((item) => item.id === id);
+        const matchedItem = this.fleetState.offlineQueue.find((item) => item.id === id);
+        const alreadyGone = !matchedItem;
         const waitPromise = alreadyGone
           ? Promise.resolve()
           : new Promise<void>((resolve) => {
@@ -1292,7 +1272,8 @@ export class PaRelayWebClient {
               };
               this.offlineWaiters.add(entry);
             });
-        if (!this.sendWsFrame({ type: frameType, id })) {
+        const targetNodeId = matchedItem?.nodeId ? String(matchedItem.nodeId).trim() : "";
+        if (!this.sendWsFrame({ type: frameType, id, ...(targetNodeId ? { nodeId: targetNodeId } : {}) })) {
           throw new Error("Failed to send offline queue action");
         }
         await waitPromise;

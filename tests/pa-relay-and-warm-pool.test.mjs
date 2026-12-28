@@ -1005,10 +1005,13 @@ test("M3 PWA 版本化静态资源与 Service Worker：三主题、#pair= 自动
 
   assert.equal(cssRes.status, 200);
   assert.match(cssRes.headers.get("cache-control") || "", /immutable/);
+  assert.ok(css.includes('[data-theme="obsidian"]'));
+  assert.ok(css.includes("#7BD1BE"));
+  assert.ok(css.includes('[data-theme="celadon"]'));
+  assert.ok(css.includes("#286383"));
   assert.ok(css.includes('[data-theme="atelier"]'));
   assert.ok(css.includes("#F7F5EF"));
-  assert.ok(css.includes("#A8411D"));
-  assert.ok(css.includes('[data-theme="celadon"]'));
+  assert.ok(css.includes("#9D4219"));
 
   assert.equal(jsRes.status, 200);
   assert.match(jsRes.headers.get("cache-control") || "", /immutable/);
@@ -1156,4 +1159,499 @@ test("Wave 2 回归：PWA 脚本 dStat 强转、streamId 轮换重置、willRetr
   assert.ok(js.includes("25000,ob.nodeId"));
   assert.ok(js.includes('if(!ws||ws.readyState!==1){toast("WebSocket 未就绪，请重连后重试");return;}'));
   assert.ok(js.includes('if(ac==="resolve_approval")'));
+});
+
+test("CLI uplink 出站全通道脱敏：node_events、node_snapshot 审批摘要与 cmd_result 错误零明文凭据泄露", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-uplink-scrub-"));
+  const projDir = path.join(tmpDir, "proj");
+  fs.mkdirSync(projDir, { recursive: true });
+
+  const nodeToken = "eqdv_node_secret_token_999999";
+  const approvalSecret = "eqdv_approval_secret_888888";
+  const hubToken = "hub_internal_token_777777";
+  const apiKeyA = "sk-ant-api03-1234567890abcdefghijklmnop1234567890";
+  const apiKeyB = "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890";
+  const bearerJwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0In0.sig123456789";
+
+  let cursorPolls = 0;
+  const hubServer = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url?.startsWith("/events?since=0&limit=1")) {
+      res.end(JSON.stringify({ ok: true, latestCursor: 10, events: [] }));
+      return;
+    }
+    if (req.url?.startsWith("/events?since=")) {
+      cursorPolls += 1;
+      if (cursorPolls === 1) {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            latestCursor: 12,
+            events: [
+              {
+                cursor: 11,
+                event: {
+                  type: "text_delta",
+                  sessionId: "s-scrub-1",
+                  delta: `Leaked: ${apiKeyA} Bearer ${bearerJwt} tok=${nodeToken} hub=${hubToken}`
+                }
+              },
+              {
+                cursor: 12,
+                event: {
+                  type: "approval_requested",
+                  sessionId: "s-scrub-1",
+                  approval: {
+                    id: "ap-scrub-1",
+                    sessionId: "s-scrub-1",
+                    toolName: "bash",
+                    risk: "high",
+                    summary: `curl -H "Authorization: Bearer ${bearerJwt}" ${apiKeyB} ${approvalSecret}`,
+                    apiKey: apiKeyA
+                  }
+                }
+              },
+              {
+                cursor: 13,
+                event: {
+                  type: "tool_end",
+                  sessionId: "s-scrub-1",
+                  toolCallId: "tc-deep-1",
+                  // 嵌套 10 层超过 depth 8，验证不会 fail-open 泄漏明文密钥
+                  result: { l1: { l2: { l3: { l4: { l5: { l6: { l7: { l8: { l9: { l10: `deep=${apiKeyA} tok=${nodeToken}` } } } } } } } } } }
+                }
+              }
+            ]
+          })
+        );
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, latestCursor: 12, events: [] }));
+      return;
+    }
+    if (req.url === "/status") {
+      res.end(JSON.stringify({ ok: true, managedSessions: [], warmPool: { ready: false, warming: false, hits: 0, misses: 0 } }));
+      return;
+    }
+    if (req.url === "/approvals") {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          approvals: [
+            {
+              id: "ap-snap-1",
+              sessionId: "s-scrub-1",
+              cwd: projDir,
+              toolName: "bash",
+              risk: "high",
+              summary: `export ANTHROPIC_API_KEY=${apiKeyA} && echo ${nodeToken} ${approvalSecret}`,
+              createdAt: new Date().toISOString()
+            }
+          ]
+        })
+      );
+      return;
+    }
+    if (req.url === "/sessions/ensure") {
+      res.statusCode = 500;
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: `Upstream failed with ${apiKeyB}, token=${nodeToken}, hub=${hubToken}, secret=${approvalSecret}`
+        })
+      );
+      return;
+    }
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((resolve) => hubServer.listen(0, "127.0.0.1", resolve));
+  const hubPort = hubServer.address().port;
+
+  const relay = await startLocalPaRelay({
+    host: "127.0.0.1",
+    port: 0,
+    token: nodeToken,
+    stateFile: path.join(tmpDir, "relay.json")
+  });
+  const uplink = createNodeUplink({
+    relayUrl: relay.baseUrl,
+    token: nodeToken,
+    approvalSecret,
+    nodeId: "uplink-scrub-node",
+    hubUrl: `http://127.0.0.1:${hubPort}`,
+    hubToken,
+    cwd: projDir,
+    projects: [{ name: "proj", path: projDir }],
+    eventPollMs: 30,
+    coalesceMs: 10
+  });
+
+  const clientWs = new WebSocket(`${relay.baseUrl.replace("http://", "ws://")}/ws/client?token=${encodeURIComponent(nodeToken)}`);
+  const clientMsgs = [];
+  clientWs.addEventListener("message", (evt) => clientMsgs.push(JSON.parse(String(evt.data))));
+  await new Promise((resolve, reject) => {
+    clientWs.addEventListener("open", resolve, { once: true });
+    clientWs.addEventListener("error", reject, { once: true });
+  });
+
+  t.after(async () => {
+    try { clientWs.close(); } catch { /* catch-ok: 测试清理 */ }
+    await uplink.stop();
+    await relay.close();
+    await new Promise((resolve) => hubServer.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  uplink.start();
+
+  // 等待流式事件与快照均送达真实客户端
+  await new Promise((resolve, reject) => {
+    const start = Date.now();
+    const tmr = setInterval(() => {
+      const hasEv = clientMsgs.some((m) => m.type === "node_events" && m.events?.some((e) => e.type === "text_delta"));
+      const hasSnap = clientMsgs.some((m) => m.type === "fleet_state" && m.nodes?.some((n) => n.nodeId === "uplink-scrub-node" && n.pendingApprovals?.length > 0));
+      if (hasEv && hasSnap) {
+        clearInterval(tmr);
+        resolve();
+      } else if (Date.now() - start > 4000) {
+        clearInterval(tmr);
+        reject(new Error("Timed out waiting for node_events and node_snapshot"));
+      }
+    }, 25);
+  });
+
+  // 触发一条会返回带密钥报错的 dispatch_task
+  clientWs.send(
+    JSON.stringify({
+      type: "client_cmd",
+      cmdId: "cmd-err-scrub-1",
+      nodeId: "uplink-scrub-node",
+      action: "dispatch_task",
+      payload: { prompt: "trigger error", cwd: projDir }
+    })
+  );
+  await new Promise((resolve, reject) => {
+    const start = Date.now();
+    const tmr = setInterval(() => {
+      if (clientMsgs.some((m) => m.type === "cmd_result" && m.cmdId === "cmd-err-scrub-1")) {
+        clearInterval(tmr);
+        resolve();
+      } else if (Date.now() - start > 4000) {
+        clearInterval(tmr);
+        reject(new Error("Timed out waiting for cmd_result"));
+      }
+    }, 25);
+  });
+
+  // 校验整个客户端收到的所有帧中不得出现任何明文敏感值
+  const serializedAll = JSON.stringify(clientMsgs);
+  for (const secret of [nodeToken, approvalSecret, hubToken, apiKeyA, apiKeyB, bearerJwt]) {
+    assert.equal(serializedAll.includes(secret), false, `Outbound relay frame leaked secret: ${secret.slice(0, 12)}...`);
+  }
+});
+
+test("Legacy PWA 真实脚本运行态回归（PA-02 身份隔离/迟到 cmd_result 拒收、PA-05 待发队列不静默丢弃、deviceId 传参、agent_end 收敛工具与离线队列 nodeId）", async () => {
+  const vm = await import("node:vm");
+  const js = buildPaPwaJs({ defaultRelayUrl: "http://127.0.0.1:18787" });
+
+  // 构造最小真实 DOM + localStorage + WebSocket 运行沙箱执行完整 PWA 脚本
+  const lsMap = new Map([["eq.pa.token", "tok_identity_A"]]);
+  const localStorage = {
+    getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => lsMap.set(k, String(v)),
+    removeItem: (k) => lsMap.delete(k)
+  };
+  const elements = new Map();
+  const makeEl = (id = "") => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      id,
+      value: "",
+      innerHTML: "",
+      textContent: "",
+      placeholder: "",
+      className: "",
+      open: false,
+      style: {},
+      dataset: {},
+      options: [],
+      scrollHeight: 100,
+      scrollTop: 0,
+      clientHeight: 100,
+      firstElementChild: { classList: { toggle() {} } },
+      classList: {
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (force) classes.add(c);
+          else classes.delete(c);
+        },
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener(t, fn) {
+        const list = listeners.get(t) ?? [];
+        list.push(fn);
+        listeners.set(t, list);
+      },
+      dispatchEvent(ev) {
+        for (const fn of listeners.get(ev.type) ?? []) fn(ev);
+      },
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      closest: () => null,
+      focus() {},
+      onclick: null,
+      onchange: null,
+      oninput: null,
+      onkeydown: null,
+      onscroll: null,
+      onsubmit: null
+    };
+    return el;
+  };
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  const docListeners = new Map();
+  const createdSockets = [];
+  const createdDataChannels = [];
+  class FakeRtcPc {
+    createDataChannel() {
+      const dc = {
+        readyState: "open",
+        closed: false,
+        sent: [],
+        onopen: null,
+        onclose: null,
+        onerror: null,
+        onmessage: null,
+        send(raw) { this.sent.push(JSON.parse(String(raw))); },
+        close() { this.readyState = "closed"; this.closed = true; }
+      };
+      createdDataChannels.push(dc);
+      return dc;
+    }
+    async createOffer() { return { type: "offer", sdp: "v=0" }; }
+    async setLocalDescription() {}
+    close() {}
+  }
+  class FakeBrowserWs {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      createdSockets.push(this);
+    }
+    send(raw) { this.sent.push(JSON.parse(String(raw))); }
+    close(code = 1000, reason = "") {
+      this.readyState = 3;
+      this.onclose?.({ code, reason });
+    }
+    open() {
+      this.readyState = 1;
+      this.onopen?.({});
+    }
+    emit(frame) {
+      this.onmessage?.({ data: JSON.stringify(frame) });
+    }
+  }
+
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Error,
+    Promise,
+    Event: class FakeEvent { constructor(type) { this.type = type; } preventDefault() {} },
+    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; },
+    clearTimeout,
+    setInterval: (fn, ms) => { const t = setInterval(fn, ms); t.unref?.(); return t; },
+    clearInterval,
+    localStorage,
+    WebSocket: FakeBrowserWs,
+    RTCPeerConnection: FakeRtcPc,
+    navigator: { platform: "TestPlatform" },
+    location: { origin: "http://127.0.0.1:18787", pathname: "/", search: "", hash: "" },
+    history: { replaceState() {} },
+    document: {
+      visibilityState: "visible",
+      documentElement: { dataset: {} },
+      getElementById: getEl,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener(t, fn) {
+        const list = docListeners.get(t) ?? [];
+        list.push(fn);
+        docListeners.set(t, list);
+      },
+      createElement: () => makeEl()
+    },
+    window: null
+  };
+  sandbox.window = {
+    __EQ_PA_CFG__: { defaultRelayUrl: "http://127.0.0.1:18787" },
+    matchMedia: () => ({ matches: false }),
+    addEventListener() {},
+    SpeechRecognition: undefined,
+    webkitSpeechRecognition: undefined
+  };
+
+  vm.runInNewContext(js, sandbox);
+  const wsA = createdSockets[0];
+  assert.ok(wsA, "PWA should open WebSocket for identity A");
+
+  // 1) wsUrl 必须携带 deviceId 参数
+  const parsedWsUrl = new URL(wsA.url);
+  assert.ok(parsedWsUrl.searchParams.get("deviceId"), "PWA wsUrl must include deviceId query param");
+
+  wsA.open();
+  wsA.emit({
+    type: "fleet_state",
+    nodes: [{ nodeId: "node-1", deviceId: "node-1", name: "PC1", platform: "win32", online: true, capabilities: ["rtc_signal_v1"], projects: [{ name: "p", path: "/p" }], sessions: [], pendingApprovals: [] }],
+    offlineQueue: [{ id: "oq-1", nodeId: "node-1", payload: { prompt: "hi" }, status: "queued" }]
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const dcA = createdDataChannels[0];
+  assert.ok(dcA, "identity A should initiate WebRTC DataChannel");
+  dcA.onopen?.();
+
+  // 2) PA-05: 连续离线排队 32 条消息，第 1 条不得被静默挤掉 (slice(-30) 缺陷)
+  wsA.readyState = 3; // 模拟未联网
+  for (let i = 1; i <= 32; i += 1) {
+    getEl("promptBox").value = `offline-msg-${i}`;
+    getEl("composer").onsubmit({ preventDefault() {} });
+  }
+  const storedOutboxKey = [...lsMap.keys()].find((k) => k === "eq.pa.outbox" || k.startsWith("eq.pa.outbox:"));
+  assert.ok(storedOutboxKey, "outbox should be persisted in localStorage");
+  const savedOutboxA = JSON.parse(lsMap.get(storedOutboxKey));
+  assert.equal(savedOutboxA.length, 32, "PA-05: queueing 32 items must not silently evict items 1-2");
+  assert.equal(savedOutboxA[0].prompt, "offline-msg-1");
+  assert.equal(savedOutboxA[31].prompt, "offline-msg-32");
+
+  // 3) 离线队列点击操作 (data-qdel) 必须携带 nodeId
+  wsA.readyState = 1;
+  const clickHandlers = docListeners.get("click") ?? [];
+  const qdelBtn = makeEl("qdel");
+  qdelBtn.dataset = { qdel: "oq-1", qnid: "node-1" };
+  for (const fn of clickHandlers) {
+    await fn({ target: { closest: () => qdelBtn } });
+  }
+  const dropFrame = wsA.sent.find((f) => f.type === "drop_offline_item");
+  assert.equal(dropFrame?.id, "oq-1");
+  assert.equal(dropFrame?.nodeId, "node-1", "PWA drop_offline_item must include nodeId");
+
+  // 4) agent_end (willRetry !== true) 必须清理运行中工具卡片且退出 running 状态
+  wsA.emit({
+    type: "node_events",
+    nodeId: "node-1",
+    events: [
+      { type: "status", sessionId: "s-tool-1", isRunning: true },
+      { type: "tool_start", sessionId: "s-tool-1", toolCallId: "tc-1", toolName: "bash", args: { command: "ls" } },
+      { type: "agent_end", sessionId: "s-tool-1", willRetry: false }
+    ]
+  });
+  // 打开该会话确认渲染不含“执行中”运行态
+  const sessBtn = makeEl("sess");
+  sessBtn.dataset = { sid: "s-tool-1", sfile: "", scwd: "/p" };
+  for (const fn of clickHandlers) {
+    await fn({ target: { closest: () => sessBtn } });
+  }
+  assert.equal(getEl("messagesList").innerHTML.includes("is-running"), false, "agent_end must settle running tool cards");
+
+  // 4b) agent_settled 也必须收敛 running 工具卡片，且 fleet_state isRunning=false 同样收敛
+  wsA.emit({
+    type: "node_events",
+    nodeId: "node-1",
+    events: [
+      { type: "status", sessionId: "s-settled-1", isRunning: true },
+      { type: "tool_start", sessionId: "s-settled-1", toolCallId: "tc-set-1", toolName: "bash", args: { command: "pwd" } },
+      { type: "agent_end", sessionId: "s-settled-1", willRetry: true },
+      { type: "agent_settled", sessionId: "s-settled-1" }
+    ]
+  });
+  const settledBtn = makeEl("settledSess");
+  settledBtn.dataset = { sid: "s-settled-1", sfile: "", scwd: "/p" };
+  for (const fn of clickHandlers) {
+    await fn({ target: { closest: () => settledBtn } });
+  }
+  assert.equal(getEl("messagesList").innerHTML.includes("is-running"), false, "agent_settled must settle running tool cards");
+
+  // 5) PA-02: 直接通过 btnConnect 切换身份 B（不经 btnLogout）必须关闭旧 RTC DataChannel 并拦截旧 DC 迟到消息
+  getEl("tokenInput").value = "tok_identity_B";
+  getEl("btnConnect").onclick();
+  assert.equal(dcA.closed, true, "identity switch via btnConnect must close previous identity WebRTC DataChannel");
+  const wsB = createdSockets[createdSockets.length - 1];
+  wsB.open();
+  wsB.emit({
+    type: "fleet_state",
+    nodes: [{ nodeId: "node-1", name: "PC1", platform: "win32", online: true, projects: [{ name: "p", path: "/p" }], sessions: [], pendingApprovals: [] }],
+    offlineQueue: []
+  });
+  assert.equal(getEl("messagesList").innerHTML.includes("offline-msg-1"), false, "PA-02: identity B must not see identity A outbox");
+
+  // 模拟旧身份 A 的过期 DataChannel 延迟投递 node_events -> 必须被 rtc!==slot 拦截
+  dcA.onmessage?.({
+    data: JSON.stringify({
+      type: "node_events",
+      nodeId: "node-1",
+      events: [{ type: "text_delta", sessionId: "s-dc-leak", delta: "OLD_RTC_IDENTITY_A_LEAK" }]
+    })
+  });
+  const dcLeakBtn = makeEl("dcLeakSess");
+  dcLeakBtn.dataset = { sid: "s-dc-leak", sfile: "", scwd: "/p" };
+  for (const fn of clickHandlers) {
+    await fn({ target: { closest: () => dcLeakBtn } });
+  }
+  assert.equal(getEl("messagesList").innerHTML.includes("OLD_RTC_IDENTITY_A_LEAK"), false, "stale RTC DataChannel message must be dropped after identity switch");
+
+  // 向身份 B 注入未在 pCmds 登记的迟到 get_session_history cmd_result -> 必须被丢弃
+  wsB.emit({
+    type: "cmd_result",
+    cmdId: "stale_identity_A_cmd_999",
+    nodeId: "node-1",
+    action: "get_session_history",
+    ok: true,
+    data: {
+      sessionId: "s-secret-A",
+      messages: [{ id: "m-secret", role: "assistant", text: "IDENTITY_A_PRIVATE_SECRET" }]
+    }
+  });
+  const secretSessBtn = makeEl("secretSess");
+  secretSessBtn.dataset = { sid: "s-secret-A", sfile: "", scwd: "/p" };
+  for (const fn of clickHandlers) {
+    await fn({ target: { closest: () => secretSessBtn } });
+  }
+  assert.equal(getEl("messagesList").innerHTML.includes("IDENTITY_A_PRIVATE_SECRET"), false, "stale cmd_result must be rejected");
+
+  // 重新登录身份 A 后，其隔离落盘的 32 条未发待办仍可找回 (PA-02)
+  getEl("btnLogout").onclick();
+  getEl("tokenInput").value = "tok_identity_A";
+  getEl("btnConnect").onclick();
+  const wsA2 = createdSockets[createdSockets.length - 1];
+  wsA2.open();
+  wsA2.emit({
+    type: "fleet_state",
+    nodes: [{ nodeId: "node-1", name: "PC1", platform: "win32", online: true, projects: [{ name: "p", path: "/p" }], sessions: [], pendingApprovals: [] }],
+    offlineQueue: []
+  });
+  assert.equal(getEl("messagesList").innerHTML.includes("offline-msg-1"), true, "PA-02: identity A recovers its own unsent outbox on re-auth");
 });

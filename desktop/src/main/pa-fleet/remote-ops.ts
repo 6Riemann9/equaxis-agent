@@ -352,7 +352,8 @@ export async function remoteOfflineActionOp(
     throw new Error("Offline queue item id is required");
   }
   const frameType = params.action === "flush" ? "flush_offline_item" : "drop_offline_item";
-  const alreadyGone = !ctx.getOfflineQueue().some((item) => item.id === id);
+  const matchedItem = ctx.getOfflineQueue().find((item) => item.id === id);
+  const alreadyGone = !matchedItem;
   const waitPromise = alreadyGone
     ? Promise.resolve()
     : new Promise<void>((resolve) => {
@@ -364,7 +365,8 @@ export async function remoteOfflineActionOp(
         const waiter: OfflineWaiterEntry = { itemId: id, resolve, timer };
         ctx.offlineWaiters.add(waiter);
       });
-  if (!ctx.sendClientFrame({ type: frameType, id })) {
+  const targetNodeId = matchedItem?.nodeId ? String(matchedItem.nodeId).trim() : "";
+  if (!ctx.sendClientFrame({ type: frameType, id, ...(targetNodeId ? { nodeId: targetNodeId } : {}) })) {
     throw new Error("Failed to send offline queue action");
   }
   await waitPromise;

@@ -33,21 +33,28 @@ extension PaControllerAuthNav on PaController {
       return;
     }
     final isSwitch = normalizedRelay != _relayUrl || cleanToken != _token;
+    Future<void>? resetFuture;
     if (isSwitch) {
-      await _resetAccountState(
+      resetFuture = _resetAccountState(
         clearPersistedAccount: true,
         archiveUnsent: _token.isNotEmpty,
       );
     }
     final myAuthGen = _authGen;
+    if (resetFuture != null) {
+      await resetFuture;
+    }
+    await _pendingAccountReset;
+    if (_disposed || _authGen != myAuthGen) return;
     _authError = '';
     _relayUrl = normalizedRelay;
     _token = cleanToken;
     var savedCreds = false;
     try {
       final relayOk = await store.saveRelayUrl(_relayUrl);
-      final tokenOk = await store.saveToken(_token);
-      savedCreds = relayOk && tokenOk;
+      if (relayOk) {
+        savedCreds = await store.saveToken(_token);
+      }
     } catch (_) {
       savedCreds = false;
     }
@@ -138,21 +145,30 @@ extension PaControllerAuthNav on PaController {
         if (st.status == 'approved' && st.deviceToken != null && st.deviceToken!.isNotEmpty) {
           _pairPollTimer?.cancel();
           _pairPollTimer = null;
+          await _pendingAccountReset;
+          if (_disposed || _pairGen != pairGen || _pendingPair?.pairId != pairId) return;
           final hadToken = _token.isNotEmpty;
-          await _resetAccountState(clearPersistedAccount: true, archiveUnsent: hadToken);
+          final resetFuture = _resetAccountState(
+            clearPersistedAccount: true,
+            archiveUnsent: hadToken,
+          );
           final myAuthGen = _authGen;
+          final myPairGenAfterReset = _pairGen;
+          await resetFuture;
+          if (_disposed || _authGen != myAuthGen || _pairGen != myPairGenAfterReset) return;
           _relayUrl = targetRelay;
           _token = st.deviceToken!;
           _authError = '';
           var savedCreds = false;
           try {
             final relayOk = await store.saveRelayUrl(_relayUrl);
-            final tokenOk = await store.saveToken(_token);
-            savedCreds = relayOk && tokenOk;
+            if (relayOk) {
+              savedCreds = await store.saveToken(_token);
+            }
           } catch (_) {
             savedCreds = false;
           }
-          if (_disposed || _authGen != myAuthGen) return;
+          if (_disposed || _authGen != myAuthGen || _pairGen != myPairGenAfterReset) return;
           if (!savedCreds) {
             _token = '';
             _authError = '本地凭据保存失败，请检查存储空间或权限后重试';
@@ -325,29 +341,56 @@ extension PaControllerAuthNav on PaController {
 
   void setPermissionMode(String nextMode) {
     final normalized = normalizePermissionMode(nextMode);
+    final prev = _permissionMode;
     _permissionMode = normalized;
     if (activeSessionId.isNotEmpty) {
-      _sendCommand('set_mode', {'sessionId': activeSessionId, 'permissionMode': normalized});
+      _sendCommand(
+        'set_mode',
+        {'sessionId': activeSessionId, 'permissionMode': normalized},
+        sessionId: activeSessionId,
+        prevValue: prev,
+      );
     }
     _safeNotify();
   }
 
   void setSelectedModel(String modelKey) {
+    final prev = _selectedModelKey;
     _selectedModelKey = modelKey;
     if (activeSessionId.isNotEmpty && modelKey.contains('::')) {
       final idx = modelKey.indexOf('::');
-      _sendCommand('set_model', {
-        'sessionId': activeSessionId,
-        'provider': modelKey.substring(0, idx),
-        'modelId': modelKey.substring(idx + 2),
-      });
+      _sendCommand(
+        'set_model',
+        {
+          'sessionId': activeSessionId,
+          'provider': modelKey.substring(0, idx),
+          'modelId': modelKey.substring(idx + 2),
+        },
+        sessionId: activeSessionId,
+        prevValue: prev,
+      );
     }
     _safeNotify();
   }
 
   void triggerPrewarm() {
     if (currentCwd.isEmpty) return;
-    _sendCommand('prewarm', {'cwd': currentCwd});
+    // 红线 #18：热池预热禁止使用 zen / bypass 高危模式，回退 default
+    final safeMode = (_permissionMode == 'zen' || _permissionMode == 'bypass')
+        ? 'default'
+        : _permissionMode;
+    final payload = <String, dynamic>{
+      'cwd': currentCwd,
+      if (safeMode.isNotEmpty) 'permissionMode': safeMode,
+    };
+    if (_selectedModelKey.contains('::')) {
+      final idx = _selectedModelKey.indexOf('::');
+      payload['model'] = {
+        'provider': _selectedModelKey.substring(0, idx),
+        'modelId': _selectedModelKey.substring(idx + 2),
+      };
+    }
+    _sendCommand('prewarm', payload);
   }
 
   void abortActiveSession() {

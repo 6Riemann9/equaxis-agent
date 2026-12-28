@@ -44,7 +44,14 @@ val missingSigningInputs = buildList {
     if (releaseKeyPassword == null) add("keyPassword (or EQUAXIS_ANDROID_KEY_PASSWORD)")
 }
 val releaseStoreMissingOnDisk = releaseStoreFile != null && !releaseStoreFile.isFile
-val hasReleaseSigning = missingSigningInputs.isEmpty() && !releaseStoreMissingOnDisk && releaseStoreFile != null
+val releaseUsesDebugKeystore =
+    releaseKeyAlias?.equals("androiddebugkey", ignoreCase = true) == true ||
+        releaseStoreFile?.name?.equals("debug.keystore", ignoreCase = true) == true
+val hasReleaseSigning =
+    missingSigningInputs.isEmpty() &&
+        !releaseStoreMissingOnDisk &&
+        !releaseUsesDebugKeystore &&
+        releaseStoreFile != null
 
 android {
     namespace = "dev.equaxis.equaxis_mobile"
@@ -107,6 +114,9 @@ gradle.taskGraph.whenReady {
             }
             if (releaseStoreMissingOnDisk && releaseStoreFile != null) {
                 add("keystore file not found at ${releaseStoreFile.path}")
+            }
+            if (releaseUsesDebugKeystore) {
+                add("debug keystore or androiddebugkey alias is forbidden for release builds")
             }
         }.joinToString("; ")
         throw GradleException(

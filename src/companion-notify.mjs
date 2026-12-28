@@ -19,8 +19,9 @@ import net from "node:net";
 import { createHmac } from "node:crypto";
 import {
   EVENT_SEVERITIES,
+  MAX_WEBHOOK_RETRIES,
   SEVERITY_RANK,
-  appendNotificationAudit,
+  appendChainedNotificationAudit,
   computePayloadDigest,
   createAuditEntry,
   evaluateSubscriptionRoute,
@@ -33,11 +34,14 @@ import {
   redactTargetUrl,
   resolveAuditFilePath,
   sanitizeAuditText,
+  sanitizeRoutingPolicyForDisplay,
   verifyNotificationAuditChain
 } from "./companion-notify/audit.mjs";
+import { atomicWriteJson } from "./companion-store/records.mjs";
 
 export {
   EVENT_SEVERITIES,
+  MAX_WEBHOOK_RETRIES,
   SEVERITY_RANK,
   computePayloadDigest,
   evaluateSubscriptionRoute,
@@ -46,6 +50,7 @@ export {
   normalizeSeverity,
   queryNotificationAudit,
   redactTargetUrl,
+  sanitizeRoutingPolicyForDisplay,
   verifyNotificationAuditChain
 };
 
@@ -53,6 +58,7 @@ const TELEGRAM_MAX = 4000; // hard Bot API limit 4096; keep headroom
 const NTFY_MAX = 3800; // server default limit ~4096 total
 const DESKTOP_MAX = 500;
 const MAX_IN_MEMORY_AUDIT = 1000;
+const MAX_RETRY_DELAY_MS = 30_000;
 const BLOCKED_METADATA_HOSTS = new Set(["metadata", "metadata.google.internal", "metadata.goog"]);
 
 function parseIpv4Octets(ip) {
@@ -60,14 +66,36 @@ function parseIpv4Octets(ip) {
   return ip.split(".").map(Number);
 }
 
-function extractMappedIpv4Octets(ipv6) {
-  if (!ipv6.startsWith("::ffff:")) return null;
-  const tail = ipv6.slice("::ffff:".length);
-  if (net.isIPv4(tail)) return parseIpv4Octets(tail);
-  const match = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
-  if (!match) return null;
-  const hi = Number.parseInt(match[1], 16);
-  const lo = Number.parseInt(match[2], 16);
+/** 将合法 IPv6 地址展开为 8 个 16-bit 整数组成的数组（支持压缩 :: 及尾部 IPv4 混写）。 */
+function expandIpv6Hextets(rawIp) {
+  if (!net.isIPv6(rawIp)) return null;
+  let ip = rawIp.toLowerCase();
+  const lastColon = ip.lastIndexOf(":");
+  if (lastColon !== -1 && ip.slice(lastColon + 1).includes(".")) {
+    const v4 = parseIpv4Octets(ip.slice(lastColon + 1));
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    ip = `${ip.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = ip.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const groups = [...left, ...Array(missing).fill("0"), ...right];
+  if (groups.length !== 8) return null;
+  const out = [];
+  for (const g of groups) {
+    const num = Number.parseInt(g, 16);
+    if (!Number.isFinite(num) || num < 0 || num > 0xffff) return null;
+    out.push(num);
+  }
+  return out;
+}
+
+function hextetsToIpv4Octets(hi, lo) {
   return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
 }
 
@@ -103,6 +131,9 @@ export function validateOutboundNotifyUrl(rawUrl, { allowLoopback = false } = {}
   if (!host) {
     return { ok: false, error: "notification URL hostname is empty" };
   }
+  if (host.includes("%")) {
+    return { ok: false, error: `notification URL blocked (IPv6 zone identifier not allowed: ${host})` };
+  }
   if (BLOCKED_METADATA_HOSTS.has(host)) {
     return { ok: false, error: `notification URL blocked (metadata host: ${host})` };
   }
@@ -119,23 +150,61 @@ export function validateOutboundNotifyUrl(rawUrl, { allowLoopback = false } = {}
     return { ok: true, url: parsed.toString() };
   }
   if (net.isIPv6(host)) {
-    if (host === "::1") {
+    const h = expandIpv6Hextets(host);
+    if (!h) {
+      return { ok: false, error: `notification URL blocked (invalid IPv6 address: ${host})` };
+    }
+    const allZeroPrefix6 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0;
+    const allZeroPrefix5 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+    // :: (unspecified)
+    if (allZeroPrefix6 && h[6] === 0 && h[7] === 0) {
+      return { ok: false, error: "notification URL blocked (unspecified IPv6 address)" };
+    }
+    // ::1 (loopback)
+    if (allZeroPrefix6 && h[6] === 0 && h[7] === 1) {
       return allowLoopback
         ? { ok: true, url: parsed.toString() }
         : { ok: false, error: "notification URL blocked (IPv6 loopback)" };
     }
-    if (host === "::" || /^(?:0+:){7}0+$/.test(host)) {
-      return { ok: false, error: "notification URL blocked (unspecified IPv6 address)" };
-    }
-    const mapped = extractMappedIpv4Octets(host);
-    if (mapped) {
-      if (isBlockedIpv4Octets(mapped, { allowLoopback })) {
+    // ::ffff:0:0/96 (IPv4-mapped)
+    if (allZeroPrefix5 && h[5] === 0xffff) {
+      if (isBlockedIpv4Octets(hextetsToIpv4Octets(h[6], h[7]), { allowLoopback })) {
         return { ok: false, error: `notification URL blocked (restricted IPv4-mapped IPv6 address: ${host})` };
       }
       return { ok: true, url: parsed.toString() };
     }
-    // fc00::/7 (ULA) and fe80::/10 (link-local) and ff00::/8 (multicast)
-    if (/^(?:fc|fd|fe[89ab]|ff)/i.test(host)) {
+    // ::ffff:0:0:0/96 (IPv4-translated)
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) {
+      if (isBlockedIpv4Octets(hextetsToIpv4Octets(h[6], h[7]), { allowLoopback })) {
+        return { ok: false, error: `notification URL blocked (restricted IPv4-translated IPv6 address: ${host})` };
+      }
+      return { ok: true, url: parsed.toString() };
+    }
+    // ::/96 (deprecated IPv4-compatible IPv6, e.g. ::7f00:1 / ::169.254.169.254)
+    if (allZeroPrefix6) {
+      if (isBlockedIpv4Octets(hextetsToIpv4Octets(h[6], h[7]), { allowLoopback })) {
+        return { ok: false, error: `notification URL blocked (restricted IPv4-compatible IPv6 address: ${host})` };
+      }
+      return { ok: true, url: parsed.toString() };
+    }
+    // NAT64: 64:ff9b::/96 and 64:ff9b:1::/48
+    if (h[0] === 0x0064 && h[1] === 0xff9b && (h[2] === 0 || h[2] === 1)) {
+      if (h[2] === 1 || isBlockedIpv4Octets(hextetsToIpv4Octets(h[6], h[7]), { allowLoopback })) {
+        return { ok: false, error: `notification URL blocked (NAT64 restricted IPv6 address: ${host})` };
+      }
+    }
+    // 6to4: 2002::/16 (embeds IPv4 in h[1], h[2])
+    if (h[0] === 0x2002) {
+      if (isBlockedIpv4Octets(hextetsToIpv4Octets(h[1], h[2]), { allowLoopback })) {
+        return { ok: false, error: `notification URL blocked (6to4 restricted IPv6 address: ${host})` };
+      }
+    }
+    // Teredo: 2001:0000::/32
+    if (h[0] === 0x2001 && h[1] === 0x0000) {
+      return { ok: false, error: `notification URL blocked (Teredo IPv6 address: ${host})` };
+    }
+    // fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast)
+    if ((h[0] & 0xfe00) === 0xfc00 || (h[0] & 0xffc0) === 0xfe80 || (h[0] & 0xff00) === 0xff00) {
       return { ok: false, error: `notification URL blocked (restricted IPv6 address: ${host})` };
     }
   }
@@ -254,14 +323,18 @@ export function createNotifier({
   let activePolicy = normalizeRoutingPolicy(activeRoutingInput, env);
 
   const defaultMaxRetries = (() => {
-    if (maxRetries !== null && maxRetries !== undefined) return Math.max(0, Math.floor(Number(maxRetries) || 0));
-    if (env.COMPANION_WEBHOOK_RETRIES !== undefined) return Math.max(0, Math.floor(Number(env.COMPANION_WEBHOOK_RETRIES) || 0));
+    if (maxRetries !== null && maxRetries !== undefined) {
+      return Math.min(MAX_WEBHOOK_RETRIES, Math.max(0, Math.floor(Number(maxRetries) || 0)));
+    }
+    if (env.COMPANION_WEBHOOK_RETRIES !== undefined) {
+      return Math.min(MAX_WEBHOOK_RETRIES, Math.max(0, Math.floor(Number(env.COMPANION_WEBHOOK_RETRIES) || 0)));
+    }
     return 2;
   })();
 
   const defaultRetryBaseMs = (() => {
-    if (retryBaseMs !== null && retryBaseMs !== undefined) return Math.max(0, Number(retryBaseMs) || 0);
-    if (env.COMPANION_WEBHOOK_RETRY_MS !== undefined) return Math.max(0, Number(env.COMPANION_WEBHOOK_RETRY_MS) || 0);
+    if (retryBaseMs !== null && retryBaseMs !== undefined) return Math.min(MAX_RETRY_DELAY_MS, Math.max(0, Number(retryBaseMs) || 0));
+    if (env.COMPANION_WEBHOOK_RETRY_MS !== undefined) return Math.min(MAX_RETRY_DELAY_MS, Math.max(0, Number(env.COMPANION_WEBHOOK_RETRY_MS) || 0));
     return 15;
   })();
 
@@ -276,24 +349,28 @@ export function createNotifier({
   function recordAudit(fields) {
     const secrets = knownSecretValues();
     const safeTargetUrl = fields.targetUrl ? scrubKnownSecrets(redactTargetUrl(fields.targetUrl), secrets) : "";
-    const entry = createAuditEntry({
+    const buildEntry = (prevHash) => createAuditEntry({
       ...fields,
       targetUrl: safeTargetUrl,
       ...(fields.error ? { error: scrubKnownSecrets(fields.error, secrets) } : {}),
       timestamp: fields.timestamp ?? now(),
-      prevHash: lastAuditHash
+      prevHash
     });
+    let entry;
+    if (resolvedAuditFile) {
+      try {
+        entry = appendChainedNotificationAudit(resolvedAuditFile, buildEntry);
+      } catch (err) {
+        log(`companion: notification audit write failed: ${err?.message ?? err}`);
+        entry = buildEntry(lastAuditHash);
+      }
+    } else {
+      entry = buildEntry(lastAuditHash);
+    }
     lastAuditHash = entry.entryHash;
     memoryAudit.push(entry);
     if (memoryAudit.length > MAX_IN_MEMORY_AUDIT) {
       memoryAudit.splice(0, memoryAudit.length - MAX_IN_MEMORY_AUDIT);
-    }
-    if (resolvedAuditFile) {
-      try {
-        appendNotificationAudit(resolvedAuditFile, entry);
-      } catch (err) {
-        log(`companion: notification audit write failed: ${err?.message ?? err}`);
-      }
     }
     return entry;
   }
@@ -410,10 +487,14 @@ export function createNotifier({
     try {
       const res = await fetchImpl(endpoint, {
         method: "POST",
+        redirect: "manual",
         headers: { "content-type": "application/json" },
         body: payload
       });
       httpStatus = typeof res?.status === "number" ? res.status : null;
+      if (httpStatus !== null && httpStatus >= 300 && httpStatus < 400) {
+        throw new Error(`telegram redirect blocked (${httpStatus})`);
+      }
       if (!res?.ok) throw new Error(`telegram responded ${res?.status}`);
       recordAudit({
         channel: "telegram",
@@ -504,22 +585,25 @@ export function createNotifier({
       ...(meta.event.budget ? { budget: meta.event.budget } : {})
     };
     const payload = JSON.stringify(bodyObj);
-    const headers = {
-      ...(target.headers ?? {}),
-      "content-type": "application/json"
-    };
+    const headers = {};
+    for (const [k, v] of Object.entries(target.headers ?? {})) {
+      const lower = k.toLowerCase();
+      if (lower === "content-type" || lower === "x-companion-signature-256") continue;
+      headers[k] = v;
+    }
+    headers["content-type"] = "application/json";
     if (target.secret) {
       const sig = createHmac("sha256", target.secret).update(payload, "utf8").digest("hex");
       headers["x-companion-signature-256"] = `sha256=${sig}`;
     }
 
-    const retriesCap = target.maxRetries ?? defaultMaxRetries;
+    const retriesCap = Math.min(MAX_WEBHOOK_RETRIES, Math.max(0, target.maxRetries ?? defaultMaxRetries));
     let attempt = 0;
     let lastStatus = null;
     let lastErr = null;
     while (attempt <= retriesCap) {
       if (attempt > 0) {
-        await delayMs(defaultRetryBaseMs * Math.pow(2, attempt - 1));
+        await delayMs(Math.min(MAX_RETRY_DELAY_MS, defaultRetryBaseMs * Math.pow(2, attempt - 1)));
       }
       try {
         const res = await fetchImpl(urlCheck.url, {
@@ -798,8 +882,7 @@ export function createNotifier({
     activeRoutingInput = nextRouting && typeof nextRouting === "object" ? nextRouting : {};
     activePolicy = normalizeRoutingPolicy(activeRoutingInput, env);
     if (persist && store?.rootDir) {
-      fs.mkdirSync(store.rootDir, { recursive: true });
-      fs.writeFileSync(path.join(store.rootDir, "notify-routing.json"), JSON.stringify(activeRoutingInput, null, 2), "utf8");
+      atomicWriteJson(path.join(store.rootDir, "notify-routing.json"), activeRoutingInput, { mode: 0o600 });
     }
     return activePolicy;
   };

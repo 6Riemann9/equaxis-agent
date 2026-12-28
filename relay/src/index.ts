@@ -66,6 +66,20 @@ type StoredOfflineRow = {
   queued_at: string;
 };
 
+function stableCanonicalJson(value: unknown): string {
+  const sortVal = (v: unknown): unknown => {
+    if (v === null || typeof v !== "object") return v;
+    if (Array.isArray(v)) return v.map(sortVal);
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+      const child = (v as Record<string, unknown>)[k];
+      if (child !== undefined) out[k] = sortVal(child);
+    }
+    return out;
+  };
+  return JSON.stringify(sortVal(value));
+}
+
 /** 使用 Web Crypto API 为高危审批动作生成防伪造 HMAC-SHA256 签名（支持可选 responseValue） */
 async function signApprovalWebCrypto(
   secret: string,
@@ -942,7 +956,12 @@ export class FleetRelayDO extends DurableObject<Env> {
           typeof frame.requestClientId === "string" && frame.requestClientId.trim()
             ? frame.requestClientId.trim()
             : "";
+        const targetDeviceId =
+          typeof frame.requestDeviceId === "string" && frame.requestDeviceId.trim()
+            ? frame.requestDeviceId.trim()
+            : "";
         if (targetClientId) this.sendToClient(targetClientId, out);
+        else if (targetDeviceId) this.sendToDeviceWithRole(targetDeviceId, "role:client", out);
         else this.broadcastClients(out);
         return;
       }
@@ -954,7 +973,12 @@ export class FleetRelayDO extends DurableObject<Env> {
           typeof frame.requestClientId === "string" && frame.requestClientId.trim()
             ? frame.requestClientId.trim()
             : "";
+        const targetDeviceId =
+          typeof frame.requestDeviceId === "string" && frame.requestDeviceId.trim()
+            ? frame.requestDeviceId.trim()
+            : "";
         if (targetClientId) this.sendToClient(targetClientId, out);
+        else if (targetDeviceId) this.sendToDeviceWithRole(targetDeviceId, "role:client", out);
         else this.broadcastClients(out);
       }
       return;
@@ -1040,24 +1064,36 @@ export class FleetRelayDO extends DurableObject<Env> {
           return;
         }
         const existingQueueRow = this.ctx.storage.sql
-          .exec<{ id: string; node_id: string }>(
-            "SELECT id, node_id FROM offline_queue WHERE id = ?",
+          .exec<{ id: string; node_id: string; action: string; payload_json: string }>(
+            "SELECT id, node_id, action, payload_json FROM offline_queue WHERE id = ?",
             cmdId
           )
           .toArray()[0];
-        if (existingQueueRow && existingQueueRow.node_id !== nodeId) {
-          ws.send(
-            JSON.stringify({
-              type: "cmd_result",
-              nodeId,
-              cmdId,
-              action,
-              ...(requestClientId ? { requestClientId } : {}),
-              ok: false,
-              error: "cmd_id_conflict"
-            })
-          );
-          return;
+        if (existingQueueRow) {
+          let payloadConflict = existingQueueRow.node_id !== nodeId || existingQueueRow.action !== action;
+          if (!payloadConflict) {
+            try {
+              const prevPayload = JSON.parse(existingQueueRow.payload_json || "{}");
+              payloadConflict = stableCanonicalJson(prevPayload) !== stableCanonicalJson(payload);
+            } catch {
+              // catch-ok: 旧载荷无法解析时按冲突保守拒收
+              payloadConflict = true;
+            }
+          }
+          if (payloadConflict) {
+            ws.send(
+              JSON.stringify({
+                type: "cmd_result",
+                nodeId,
+                cmdId,
+                action,
+                ...(requestClientId ? { requestClientId } : {}),
+                ok: false,
+                error: "cmd_id_conflict"
+              })
+            );
+            return;
+          }
         }
         if (!existingQueueRow) {
           const totalCount =

@@ -358,9 +358,9 @@ test("auditDesktopBypassDrift: 精确检出 directOnly 退役阻断项、hubOnly
   );
 });
 
-test("checkReleaseReadiness: 真实当前仓库全量实测（版本对齐、如实检出跨端色板漂移、CLI --json 与 --strict 行为）", () => {
+test("checkReleaseReadiness: 真实当前仓库全量实测（版本对齐、跨端色板零漂移、CLI --json 与 --strict 行为）", () => {
   const defaultReport = checkReleaseReadiness({ repoRoot: REPO_ROOT });
-  assert.equal(defaultReport.ok, true, "默认开发态不应被历史跨端色板或公开渠道滞后误阻断");
+  assert.equal(defaultReport.ok, true, "默认开发态应无阻断项");
   assert.equal(defaultReport.versionAlignment.ok, true);
   assert.equal(defaultReport.versionAlignment.aligned, true);
   assert.equal(defaultReport.versionAlignment.expectedVersion, "1.5.0");
@@ -369,21 +369,22 @@ test("checkReleaseReadiness: 真实当前仓库全量实测（版本对齐、如
   assert.equal(defaultReport.versionAlignment.sources.nativeCargo.version, "1.5.0");
   assert.equal(defaultReport.versionAlignment.sources.changelogTop.version, "1.5.0");
 
-  // 实证当前仓库真实存在的 globals.css (PR #259 OKLCH) vs pwa-styles.mjs 色板漂移
-  assert.equal(defaultReport.themeSync.ok, false);
+  // 实证当前仓库 globals.css (OKLCH) 与 pwa-styles.mjs 跨端三主题强调色已零漂移对齐
+  assert.equal(defaultReport.themeSync.ok, true);
   assert.deepEqual(defaultReport.themeSync.desktopAccents, {
     obsidian: "#7BD1BE",
     celadon: "#286383",
     atelier: "#9D4219"
   });
   assert.deepEqual(defaultReport.themeSync.pwaAccents, {
-    obsidian: "#7DCFB6",
-    celadon: "#2E6485",
-    atelier: "#A8411D"
+    obsidian: "#7BD1BE",
+    celadon: "#286383",
+    atelier: "#9D4219"
   });
-  assert.equal(defaultReport.themeSync.drifts.length, 3);
-  assert.ok(
-    defaultReport.warnings.filter((w) => w.code === "THEME_ACCENT_DRIFT").length === 3
+  assert.equal(defaultReport.themeSync.drifts.length, 0);
+  assert.equal(
+    defaultReport.warnings.filter((w) => w.code === "THEME_ACCENT_DRIFT").length,
+    0
   );
 
   // 分发白名单卫生与 README 公开渠道版本滞后清单
@@ -395,15 +396,12 @@ test("checkReleaseReadiness: 真实当前仓库全量实测（版本对齐、如
   assert.equal(defaultReport.distributionHygiene.publicChannels.hasPublicChannelLag, true);
   assert.ok(defaultReport.releaseChecklist.length >= 2);
 
-  // 严格模式下，真实跨端主题色漂移必须硬阻断
+  // 严格模式下，三主题色板对齐后零阻断通过（漂移阻断能力由下方合成夹具用例守门）
   const strictReport = checkReleaseReadiness({ repoRoot: REPO_ROOT, strict: true });
-  assert.equal(strictReport.ok, false);
-  assert.equal(
-    strictReport.blockers.filter((b) => b.code === "THEME_ACCENT_DRIFT").length,
-    3
-  );
+  assert.equal(strictReport.ok, true);
+  assert.deepEqual(strictReport.blockers, []);
 
-  // 实跑 CLI（走 #sandbox/spawn-managed）验证默认 --json 退出 0 与 --strict 退出 1
+  // 实跑 CLI（走 #sandbox/spawn-managed）验证默认 --json 与 --strict 均零阻断退出 0
   const cliDefault = spawnSyncManaged(
     process.execPath,
     [path.join(REPO_ROOT, "scripts", "check-release-readiness.mjs"), "--json"],
@@ -413,17 +411,17 @@ test("checkReleaseReadiness: 真实当前仓库全量实测（版本对齐、如
   const parsedDefault = JSON.parse(cliDefault.stdout);
   assert.equal(parsedDefault.ok, true);
   assert.equal(parsedDefault.versionAlignment.expectedVersion, "1.5.0");
-  assert.equal(parsedDefault.themeSync.ok, false);
+  assert.equal(parsedDefault.themeSync.ok, true);
 
   const cliStrict = spawnSyncManaged(
     process.execPath,
     [path.join(REPO_ROOT, "scripts", "check-release-readiness.mjs"), "--strict", "--json"],
     { cwd: REPO_ROOT, encoding: "utf8" }
   );
-  assert.equal(cliStrict.status, 1);
+  assert.equal(cliStrict.status, 0, cliStrict.stderr);
   const parsedStrict = JSON.parse(cliStrict.stdout);
-  assert.equal(parsedStrict.ok, false);
-  assert.equal(parsedStrict.blockers.length, 3);
+  assert.equal(parsedStrict.ok, true);
+  assert.deepEqual(parsedStrict.blockers, []);
 });
 
 test("checkReleaseReadiness: 临时对齐夹具通过严格模式，版本/主题色/分发漂移夹具必检出失败", (t) => {
@@ -554,5 +552,6 @@ test("check-release-readiness 辅助解析边界：参数解析、规则匹配�
   const ver = checkVersionAlignment(REPO_ROOT);
   assert.equal(ver.aligned, true);
   const theme = checkThemeBaselineSync(REPO_ROOT);
-  assert.equal(theme.drifts.length, 3);
+  assert.equal(theme.ok, true);
+  assert.equal(theme.drifts.length, 0);
 });

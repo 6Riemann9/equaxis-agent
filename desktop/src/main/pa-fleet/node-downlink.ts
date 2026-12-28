@@ -391,7 +391,7 @@ async function handleNodeGetModels(
 async function handleNodeDispatchTask(
   ctx: NodeDownlinkContext,
   payload: Record<string, unknown>,
-  meta?: { cmdId?: string; requestClientId?: string }
+  meta?: { cmdId?: string; requestClientId?: string; requestDeviceId?: string }
 ): Promise<{
   sessionId: string;
   sessionFile: string;
@@ -438,6 +438,14 @@ async function handleNodeDispatchTask(
     typeof meta?.requestClientId === "string" && meta.requestClientId.trim()
       ? meta.requestClientId.trim()
       : undefined;
+  const requestDeviceId =
+    typeof meta?.requestDeviceId === "string" && meta.requestDeviceId.trim()
+      ? meta.requestDeviceId.trim()
+      : undefined;
+  const routingTarget = {
+    ...(requestClientId ? { requestClientId } : {}),
+    ...(requestDeviceId ? { requestDeviceId } : {})
+  };
   const protocolMod = await ctx.loadProtocolModule();
   const payloadHash = protocolMod.computeDispatchPayloadHash
     ? protocolMod.computeDispatchPayloadHash("dispatch_task", {
@@ -487,7 +495,7 @@ async function handleNodeDispatchTask(
       cmdId,
       nodeId: ctx.activeNodeId,
       stage: "received",
-      ...(requestClientId ? { requestClientId } : {}),
+      ...routingTarget,
       timestamp: new Date().toISOString()
     });
   }
@@ -560,7 +568,7 @@ async function handleNodeDispatchTask(
             cmdId,
             nodeId: ctx.activeNodeId,
             stage: "preparing_runtime",
-            ...(requestClientId ? { requestClientId } : {}),
+            ...routingTarget,
             timestamp: new Date().toISOString()
           });
         }
@@ -593,7 +601,7 @@ async function handleNodeDispatchTask(
         turnId,
         ...(sessionFile ? { sessionFile } : {}),
         cwd: targetCwd,
-        ...(requestClientId ? { requestClientId } : {})
+        ...routingTarget
       });
     }
 
@@ -903,6 +911,9 @@ export async function executeNodeDownlinkCommand(
       ? (frame.payload as Record<string, unknown>)
       : {};
   const hasRequestClientId = frame.requestClientId !== undefined;
+  const hasRequestDeviceId =
+    typeof frame.requestDeviceId === "string" && frame.requestDeviceId.trim().length > 0;
+  const requestDeviceId = hasRequestDeviceId ? String(frame.requestDeviceId).trim() : undefined;
 
   const reply = (ok: boolean, data?: unknown, error?: unknown) => {
     ctx.sendNodeFrame({
@@ -911,6 +922,7 @@ export async function executeNodeDownlinkCommand(
       cmdId,
       action,
       ...(hasRequestClientId ? { requestClientId: frame.requestClientId } : {}),
+      ...(requestDeviceId ? { requestDeviceId } : {}),
       ok,
       ...(data !== undefined ? { data } : {}),
       ...(error !== undefined
@@ -986,7 +998,8 @@ export async function executeNodeDownlinkCommand(
         true,
         await handleNodeDispatchTask(ctx, payload, {
           cmdId,
-          ...(hasRequestClientId ? { requestClientId: String(frame.requestClientId) } : {})
+          ...(hasRequestClientId ? { requestClientId: String(frame.requestClientId) } : {}),
+          ...(requestDeviceId ? { requestDeviceId } : {})
         })
       );
       return;

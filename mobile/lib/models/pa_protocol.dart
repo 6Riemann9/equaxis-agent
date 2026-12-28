@@ -23,6 +23,17 @@ String normalizePermissionMode(String? raw) {
   return kValidPermissionModes.contains(clean) ? clean : 'default';
 }
 
+/// 规范化跨平台工作区路径比较键（统一正斜杠、去除末尾多余斜杠、大小写不敏感匹配 Windows 路径）
+String normalizeWorkspacePathKey(String raw) {
+  var s = raw.trim().replaceAll('\\', '/');
+  if (s.isEmpty) return '';
+  while (s.length > 1 && s.endsWith('/')) {
+    if (s.length == 3 && s[1] == ':') break;
+    s = s.substring(0, s.length - 1);
+  }
+  return s.toLowerCase();
+}
+
 String _str(dynamic v, [String fallback = '']) => v == null ? fallback : v.toString();
 
 String _strictStr(dynamic v, [String fallback = '']) => v is String ? v : fallback;
@@ -149,6 +160,7 @@ class PaApprovalItem {
     required this.risk,
     required this.summary,
     this.nodeId = '',
+    this.cwd = '',
     this.reason = '',
     this.interactionKind = '',
     this.options = const [],
@@ -162,6 +174,7 @@ class PaApprovalItem {
   final String risk;
   final String summary;
   final String nodeId;
+  final String cwd;
   final String reason;
   final String interactionKind;
   final List<String> options;
@@ -181,6 +194,7 @@ class PaApprovalItem {
         risk: _str(json['risk'], 'medium'),
         summary: _str(json['summary']),
         nodeId: _str(json['nodeId'], fallbackNodeId),
+        cwd: _str(json['cwd']),
         reason: _str(json['reason']),
         interactionKind: _str(json['interactionKind']),
         options: _list(json['options']).map((e) => _str(e)).toList(),
@@ -225,7 +239,8 @@ class PaNodeInfo {
     final projects = <PaNodeProject>[];
     for (final e in _list(json['projects'])) {
       final proj = PaNodeProject.fromJson(_map(e));
-      if (proj.path.isEmpty || !seenPaths.add(proj.path)) continue;
+      final normKey = normalizeWorkspacePathKey(proj.path);
+      if (normKey.isEmpty || !seenPaths.add(normKey)) continue;
       projects.add(proj);
     }
     return PaNodeInfo(

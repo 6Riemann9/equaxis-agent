@@ -21,6 +21,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { assertValidTaskId } from "./companion-store/records.mjs";
 
 /** Directories that are never part of a teammate's deliverable. */
 const IGNORED_DIRS = new Set([".git", "node_modules", ".next", "__pycache__", ".venv", "dist", "build"]);
@@ -66,7 +67,18 @@ export function snapshotWorkspace(workspaceDir, { maxFiles = SNAPSHOT_LIMITS.max
       const relPath = path.relative(root, absolute).split(path.sep).join("/");
       try {
         const stat = fs.lstatSync(absolute);
-        const record = { size: stat.size, mtimeMs: Math.floor(stat.mtimeMs), symlink: entry.isSymbolicLink() };
+        let mtimeNs = null;
+        try {
+          mtimeNs = String(fs.lstatSync(absolute, { bigint: true }).mtimeNs);
+        } catch {
+          // catch-ok: fallback to millisecond mtime when bigint lstat is unavailable
+        }
+        const record = {
+          size: stat.size,
+          mtimeMs: Math.floor(stat.mtimeMs),
+          ...(mtimeNs ? { mtimeNs } : {}),
+          symlink: entry.isSymbolicLink()
+        };
         // Size+mtime alone misses a same-length edit written inside the same
         // millisecond, which a fast script can do. Small text files are already
         // read for the baseline, so hashing them costs little and makes the
@@ -106,7 +118,7 @@ function copyBaseline(root, beforeDir, snapshot) {
 }
 
 export function artifactDir(rootDir, taskId) {
-  return path.join(rootDir, "artifacts", String(taskId).replace(/[^A-Za-z0-9-]/g, ""));
+  return path.join(rootDir, "artifacts", assertValidTaskId(taskId));
 }
 
 /**
@@ -148,7 +160,11 @@ export function captureResult(rootDir, taskId, workspaceDir) {
       continue;
     }
     const contentChanged = previous.hash && info.hash ? previous.hash !== info.hash : false;
-    if (previous.size !== info.size || previous.mtimeMs !== info.mtimeMs || contentChanged) {
+    const symlinkChanged = Boolean(previous.symlink) !== Boolean(info.symlink);
+    const mtimeChanged = previous.mtimeNs && info.mtimeNs
+      ? previous.mtimeNs !== info.mtimeNs
+      : previous.mtimeMs !== info.mtimeMs;
+    if (previous.size !== info.size || mtimeChanged || contentChanged || symlinkChanged) {
       const previousInBaseline = fs.existsSync(path.join(beforeDir, relPath));
       modified.push({
         path: relPath,
@@ -219,11 +235,19 @@ function isSafeRelPath(relPath) {
   return !segments.some((seg) => !seg || seg === "." || seg === "..");
 }
 
+function realpathNative(targetPath) {
+  if (typeof fs.realpathSync.native === "function") {
+    return fs.realpathSync.native(targetPath);
+  }
+  return fs.realpathSync(targetPath);
+}
+
 /**
  * 校验并解析位于 baseDir 内的受控路径：
  * 拦截 UNC 路径、盘符越权、.. 穿越、悬空或逃逸符号链接，并在 Windows 下对盘符与路径做大小写不敏感比对。
+ * 当 rejectSymlinkComponents=true 时，额外拒绝路径中任何已存在的中间目录符号链接/联接，防回滚写穿同工作区其他目录。
  */
-function resolveContainedPath(baseDir, relPath, { mustExist = false } = {}) {
+function resolveContainedPath(baseDir, relPath, { mustExist = false, rejectSymlinkComponents = false } = {}) {
   if (!baseDir || typeof baseDir !== "string" || isUncPath(baseDir)) return null;
   if (!isSafeRelPath(relPath)) return null;
   const root = path.resolve(baseDir);
@@ -233,11 +257,26 @@ function resolveContainedPath(baseDir, relPath, { mustExist = false } = {}) {
 
   let realRoot;
   try {
-    realRoot = fs.realpathSync(root);
+    realRoot = realpathNative(root);
   } catch {
     return mustExist ? null : absolute;
   }
   if (isUncPath(realRoot)) return null;
+
+  if (rejectSymlinkComponents) {
+    const segs = relPath.split(/[\\/]+/).filter(Boolean);
+    let cursor = root;
+    for (let i = 0; i < segs.length - 1; i += 1) {
+      cursor = path.join(cursor, segs[i]);
+      try {
+        const st = fs.lstatSync(cursor);
+        if (st.isSymbolicLink()) return null;
+      } catch (err) {
+        if (err?.code === "ENOENT") break;
+        return null;
+      }
+    }
+  }
 
   let lstat = null;
   try {
@@ -247,9 +286,13 @@ function resolveContainedPath(baseDir, relPath, { mustExist = false } = {}) {
   }
 
   if (lstat) {
+    if (rejectSymlinkComponents && lstat.isSymbolicLink()) {
+      // 叶节点符号链接允许交由调用方仅 unlink 链接本身（不解引用其目标），只要其父目录已被严格校验
+      return absolute;
+    }
     let realTarget;
     try {
-      realTarget = fs.realpathSync(absolute);
+      realTarget = realpathNative(absolute);
     } catch {
       // 悬空符号链接可能指向工作区外目标，直接拒绝
       return null;
@@ -264,7 +307,7 @@ function resolveContainedPath(baseDir, relPath, { mustExist = false } = {}) {
   let ancestor = path.dirname(absolute);
   while (ancestor && isWithinRoot(root, ancestor)) {
     try {
-      const realAncestor = fs.realpathSync(ancestor);
+      const realAncestor = realpathNative(ancestor);
       if (isUncPath(realAncestor) || !isWithinRoot(realRoot, realAncestor)) return null;
       return absolute;
     } catch (error) {
@@ -422,7 +465,9 @@ export function toUnifiedPatch({ relPath, beforeText, afterText, context = 3, gi
         kept.push(line);
         continue;
       }
-      if (line.startsWith("+") || line.startsWith("-") || line.startsWith(" ")) kept.push(line);
+      if (line.startsWith("+") || line.startsWith("-") || line.startsWith(" ") || line.startsWith("\\ ")) {
+        kept.push(line);
+      }
     }
     if (!kept.some((line) => line.startsWith("@@"))) return "";
     return `${kept.join("\n").replace(/\n+$/, "")}\n`;
@@ -588,29 +633,52 @@ export function revertTask({ rootDir, taskId, workspace, tasks = [], force = fal
   const removed = [];
   const skipped = [];
 
+  const restoreFileSafely = (from, to) => {
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    try {
+      const existing = fs.lstatSync(to);
+      if (existing.isSymbolicLink()) {
+        // 严禁跟随叶节点符号链接覆写目标文件：先摘除符号链接再写回真实文件
+        fs.unlinkSync(to);
+      }
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+    fs.copyFileSync(from, to);
+  };
+
   for (const entry of manifest.modified ?? []) {
     const from = resolveContainedPath(baseline, entry.path, { mustExist: true });
-    const to = resolveContainedPath(root, entry.path);
+    const to = resolveContainedPath(root, entry.path, { rejectSymlinkComponents: true });
     if (!from || !to) {
       skipped.push({ path: entry.path, reason: "baseline copy not available or unsafe path" });
       continue;
     }
     try {
-      fs.mkdirSync(path.dirname(to), { recursive: true });
-      fs.copyFileSync(from, to);
+      restoreFileSafely(from, to);
       restored.push(entry.path);
     } catch (error) {
       skipped.push({ path: entry.path, reason: String(error?.message ?? error) });
     }
   }
   for (const entry of manifest.added ?? []) {
-    const to = resolveContainedPath(root, entry.path);
+    const to = resolveContainedPath(root, entry.path, { rejectSymlinkComponents: true });
     if (!to) {
       skipped.push({ path: entry.path, reason: "unsafe path" });
       continue;
     }
     try {
-      fs.rmSync(to, { force: true });
+      let isSymlink = false;
+      try {
+        isSymlink = fs.lstatSync(to).isSymbolicLink();
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+      if (isSymlink) {
+        fs.unlinkSync(to);
+      } else {
+        fs.rmSync(to, { force: true });
+      }
       removed.push(entry.path);
     } catch (error) {
       skipped.push({ path: entry.path, reason: String(error?.message ?? error) });
@@ -618,14 +686,13 @@ export function revertTask({ rootDir, taskId, workspace, tasks = [], force = fal
   }
   for (const entry of manifest.deleted ?? []) {
     const from = resolveContainedPath(baseline, entry.path, { mustExist: true });
-    const to = resolveContainedPath(root, entry.path);
+    const to = resolveContainedPath(root, entry.path, { rejectSymlinkComponents: true });
     if (!from || !to) {
       skipped.push({ path: entry.path, reason: "deleted file was not captured as text" });
       continue;
     }
     try {
-      fs.mkdirSync(path.dirname(to), { recursive: true });
-      fs.copyFileSync(from, to);
+      restoreFileSafely(from, to);
       restored.push(entry.path);
     } catch (error) {
       skipped.push({ path: entry.path, reason: String(error?.message ?? error) });

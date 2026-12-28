@@ -308,6 +308,49 @@ void main() {
       expect(frames.length, 2);
     });
 
+    test('M2: 真实环回 WS 握手 502/401 失败时 error 必须脱敏零泄露 token，且 401 触发 revoked 停止无效重连 (PA-01)', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      var statusCodeToReturn = 502;
+      var hits = 0;
+      final sub = server.listen((req) async {
+        hits += 1;
+        req.response.statusCode = statusCodeToReturn;
+        req.response.write('rejected');
+        await req.response.close();
+      });
+      addTearDown(() async {
+        await sub.cancel();
+        await server.close(force: true);
+      });
+
+      final secretToken = 'eqdv_SUPER_SECRET_TOKEN_987654321';
+      final transport = DefaultPaTransportClient();
+      addTearDown(transport.dispose);
+
+      // 1) 502 握手失败 -> error 必须脱敏，不得包含明文 token
+      await transport.connect(relayUrl: 'http://127.0.0.1:${server.port}', token: secretToken);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(transport.currentStatus.phase, PaConnectionPhase.closed);
+      expect(transport.currentStatus.revoked, isFalse);
+      final err502 = transport.currentStatus.error ?? '';
+      expect(err502, isNotEmpty);
+      expect(err502, isNot(contains(secretToken)), reason: '传输错误不得泄露明文 deviceToken');
+      expect(err502, isNot(contains('token=eqdv_')), reason: '传输错误不得泄露 query token');
+
+      // 2) 401 Unauthorized -> 识别为吊销/凭据失效，不再安排退避重试且 error 脱敏
+      statusCodeToReturn = 401;
+      await transport.reconnectNow();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(transport.currentStatus.phase, PaConnectionPhase.closed);
+      expect(transport.currentStatus.revoked, isTrue, reason: 'HTTP 401 必须触发 revoked 停止无效重试');
+      expect(transport.currentStatus.nextRetryDelayMs, isNull);
+      expect(transport.currentStatus.error ?? '', isNot(contains(secretToken)));
+      final hitsAfter401 = hits;
+      await transport.reconnectNow();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(hits, hitsAfter401, reason: '401 吊销后 reconnectNow 不得继续重连');
+    });
+
     test('wsConnectTimeout 与 httpTimeout 防止弱网黑洞握手与配对 HTTP 请求永久挂死', () async {
       final created = <_ControlledWebSocketChannel>[];
       final transport = DefaultPaTransportClient(

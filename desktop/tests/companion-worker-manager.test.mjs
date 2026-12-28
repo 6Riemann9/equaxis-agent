@@ -491,3 +491,157 @@ test("CompanionTeamCard SSR 与轮询助手函数渲染所有 Worker 与任务�
   assert.ok(externalHtml.includes("PID 9988"));
   assert.equal(externalHtml.includes("停止 Worker"), false);
 });
+
+test("CompanionWorkerManager 在停止超时强制升级清理并在并发 ensureStarted + dispose 竞态下零泄漏", async () => {
+  const { workerMgrMod } = await loadModules();
+  const { CompanionWorkerManager } = workerMgrMod;
+
+  const workspaceDir = makeTempWorkspace("equaxis-cwm-race-");
+  const companionDir = path.join(workspaceDir, ".pi", "companion");
+  const cStore = CompanionStore.open(companionDir);
+  cStore.createTeammate({ name: "doc-writer", persona: "Docs", workspace: "." });
+
+  // 1) Graceful killTreeImpl calls child.kill("SIGTERM") (setting child.killed=true),
+  //    but child traps/ignores SIGTERM (exitCode=null, signalCode=null) -> must STILL escalate to SIGKILL!
+  const killSignals = [];
+  let gracefulCalls = 0;
+  const stubbornChild = new EventEmitter();
+  stubbornChild.pid = 61001;
+  stubbornChild.exitCode = null;
+  stubbornChild.signalCode = null;
+  stubbornChild.killed = false;
+  stubbornChild.stdout = new PassThrough();
+  stubbornChild.stderr = new PassThrough();
+  stubbornChild.kill = (sig) => {
+    const signal = sig ?? "SIGTERM";
+    killSignals.push(signal);
+    stubbornChild.killed = true;
+    if (signal === "SIGKILL") {
+      stubbornChild.signalCode = "SIGKILL";
+      queueMicrotask(() => stubbornChild.emit("exit", null, "SIGKILL"));
+    }
+    return true;
+  };
+
+  const mgr1 = new CompanionWorkerManager({
+    repoRoot,
+    stopTimeoutMs: 60,
+    spawnImpl: () => stubbornChild,
+    killTreeImpl: async (child) => {
+      gracefulCalls += 1;
+      // Simulates Node's child.kill("SIGTERM") setting child.killed = true while process ignores SIGTERM
+      child.kill("SIGTERM");
+    }
+  });
+  await mgr1.ensureStarted(workspaceDir);
+  const afterStop = await mgr1.stop(workspaceDir);
+  assert.equal(gracefulCalls, 1);
+  assert.ok(killSignals.includes("SIGTERM"));
+  assert.ok(
+    killSignals.includes("SIGKILL"),
+    `must escalate to SIGKILL even when child.killed is already true after SIGTERM (signals=${JSON.stringify(killSignals)})`
+  );
+  assert.equal(afterStop.running, false);
+
+  // 1b) Real OS child process that ignores graceful stop -> forceTerminateWorkerTree kills the live OS PID
+  const realScript = path.join(workspaceDir, "stubborn-worker.mjs");
+  fs.writeFileSync(realScript, "setTimeout(() => {}, 60000);\n", "utf8");
+  const mgrReal = new CompanionWorkerManager({
+    repoRoot,
+    scriptPath: realScript,
+    stopTimeoutMs: 60,
+    killTreeImpl: async () => {
+      // Simulate graceful stop failing to terminate the OS worker
+    }
+  });
+  const realStarted = await mgrReal.ensureStarted(workspaceDir);
+  assert.equal(realStarted.running, true);
+  assert.ok(realStarted.pid > 0);
+  try {
+    const realStopped = await mgrReal.stop(workspaceDir);
+    assert.equal(realStopped.running, false);
+    assert.equal(workerMgrMod.defaultIsPidAlive(realStarted.pid), false, "real stubborn OS worker PID must be dead after stop()");
+  } finally {
+    try {
+      process.kill(realStarted.pid, "SIGKILL");
+    } catch {
+      // catch-ok: cleanup if force-kill failed pre-fix
+    }
+  }
+
+  // 2) Concurrent ensureStarted() + dispose() must still stop and reap the spawned worker
+  const killed = [];
+  const mgr2 = new CompanionWorkerManager({
+    repoRoot,
+    spawnImpl: () => createFakeChild(61002),
+    killTreeImpl: async (child) => {
+      killed.push(child.pid);
+      child.exitCode = 0;
+      child.emit("exit", 0, "SIGTERM");
+    }
+  });
+  const startPromise = mgr2.ensureStarted(workspaceDir);
+  // Trigger dispose while ensureStarted is still inside STARTUP_SETTLE_MS
+  await new Promise((r) => setTimeout(r, 10));
+  await mgr2.dispose();
+  await Promise.allSettled([startPromise]);
+  assert.deepEqual(killed, [61002], "dispose() racing with in-flight ensureStarted() must stop the spawned worker");
+  assert.equal(mgr2.getStatus(workspaceDir).running, false);
+});
+
+test("CompanionWorkerManager 覆盖宿主 EQUAXIS_AGENT_DIR 与 EQUAXIS_HOME 以严格隔离 piAgentHomeDir", async () => {
+  const { workerMgrMod } = await loadModules();
+  const { CompanionWorkerManager } = workerMgrMod;
+
+  const workspaceDir = makeTempWorkspace("equaxis-cwm-env-ws-");
+  const isolatedHome = makeTempWorkspace("equaxis-cwm-env-home-");
+  const companionDir = path.join(workspaceDir, ".pi", "companion");
+  const cStore = CompanionStore.open(companionDir);
+  cStore.createTeammate({ name: "doc-writer", persona: "Docs", workspace: "." });
+
+  const prevAgentDir = process.env.EQUAXIS_AGENT_DIR;
+  const prevPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevEqHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_AGENT_DIR = path.join(os.tmpdir(), "host-poison-agent-dir");
+  process.env.PI_CODING_AGENT_DIR = path.join(os.tmpdir(), "host-poison-pi-dir");
+  process.env.EQUAXIS_HOME = path.join(os.tmpdir(), "host-poison-home");
+
+  const capturedEnvs = [];
+  const mgr = new CompanionWorkerManager({
+    repoRoot,
+    piAgentHomeDir: isolatedHome,
+    spawnImpl: (_cmd, _args, opts) => {
+      capturedEnvs.push(opts.env);
+      return createFakeChild(61009);
+    },
+    killTreeImpl: async (child) => {
+      child.exitCode = 0;
+      child.emit("exit", 0, "SIGTERM");
+    }
+  });
+
+  try {
+    await mgr.ensureStarted(workspaceDir);
+    assert.equal(capturedEnvs.length, 1);
+    const expectedAgentDir = path.join(path.resolve(isolatedHome), ".equaxis", "agent");
+    assert.equal(capturedEnvs[0].PI_CODING_AGENT_DIR, expectedAgentDir);
+    assert.equal(
+      capturedEnvs[0].EQUAXIS_AGENT_DIR,
+      expectedAgentDir,
+      "EQUAXIS_AGENT_DIR must override host env when piAgentHomeDir is configured"
+    );
+    assert.equal(
+      capturedEnvs[0].EQUAXIS_HOME,
+      path.resolve(isolatedHome),
+      "EQUAXIS_HOME must override host env when piAgentHomeDir is configured"
+    );
+  } finally {
+    await mgr.dispose();
+    if (prevAgentDir === undefined) delete process.env.EQUAXIS_AGENT_DIR;
+    else process.env.EQUAXIS_AGENT_DIR = prevAgentDir;
+    if (prevPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevPiAgentDir;
+    if (prevEqHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqHome;
+  }
+});

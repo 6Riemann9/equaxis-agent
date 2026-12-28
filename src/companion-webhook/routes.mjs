@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { listApprovalHistory, listPendingApprovals, readApprovalDecision, writeApprovalDecision } from "../approval-queue.mjs";
 import { artifactDiff, buildTaskPatch, readManifest, resolveArtifactFile, revertTask } from "../companion-artifacts.mjs";
-import { EVENT_SEVERITIES, normalizeSeverity } from "../companion-notify.mjs";
+import { EVENT_SEVERITIES, normalizeSeverity, sanitizeRoutingPolicyForDisplay } from "../companion-notify.mjs";
 import { MIN_ROUTINE_INTERVAL_MS } from "../companion-store.mjs";
 import { readStreamState } from "../companion-stream.mjs";
 import { parseDurationMs } from "../duration.mjs";
@@ -309,10 +309,35 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
     }
     const known = listPendingApprovals(projectRoot, traceDir).some((entry) => entry.requestId === requestId);
     if (!known) return sendJson(res, 404, { error: "unknown or expired approval request" });
-    writeApprovalDecision(projectRoot, traceDir, requestId, decision, {
-      clientDecisionId,
-      note: typeof payload?.note === "string" ? payload.note : undefined
-    });
+    try {
+      writeApprovalDecision(projectRoot, traceDir, requestId, decision, {
+        exclusive: true,
+        clientDecisionId,
+        note: typeof payload?.note === "string" ? payload.note : undefined
+      });
+    } catch (err) {
+      if (err?.code === "EEXIST") {
+        const raced = readApprovalDecision(projectRoot, traceDir, requestId);
+        if (raced && clientDecisionId && raced.clientDecisionId === clientDecisionId) {
+          return sendJson(res, 200, {
+            decided: true,
+            idempotent: true,
+            requestId,
+            decision: raced.decision,
+            clientDecisionId
+          });
+        }
+        return sendJson(res, 409, {
+          error: "approval already decided by another client",
+          conflict: true,
+          requestId,
+          decision: raced?.decision ?? null,
+          existingDecision: raced?.decision ?? null,
+          decidedAt: raced?.decidedAt ?? null
+        });
+      }
+      throw err;
+    }
     log?.(`companion webhook: ${decision} decision for ${requestId}`);
     sseHub.pollGlobalEvents();
     return sendJson(res, 200, {
@@ -426,14 +451,29 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
     } catch {
       return sendJson(res, 404, { error: "artifact is gone" });
     }
+    if (!stat.isFile()) {
+      return sendJson(res, 404, { error: "artifact is not a regular file" });
+    }
     if (stat.size > 4 * 1024 * 1024) {
       return sendJson(res, 413, { error: `artifact is too large to download here (${stat.size} bytes)` });
     }
     const body = fs.readFileSync(absolute);
+    const rawBase = path.basename(String(relPath ?? "")).replace(/[\r\n\0/\\]/g, "").trim();
+    const ext = path.extname(rawBase).replace(/[^\x20-\x7E]/g, "").replace(/["\\;]/g, "");
+    const stem = ext && rawBase.endsWith(ext) ? rawBase.slice(0, -ext.length) : rawBase;
+    const asciiStem = stem.replace(/[^\x20-\x7E]/g, "_").replace(/["\\;]/g, "_").trim();
+    const safeStem = /[A-Za-z0-9]/.test(asciiStem) ? asciiStem : "artifact";
+    const safeExt = ext && ext.length > 1 && /^[.][A-Za-z0-9_-]+$/.test(ext) ? ext : "";
+    const asciiFallback = `${safeStem}${safeExt}` || "artifact";
+    const utf8SafeName = Buffer.from(rawBase || asciiFallback, "utf8").toString("utf8");
+    const rfc5987Name = encodeURIComponent(utf8SafeName).replace(
+      /[!'()*]/g,
+      (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+    );
     res.writeHead(200, {
       "content-type": "application/octet-stream",
       "content-length": body.length,
-      "content-disposition": `attachment; filename="${path.basename(relPath).replace(/["\\]/g, "_")}"`,
+      "content-disposition": `attachment; filename="${asciiFallback}"; filename*=UTF-8''${rfc5987Name}`,
       "x-content-type-options": "nosniff"
     });
     return res.end(body);
@@ -470,8 +510,9 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
   if (req.method === "GET" && url.pathname === "/notifications/routing") {
     const denied = requireAdmin();
     if (denied) return denied;
+    const rawRouting = ctx.getRouting ? ctx.getRouting() : null;
     return sendJson(res, 200, {
-      routing: ctx.getRouting ? ctx.getRouting() : null,
+      routing: rawRouting ? sanitizeRoutingPolicyForDisplay(rawRouting) : null,
       severities: EVENT_SEVERITIES
     });
   }
@@ -487,7 +528,10 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
       return sendJson(res, 400, { error: "request body must be JSON" });
     }
     const routing = ctx.setRouting ? ctx.setRouting(payload, { persist: true }) : null;
-    return sendJson(res, 200, { ok: true, routing });
+    return sendJson(res, 200, {
+      ok: true,
+      routing: routing ? sanitizeRoutingPolicyForDisplay(routing) : null
+    });
   }
 
   if (req.method === "POST" && url.pathname === "/notifications/dispatch") {
@@ -597,6 +641,21 @@ export async function handleAuthenticatedRoute(req, res, url, auth, ctx) {
       return sendJson(res, 202, { queued: true, taskId: task.id, teammate: taskMatch[1] });
     } catch (error) {
       log?.(`companion webhook: failed to enqueue task (${error instanceof Error ? error.message : "error"})`);
+      return sendJson(res, 404, { error: "unknown teammate" });
+    }
+  }
+
+  const resetMatch = req.method === "POST" && url.pathname.match(/^\/reset\/([a-z0-9][a-z0-9_-]*)$/);
+  if (resetMatch) {
+    const denied = requireAdmin();
+    if (denied) return denied;
+    try {
+      const previousSessionId = store.resetTeammateSession(resetMatch[1]);
+      log?.(`companion webhook: reset conversation for @${resetMatch[1]}`);
+      sseHub.pollGlobalEvents();
+      return sendJson(res, 200, { reset: true, teammate: resetMatch[1], previousSessionId });
+    } catch (error) {
+      log?.(`companion webhook: failed to reset teammate (${error instanceof Error ? error.message : "error"})`);
       return sendJson(res, 404, { error: "unknown teammate" });
     }
   }

@@ -49,15 +49,15 @@ function renderEquaxisMarkSvg({ id = "", size = 22 } = {}) {
  * 生成与 Equaxis Desktop 品牌一致的 Web Manifest（零外链，内嵌 5 路径 EquaxisMark 图标）。
  */
 export function buildPaManifestJson() {
-  const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='#191B20'/><path d='${EQUAXIS_MARK_PATHS[0].d}' fill='#ECE9E2'/><path d='${EQUAXIS_MARK_PATHS[1].d}' fill='#9EA8BB'/><path d='${EQUAXIS_MARK_PATHS[2].d}' fill='#707C92'/><path d='${EQUAXIS_MARK_PATHS[3].d}' fill='#5CD6A8'/><path d='${EQUAXIS_MARK_PATHS[4].d}' fill='#5CD6A8'/></svg>`;
+  const svg = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='#181C1C'/><path d='${EQUAXIS_MARK_PATHS[0].d}' fill='#E3E7E7'/><path d='${EQUAXIS_MARK_PATHS[1].d}' fill='#9CA5A6'/><path d='${EQUAXIS_MARK_PATHS[2].d}' fill='#737D7E'/><path d='${EQUAXIS_MARK_PATHS[3].d}' fill='#7BD1BE'/><path d='${EQUAXIS_MARK_PATHS[4].d}' fill='#7BD1BE'/></svg>`;
   return JSON.stringify(
     {
       name: "Equaxis PA",
       short_name: "Equaxis",
       start_url: "/",
       display: "standalone",
-      background_color: "#191B20",
-      theme_color: "#15181D",
+      background_color: "#181C1C",
+      theme_color: "#151818",
       icons: [
         {
           src: `data:image/svg+xml,${encodeURIComponent(svg)}`,
@@ -288,5 +288,5 @@ ${icoKey}
 <div id="toast" class="tst hidden" role="status" aria-live="polite"></div>
 </div>`.replace(/\n/g, "");
 
-  return `<!doctype html><html lang="zh-CN" data-theme="obsidian"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" /><meta name="theme-color" content="#15181D" /><meta name="apple-mobile-web-app-capable" content="yes" /><link rel="manifest" href="/manifest.webmanifest" /><title>Equaxis PA</title>${headAssets}</head><body>${body}${scriptBlock}</body></html>`;
+  return `<!doctype html><html lang="zh-CN" data-theme="obsidian"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" /><meta name="theme-color" content="#151818" /><meta name="apple-mobile-web-app-capable" content="yes" /><link rel="manifest" href="/manifest.webmanifest" /><title>Equaxis PA</title>${headAssets}</head><body>${body}${scriptBlock}</body></html>`;
 }

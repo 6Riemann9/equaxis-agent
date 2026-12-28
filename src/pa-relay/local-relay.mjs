@@ -17,6 +17,7 @@ import {
 import {
   DEFAULT_APPROVAL_TTL_MS,
   PA_RELAY_CAPABILITIES,
+  computeDispatchPayloadHash,
   generateRelayToken,
   normalizeNodeHello,
   normalizeNodeSnapshot,
@@ -179,6 +180,7 @@ export async function startLocalPaRelay({
   let pairingStore;
   const persist = () => {
     if (!stateFile) return true;
+    const tmp = `${stateFile}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
     try {
       fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
       const data = {
@@ -186,11 +188,33 @@ export async function startLocalPaRelay({
         offlineQueue: offlineQueue.slice(0, 100),
         devices: pairingStore ? pairingStore.exportDevices() : initialDevices
       };
-      const tmp = `${stateFile}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-      fs.renameSync(tmp, stateFile);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          fs.renameSync(tmp, stateFile);
+          return true;
+        } catch (renameErr) {
+          const code = /** @type {{ code?: string } | null} */ (renameErr)?.code;
+          if (process.platform === "win32" && (code === "EPERM" || code === "EBUSY") && attempt < 2) {
+            try {
+              if (fs.statSync(stateFile).isDirectory()) throw renameErr;
+            } catch (statErr) {
+              if (statErr === renameErr) throw renameErr;
+              // catch-ok: stateFile 不存在或不可 stat 时继续重试原子替换
+            }
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1));
+            continue;
+          }
+          throw renameErr;
+        }
+      }
       return true;
     } catch (err) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // catch-ok: 清理持久化临时文件失败不影响外层错误上报
+      }
       console.error(
         "[pa-relay] Failed to persist relay state:",
         stateFile,
@@ -198,6 +222,28 @@ export async function startLocalPaRelay({
       );
       return false;
     }
+  };
+
+  const closeRevokedDeviceSockets = (deviceId) => {
+    const devSet = deviceSockets.get(deviceId);
+    if (devSet) {
+      for (const targetWs of [...devSet]) {
+        try {
+          targetWs.close(1008, "Device revoked");
+        } catch {
+          // catch-ok: 已断开连接关闭时忽略异常
+        }
+      }
+    }
+    const nWs = nodeSockets.get(deviceId);
+    if (nWs) {
+      try {
+        nWs.close(1008, "Device revoked");
+      } catch {
+        // catch-ok: 节点已断开时忽略异常
+      }
+    }
+    broadcastFleet();
   };
 
   pairingStore = createLocalPairingStore({
@@ -480,29 +526,12 @@ export async function startLocalPaRelay({
       if (!requireManager()) return true;
       const res = pairingStore.revokeDevice({ deviceId: frame.deviceId });
       if (res.ok) {
+        // 即使落盘失败也必须先立刻踢断吊销设备的活跃 WebSocket，杜绝已吊销连接继续存活
+        closeRevokedDeviceSockets(res.deviceId);
         if (!persist()) {
           replyCtl(false, undefined, "persist_failed");
           return true;
         }
-        const devSet = deviceSockets.get(res.deviceId);
-        if (devSet) {
-          for (const targetWs of [...devSet]) {
-            try {
-              targetWs.close(1008, "Device revoked");
-            } catch {
-              // catch-ok: 已断开连接关闭时忽略异常
-            }
-          }
-        }
-        const nWs = nodeSockets.get(res.deviceId);
-        if (nWs) {
-          try {
-            nWs.close(1008, "Device revoked");
-          } catch {
-            // catch-ok: 节点已断开时忽略异常
-          }
-        }
-        broadcastFleet();
       }
       replyCtl(res.ok, res.ok ? res : undefined, res.error);
       return true;
@@ -589,7 +618,12 @@ export async function startLocalPaRelay({
         typeof frame.requestClientId === "string" && frame.requestClientId.trim()
           ? frame.requestClientId.trim()
           : "";
+      const targetDeviceId =
+        typeof frame.requestDeviceId === "string" && frame.requestDeviceId.trim()
+          ? frame.requestDeviceId.trim()
+          : "";
       if (targetClientId) sendToClient(targetClientId, out);
+      else if (targetDeviceId) sendToDeviceWithRole(targetDeviceId, "client", out);
       else broadcastToClients(out);
       return;
     }
@@ -601,7 +635,12 @@ export async function startLocalPaRelay({
         typeof frame.requestClientId === "string" && frame.requestClientId.trim()
           ? frame.requestClientId.trim()
           : "";
+      const targetDeviceId =
+        typeof frame.requestDeviceId === "string" && frame.requestDeviceId.trim()
+          ? frame.requestDeviceId.trim()
+          : "";
       if (targetClientId) sendToClient(targetClientId, out);
+      else if (targetDeviceId) sendToDeviceWithRole(targetDeviceId, "client", out);
       else broadcastToClients(out);
     }
   };
@@ -667,7 +706,25 @@ export async function startLocalPaRelay({
         return;
       }
       const existing = offlineQueue.find((x) => x.id === cmdId && x.nodeId === nodeId);
-      if (!existing) {
+      if (existing) {
+        if (
+          computeDispatchPayloadHash(existing.action, existing.payload) !==
+          computeDispatchPayloadHash(action, payload)
+        ) {
+          clientWs?.send(
+            JSON.stringify({
+              type: "cmd_result",
+              nodeId,
+              cmdId,
+              action,
+              ...(requestClientId ? { requestClientId } : {}),
+              ok: false,
+              error: "cmd_id_conflict"
+            })
+          );
+          return;
+        }
+      } else {
         const nodeCount = offlineQueue.filter((x) => x.nodeId === nodeId).length;
         if (
           offlineQueue.length >= MAX_OFFLINE_QUEUE_GLOBAL ||
@@ -1069,29 +1126,12 @@ export async function startLocalPaRelay({
             sendJson(res, revoked.statusCode || 404, revoked);
             return;
           }
+          // 无论落盘成功与否，优先踢断已吊销设备的全部活跃连接
+          closeRevokedDeviceSockets(revoked.deviceId);
           if (!persist()) {
             sendJson(res, 500, { ok: false, error: "persist_failed" });
             return;
           }
-          const devSet = deviceSockets.get(revoked.deviceId);
-          if (devSet) {
-            for (const targetWs of [...devSet]) {
-              try {
-                targetWs.close(1008, "Device revoked");
-              } catch {
-                // catch-ok: 已关闭连接忽略
-              }
-            }
-          }
-          const nWs = nodeSockets.get(revoked.deviceId);
-          if (nWs) {
-            try {
-              nWs.close(1008, "Device revoked");
-            } catch {
-              // catch-ok: 已关闭连接忽略
-            }
-          }
-          broadcastFleet();
           sendJson(res, 200, revoked);
         } catch (err) {
           sendJsonError(res, err);
