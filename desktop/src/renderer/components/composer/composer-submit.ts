@@ -1,4 +1,10 @@
-import type { InlineReviewComment, MidTurnSendMode, PermissionMode } from "@shared/protocol";
+import {
+  isExplicitTextOnlyModel,
+  type InlineReviewComment,
+  type MidTurnSendMode,
+  type ModelDescriptor,
+  type PermissionMode
+} from "@shared/protocol";
 import type { ComposerAttachment } from "../../lib/composer-attachments";
 import { extractPromptImages, formatAttachmentPromptPrefix, toChatMessageAttachments } from "../../lib/composer-attachments";
 import {
@@ -31,6 +37,7 @@ export interface ComposerSubmitDeps extends Partial<{ isZh: boolean }> {
   activeMessagesCount: number;
   composerDraft: string;
   attachments: ComposerAttachment[];
+  activeModel?: Pick<ModelDescriptor, "provider" | "id" | "input"> | null;
   reviewCommentsCount: number;
   reviewComments?: InlineReviewComment[];
   setComposerDraft: (value: string) => void;
@@ -277,6 +284,7 @@ export async function submitComposerFromBox(params: {
       activeMessagesCount: snap.liveMessagesCount,
       composerDraft: snap.readLiveDraft(),
       attachments: snap.readLiveAtts(),
+      activeModel: snap.liveActiveModelDescriptor,
       reviewCommentsCount: liveComments.length,
       reviewComments: liveComments,
       ...bound,
@@ -314,6 +322,8 @@ export function resolveComposerLiveSubmit(
     | "messagesBySession"
     | "reviewComments"
     | "reviewCommentsBySession"
+    | "models"
+    | "activeModel"
   >,
   opts: {
     sessionIdProp?: string;
@@ -342,6 +352,11 @@ export function resolveComposerLiveSubmit(
   const liveMessagesCount =
     (liveSessionId ? liveState.messagesBySession[liveSessionId]?.length : undefined) ??
     opts.fallbackMessagesCount;
+  const liveActiveModelDescriptor = liveState.activeModel
+    ? liveState.models.find(
+        (m) => m.provider === liveState.activeModel!.provider && m.id === liveState.activeModel!.id
+      ) ?? liveState.activeModel
+    : null;
   return {
     liveState,
     liveSessionId,
@@ -350,6 +365,7 @@ export function resolveComposerLiveSubmit(
     isQueueEligible,
     liveTargetArg,
     liveMessagesCount,
+    liveActiveModelDescriptor,
     readLiveDraft,
     readLiveAtts
   };
@@ -513,6 +529,16 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
     const basePromptPrefix = formatAttachmentPromptPrefix(nonInlineAttachments);
     const promptPrefix = [commandPromptPrefix, basePromptPrefix].filter(Boolean).join("\n\n");
     const sendFallback = t("ccs.composer.sendFailed");
+
+    // 显式纯文本模型在入队或乐观清空前直接阻断图片发送，保留草稿与图片附件并给出明确告警
+    if (promptImages.length > 0 && isExplicitTextOnlyModel(deps.activeModel?.input)) {
+      const modelLabel =
+        deps.activeModel?.provider && deps.activeModel?.id
+          ? `${deps.activeModel.provider}/${deps.activeModel.id}`
+          : deps.activeModel?.id || deps.activeModel?.provider || t("ccs.composer.defaultModel");
+      deps.setSubmitError(t("ccs.composer.imageUnsupportedModel", { model: modelLabel }));
+      return false;
+    }
 
     if (
       deps.isRunning &&

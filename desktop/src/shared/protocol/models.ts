@@ -6,6 +6,8 @@ import type { ThinkingLevel } from "../thinking-levels.js";
 
 export type { ThinkingLevel };
 
+export type ModelInputModality = "text" | "image";
+
 export interface ModelDescriptor {
   provider: string;
   id: string;
@@ -13,9 +15,34 @@ export interface ModelDescriptor {
   contextWindow?: number;
   reasoning?: boolean;
   thinkingLevels?: ThinkingLevel[];
+  input?: ModelInputModality[];
   api?: string;
   baseUrl?: string;
   isRelay?: boolean;
+}
+
+/** 规范化模型显式声明的输入模态列表（仅保留 `"text" | "image"`；未知或空配置返回 `undefined` 以免误伤旧配置）。 */
+export function normalizeModelInputModalities(raw: unknown): ModelInputModality[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: ModelInputModality[] = [];
+  for (const item of raw) {
+    if ((item === "text" || item === "image") && !out.includes(item)) {
+      out.push(item);
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/** 仅当模型显式声明支持模态且不含 `"image"` 时判定为纯文本模型（未声明模态时返回 `false`）。 */
+export function isExplicitTextOnlyModel(input: unknown): boolean {
+  const modalities = normalizeModelInputModalities(input);
+  return Boolean(modalities && modalities.length > 0 && !modalities.includes("image"));
+}
+
+/** 构造纯文本模型拒绝图片附件的统一能力边界说明。 */
+export function formatUnsupportedImageModelError(provider?: string | null, modelId?: string | null): string {
+  const label = provider && modelId ? `${provider}/${modelId}` : modelId || provider || "current model";
+  return `Model "${label}" is text-only (input: ["text"]) and does not support image attachments. Remove the image(s) or switch to a vision-capable model.`;
 }
 
 export interface SlashCommandItem {

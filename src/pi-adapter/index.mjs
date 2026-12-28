@@ -117,10 +117,14 @@ export function loadPiAiBuiltinCatalog(startDir = ADAPTER_DIR) {
             value.thinkingLevelMap && typeof value.thinkingLevelMap === "object" && !Array.isArray(value.thinkingLevelMap)
               ? value.thinkingLevelMap
               : undefined;
+          const input = Array.isArray(value.input)
+            ? [...new Set(value.input.filter((item) => item === "text" || item === "image"))]
+            : [];
           models.set(value.id, {
             name: typeof value.name === "string" ? value.name : null,
             ...(typeof value.reasoning === "boolean" ? { reasoning: value.reasoning } : {}),
             ...(tlm ? { thinkingLevelMap: tlm } : {}),
+            ...(input.length > 0 ? { input } : {}),
             ...(api ? { api } : {})
           });
         }

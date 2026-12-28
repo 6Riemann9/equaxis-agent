@@ -8,6 +8,7 @@ export const enCcsComposer = {
   "ccs.composer.compactFailed": "Failed to compact context; /compact draft preserved.",
   "ccs.composer.btwBusy": "Side Chat is still replying to the previous question. Your /btw draft has been preserved.",
   "ccs.composer.sendFailed": "Failed to send prompt. Your draft and attachments have been preserved.",
+  "ccs.composer.imageUnsupportedModel": "Model {model} is text-only and does not support image attachments. Remove the image(s) or switch to a vision-capable model.",
   "ccs.composer.dismissNotice": "Dismiss notice",
   "ccs.composer.dismissError": "Dismiss error",
   "ccs.composer.dismissAttachError": "Dismiss attachment error",

@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { ModelDescriptor, SlashCommandItem } from "../../shared/protocol.js";
+import {
+  normalizeModelInputModalities,
+  type ModelDescriptor,
+  type SlashCommandItem
+} from "../../shared/protocol.js";
 import { readModelEndpoints } from "../model-endpoints.js";
 import { isSameFsPath } from "../../shared/path-utils.js";
 import { resolveSupportedThinkingLevels } from "../../shared/thinking-levels.js";
@@ -27,19 +31,23 @@ export async function modelsListOperation(
   const homeDir = resolveEquaxisUserHomeDir(ctx.piAgentHomeDir);
   const addModel = (m: ModelDescriptor) => {
     const key = `${m.provider}::${m.id}`;
+    const nextInput = normalizeModelInputModalities(m.input);
+    const { input: _rawInput, ...rest } = m;
     const prev = merged.get(key);
     if (!prev) {
-      merged.set(key, m);
+      merged.set(key, nextInput ? { ...rest, input: nextInput } : rest);
       return;
     }
+    const mergedInput = nextInput ?? prev.input;
     merged.set(key, {
       ...prev,
-      ...m,
+      ...rest,
       name: m.name || prev.name,
       contextWindow: m.contextWindow ?? prev.contextWindow,
       reasoning: m.reasoning ?? prev.reasoning,
       thinkingLevels: m.thinkingLevels ?? prev.thinkingLevels,
-      api: m.api ?? prev.api
+      api: m.api ?? prev.api,
+      ...(mergedInput ? { input: mergedInput } : {})
     });
   };
 
@@ -77,6 +85,7 @@ export async function modelsListOperation(
               name?: string | null;
               reasoning?: boolean;
               thinkingLevelMap?: Record<string, string | null>;
+              input?: Array<"text" | "image">;
               api?: string;
             }
           >
@@ -86,12 +95,14 @@ export async function modelsListOperation(
       for (const [provider, models] of catalog.entries()) {
         for (const [id, info] of models.entries()) {
           const hasCap = typeof info?.reasoning === "boolean" || Boolean(info?.thinkingLevelMap);
+          const input = normalizeModelInputModalities(info?.input);
           addModel({
             provider,
             id,
             name: info?.name || id,
             ...(typeof info?.reasoning === "boolean" ? { reasoning: info.reasoning } : {}),
             ...(hasCap ? { thinkingLevels: resolveSupportedThinkingLevels(info) } : {}),
+            ...(input ? { input } : {}),
             ...(info?.api ? { api: info.api } : {})
           });
         }

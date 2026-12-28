@@ -2,14 +2,16 @@ import path from "node:path";
 import { redactSecretText } from "#protocol/secrets";
 import { resolveNetworkProfilePolicy } from "../../shared/network-profile.js";
 import { isSameFsPath } from "../../shared/path-utils.js";
-import type {
-  AgentStreamEvent,
-  ApprovalItem,
-  ExecutionEnv,
-  InlineReviewComment,
-  PermissionMode,
-  PromptImageAttachment,
-  SessionApprovalRuleItem
+import {
+  formatUnsupportedImageModelError,
+  isExplicitTextOnlyModel,
+  type AgentStreamEvent,
+  type ApprovalItem,
+  type ExecutionEnv,
+  type InlineReviewComment,
+  type PermissionMode,
+  type PromptImageAttachment,
+  type SessionApprovalRuleItem
 } from "../../shared/protocol.js";
 import type { AgentBackendKind } from "../agent-backend.js";
 import { isVaultEncryptedProvider } from "../credential-vault.js";
@@ -21,6 +23,7 @@ import { validatePermissionModeChange } from "../permission-modes.js";
 import { collectAllowedVaultProviders, readDefaultMainModel } from "../project-model-guard.js";
 import { resolvePiAgentDir } from "../settings/shared.js";
 import { assertOfflineModels } from "../model-endpoints.js";
+import { resolveModelInputModalities } from "../model-config-service.js";
 import {
   buildRuntimeSnapshotForCwd,
   validateExecutionEnv,
@@ -155,7 +158,7 @@ export async function agentSendOperation(
     sshHost?: string;
     backendKind?: AgentBackendKind | string;
   }
-): Promise<{ accepted: boolean; disposition?: string }> {
+): Promise<{ accepted: boolean; disposition?: string; error?: string }> {
   const abortEpochAtStart = ctx.sessionAbortEpochs?.get(params.sessionId) ?? 0;
   const isAbortedDuringPrepare = () =>
     (ctx.sessionAbortEpochs?.get(params.sessionId) ?? 0) !== abortEpochAtStart;
@@ -193,6 +196,7 @@ export async function agentSendOperation(
     piAgentHomeDir: ctx.piAgentHomeDir
   });
   const networkPolicy = resolveNetworkProfilePolicy(desktopSettings.system.networkProfile);
+  const rpcImages = sanitizePromptImages(params.images);
   if (!networkPolicy.allowCloudModels) {
     const target = params.model ?? prevSessionModel;
     const main = target ? null : readDefaultMainModel(params.cwd, ctx.piAgentHomeDir);
@@ -200,6 +204,30 @@ export async function agentSendOperation(
       provider: target?.provider ?? main?.provider ?? "",
       model: target?.modelId ?? main?.id ?? ""
     }], ctx.piAgentHomeDir);
+  }
+
+  // 在拉起 Pi 子进程或发起上游请求前 fail-closed 拦截向纯文本模型发送图片附件，避免静默剥离浪费 Token
+  if (rpcImages.length > 0) {
+    const target = params.model ?? prevSessionModel;
+    const main = target ? null : readDefaultMainModel(params.cwd, ctx.piAgentHomeDir);
+    let targetProvider = target?.provider ?? main?.provider ?? "";
+    let targetModelId = target?.modelId ?? main?.id ?? "";
+    if (!targetProvider || !targetModelId) {
+      const existingLabel = ctx.runtimes.get(params.sessionId)?.currentModelLabel;
+      const slashIdx = existingLabel ? existingLabel.indexOf("/") : -1;
+      if (slashIdx > 0) {
+        targetProvider = existingLabel!.slice(0, slashIdx);
+        targetModelId = existingLabel!.slice(slashIdx + 1);
+      }
+    }
+    const targetInput =
+      targetProvider && targetModelId
+        ? resolveModelInputModalities(targetProvider, targetModelId, ctx.piAgentHomeDir)
+        : undefined;
+    if (isExplicitTextOnlyModel(targetInput)) {
+      const msg = formatUnsupportedImageModelError(targetProvider, targetModelId);
+      return { accepted: false, error: msg, disposition: msg };
+    }
   }
 
   const modeCheck = await ctx.setPermissionMode({
@@ -468,7 +496,6 @@ export async function agentSendOperation(
         ? "followUp"
         : undefined
       : params.streamingBehavior ?? (runtime.isRunning || runtime.inFlightPrompts > 0 ? "steer" : undefined);
-    const rpcImages = sanitizePromptImages(params.images);
     activeRuntime.lastActiveAtMs = coordinatorCtx.nowMs();
     activeRuntime.inFlightPrompts += 1;
     inFlightIncremented = true;

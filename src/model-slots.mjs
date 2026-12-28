@@ -122,11 +122,15 @@ function providerModels(entry) {
         model?.thinkingLevelMap && typeof model.thinkingLevelMap === "object" && !Array.isArray(model.thinkingLevelMap)
           ? model.thinkingLevelMap
           : undefined;
+      const input = Array.isArray(model?.input)
+        ? [...new Set(model.input.filter((item) => item === "text" || item === "image"))]
+        : [];
       return {
         id: String(model?.id ?? ""),
         name: typeof model?.name === "string" ? model.name : null,
         ...(typeof model?.reasoning === "boolean" ? { reasoning: model.reasoning } : {}),
         ...(tlm ? { thinkingLevelMap: tlm } : {}),
+        ...(input.length > 0 ? { input } : {}),
         ...(api ? { api } : {})
       };
     })
