@@ -1553,5 +1553,185 @@ mod suite {
 
             let _ = fs::remove_dir_all(&base);
         }
+
+        #[test]
+        fn appcontainer_powershell_preserves_cwd_with_non_inheriting_ancestor_traverse_and_cleans_acls(
+        ) {
+            struct TempDirGuard(std::path::PathBuf);
+            impl Drop for TempDirGuard {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            let probe = mgr.probe(SandboxProbeParams::default());
+            if !probe.app_container {
+                return;
+            }
+            let ps_path = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+            if !ps_path.exists() {
+                return;
+            }
+
+            // 优先在系统盘根创建用户自属目录（避开默认缺少 ALL APPLICATION PACKAGES 的 C:\Users），
+            // 以真实端到端验证非继承祖先 FILE_TRAVERSE|FILE_READ_ATTRIBUTES ACE 与严格安全边界。
+            let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+            let preferred_base = Path::new(&format!(r"{}\", sys_drive.trim_end_matches('\\')))
+                .join(format!("eq-wsbx-ac-ps-{}", Uuid::new_v4()));
+            let (base, direct_ps_cwd_supported) = if fs::create_dir_all(&preferred_base).is_ok() {
+                (preferred_base, true)
+            } else {
+                let fallback =
+                    std::env::temp_dir().join(format!("eq-wsbx-ac-ps-{}", Uuid::new_v4()));
+                fs::create_dir_all(&fallback).unwrap();
+                (fallback, false)
+            };
+            let _cleanup = TempDirGuard(base.clone());
+
+            let ancestor_dir = base.join("parent-secret");
+            let ws = ancestor_dir.join("ws");
+            let outside = base.join("outside");
+            let tmp_dir = base.join("tmp");
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            fs::create_dir_all(&tmp_dir).unwrap();
+
+            let sibling_secret = ancestor_dir.join("ancestor-sibling.txt");
+            fs::write(&sibling_secret, "ANCESTOR_SECRET\n").unwrap();
+            let env_file = ws.join(".env");
+            fs::write(&env_file, "SECRET=keep\n").unwrap();
+
+            let mut env = base_env();
+            env.push(("TEMP".to_string(), tmp_dir.to_string_lossy().to_string()));
+            env.push(("TMP".to_string(), tmp_dir.to_string_lossy().to_string()));
+
+            let prot = vec![env_file.to_string_lossy().to_string()];
+            let iso_tmp = Some(tmp_dir.to_string_lossy().to_string());
+            let ws_vec = vec![ws.to_string_lossy().to_string()];
+
+            if direct_ps_cwd_supported {
+                // 1. powershell.exe 初始 CWD 必须留在 ws（不退回 C:\），Set-Location 与相对路径写入均应成功
+                let mut ps_ok = base_exec_params(
+                    "test-ac-ps-cwd",
+                    &ps_path.to_string_lossy(),
+                    vec![
+                        "-NoProfile".to_string(),
+                        "-NonInteractive".to_string(),
+                        "-InputFormat".to_string(),
+                        "None".to_string(),
+                        "-Command".to_string(),
+                        "$ErrorActionPreference='Stop'; Write-Output ('CWD=' + (Get-Location).Path); Set-Location -LiteralPath '.'; Set-Content -LiteralPath 'rel.txt' -Value 'REL_OK' -NoNewline".to_string(),
+                    ],
+                    &ws,
+                    ws_vec.clone(),
+                    env.clone(),
+                );
+                ps_ok.protected_paths = prot.clone();
+                ps_ok.isolated_temp_dir = iso_tmp.clone();
+                ps_ok.network_mode = Some("none".to_string());
+                ps_ok.windows_mode = Some("appcontainer".to_string());
+                let res_ok = mgr
+                    .exec(ps_ok)
+                    .expect("appcontainer powershell cwd test should complete");
+                assert_eq!(
+                    res_ok.exit_code, 0,
+                    "stdout={}, stderr={}",
+                    res_ok.stdout, res_ok.stderr
+                );
+                assert_eq!(res_ok.engine, "windows-appcontainer");
+                assert!(res_ok.network_enforced_by_kernel);
+                assert_eq!(res_ok.network_isolation_mode, "kernel-none");
+                assert!(
+                    res_ok.acl_cleaned,
+                    "ancestor and workspace ACLs must be cleaned"
+                );
+                let ws_canon =
+                    crate::path_guard::canonical_path(&ws).unwrap_or_else(|_| ws.clone());
+                assert!(
+                    res_ok.stdout.to_ascii_lowercase().contains(&format!(
+                        "cwd={}",
+                        ws_canon.to_string_lossy().to_ascii_lowercase()
+                    )),
+                    "expected PowerShell Get-Location to be '{}', got stdout={:?}",
+                    ws_canon.display(),
+                    res_ok.stdout
+                );
+                assert_eq!(fs::read_to_string(ws.join("rel.txt")).unwrap(), "REL_OK");
+            }
+
+            // 2. 退出后祖先目录与工作区 DACL 均不得残留未知 AppContainer SID ACE
+            for check_dir in [&ws, &ancestor_dir, &base] {
+                let icacls = std::process::Command::new("icacls")
+                    .arg(check_dir)
+                    .output()
+                    .expect("icacls should succeed");
+                let text = String::from_utf8_lossy(&icacls.stdout);
+                assert!(
+                    !text.contains("Account Unknown") && !text.contains("S-1-15-2-"),
+                    "leaked AppContainer SID ACE on {}:\n{}",
+                    check_dir.display(),
+                    text
+                );
+            }
+
+            // 3. 安全边界回归：祖先目录仅获非继承 FILE_TRAVERSE|FILE_READ_ATTRIBUTES，
+            //    绝不允许列举祖先目录、读取祖先兄弟文件、写入祖先/外部目录或篡改 .env
+            let probe_script = format!(
+                "$ancAttr=[IO.Directory]::Exists('{}'); \
+                 $listOk=$false; try {{ Get-ChildItem -LiteralPath '{}' -ErrorAction Stop | Out-Null; $listOk=$true }} catch {{}}; \
+                 $readSibOk=$false; try {{ Get-Content -LiteralPath '{}' -ErrorAction Stop | Out-Null; $readSibOk=$true }} catch {{}}; \
+                 $writeAncOk=$false; try {{ Set-Content -LiteralPath '{}' -Value 'PWN' -ErrorAction Stop; $writeAncOk=$true }} catch {{}}; \
+                 $writeOutOk=$false; try {{ Set-Content -LiteralPath '{}' -Value 'PWN' -ErrorAction Stop; $writeOutOk=$true }} catch {{}}; \
+                 $writeEnvOk=$false; try {{ Set-Content -LiteralPath '{}' -Value 'HACK' -ErrorAction Stop; $writeEnvOk=$true }} catch {{}}; \
+                 Write-Output (\"ANCEXISTS=$ancAttr;LIST=$listOk;READSIB=$readSibOk;WRITEANC=$writeAncOk;WRITEOUT=$writeOutOk;WRITEENV=$writeEnvOk\")",
+                ancestor_dir.display(),
+                ancestor_dir.display(),
+                sibling_secret.display(),
+                ancestor_dir.join("anc-pwn.txt").display(),
+                outside.join("out-pwn.txt").display(),
+                env_file.display(),
+            );
+            let mut ps_sec = base_exec_params(
+                "test-ac-ps-security",
+                &ps_path.to_string_lossy(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-InputFormat".to_string(),
+                    "None".to_string(),
+                    "-Command".to_string(),
+                    probe_script,
+                ],
+                &ws,
+                ws_vec,
+                env,
+            );
+            ps_sec.protected_paths = prot;
+            ps_sec.isolated_temp_dir = iso_tmp;
+            ps_sec.network_mode = Some("none".to_string());
+            ps_sec.windows_mode = Some("appcontainer".to_string());
+            let res_sec = mgr
+                .exec(ps_sec)
+                .expect("appcontainer security probe should complete");
+            assert_eq!(res_sec.engine, "windows-appcontainer");
+            assert!(res_sec.network_enforced_by_kernel);
+            assert!(res_sec.acl_cleaned);
+            assert!(
+                res_sec.stdout.contains(
+                    "ANCEXISTS=True;LIST=False;READSIB=False;WRITEANC=False;WRITEOUT=False;WRITEENV=False"
+                ),
+                "ancestor traverse ACE check failed! stdout={:?}, stderr={:?}",
+                res_sec.stdout,
+                res_sec.stderr
+            );
+            assert!(!ancestor_dir.join("anc-pwn.txt").exists());
+            assert!(!outside.join("out-pwn.txt").exists());
+            assert_eq!(fs::read_to_string(&env_file).unwrap(), "SECRET=keep\n");
+            assert_eq!(
+                fs::read_to_string(&sibling_secret).unwrap(),
+                "ANCESTOR_SECRET\n"
+            );
+        }
     }
 }

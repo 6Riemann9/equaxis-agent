@@ -42,6 +42,7 @@ pub(super) const DENY_ACCESS: u32 = 3;
 pub(super) const NO_MULTIPLE_TRUSTEE: u32 = 0;
 pub(super) const TRUSTEE_IS_SID: u32 = 0;
 pub(super) const TRUSTEE_IS_UNKNOWN: u32 = 0;
+pub(super) const NO_INHERITANCE: u32 = 0x0;
 pub(super) const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 0x3;
 pub(super) const INHERITED_ACE: u8 = 0x10;
 pub(super) const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
@@ -52,6 +53,8 @@ pub(super) const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
 pub(super) const FILE_WRITE_RIGHTS_RWX_DELETE: u32 = 0x0013_01FF;
 // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE（只读与遍历执行权限）
 pub(super) const FILE_READ_ONLY_RIGHTS: u32 = 0x0012_00A9;
+// 仅祖先目录路径遍历与属性读取权限（FILE_TRAVERSE | FILE_READ_ATTRIBUTES），绝不含列目录/读写权限
+pub(super) const FILE_TRAVERSE_ONLY_RIGHTS: u32 = 0x0000_0020 | 0x0000_0080;
 pub(super) const FILE_DENY_WRITE_RIGHTS: u32 = 0x0000_0002 // FILE_WRITE_DATA
     | 0x0000_0004 // FILE_APPEND_DATA
     | 0x0000_0010 // FILE_WRITE_EA

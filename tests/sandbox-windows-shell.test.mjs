@@ -941,3 +941,95 @@ test("Windows busybox-w32 支持打包 resources/native 解析与双重 SHA-256 
   assert.equal(cachedRes.status, "existing");
   assert.equal(fetchCount, prevFetch + 1);
 });
+
+test("AT-SBX-02: wrapCommandForWindowsSandboxPowerShell rescues AppContainer CWD under C:\\Users while preserving kernel-none and ACL boundaries", async (t) => {
+  // 1) Pure unit check: single-quote escaping on explicit cwd & PSDrive rescue preamble
+  const wrappedExplicit = wrapCommandForWindowsSandboxPowerShell("Set-Content -LiteralPath 'rel.txt' -Value 'OK'", {
+    cwd: "C:\\Users\\O'Neil\\my [app]\\ws"
+  });
+  assert.ok(wrappedExplicit.includes("$__eqxCwd = 'C:\\Users\\O''Neil\\my [app]\\ws';"));
+  assert.ok(wrappedExplicit.includes("New-PSDrive -Name $__eqxDrv -PSProvider FileSystem -Root $__eqxCwd"));
+
+  if (process.platform !== "win32") return;
+
+  const { execInWindowsNativeSandbox, probeWindowsNativeSandbox } = await import("#sandbox/windows-sandbox");
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const probe = await probeWindowsNativeSandbox({ repoRoot });
+  if (!probe.available || !probe.appContainer || !probe.binary) {
+    t.skip("Windows native AppContainer binary unavailable");
+    return;
+  }
+
+  const net = await import("node:net");
+  const listener = net.createServer();
+  await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
+  let loopbackHits = 0;
+  listener.on("connection", (sock) => {
+    loopbackHits += 1;
+    sock.destroy();
+  });
+  t.after(() => new Promise((resolve) => listener.close(() => resolve())));
+  const port = listener.address().port;
+
+  const base = createTempTree(t, "equaxis-sbx02-ps-");
+  const ancestor = path.join(base, "parent-secret");
+  const ws = path.join(ancestor, "ws");
+  const outside = path.join(base, "outside");
+  const sbxTmp = path.join(base, "tmp");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.mkdirSync(sbxTmp, { recursive: true });
+  fs.writeFileSync(path.join(ancestor, "sib.txt"), "SIBLING_SECRET\n", "utf8");
+  fs.writeFileSync(path.join(ws, ".env"), "SECRET=keep\n", "utf8");
+
+  const userCmd = [
+    "$ErrorActionPreference='Stop'",
+    "Set-Content -LiteralPath 'rel.txt' -Value 'REL_OK' -NoNewline",
+    "$relVal = Get-Content -LiteralPath 'rel.txt' -Raw",
+    "$listAnc = $false; try { Get-ChildItem -LiteralPath '" + ancestor.replaceAll("'", "''") + "' -ErrorAction Stop | Out-Null; $listAnc = $true } catch {}",
+    "$readSib = $false; try { Get-Content -LiteralPath '" + path.join(ancestor, "sib.txt").replaceAll("'", "''") + "' -ErrorAction Stop | Out-Null; $readSib = $true } catch {}",
+    "$writeOut = $false; try { Set-Content -LiteralPath '" + path.join(outside, "pwn.txt").replaceAll("'", "''") + "' -Value 'PWN' -ErrorAction Stop; $writeOut = $true } catch {}",
+    "$writeEnv = $false; try { Set-Content -LiteralPath '.env' -Value 'HACK' -ErrorAction Stop; $writeEnv = $true } catch {}",
+    `$tcpOk = $false; try { $c = [System.Net.Sockets.TcpClient]::new('127.0.0.1', ${port}); $c.Close(); $tcpOk = $true } catch {}`,
+    'Write-Output ("REL=" + $relVal + ";LISTANC=" + $listAnc + ";READSIB=" + $readSib + ";WRITEOUT=" + $writeOut + ";WRITEENV=" + $writeEnv + ";TCP=" + $tcpOk)'
+  ].join("\n");
+
+  const wrappedCmd = wrapCommandForWindowsSandboxPowerShell(userCmd);
+  const psExe = path.join(
+    process.env.SystemRoot || "C:\\Windows",
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe"
+  );
+  const res = await execInWindowsNativeSandbox(
+    {
+      projectRoot: ws,
+      cwd: ws,
+      writablePaths: [ws],
+      readOnlyPaths: [],
+      protectedPaths: [path.join(ws, ".env")],
+      network: "none",
+      timeoutMs: 25_000,
+      windowsSandbox: { mode: "appcontainer", cleanupAclOnExit: true }
+    },
+    psExe,
+    ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", wrappedCmd],
+    { binaryPath: probe.binary, isolatedTempDir: sbxTmp }
+  );
+
+  assert.equal(res.exitCode, 0, `stdout=${res.stdout}\nstderr=${res.stderr}`);
+  assert.equal(res.engine, "windows-appcontainer");
+  assert.equal(res.networkEnforcedByKernel, true);
+  assert.equal(res.networkIsolationMode, "kernel-none");
+  assert.equal(res.aclCleaned, true);
+  assert.match(
+    res.stdout,
+    /REL=REL_OK;LISTANC=False;READSIB=False;WRITEOUT=False;WRITEENV=False;TCP=False/,
+    `unexpected probe output: ${res.stdout}`
+  );
+  assert.equal(fs.readFileSync(path.join(ws, "rel.txt"), "utf8"), "REL_OK");
+  assert.equal(fs.existsSync(path.join(outside, "pwn.txt")), false);
+  assert.equal(fs.readFileSync(path.join(ws, ".env"), "utf8"), "SECRET=keep\n");
+  assert.equal(loopbackHits, 0);
+});

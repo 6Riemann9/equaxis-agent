@@ -615,10 +615,30 @@ export function wrapCommandForWindowsSandboxPowerShell(command, options = {}) {
   if (startsWithPowerShellScriptPrologue(adaptedCommand)) {
     return adaptedCommand;
   }
+  const rawExplicitCwd = typeof options?.cwd === "string" ? options.cwd.trim() : "";
+  const explicitCwd =
+    rawExplicitCwd && !/[\r\n\0]/.test(rawExplicitCwd)
+      ? rawExplicitCwd.replaceAll("'", "''")
+      : "";
+  const cwdInit = explicitCwd
+    ? `$__eqxCwd = '${explicitCwd}';`
+    : "$__eqxCwd = [System.Environment]::CurrentDirectory;";
+  // AppContainer 下若 C:\Users 缺少 ALL APPLICATION PACKAGES，PowerShell 5.1 启动时会把 Get-Location 退回 C:\；
+  // 通过进程内临时 FileSystem PSDrive 将相对路径安全锚定回目标工作区，同时保持 kernel-none 零降级。
+  const cwdRescue =
+    `${cwdInit} ` +
+    "if ($__eqxCwd -and (Get-Location).Provider.Name -eq 'FileSystem' -and " +
+    "-not [string]::Equals(((Get-Location).ProviderPath).TrimEnd('\\'), $__eqxCwd.TrimEnd('\\'), [System.StringComparison]::OrdinalIgnoreCase)) { " +
+    "try { Set-Location -LiteralPath $__eqxCwd -ErrorAction Stop } catch { " +
+    "$__eqxDrv = 'EquaxisWs'; $__eqxIdx = 0; " +
+    "while (Get-PSDrive -Name $__eqxDrv -ErrorAction SilentlyContinue) { $__eqxIdx++; $__eqxDrv = \"EquaxisWs$__eqxIdx\" }; " +
+    "if (New-PSDrive -Name $__eqxDrv -PSProvider FileSystem -Root $__eqxCwd -ErrorAction SilentlyContinue) { " +
+    "Set-Location -LiteralPath ($__eqxDrv + ':\\') -ErrorAction SilentlyContinue } } }";
   // 注释行保留旧测试正则兼容标记且不实际启用带 BOM 的 Encoding::UTF8，真正执行一律使用 UTF8Encoding(false) 杜绝 BOM
   const preamble = [
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false);",
     "# compat: OutputEncoding = [System.Text.Encoding]::UTF8",
+    cwdRescue,
     "Remove-Item Alias:ls -ErrorAction SilentlyContinue; " +
       "function ls { param([Parameter(ValueFromRemainingArguments=$true)][string[]]$a); " +
       "$p = @($a | Where-Object { $_ -and -not $_.StartsWith('-') }); " +
