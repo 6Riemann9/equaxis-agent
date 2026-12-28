@@ -150,13 +150,23 @@ async function spawnElectron(repoDir: string, e2eHomeDir: string): Promise<Elect
 }
 
 async function closeElectronApp(app: ElectronApplication): Promise<void> {
+  const proc = app.process();
   try {
     await Promise.race([
       app.close(),
-      new Promise<void>((resolve) => setTimeout(resolve, 6_000))
+      new Promise<void>((resolve) => setTimeout(resolve, 10_000))
     ]);
   } catch {
     // catch-ok: ignore Electron teardown race if the process already exited
+  }
+  if (proc && proc.exitCode === null && proc.signalCode === null) {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 3_000);
+      proc.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
   }
 }
 
@@ -255,11 +265,18 @@ async function seedLocalStorage(
     await expect
       .poll(() => win.url(), { timeout: 15_000 })
       .not.toBe("about:blank");
+    await expect(win.getByTestId("composer-textarea")).toBeVisible({ timeout: 20_000 });
     await win.evaluate((entries) => {
       for (const [key, value] of entries) {
         window.localStorage.setItem(key, value);
+        if (window.localStorage.getItem(key) !== value) {
+          throw new Error(`localStorage seed mismatch for key: ${key}`);
+        }
       }
     }, Object.entries(storageSeed));
+    await seedApp.evaluate(({ session }) => {
+      session.defaultSession.flushStorageData();
+    });
   } finally {
     await closeElectronApp(seedApp);
   }

@@ -37,7 +37,7 @@ export function autoAnchor(cwd) {
 
 function normalizePathKey(p) {
   const clean = String(p ?? "").replaceAll("\\", "/");
-  return process.platform === "win32" ? clean.toLowerCase() : clean;
+  return process.platform === "win32" || process.platform === "darwin" ? clean.toLowerCase() : clean;
 }
 
 function changedPaths(raw, status = false, repoPrefix = "") {

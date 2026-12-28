@@ -728,20 +728,28 @@ test("recreating a rewind-quarantined path clears stale quarantine, and rename/d
   assert.equal(deleted.ok, true);
   assert.equal(readBranchLineage(memRoot).notes["notes/fork-secret-renamed.md"], undefined);
 
-  // 4) Windows case-variant provenance clear/move/record must not leave stale case-variant entries
-  if (process.platform === "win32") {
+  // 4) Case-insensitive platforms (win32/darwin) provenance clear/move/record must not leave stale case-variant entries
+  if (process.platform === "win32" || process.platform === "darwin") {
     recordNoteProvenance(memRoot, "notes/Auth.md", { sourceSession: "sess-win", sourceEntryId: "e-win1" });
     const cleared = clearNoteProvenance(memRoot, "notes/auth.md");
-    assert.equal(cleared.skipped, false, "clearNoteProvenance must match case-insensitively on win32");
+    assert.equal(
+      cleared.skipped,
+      false,
+      "clearNoteProvenance must match case-insensitively on win32/darwin"
+    );
     assert.equal(
       Object.keys(readBranchLineage(memRoot).notes).some((k) => k.toLowerCase() === "notes/auth.md"),
       false,
-      "stale notes/Auth.md key must be removed on win32"
+      "stale notes/Auth.md key must be removed on win32/darwin"
     );
 
     recordNoteProvenance(memRoot, "notes/SubDir/CaseNote.md", { sourceSession: "sess-win", sourceEntryId: "e-win2" });
     const moved = moveNoteProvenance(memRoot, "notes/subdir/casenote.md", "notes/subdir/renamed.md");
-    assert.equal(moved.skipped, false, "moveNoteProvenance must match case-insensitively on win32");
+    assert.equal(
+      moved.skipped,
+      false,
+      "moveNoteProvenance must match case-insensitively on win32/darwin"
+    );
     const afterMove = readBranchLineage(memRoot).notes;
     assert.equal(
       Object.keys(afterMove).some((k) => k.toLowerCase() === "notes/subdir/casenote.md"),
