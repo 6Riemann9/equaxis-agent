@@ -450,8 +450,17 @@ test("campaign-5 artifacts: revertTask replaces leaf symlink instead of overwrit
     throw err;
   }
 
-  const res = revertTask({ rootDir: root, taskId: "t-sym", workspace: ws });
+  // With force=false, replacing a regular file with a leaf symlink is a local type drift -> fail closed
+  const refused = revertTask({ rootDir: root, taskId: "t-sym", workspace: ws });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.conflict, true);
+  assert.equal(refused.conflicts?.[0]?.reason, "type_changed");
+  assert.equal(fs.readFileSync(path.join(ws, "precious.md"), "utf8"), "DO NOT OVERWRITE\n", "symlink target must not be overwritten on conflict");
+
+  // With force=true, revertTask replaces leaf symlink safely without overwriting symlink target
+  const res = revertTask({ rootDir: root, taskId: "t-sym", workspace: ws, force: true });
   assert.equal(res.ok, true);
+  assert.equal(res.forced, true);
   assert.equal(fs.readFileSync(path.join(ws, "precious.md"), "utf8"), "DO NOT OVERWRITE\n", "symlink target must not be overwritten");
   assert.equal(fs.lstatSync(path.join(ws, "doc.md")).isSymbolicLink(), false, "restored file must be a real file, not a symlink");
   assert.equal(fs.readFileSync(path.join(ws, "doc.md"), "utf8"), "original doc\n");
@@ -918,8 +927,21 @@ test("campaign-5b artifacts: revertTask refuses to write through an intra-worksp
     process.platform === "win32" ? "junction" : "dir"
   );
 
-  const res = revertTask({ rootDir: root, taskId: "t-junc", workspace: ws });
+  // With force=false, turning an ancestor directory into a junction is detected as local type drift -> fail closed
+  const refused = revertTask({ rootDir: root, taskId: "t-junc", workspace: ws });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.conflict, true);
+  assert.equal(refused.conflicts?.[0]?.reason, "type_changed");
+  assert.equal(
+    fs.readFileSync(path.join(ws, "precious", "doc.md"), "utf8"),
+    "DO NOT TOUCH\n",
+    "revertTask must never touch junction target on conflict"
+  );
+
+  // Even with force=true, revertTask must refuse to write through a symlinked/junctioned ancestor directory
+  const res = revertTask({ rootDir: root, taskId: "t-junc", workspace: ws, force: true });
   assert.equal(res.ok, true);
+  assert.equal(res.forced, true);
   assert.equal(
     fs.readFileSync(path.join(ws, "precious", "doc.md"), "utf8"),
     "DO NOT TOUCH\n",

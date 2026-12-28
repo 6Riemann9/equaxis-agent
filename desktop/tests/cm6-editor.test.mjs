@@ -132,7 +132,7 @@ test("Bug 1: EquaxisCodeEditor 外部值同步使用 Annotation 跳过脏标记�
     path.join(desktopRoot, "src", "renderer", "components", "files", "useFilesEditorController.ts"),
     "utf8"
   );
-  assert.match(ctrlSrc, /const runEditorSave = async \(targetPath: string[\s\S]*?cmEditorRef\.current\?\.flushDraft\(\);\s*const ok = await saveFileEditor\(targetPath,/);
+  assert.match(ctrlSrc, /const runEditorSave = (?:useCallback\(\s*)?async \(targetPath: string[\s\S]*?cmEditorRef\.current\?\.flushDraft\(\);\s*const ok = await saveFileEditor\(targetPath,/);
   assert.match(ctrlSrc, /window\.setTimeout\(\(\) => void runEditorSave\(targetPath, \{ flashMs: 1200 \}\), 800\)/);
   assert.match(ctrlSrc, /setLocalDirtyPath\(\(cur\) => \(cur === targetPath \? null : cur\)\)/);
   assert.match(ctrlSrc, /const handleReloadFromDisk = async \(\) =>/);

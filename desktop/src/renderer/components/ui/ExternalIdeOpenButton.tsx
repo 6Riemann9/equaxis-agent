@@ -5,7 +5,7 @@
  * - 分割线下方：打开所在文件夹（Reveal in Folder）。
  */
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, ExternalLink } from "lucide-react";
 import type { ExternalIdeId } from "@shared/protocol";
@@ -18,6 +18,8 @@ import {
 } from "../../lib/external-ide";
 import { useT, type Locale } from "../../lib/i18n";
 import { sanitizeUserFacingError } from "../../lib/sanitize-notice";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
+import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ExternalAppIcon } from "./ExternalAppIcons";
 
@@ -55,13 +57,15 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
   const { availableIdes, activeIde, setPreferredIde, refresh } = useExternalIdes(supported);
 
   const [open, setOpen] = useState(false);
+  const [openedByKeyboard, setOpenedByKeyboard] = useState(false);
   const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
   const anchorRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const triggerBtnRef = useRef<HTMLButtonElement>(null);
   const openTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
 
-  const clearTimers = () => {
+  const clearTimers = useCallback(() => {
     if (openTimerRef.current !== null) {
       window.clearTimeout(openTimerRef.current);
       openTimerRef.current = null;
@@ -70,14 +74,28 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
       window.clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
     }
-  };
+  }, []);
 
-  useEffect(() => () => clearTimers(), []);
+  const closeMenu = useCallback(() => {
+    clearTimers();
+    setOpen(false);
+    setOpenedByKeyboard(false);
+  }, [clearTimers]);
+
+  useEffect(() => () => clearTimers(), [clearTimers]);
+
+  useMenuNavigation(menuRef, open && openedByKeyboard, closeMenu);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (isImeComposingKeyEvent(e)) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenu();
+        triggerBtnRef.current?.focus({ preventScroll: true });
+      }
     };
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
@@ -86,16 +104,16 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
         !anchorRef.current?.contains(target) &&
         !menuRef.current?.contains(target)
       ) {
-        setOpen(false);
+        closeMenu();
       }
     };
-    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("mousedown", onPointerDown);
     return () => {
-      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("mousedown", onPointerDown);
     };
-  }, [open]);
+  }, [open, closeMenu]);
 
   if (!supported || !targetPath) return null;
 
@@ -117,10 +135,11 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
     setMenuPos(pos);
   };
 
-  const openMenuNow = () => {
+  const openMenuNow = (viaKeyboard = false) => {
     clearTimers();
     void refresh(false);
     computePos();
+    setOpenedByKeyboard(viaKeyboard);
     setOpen(true);
   };
 
@@ -134,6 +153,7 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
       openTimerRef.current = null;
       void refresh(false);
       computePos();
+      setOpenedByKeyboard(false);
       setOpen(true);
     }, HOVER_OPEN_DELAY_MS);
   };
@@ -149,6 +169,7 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
     closeTimerRef.current = window.setTimeout(() => {
       closeTimerRef.current = null;
       setOpen(false);
+      setOpenedByKeyboard(false);
     }, HOVER_CLOSE_DELAY_MS);
   };
 
@@ -307,17 +328,28 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
   return (
     <div
       ref={anchorRef}
-      onMouseEnter={scheduleOpen}
-      onMouseLeave={scheduleClose}
+      role="group"
+      aria-label={resolvedAriaLabel}
       className="app-no-drag inline-flex shrink-0 items-center"
     >
       {variant === "icon" ? (
         <button
+          ref={triggerBtnRef}
           type="button"
           data-testid={testId}
           aria-label={resolvedAriaLabel}
           aria-haspopup="menu"
           aria-expanded={open}
+          onMouseEnter={scheduleOpen}
+          onMouseLeave={scheduleClose}
+          onKeyDown={(e) => {
+            if (isImeComposingKeyEvent(e)) return;
+            if (e.key === "ArrowDown" || (e.altKey && e.key === "ArrowDown")) {
+              e.preventDefault();
+              e.stopPropagation();
+              openMenuNow(true);
+            }
+          }}
           onClick={(e) => {
             e.stopPropagation();
             launchIde(activeIde?.id);
@@ -340,6 +372,8 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
             type="button"
             data-testid={testId}
             aria-label={resolvedAriaLabel}
+            onMouseEnter={scheduleOpen}
+            onMouseLeave={scheduleClose}
             onClick={() => (activeIde ? launchIde(activeIde.id) : openSystemDefault())}
             className="inline-flex items-center gap-1.5 pl-2 pr-1.5 transition-colors hover:bg-[var(--bg-hover)]"
           >
@@ -348,14 +382,25 @@ export const ExternalIdeOpenButton: React.FC<ExternalIdeOpenButtonProps> = ({
           </button>
           <span className="my-1 w-px bg-[var(--border-subtle)]" />
           <button
+            ref={triggerBtnRef}
             type="button"
             aria-label={t("ccs.files.externalIdeChoose")}
             aria-haspopup="menu"
             aria-expanded={open}
+            onMouseEnter={scheduleOpen}
+            onMouseLeave={scheduleClose}
+            onKeyDown={(e) => {
+              if (isImeComposingKeyEvent(e)) return;
+              if (e.key === "ArrowDown" || (e.altKey && e.key === "ArrowDown")) {
+                e.preventDefault();
+                e.stopPropagation();
+                openMenuNow(true);
+              }
+            }}
             onClick={(e) => {
               e.stopPropagation();
-              if (open) setOpen(false);
-              else openMenuNow();
+              if (open) closeMenu();
+              else openMenuNow(true);
             }}
             className="inline-flex items-center justify-center px-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >

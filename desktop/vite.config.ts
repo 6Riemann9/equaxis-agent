@@ -42,26 +42,31 @@ function compactTranslations(): Plugin {
             prefixes.push(prefix);
           }
         }
-        const cells: string[] = [];
+        const packedKeys: string[] = [];
+        const zhValues: string[] = [];
+        const enValues: string[] = [];
         for (const key of keys) {
           const dot = key.lastIndexOf(".");
           const prefix = dot > 0 ? key.slice(0, dot + 1) : "";
           const idx = prefix ? prefixIndex.get(prefix) : undefined;
-          const packedKey = idx !== undefined ? `${idx.toString(36)}:${key.slice(dot + 1)}` : `:${key}`;
-          cells.push(packedKey, MESSAGES.zh[key], MESSAGES.en[key]);
+          packedKeys.push(idx !== undefined ? `${idx.toString(36)}:${key.slice(dot + 1)}` : `:${key}`);
+          zhValues.push(MESSAGES.zh[key]);
+          enValues.push(MESSAGES.en[key]);
         }
         return {
           code: `
             function createMessages() {
               const p = ${JSON.stringify(prefixes.join(SEP))}.split(${JSON.stringify(SEP)});
-              const r = ${JSON.stringify(cells.join(SEP))}.split(${JSON.stringify(SEP)});
+              const k = ${JSON.stringify(packedKeys.join(SEP))}.split(${JSON.stringify(SEP)});
+              const z = ${JSON.stringify(zhValues.join(SEP))}.split(${JSON.stringify(SEP)});
+              const e = ${JSON.stringify(enValues.join(SEP))}.split(${JSON.stringify(SEP)});
               const zh = {}, en = {};
-              for (let i = 0; i < r.length; i += 3) {
-                const k = r[i];
-                const c = k.indexOf(":");
-                const key = c > 0 ? p[parseInt(k.slice(0, c), 36)] + k.slice(c + 1) : k.slice(1);
-                zh[key] = r[i + 1];
-                en[key] = r[i + 2];
+              for (let i = 0; i < k.length; i += 1) {
+                const raw = k[i];
+                const c = raw.indexOf(":");
+                const key = c > 0 ? p[parseInt(raw.slice(0, c), 36)] + raw.slice(c + 1) : raw.slice(1);
+                zh[key] = z[i];
+                en[key] = e[i];
               }
               return { zh, en };
             }
@@ -227,17 +232,33 @@ function isLucideBarrelSpecifier(specifier: unknown): boolean {
   );
 }
 
+const LAZY_HELPER_EXCLUDED_SUFFIXES = [
+  "/src/renderer/lib/pierre-shiki-langs.ts",
+  "/src/renderer/lib/provider-icon-svgs.ts",
+  "/src/renderer/lib/mcp-app-samples.ts"
+];
+
+function isLazyHelperCandidate(cleanPath: string): boolean {
+  if (cleanPath.endsWith("/src/renderer/components/settings/project-config-helpers.ts")) {
+    return true;
+  }
+  if (!cleanPath.includes("/src/renderer/lib/")) return false;
+  if (cleanPath.includes("/src/renderer/lib/locales/")) return false;
+  return !LAZY_HELPER_EXCLUDED_SUFFIXES.some((suffix) => cleanPath.endsWith(suffix));
+}
+
 /**
- * 基于 Rollup 解析后的模块 AST 追踪首屏入口静态可达的 lucide-react 图标子集：
- * - 首屏必需的少量图标与轻量运行时（createLucideIcon 等）归入 vendor（不新增 chunk 计数、无循环依赖）；
- * - 其余仅被懒加载视图/设置页使用的图标归入独立惰性 chunk `vendor-icons`，避免被首屏 modulepreload；
- * - 若遇到命名空间导入、导出 `icons` 全表或无法识别的 barrel 导出，则保守回退为全部归入 `vendor-icons`。
+ * 基于 Rollup 解析后的模块 AST 与静态导入图追踪首屏可达边界：
+ * - 首屏必需的少量 lucide-react 图标与轻量运行时归入 vendor，其余归入惰性 `vendor-icons`；
+ * - 校验纯惰性辅助模块不引用任何首屏静态可达应用模块，安全归并至 `lazy-helpers`，
+ *   从根源杜绝 manualChunks 反向拉扯首屏 index 预加载与循环分包。
  */
 function createLucideIconSplitter() {
   let barrelId: string | null = null;
   const barrelExports = new Map<string, string>();
   const moduleLucideImports = new Map<string, Set<string> | "ALL">();
   const eagerLucideIds = new Set<string>();
+  const safeLazyHelperIds = new Set<string>();
   let allEager = false;
   let computed = false;
 
@@ -249,6 +270,7 @@ function createLucideIconSplitter() {
       barrelExports.clear();
       moduleLucideImports.clear();
       eagerLucideIds.clear();
+      safeLazyHelperIds.clear();
       allEager = false;
       computed = false;
     },
@@ -378,6 +400,48 @@ function createLucideIconSplitter() {
           }
         }
       }
+
+      // 计算不含外部库与词库的首屏应用模块集合，仅当候选惰性助手完全不依赖首屏应用模块时才归并至 lazy-helpers
+      const eagerAppIds = new Set<string>();
+      for (const id of visited) {
+        const clean = id.split("?", 1)[0].replace(/\\/g, "/");
+        if (!clean.includes("/node_modules/") && !clean.includes("/src/renderer/lib/locales/")) {
+          eagerAppIds.add(id);
+        }
+      }
+      for (const id of this.getModuleIds()) {
+        const clean = id.split("?", 1)[0].replace(/\\/g, "/");
+        if (!isLazyHelperCandidate(clean)) continue;
+        if (eagerAppIds.has(id)) continue;
+        let touchesEagerApp = false;
+        const depSeen = new Set<string>([id]);
+        const depQueue: string[] = [id];
+        while (depQueue.length > 0 && !touchesEagerApp) {
+          const dep = depQueue.shift()!;
+          const depInfo = this.getModuleInfo(dep);
+          if (!depInfo) continue;
+          for (const next of depInfo.importedIds) {
+            if (depSeen.has(next)) continue;
+            depSeen.add(next);
+            const nextClean = next.split("?", 1)[0].replace(/\\/g, "/");
+            if (
+              nextClean.includes("/node_modules/") ||
+              nextClean.includes("/src/renderer/lib/locales/")
+            ) {
+              continue;
+            }
+            if (eagerAppIds.has(next)) {
+              touchesEagerApp = true;
+              break;
+            }
+            depQueue.push(next);
+          }
+        }
+        if (!touchesEagerApp) {
+          safeLazyHelperIds.add(clean);
+        }
+      }
+
       computed = true;
     }
   };
@@ -396,7 +460,11 @@ function createLucideIconSplitter() {
     return "vendor-icons";
   }
 
-  return { plugin, classify };
+  function isSafeLazyHelper(normalized: string): boolean {
+    return computed && safeLazyHelperIds.has(normalized.split("?", 1)[0]);
+  }
+
+  return { plugin, classify, isSafeLazyHelper };
 }
 
 const lucideIconSplitter = createLucideIconSplitter();
@@ -417,12 +485,10 @@ function resolveManualChunk(id: string): string | undefined {
     return "vendor-pierre-diffs";
   }
 
-  // tts-text-splitter 与 tts-player 均为零 store 依赖且始终成对导入，合并减少一次请求与一个碎片 chunk
-  if (
-    normalized.endsWith("/src/renderer/lib/tts-player.ts") ||
-    normalized.endsWith("/src/renderer/lib/tts-text-splitter.ts")
-  ) {
-    return "tts-player";
+  // 经静态导入图验证零首屏应用依赖的纯惰性辅助模块（含 tts-player / tts-text-splitter / shiki / avatar 等）
+  // 统一归并至 lazy-helpers，消除 <15 KB 碎片 chunk，且 100% 不触碰首屏 index 预加载链。
+  if (lucideIconSplitter.isSafeLazyHelper(normalized)) {
+    return "lazy-helpers";
   }
 
   // Keep built-in synchronous translations cacheable across UI-only changes.
@@ -575,6 +641,9 @@ export default defineConfig({
       }
     }
   },
+  esbuild: {
+    legalComments: "none"
+  },
   build: {
     outDir: "dist/renderer",
     emptyOutDir: true,
@@ -583,7 +652,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: resolveManualChunk,
-        experimentalMinChunkSize: 4_000
+        experimentalMinChunkSize: 10_000
       }
     }
   }

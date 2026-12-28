@@ -112,8 +112,8 @@ export function renderMemoryPanelLines({
   dreamBusy = false, feedback = null, theme
 } = {}) {
   const t = defaultThemeAdapter(theme);
-  const safeWidth = Math.max(44, Math.floor(width));
-  const innerWidth = safeWidth - 4;
+  const safeWidth = Math.max(16, Math.floor(width));
+  const innerWidth = Math.max(1, safeWidth - 4);
   const backend = status?.backend ?? health?.backend ?? "file";
   const notesCount = Number(status?.notesCount ?? health?.notesCount ?? 0);
   const wikiCount = Number(status?.wikiCount ?? health?.wikiCount ?? 0);
@@ -308,11 +308,11 @@ export class MemoryOverlayPanel {
   }
 
   render(width) {
-    const safeWidth = Math.max(44, Math.floor(width));
+    const safeWidth = Math.max(16, Math.floor(width));
     const layout = renderMemoryPanelLines({
       status: this.status, health: this.health, items: this.items, query: this.searchInput.getValue().trim(),
       selectedIndex: this.selectedIndex, previewOffset: this.previewOffset, width: safeWidth,
-      searchFocused: this.searchFocused, inputLines: this.searchInput.render(safeWidth - 4),
+      searchFocused: this.searchFocused, inputLines: this.searchInput.render(Math.max(8, safeWidth - 4)),
       dreamBusy: this.dreamBusy, feedback: this.feedback, theme: this.theme
     });
     this.previewOffset = Math.max(0, Math.min(this.previewOffset, layout.maxPreviewOffset));

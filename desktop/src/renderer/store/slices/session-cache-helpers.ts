@@ -1,11 +1,5 @@
-import type {
-  ChatMessage,
-  DesktopSessionInfo,
-  InlineReviewComment,
-  SessionTaskGraph
-} from "@shared/protocol";
+import type { ChatMessage, DesktopSessionInfo } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
-import type { ComposerAttachment } from "../../lib/composer-attachments";
 import { clearComposerUiState } from "../../lib/composer-ui-state";
 import { collectOpenSessionIds } from "../../lib/split-layout";
 import {
@@ -19,256 +13,34 @@ import {
   trimSessionToolCards,
   type SessionMessageWindowMeta
 } from "../session-retention";
+import {
+  addStreamingId,
+  applyDeltaOpToMessages,
+  buildExtraSessionCachesInput,
+  collectExtraCacheDiff,
+  collectQueueExemptSessionIds,
+  commitBufferedDeltaBatch,
+  omitEvictedWindowMeta,
+  pickPrunedExtraCaches,
+  removeStreamingId,
+  type BufferedDeltaOp,
+  type CommittedSessionCacheResult
+} from "./session-cache-delta-ops";
 import type { DesktopSliceCreator, DesktopStoreState, SessionSlice } from "./types";
 import { syncSessionReviewComments } from "./session/review-comments-actions";
 
+export {
+  addStreamingId,
+  applyDeltaOpToMessages,
+  commitBufferedDeltaBatch,
+  pickPrunedExtraCaches,
+  removeStreamingId,
+  type BufferedDeltaOp,
+  type CommittedSessionCacheResult
+};
+
 type SliceSet = Parameters<DesktopSliceCreator<SessionSlice>>[0];
 type SliceGet = Parameters<DesktopSliceCreator<SessionSlice>>[1];
-
-/** 节流缓冲的流式增量合并操作 */
-export interface BufferedDeltaOp {
-  sessionId: string;
-  messageId: string;
-  textDelta: string;
-  thinkingDelta: string;
-  toolUpdates: Map<string, string>;
-}
-
-function omitEvictedWindowMeta(
-  source: Record<string, SessionMessageWindowMeta>,
-  evictedIds: readonly string[]
-): Record<string, SessionMessageWindowMeta> {
-  if (evictedIds.length === 0) return source;
-  const evictedSet = new Set(evictedIds);
-  let removed = false;
-  const next: Record<string, SessionMessageWindowMeta> = {};
-  for (const key of Object.keys(source)) {
-    if (evictedSet.has(key)) {
-      removed = true;
-      continue;
-    }
-    next[key] = source[key];
-  }
-  return removed ? next : source;
-}
-
-/** 将单个缓冲增量合并到消息数组副本中 */
-export function applyDeltaOpToMessages(
-  prevMessages: readonly ChatMessage[],
-  op: BufferedDeltaOp
-): ChatMessage[] {
-  const nextMessages = [...prevMessages];
-  const idx = nextMessages.findIndex((m) => m.id === op.messageId);
-
-  if (idx === -1) {
-    if (op.textDelta || op.thinkingDelta) {
-      nextMessages.push({
-        id: op.messageId,
-        role: "assistant",
-        text: op.textDelta,
-        ...(op.thinkingDelta ? { thinking: op.thinkingDelta } : {}),
-        timestamp: Date.now(),
-        streaming: true
-      });
-    }
-    return nextMessages;
-  }
-
-  const target = nextMessages[idx];
-  let nextTools = target.tools;
-  if (op.toolUpdates.size > 0 && target.tools && target.tools.length > 0) {
-    let toolsChanged = false;
-    const mappedTools = target.tools.map((tool) => {
-      const updatedOutput = op.toolUpdates.get(tool.id);
-      if (updatedOutput === undefined) return tool;
-      toolsChanged = true;
-      return { ...tool, output: updatedOutput };
-    });
-    if (toolsChanged) {
-      nextTools = mappedTools;
-    }
-  }
-
-  nextMessages[idx] = {
-    ...target,
-    ...(op.textDelta ? { text: `${target.text}${op.textDelta}` } : {}),
-    ...(op.thinkingDelta ? { thinking: `${target.thinking ?? ""}${op.thinkingDelta}` } : {}),
-    ...(nextTools !== target.tools ? { tools: nextTools } : {}),
-    ...(op.textDelta || op.thinkingDelta ? { streaming: true } : {})
-  };
-
-  return nextMessages;
-}
-
-/** 将会话 ID 幂等加入流式运行中集合 */
-export function addStreamingId(list: readonly string[], sessionId: string): string[] {
-  if (!sessionId || list.includes(sessionId)) return list as string[];
-  return [...list, sessionId];
-}
-
-/** 从流式运行中集合移除指定会话 ID */
-export function removeStreamingId(list: readonly string[], sessionId: string): string[] {
-  if (!sessionId || !list.includes(sessionId)) return list as string[];
-  return list.filter((id) => id !== sessionId);
-}
-
-function collectQueueExemptSessionIds(state: DesktopStoreState): string[] {
-  const ids: string[] = [];
-  for (const [sid, list] of Object.entries(state.queuedPromptsBySession ?? {})) {
-    if (Array.isArray(list) && list.length > 0) ids.push(sid);
-  }
-  for (const [sid, hold] of Object.entries(state.queueHolds ?? {})) {
-    if (hold) ids.push(sid);
-  }
-  return ids;
-}
-
-/** 批量冲刷节流后的流式增量更新并同步推进窗口元数据与 LRU 缓存淘汰 */
-export function commitBufferedDeltaBatch(
-  state: DesktopStoreState,
-  opsBySession: ReadonlyMap<string, BufferedDeltaOp[]>
-): {
-  messagesBySession: Record<string, ChatMessage[]>;
-  sessionAccessOrder: string[];
-  streamingSessionIds: string[];
-  messageWindowBySession: Record<string, SessionMessageWindowMeta>;
-} {
-  const nextMessagesBySession = { ...state.messagesBySession };
-  const nextMessageWindowBySession: Record<string, SessionMessageWindowMeta> = {
-    ...(state.messageWindowBySession ?? {})
-  };
-  let nextAccessOrder = state.sessionAccessOrder;
-  let nextStreamingIds = state.streamingSessionIds;
-
-  for (const [sid, sessionOps] of opsBySession.entries()) {
-    let msgs: ChatMessage[] = nextMessagesBySession[sid] ?? [];
-    for (const op of sessionOps) {
-      msgs = applyDeltaOpToMessages(msgs, op);
-    }
-    const trimmed = trimSessionToolCards(trimSessionMessages(msgs));
-    nextMessagesBySession[sid] = trimmed;
-    nextMessageWindowBySession[sid] = computeTrimmedWindowMeta({
-      rawLength: msgs.length,
-      keptLength: trimmed.length,
-      prevMeta: nextMessageWindowBySession[sid],
-      mode: "append"
-    });
-    nextStreamingIds = addStreamingId(nextStreamingIds, sid);
-    nextAccessOrder = touchSessionAccess(nextAccessOrder, sid);
-  }
-
-  const extraCachesInput: Record<string, Record<string, unknown>> = {};
-  if (state.composerAttachmentsBySession) {
-    extraCachesInput.composerAttachmentsBySession = state.composerAttachmentsBySession;
-  }
-  if (state.reviewCommentsBySession) {
-    extraCachesInput.reviewCommentsBySession = state.reviewCommentsBySession;
-  }
-  if (state.queueEditDraftsBySession) {
-    extraCachesInput.queueEditDraftsBySession = state.queueEditDraftsBySession;
-  }
-  if (state.taskGraphsBySession) {
-    extraCachesInput.taskGraphsBySession = state.taskGraphsBySession;
-  }
-  const openExemptIds = [
-    ...collectOpenSessionIds(state.paneLayout),
-    ...collectOpenSessionIds(state.chatPaneLayout),
-    ...collectQueueExemptSessionIds(state)
-  ];
-  const pruned = pruneSessionCaches({
-    messagesBySession: nextMessagesBySession,
-    accessOrder: nextAccessOrder,
-    activeSessionId: state.activeSessionId,
-    splitSessionId: state.splitSessionId,
-    exemptSessionIds: openExemptIds,
-    streamingSessionIds: nextStreamingIds,
-    sessions: state.sessions,
-    ...(state.composerDraftsBySession ? { draftsBySession: state.composerDraftsBySession } : {}),
-    ...(Object.keys(extraCachesInput).length > 0 ? { extraCaches: extraCachesInput } : {})
-  });
-
-  const nextDrafts = pruned.draftsBySession;
-  const nextAtts = pruned.extraCaches?.composerAttachmentsBySession as
-    | Record<string, ComposerAttachment[]>
-    | undefined;
-  const nextReviewComments = pruned.extraCaches?.reviewCommentsBySession as
-    | Record<string, InlineReviewComment[]>
-    | undefined;
-  const nextQueueEditDrafts = pruned.extraCaches?.queueEditDraftsBySession as
-    | Record<string, Record<string, string>>
-    | undefined;
-  const nextGraphs = pruned.extraCaches?.taskGraphsBySession as
-    | Record<string, SessionTaskGraph>
-    | undefined;
-  for (const evictedId of pruned.evictedSessionIds) {
-    clearComposerUiState(evictedId);
-  }
-
-  return {
-    messagesBySession: pruned.messagesBySession,
-    sessionAccessOrder: pruned.accessOrder,
-    streamingSessionIds: nextStreamingIds,
-    messageWindowBySession: omitEvictedWindowMeta(
-      nextMessageWindowBySession,
-      pruned.evictedSessionIds
-    ),
-    ...(nextDrafts && nextDrafts !== state.composerDraftsBySession
-      ? { composerDraftsBySession: nextDrafts }
-      : {}),
-    ...(nextAtts && nextAtts !== state.composerAttachmentsBySession
-      ? { composerAttachmentsBySession: nextAtts }
-      : {}),
-    ...(nextReviewComments && nextReviewComments !== state.reviewCommentsBySession
-      ? { reviewCommentsBySession: nextReviewComments }
-      : {}),
-    ...(nextQueueEditDrafts && nextQueueEditDrafts !== state.queueEditDraftsBySession
-      ? { queueEditDraftsBySession: nextQueueEditDrafts }
-      : {}),
-    ...(nextGraphs && nextGraphs !== state.taskGraphsBySession
-      ? { taskGraphsBySession: nextGraphs }
-      : {})
-  };
-}
-
-/** 构造缓存提交补丁对象，仅携带真实发生过变化的派生缓存映射以减少无效状态 diff */
-export interface CommittedSessionCacheResult {
-  messagesBySession: Record<string, ChatMessage[]>;
-  sessionAccessOrder: string[];
-  messageWindowBySession: Record<string, SessionMessageWindowMeta>;
-  composerDraftsBySession?: Record<string, string>;
-  composerAttachmentsBySession?: Record<string, ComposerAttachment[]>;
-  reviewCommentsBySession?: Record<string, InlineReviewComment[]>;
-  queueEditDraftsBySession?: Record<string, Record<string, string>>;
-  taskGraphsBySession?: Record<string, SessionTaskGraph>;
-}
-
-/** 提取 commitSessionCacheUpdate 中因 LRU 淘汰而发生变化的所有派生缓存字段 */
-export function pickPrunedExtraCaches(
-  cache: CommittedSessionCacheResult
-): Partial<
-  Pick<
-    CommittedSessionCacheResult,
-    | "composerDraftsBySession"
-    | "composerAttachmentsBySession"
-    | "reviewCommentsBySession"
-    | "queueEditDraftsBySession"
-    | "taskGraphsBySession"
-  >
-> {
-  return {
-    ...(cache.composerDraftsBySession ? { composerDraftsBySession: cache.composerDraftsBySession } : {}),
-    ...(cache.composerAttachmentsBySession
-      ? { composerAttachmentsBySession: cache.composerAttachmentsBySession }
-      : {}),
-    ...(cache.reviewCommentsBySession
-      ? { reviewCommentsBySession: cache.reviewCommentsBySession }
-      : {}),
-    ...(cache.queueEditDraftsBySession
-      ? { queueEditDraftsBySession: cache.queueEditDraftsBySession }
-      : {}),
-    ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {})
-  };
-}
 
 /** 切换或新建激活会话前暂存旧会话输入/附件/评注并执行缓存淘汰，再恢复目标会话对应状态 */
 export function commitSessionSwitchWithComposerCaches(params: {
@@ -320,6 +92,9 @@ export function commitSessionSwitchWithComposerCaches(params: {
     reviewCommentsBySession: resolvedReviewComments,
     ...(cache.queueEditDraftsBySession ? { queueEditDraftsBySession: cache.queueEditDraftsBySession } : {}),
     ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {}),
+    ...(cache.modelBySession ? { modelBySession: cache.modelBySession } : {}),
+    ...(cache.thinkingLevelBySession ? { thinkingLevelBySession: cache.thinkingLevelBySession } : {}),
+    ...(cache.queueRecoveryStatus ? { queueRecoveryStatus: cache.queueRecoveryStatus } : {}),
     messagesBySession: cache.messagesBySession,
     sessionAccessOrder: cache.sessionAccessOrder,
     messageWindowBySession: cache.messageWindowBySession
@@ -380,10 +155,12 @@ export function commitSessionCacheUpdate(params: {
         prevMeta: nextMessageWindowBySession[params.sessionId],
         mode: params.windowMode ?? "replace"
       });
-      nextMessageWindowBySession = {
-        ...nextMessageWindowBySession,
-        [params.sessionId]: computedMeta
-      };
+      if (computedMeta !== nextMessageWindowBySession[params.sessionId]) {
+        nextMessageWindowBySession = {
+          ...nextMessageWindowBySession,
+          [params.sessionId]: computedMeta
+        };
+      }
     }
   } else if (params.messageWindowOverride !== undefined) {
     nextMessageWindowBySession = {
@@ -405,19 +182,7 @@ export function commitSessionCacheUpdate(params: {
     };
   }
 
-  const extraCachesInput: Record<string, Record<string, unknown>> = {};
-  if (params.state.composerAttachmentsBySession) {
-    extraCachesInput.composerAttachmentsBySession = params.state.composerAttachmentsBySession;
-  }
-  if (params.state.reviewCommentsBySession) {
-    extraCachesInput.reviewCommentsBySession = params.state.reviewCommentsBySession;
-  }
-  if (params.state.queueEditDraftsBySession) {
-    extraCachesInput.queueEditDraftsBySession = params.state.queueEditDraftsBySession;
-  }
-  if (params.state.taskGraphsBySession) {
-    extraCachesInput.taskGraphsBySession = params.state.taskGraphsBySession;
-  }
+  const extraCachesInput = buildExtraSessionCachesInput(params.state);
   const openExemptIds = [
     ...collectOpenSessionIds(params.state.paneLayout),
     ...collectOpenSessionIds(params.state.chatPaneLayout),
@@ -439,19 +204,6 @@ export function commitSessionCacheUpdate(params: {
     ...(Object.keys(extraCachesInput).length > 0 ? { extraCaches: extraCachesInput } : {})
   });
 
-  const nextDrafts = pruned.draftsBySession;
-  const nextAtts = pruned.extraCaches?.composerAttachmentsBySession as
-    | Record<string, ComposerAttachment[]>
-    | undefined;
-  const nextReviewComments = pruned.extraCaches?.reviewCommentsBySession as
-    | Record<string, InlineReviewComment[]>
-    | undefined;
-  const nextQueueEditDrafts = pruned.extraCaches?.queueEditDraftsBySession as
-    | Record<string, Record<string, string>>
-    | undefined;
-  const nextGraphs = pruned.extraCaches?.taskGraphsBySession as
-    | Record<string, SessionTaskGraph>
-    | undefined;
   for (const evictedId of pruned.evictedSessionIds) {
     clearComposerUiState(evictedId);
   }
@@ -463,21 +215,7 @@ export function commitSessionCacheUpdate(params: {
       nextMessageWindowBySession,
       pruned.evictedSessionIds
     ),
-    ...(nextDrafts && nextDrafts !== params.state.composerDraftsBySession
-      ? { composerDraftsBySession: nextDrafts }
-      : {}),
-    ...(nextAtts && nextAtts !== params.state.composerAttachmentsBySession
-      ? { composerAttachmentsBySession: nextAtts }
-      : {}),
-    ...(nextReviewComments && nextReviewComments !== params.state.reviewCommentsBySession
-      ? { reviewCommentsBySession: nextReviewComments }
-      : {}),
-    ...(nextQueueEditDrafts && nextQueueEditDrafts !== params.state.queueEditDraftsBySession
-      ? { queueEditDraftsBySession: nextQueueEditDrafts }
-      : {}),
-    ...(nextGraphs && nextGraphs !== params.state.taskGraphsBySession
-      ? { taskGraphsBySession: nextGraphs }
-      : {})
+    ...collectExtraCacheDiff(params.state, pruned)
   };
 }
 

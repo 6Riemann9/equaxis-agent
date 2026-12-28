@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveExplicitAgentDir } from "#protocol/equaxis-paths";
 import type { DesktopSettings } from "../../shared/protocol.js";
 import {
   isExistingDirectory,
@@ -11,7 +12,7 @@ import {
   readProjectRegistry,
   touchRegisteredProject
 } from "../projects-service.js";
-import { ensureDesktopGitInfoExcludeRules } from "../settings/shared.js";
+import { defaultEquaxisHomeDir, ensureDesktopGitInfoExcludeRules } from "../settings/shared.js";
 
 /**
  * 管理 DesktopRuntime 授权工作区白名单、受信任文件夹与最近工作区记录。
@@ -297,8 +298,19 @@ export class WorkspaceAuthManager {
   }
 
   private isSensitiveExternalPath(canonicalPath: string): boolean {
-    const norm = normalizePathForCompare(canonicalPath);
-    if (isRootFilesystemPath(canonicalPath) || path.dirname(canonicalPath) === canonicalPath) {
+    const rawNorm = normalizePathForCompare(canonicalPath);
+    const norm =
+      process.platform === "win32"
+        ? rawNorm.replace(/^\\\\[?.]\\unc\\/i, "\\\\").replace(/^\\\\[?.]\\/, "")
+        : rawNorm;
+    if (
+      process.platform === "win32" &&
+      (/^\\\\[?.]\\(?!unc\\|[a-z]:\\)/i.test(rawNorm) ||
+        /^\\\\[^\\]+\\(?:[a-z]\$|admin\$|ipc\$)(?:\\|$)/i.test(norm))
+    ) {
+      return true;
+    }
+    if (isRootFilesystemPath(norm) || path.dirname(norm) === norm) {
       return true;
     }
     const homeNorm = normalizePathForCompare(this.resolveCanonicalOrAbs(os.homedir()));
@@ -306,33 +318,94 @@ export class WorkspaceAuthManager {
     if (norm === homeNorm || norm === homeParentNorm) {
       return true;
     }
+    if (
+      process.platform === "win32" &&
+      /^[a-z]:\\(?:windows|program files|program files \(x86\)|programdata\\microsoft\\crypto)(?:\\|$)/i.test(
+        norm
+      )
+    ) {
+      return true;
+    }
     const systemRoots =
       process.platform === "win32"
-        ? ["c:\\windows", "c:\\program files", "c:\\program files (x86)"]
+        ? Array.from(
+            new Set(
+              [
+                "c:\\windows",
+                "c:\\program files",
+                "c:\\program files (x86)",
+                process.env.SystemRoot,
+                process.env.WINDIR,
+                process.env.ProgramFiles,
+                process.env["ProgramFiles(x86)"]
+              ]
+                .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+                .map((v) =>
+                  normalizePathForCompare(this.resolveCanonicalOrAbs(v))
+                    .replace(/^\\\\[?.]\\unc\\/i, "\\\\")
+                    .replace(/^\\\\[?.]\\/, "")
+                )
+            )
+          )
         : ["/etc", "/proc", "/sys", "/dev"];
     for (const sysRoot of systemRoots) {
       if (norm === sysRoot || norm.startsWith(`${sysRoot}${path.sep}`)) {
         return true;
       }
     }
+    // 阻断外部 Equaxis / Pi 全局状态与凭据目录（已授权项目工作区内部路径由 isReadOnlyPreviewPath 提前放行，不受影响）
+    const sensitiveRoots = [defaultEquaxisHomeDir()];
+    const explicitAgentDir = resolveExplicitAgentDir(process.env);
+    if (explicitAgentDir) sensitiveRoots.push(explicitAgentDir);
+    for (const rawRoot of sensitiveRoots) {
+      const rootCanon = this.resolveCanonicalOrAbs(rawRoot);
+      if (this.isInsideAuthorizedRoot(rootCanon, norm)) {
+        return true;
+      }
+    }
     const segments = norm.split(/[/\\]+/).filter(Boolean);
-    const sensitiveDirs = new Set([".ssh", ".gnupg", ".aws", ".kube", ".docker"]);
-    if (segments.some((seg) => sensitiveDirs.has(seg))) {
+    const sensitiveDirs = new Set([
+      ".ssh",
+      ".gnupg",
+      ".aws",
+      ".kube",
+      ".docker",
+      ".azure",
+      ".gcloud",
+      ".equaxis",
+      ".pi"
+    ]);
+    if (segments.some((seg) => sensitiveDirs.has(seg.toLowerCase()))) {
       return true;
     }
     const base = path.basename(norm).toLowerCase();
+    const parentBase = segments.length >= 2 ? segments[segments.length - 2].toLowerCase() : "";
     if (
       base === ".env" ||
       base.startsWith(".env.") ||
+      base === ".netrc" ||
+      base === ".npmrc" ||
+      base === ".pypirc" ||
       base.endsWith(".pem") ||
       base.endsWith(".key") ||
       base.endsWith(".p12") ||
       base.endsWith(".pfx") ||
+      base.endsWith(".kdbx") ||
       base.startsWith("id_rsa") ||
       base.startsWith("id_ed25519") ||
       base === "auth.json" ||
+      base === "vault.json" ||
+      base === "magpie.json" ||
+      base === "pa-node.json" ||
+      base === "pa-fleet.json" ||
+      base === "pa-config.json" ||
+      base === "trust.json" ||
+      base === "desktop-pending-queues.json" ||
       base === "hub.token" ||
-      base === "credentials.json"
+      base === "token.json" ||
+      (base === "token" && parentBase === "hub") ||
+      base === "credentials.json" ||
+      base === "credentials.enc"
     ) {
       return true;
     }

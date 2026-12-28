@@ -19,7 +19,11 @@ import { inspectAuthEntry } from "#protocol/auth-entry";
 import { checkExtensionContracts } from "./extension-compat.mjs";
 import { hasCredentials } from "./model-slots.mjs";
 import { resolveCliHomeDir } from "./cli-subcommands.mjs";
-import { discoverProtocolAdapters, summarizeProtocolAdapters } from "./protocol-adapters.mjs";
+import {
+  discoverProtocolAdapters,
+  discoverProtocolAdaptersAsync,
+  summarizeProtocolAdapters
+} from "./protocol-adapters.mjs";
 import { probePiKernelContract } from "./pi-kernel-adapter.mjs";
 import { buildPreflightContext, createPreflightProbes, runStartupPreflight } from "./startup-preflight.mjs";
 
@@ -134,7 +138,9 @@ function buildContext(options = {}) {
     platform: options.platform ?? process.platform,
     existsSyncImpl: options.existsSyncImpl ?? fs.existsSync,
     userExtensionsDir: options.userExtensionsDir,
-    spawnSyncImpl: options.spawnSyncImpl ?? spawnSync
+    spawnSyncImpl: options.spawnSyncImpl ?? spawnSync,
+    customSpawnSyncImpl: options.spawnSyncImpl,
+    prefetchedProtocolAdapters: null
   };
 }
 
@@ -381,21 +387,40 @@ export function createEquaxisDoctorRegistry(options = {}) {
   registry.register(
     "protocol-adapters",
     "Protocol adapters",
-    (c) => {
-      if (!c.unifiedConfig) {
-        return { ok: false, detail: "skipped because unified config failed" };
-      }
-      const discovery = discoverProtocolAdapters(c.unifiedConfig, {
-        cwd: c.projectRoot,
-        env: c.env,
-        spawnSyncImpl: c.spawnSyncImpl
-      });
-      return {
-        ok: true,
-        warning: Object.values(discovery).some(adapter => !adapter.available),
-        detail: summarizeProtocolAdapters(discovery)
-      };
-    },
+    options.asyncProtocolProbes
+      ? async (c) => {
+          if (!c.unifiedConfig) {
+            return { ok: false, detail: "skipped because unified config failed" };
+          }
+          const discovery =
+            c.prefetchedProtocolAdapters && c.unifiedConfig === c.preloadedUnifiedConfig
+              ? await c.prefetchedProtocolAdapters
+              : await discoverProtocolAdaptersAsync(c.unifiedConfig, {
+                  cwd: c.projectRoot,
+                  env: c.env,
+                  spawnSyncImpl: c.customSpawnSyncImpl
+                });
+          return {
+            ok: true,
+            warning: Object.values(discovery).some((adapter) => !adapter.available),
+            detail: summarizeProtocolAdapters(discovery)
+          };
+        }
+      : (c) => {
+          if (!c.unifiedConfig) {
+            return { ok: false, detail: "skipped because unified config failed" };
+          }
+          const discovery = discoverProtocolAdapters(c.unifiedConfig, {
+            cwd: c.projectRoot,
+            env: c.env,
+            spawnSyncImpl: c.spawnSyncImpl
+          });
+          return {
+            ok: true,
+            warning: Object.values(discovery).some((adapter) => !adapter.available),
+            detail: summarizeProtocolAdapters(discovery)
+          };
+        },
     "protocols"
   );
 
@@ -575,6 +600,31 @@ export function createEquaxisDoctorRegistry(options = {}) {
 export function runDoctor(options = {}) {
   const { registry, ctx } = createEquaxisDoctorRegistry(options);
   const report = registry.runAll(ctx);
+  return {
+    ...report,
+    unifiedConfig: ctx.unifiedConfig,
+    extensionContracts: ctx.extensionContracts,
+    extensionTrust: ctx.extensionTrust ?? null,
+    piKernelContract: ctx.piKernelContract ?? null
+  };
+}
+
+/**
+ * 异步并发版完整自检报告：与 `runDoctor` 契约完全一致，并将 LSP/DAP 子进程探测并发化、
+ * 且在调用方已预加载 unifiedConfig 时与其余同步探针重叠执行以压缩 CLI `--doctor` 延迟。
+ */
+export async function runDoctorAsync(options = {}) {
+  const { registry, ctx } = createEquaxisDoctorRegistry({ ...options, asyncProtocolProbes: true });
+  if (ctx.preloadedUnifiedConfig && !ctx.customSpawnSyncImpl) {
+    ctx.prefetchedProtocolAdapters = discoverProtocolAdaptersAsync(ctx.preloadedUnifiedConfig, {
+      cwd: ctx.projectRoot,
+      env: ctx.env
+    });
+    ctx.prefetchedProtocolAdapters.catch(() => {
+      // catch-ok: 预取协议探测异常将在 protocol-adapters 探针 await 时统一归并
+    });
+  }
+  const report = await registry.runAllAsync(ctx);
   return {
     ...report,
     unifiedConfig: ctx.unifiedConfig,

@@ -8,7 +8,7 @@ import { MESSAGES } from "./src/renderer/lib/locales";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-/** 折叠重复译文键名与对象展开开销，保持同步翻译 API */
+/** 折叠重复译文键名并按语言分流拼接提升 gzip 压缩率，保持同步翻译 API */
 function compactTranslations(): Plugin {
   return {
     name: "equaxis-pa-web-translations",
@@ -19,6 +19,63 @@ function compactTranslations(): Plugin {
       const keys = Object.keys(MESSAGES.zh) as Array<keyof typeof MESSAGES.zh>;
       const enKeys = Object.keys(MESSAGES.en);
       if (keys.length !== enKeys.length || keys.some((key, i) => enKeys[i] !== key)) return null;
+      const SEP = "\u001f";
+      const canUsePackedString = keys.every(
+        (key) => !key.includes(SEP) && !MESSAGES.zh[key].includes(SEP) && !MESSAGES.en[key].includes(SEP)
+      );
+      if (canUsePackedString) {
+        const prefixCounts = new Map<string, number>();
+        for (const key of keys) {
+          const dot = key.lastIndexOf(".");
+          if (dot > 0) {
+            const prefix = key.slice(0, dot + 1);
+            prefixCounts.set(prefix, (prefixCounts.get(prefix) ?? 0) + 1);
+          }
+        }
+        const prefixes: string[] = [];
+        const prefixIndex = new Map<string, number>();
+        for (const [prefix, count] of prefixCounts) {
+          if (count >= 2 && prefix.length >= 4) {
+            prefixIndex.set(prefix, prefixes.length);
+            prefixes.push(prefix);
+          }
+        }
+        const packedKeys: string[] = [];
+        const zhValues: string[] = [];
+        const enValues: string[] = [];
+        for (const key of keys) {
+          const dot = key.lastIndexOf(".");
+          const prefix = dot > 0 ? key.slice(0, dot + 1) : "";
+          const idx = prefix ? prefixIndex.get(prefix) : undefined;
+          packedKeys.push(idx !== undefined ? `${idx.toString(36)}:${key.slice(dot + 1)}` : `:${key}`);
+          zhValues.push(MESSAGES.zh[key]);
+          enValues.push(MESSAGES.en[key]);
+        }
+        return {
+          code: `
+            function createMessages() {
+              const p = ${JSON.stringify(prefixes.join(SEP))}.split(${JSON.stringify(SEP)});
+              const k = ${JSON.stringify(packedKeys.join(SEP))}.split(${JSON.stringify(SEP)});
+              const z = ${JSON.stringify(zhValues.join(SEP))}.split(${JSON.stringify(SEP)});
+              const e = ${JSON.stringify(enValues.join(SEP))}.split(${JSON.stringify(SEP)});
+              const zh = {}, en = {};
+              for (let i = 0; i < k.length; i += 1) {
+                const raw = k[i];
+                const c = raw.indexOf(":");
+                const key = c > 0 ? p[parseInt(raw.slice(0, c), 36)] + raw.slice(c + 1) : raw.slice(1);
+                zh[key] = z[i];
+                en[key] = e[i];
+              }
+              return { zh, en };
+            }
+            export const MESSAGES = createMessages();
+            export const { zh: zhMessages, en: enMessages } = MESSAGES;
+            export * from "./zh";
+            export * from "./en";
+          `,
+          map: null
+        };
+      }
       const rows = keys.flatMap((key) => [key, MESSAGES.zh[key], MESSAGES.en[key]]);
       return {
         code: `
@@ -71,6 +128,18 @@ function resolveManualChunk(id: string): string | undefined {
 
   if (normalized.includes("/src/renderer/lib/locales/")) return "translations";
 
+  if (
+    normalized.endsWith("/src/renderer/lib/tts-player.ts") ||
+    normalized.endsWith("/src/renderer/lib/tts-text-splitter.ts")
+  ) {
+    return "tts-player";
+  }
+
+  // 将共享 Zustand Store 切片拆分为独立可缓存 chunk，保持 PA Web 主入口严格 < 500 kB
+  if (normalized.includes("/src/renderer/store/")) {
+    return "store";
+  }
+
   if (normalized.includes("vite/preload-helper") || normalized.includes("commonjsHelpers")) {
     return "vendor";
   }
@@ -84,11 +153,17 @@ function resolveManualChunk(id: string): string | undefined {
     return "shiki-themes";
   }
   if (
-    /\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:json|toml|yaml|diff|rust|sql)\.mjs$/.test(
+    /\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:json|toml|yaml|diff|rust|sql|bash|powershell|java|go|css|html|markdown|python)\.mjs$/.test(
       normalized
     )
   ) {
     return "shiki-langs-extra";
+  }
+  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:javascript|typescript)\.mjs$/.test(normalized)) {
+    return "shiki-langs-js";
+  }
+  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:jsx|tsx)\.mjs$/.test(normalized)) {
+    return "shiki-langs-jsx";
   }
   if (
     normalized.includes("/node_modules/@shikijs/langs/") ||
@@ -141,6 +216,9 @@ export default defineConfig({
       "@xterm/xterm/css/xterm.css": resolve(__dirname, "src/pa-web/empty.css")
     }
   },
+  esbuild: {
+    legalComments: "none"
+  },
   build: {
     outDir: resolve(__dirname, "../relay/public"),
     emptyOutDir: true,
@@ -148,7 +226,8 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: resolveManualChunk
+        manualChunks: resolveManualChunk,
+        experimentalMinChunkSize: 8_000
       }
     }
   }

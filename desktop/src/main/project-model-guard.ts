@@ -7,9 +7,19 @@ import {
   type ModelThinkingCapabilities,
   type ThinkingLevel
 } from "../shared/thinking-levels.js";
-import { buildDecryptedVaultEnv } from "./credential-vault.js";
+import {
+  buildDecryptedVaultEnv,
+  VAULT_STORAGE_TAG,
+  vaultEnvVarNameForProvider,
+  type SafeStorageLike
+} from "./credential-vault.js";
 import { importRepoModule } from "./paths.js";
-import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "./settings/shared.js";
+import {
+  resolveEquaxisUserHomeDir,
+  resolvePiAgentDir,
+  resolveReadableAgentFile
+} from "./settings/shared.js";
+import { getDesktopWorkspaceTrustStatus } from "./workspace-trust-service.js";
 
 export interface ModelSlotsCatalogModule {
   loadBuiltinCatalog: () => Map<string, Map<string, { name?: string | null; reasoning?: boolean; thinkingLevelMap?: Record<string, string | null> }>>;
@@ -279,6 +289,9 @@ export async function assertResolvableProjectProvider(params: {
 export function collectAllowedVaultProviders(params: {
   cwd?: string;
   piAgentHomeDir?: string;
+  settingsFile?: string;
+  trustFile?: string;
+  trusted?: boolean;
   sessionProvider?: string;
   requestedProvider?: string;
   fallbackProvider?: string;
@@ -291,11 +304,22 @@ export function collectAllowedVaultProviders(params: {
   add(params.requestedProvider);
   add(params.sessionProvider);
   add(params.fallbackProvider);
-  add(readDefaultMainModel(params.cwd, params.piAgentHomeDir)?.provider);
+  const projectTrusted =
+    typeof params.trusted === "boolean"
+      ? params.trusted
+      : Boolean(
+          params.cwd?.trim() &&
+            getDesktopWorkspaceTrustStatus(params.cwd, {
+              settingsFile: params.settingsFile,
+              trustFile: params.trustFile
+            }).trusted
+        );
+  // 未信任仓库严禁通过项目级 .equaxis/settings.json 或 equaxis.json 扩充 Vault 解密白名单
+  add(readDefaultMainModel(projectTrusted ? params.cwd : undefined, params.piAgentHomeDir)?.provider);
   const homeDir = resolveEquaxisUserHomeDir(params.piAgentHomeDir);
   const configCandidates = [
     path.join(homeDir, ".equaxis", "config.json"),
-    ...(params.cwd?.trim()
+    ...(projectTrusted && params.cwd?.trim()
       ? [
           path.join(path.resolve(params.cwd), ".equaxis", "equaxis.json"),
           path.join(path.resolve(params.cwd), ".pi", "equaxis.json")
@@ -327,6 +351,7 @@ export async function resolvePiEphemeralCliConfig(params: {
   model?: string;
   thinkingLevels?: readonly string[];
   preferredThinking?: string;
+  safeStorage?: SafeStorageLike | null;
 }): Promise<{
   providerExtensionArgs: string[];
   thinkingLevel: ThinkingLevel;
@@ -359,12 +384,38 @@ export async function resolvePiEphemeralCliConfig(params: {
   }
 
   const thinkingLevel = clampThinkingLevelForModel(modelCap, params.preferredThinking ?? "off");
+  const authJsonPath = resolveReadableAgentFile("auth.json", params.piAgentHomeDir);
+  const allowedProviders = params.provider
+    ? params.provider === "openai-inprior"
+      ? ["openai-inprior", "openai"]
+      : [params.provider]
+    : undefined;
+  const vaultEnv = buildDecryptedVaultEnv(
+    authJsonPath,
+    params.safeStorage,
+    allowedProviders ? { allowedProviders } : undefined
+  );
+  // 若宿主已通过进程环境变量预注入某 Vault 占位符（例如外部测试或托管进程），在 envOverrides 中同步透传
+  const authParsed = readJsonObjectSafe(authJsonPath);
+  if (authParsed.exists && !authParsed.error) {
+    const allowedSet = allowedProviders
+      ? new Set(allowedProviders.map((p) => p.toLowerCase()))
+      : null;
+    for (const [provId, entry] of Object.entries(authParsed.data)) {
+      if (allowedSet && !allowedSet.has(provId.toLowerCase())) continue;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const rec = entry as Record<string, unknown>;
+      if (rec.storage !== VAULT_STORAGE_TAG) continue;
+      const declared = typeof rec.key === "string" ? rec.key.trim() : "";
+      const m = /^\$\{(EQUAXIS_VAULT_KEY_[A-Z0-9_]+)\}$/.exec(declared);
+      const envName = m ? m[1] : vaultEnvVarNameForProvider(provId);
+      if (!vaultEnv[envName] && process.env[envName]?.trim()) {
+        vaultEnv[envName] = process.env[envName]!.trim();
+      }
+    }
+  }
   const envOverrides: Record<string, string> = {
-    ...buildDecryptedVaultEnv(
-      path.join(agentDir, "auth.json"),
-      undefined,
-      params.provider ? { allowedProviders: [params.provider] } : undefined
-    ),
+    ...vaultEnv,
     NO_COLOR: "1",
     FORCE_COLOR: "0",
     ELECTRON_RUN_AS_NODE: "1",
@@ -372,12 +423,14 @@ export async function resolvePiEphemeralCliConfig(params: {
   };
   if (params.piAgentHomeDir?.trim()) {
     envOverrides.EQUAXIS_HOME = homeDir;
+    envOverrides.EQUAXIS_AGENT_DIR = agentDir;
     envOverrides.PI_CODING_AGENT_DIR = agentDir;
   } else {
     const envHome = process.env.EQUAXIS_HOME?.trim() || process.env.EQUAXIS_E2E_HOME?.trim();
     if (envHome) envOverrides.EQUAXIS_HOME = path.resolve(envHome);
     const explicitAgentDir = resolveExplicitAgentDir(process.env);
     if (explicitAgentDir) {
+      envOverrides.EQUAXIS_AGENT_DIR = explicitAgentDir;
       envOverrides.PI_CODING_AGENT_DIR = explicitAgentDir;
     }
   }

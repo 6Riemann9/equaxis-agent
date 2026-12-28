@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { RotateCcw, X, ZoomIn, ZoomOut } from "lucide-react";
 import { useT, type Locale } from "../lib/i18n";
 import { useFocusTrap } from "../lib/useFocusTrap";
+import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 
 const SAFE_IMAGE_SRC_RE =
   /^(?:data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,[A-Za-z0-9+/=\s]+|blob:[^\s]+)$/i;
@@ -92,7 +93,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
   useEffect(() => {
     if (!visible || typeof document === "undefined") return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.altKey || !dialogRef.current?.contains(e.target as Node)) return;
+      if (e.defaultPrevented || isImeComposingKeyEvent(e) || e.altKey || !dialogRef.current?.contains(e.target as Node)) return;
       const viewport = viewportRef.current;
       if (viewport && !e.ctrlKey && !e.metaKey) {
         const x = e.key === "ArrowLeft" ? -64 : e.key === "ArrowRight" ? 64 : 0;

@@ -291,7 +291,7 @@ export function EquaxisSelect<T extends string>({
               minWidth: `${placement.minWidth}px`,
               maxWidth: `${placement.maxWidth}px`,
               width: menuWidth ? placement.minWidth : undefined,
-              maxHeight: menuWidth ? placement.maxHeight : undefined,
+              maxHeight: `${placement.maxHeight}px`,
               transform: placement.placement === "top" ? "translateY(-100%)" : undefined,
               boxShadow: "var(--shadow-popover)"
             }}
@@ -334,10 +334,7 @@ export function EquaxisSelect<T extends string>({
               </div>
             )}
 
-            <div
-              className="overflow-y-auto overscroll-contain"
-              style={{ maxHeight: `${placement.maxHeight}px` }}
-            >
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
               {visibleFlat.length === 0 ? (
                 <div className="px-3 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
                   {emptyText}

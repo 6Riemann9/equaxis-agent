@@ -13,6 +13,7 @@ import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { useT } from "../lib/i18n";
 import { createSidebarWorkspaceFilter } from "../lib/sidebar-projects";
+import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { BrandAppMenu } from "./BrandAppMenu";
 import { AppReloadButton } from "./AppReloadButton";
@@ -206,7 +207,10 @@ export const TopNavBar: React.FC = () => {
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposingKeyEvent(event)) return;
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setProjectMenuOpen(false);
       }
     };
@@ -257,7 +261,10 @@ export const TopNavBar: React.FC = () => {
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposingKeyEvent(event)) return;
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setPanelOpen(false);
       }
     };

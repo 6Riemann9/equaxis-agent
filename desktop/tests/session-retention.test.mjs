@@ -989,3 +989,217 @@ test("Bug 5: 存在 queuedPromptsBySession 或活跃 queueHolds（编辑草稿�
   assert.equal(state.messagesBySession["q-3"], undefined, "无排队且无 queueHold 的孤立草稿会话 q-3 应被正常淘汰");
   assert.equal(state.queueEditDraftsBySession["q-3"], undefined, "q-3 淘汰时须同步清理孤立编辑草稿");
 });
+
+test("LRU 淘汰同步清理 modelBySession / thinkingLevelBySession / queueRecoveryStatus，杜绝长周期单调内存增长 (#127.3)", async () => {
+  const { commitSessionCacheUpdate, commitSessionSwitchWithComposerCaches, pickPrunedExtraCaches } =
+    await loadCacheHelpersModule();
+
+  let state = {
+    activeSessionId: null,
+    splitSessionId: "m-2",
+    paneLayout: null,
+    chatPaneLayout: null,
+    streamingSessionIds: [],
+    sessions: [],
+    queuedPromptsBySession: {
+      "m-3": [{ id: "qp-m3", sessionId: "m-3", text: "still queued", cwd: "/repo", createdAt: 1 }]
+    },
+    queueHolds: {},
+    composerDraft: "",
+    composerAttachments: [],
+    reviewComments: [],
+    composerDraftsBySession: {},
+    composerAttachmentsBySession: {},
+    reviewCommentsBySession: {},
+    queueEditDraftsBySession: {},
+    taskGraphsBySession: {},
+    modelBySession: {},
+    thinkingLevelBySession: {},
+    queueRecoveryStatus: {},
+    messagesBySession: {},
+    messageWindowBySession: {},
+    sessionAccessOrder: []
+  };
+
+  for (let i = 1; i <= 40; i += 1) {
+    const sid = `m-${i}`;
+    state = {
+      ...state,
+      modelBySession: {
+        ...state.modelBySession,
+        [sid]: { provider: "openai", id: `model-${i}` }
+      },
+      thinkingLevelBySession: {
+        ...state.thinkingLevelBySession,
+        [sid]: i % 2 === 0 ? "high" : "medium"
+      },
+      queueRecoveryStatus: {
+        ...state.queueRecoveryStatus,
+        [sid]: { phase: "recovered", restoredCount: 1, updatedAt: i }
+      }
+    };
+    const res = commitSessionCacheUpdate({
+      state,
+      sessionId: sid,
+      messages: [makeMessage(`${sid}-msg-1`)],
+      windowMode: "replace",
+      touch: true,
+      prune: true,
+      activeSessionId: sid
+    });
+    state = {
+      ...state,
+      activeSessionId: sid,
+      messagesBySession: res.messagesBySession,
+      sessionAccessOrder: res.sessionAccessOrder,
+      messageWindowBySession: res.messageWindowBySession,
+      ...pickPrunedExtraCaches(res)
+    };
+  }
+
+  assert.equal(Object.keys(state.messagesBySession).length, 12);
+  assert.equal(Object.keys(state.messageWindowBySession).length, 12);
+  assert.equal(Object.keys(state.modelBySession).length, 12, "modelBySession 不得随会话数单调泄漏");
+  assert.equal(Object.keys(state.thinkingLevelBySession).length, 12, "thinkingLevelBySession 不得单调泄漏");
+  assert.equal(Object.keys(state.queueRecoveryStatus).length, 12, "queueRecoveryStatus 不得单调泄漏");
+
+  // 豁免会话（split m-2、queued m-3、active m-40）的模型/思考档位/恢复状态必须完整保留，已淘汰会话 m-1 必须清空
+  for (const exemptId of ["m-2", "m-3", "m-40"]) {
+    assert.ok(state.modelBySession[exemptId], `${exemptId} 的 modelBySession 应保留`);
+    assert.ok(state.thinkingLevelBySession[exemptId], `${exemptId} 的 thinkingLevelBySession 应保留`);
+    assert.ok(state.queueRecoveryStatus[exemptId], `${exemptId} 的 queueRecoveryStatus 应保留`);
+  }
+  assert.equal(state.modelBySession["m-1"], undefined);
+  assert.equal(state.thinkingLevelBySession["m-1"], undefined);
+  assert.equal(state.queueRecoveryStatus["m-1"], undefined);
+
+  // 通过 commitSessionSwitchWithComposerCaches 切换到新会话 m-41 时，同样同步裁剪三大派生映射
+  state = {
+    ...state,
+    modelBySession: { ...state.modelBySession, "m-41": { provider: "anthropic", id: "claude" } },
+    thinkingLevelBySession: { ...state.thinkingLevelBySession, "m-41": "max" },
+    queueRecoveryStatus: { ...state.queueRecoveryStatus, "m-41": { phase: "idle", restoredCount: 0, updatedAt: 41 } }
+  };
+  const switched = commitSessionSwitchWithComposerCaches({
+    state,
+    targetSessionId: "m-41",
+    messages: [makeMessage("m-41-msg-1")],
+    windowMode: "replace"
+  });
+  assert.equal(Object.keys(switched.messagesBySession).length, 12);
+  assert.equal(Object.keys(switched.modelBySession ?? state.modelBySession).length, 12);
+  assert.equal(Object.keys(switched.thinkingLevelBySession ?? state.thinkingLevelBySession).length, 12);
+  assert.equal(Object.keys(switched.queueRecoveryStatus ?? state.queueRecoveryStatus).length, 12);
+});
+
+test("流式 commitBufferedDeltaBatch 在 12×400×200 规模下零冗余窗口引用抖动且超限仍精确淘汰", async () => {
+  const { commitBufferedDeltaBatch } = await loadCacheHelpersModule();
+
+  const messagesBySession = {};
+  const messageWindowBySession = {};
+  const sessionAccessOrder = [];
+  for (let s = 0; s < 12; s += 1) {
+    const sid = `stream-s-${s}`;
+    sessionAccessOrder.push(sid);
+    messagesBySession[sid] = Array.from({ length: 400 }, (_, i) =>
+      makeMessage(`${sid}-m-${i}`, {
+        text: `body-${i}`,
+        tools: i >= 200 ? [makeToolCard(`${sid}-t-${i}`, "done")] : undefined
+      })
+    );
+    messageWindowBySession[sid] = {
+      windowStart: 0,
+      totalMessages: 400,
+      hasMoreBefore: false,
+      hasMoreAfter: false
+    };
+  }
+
+  let state = {
+    activeSessionId: "stream-s-11",
+    splitSessionId: null,
+    paneLayout: null,
+    chatPaneLayout: null,
+    streamingSessionIds: ["stream-s-11"],
+    sessions: [],
+    queuedPromptsBySession: {},
+    queueHolds: {},
+    composerDraftsBySession: {},
+    composerAttachmentsBySession: {},
+    reviewCommentsBySession: {},
+    queueEditDraftsBySession: {},
+    taskGraphsBySession: {},
+    modelBySession: {},
+    thinkingLevelBySession: {},
+    queueRecoveryStatus: {},
+    messagesBySession,
+    messageWindowBySession,
+    sessionAccessOrder
+  };
+
+  let windowRefChanges = 0;
+  for (let tick = 0; tick < 200; tick += 1) {
+    const prevWinRef = state.messageWindowBySession;
+    const ops = new Map([
+      [
+        "stream-s-11",
+        [
+          {
+            sessionId: "stream-s-11",
+            messageId: "stream-s-11-m-399",
+            textDelta: "x",
+            thinkingDelta: "t",
+            toolUpdates: new Map([["stream-s-11-t-399", `out-${tick}`]])
+          }
+        ]
+      ]
+    ]);
+    const res = commitBufferedDeltaBatch(state, ops);
+    if (res.messageWindowBySession !== prevWinRef) {
+      windowRefChanges += 1;
+    }
+    state = {
+      ...state,
+      messagesBySession: res.messagesBySession,
+      sessionAccessOrder: res.sessionAccessOrder,
+      streamingSessionIds: res.streamingSessionIds,
+      messageWindowBySession: res.messageWindowBySession
+    };
+  }
+
+  assert.equal(windowRefChanges, 0, "尾部原位增量刷新不得触发无意义的 messageWindowBySession 引用变更");
+  const tailMsg = state.messagesBySession["stream-s-11"][399];
+  assert.equal(tailMsg.text, `body-399${"x".repeat(200)}`);
+  assert.equal(tailMsg.thinking, "t".repeat(200));
+  assert.equal(tailMsg.tools[0].output, "out-199");
+
+  // 新增第 13 个会话的流式增量时应退出快路径并执行完整 LRU 淘汰（含 modelBySession 等）
+  state = {
+    ...state,
+    modelBySession: { "stream-s-0": { provider: "openai", id: "gpt" } },
+    thinkingLevelBySession: { "stream-s-0": "high" },
+    queueRecoveryStatus: { "stream-s-0": { phase: "idle", restoredCount: 0, updatedAt: 1 } }
+  };
+  const overflowRes = commitBufferedDeltaBatch(
+    state,
+    new Map([
+      [
+        "stream-s-12",
+        [
+          {
+            sessionId: "stream-s-12",
+            messageId: "stream-s-12-m-0",
+            textDelta: "hello",
+            thinkingDelta: "",
+            toolUpdates: new Map()
+          }
+        ]
+      ]
+    ])
+  );
+  assert.equal(Object.keys(overflowRes.messagesBySession).length, 12);
+  assert.equal(overflowRes.messagesBySession["stream-s-0"], undefined);
+  assert.equal(overflowRes.modelBySession?.["stream-s-0"], undefined);
+  assert.equal(overflowRes.thinkingLevelBySession?.["stream-s-0"], undefined);
+  assert.equal(overflowRes.queueRecoveryStatus?.["stream-s-0"], undefined);
+});

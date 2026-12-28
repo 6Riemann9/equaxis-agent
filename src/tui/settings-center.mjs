@@ -413,14 +413,14 @@ export class SettingsCenterOverlay {
   }
 
   render(width) {
-    const safeWidth = Math.max(40, Math.floor(width));
+    const safeWidth = Math.max(16, Math.floor(width));
     const termRows = Math.max(18, Math.floor(Number(this.termRowsOverride ?? this.tui?.terminal?.rows ?? 30)));
     const st = this.editState;
     const editSig = st ? `${st.kind}:${st.cursor ?? ""}:${st.input?.getValue() ?? ""}:${st.addInput?.getValue() ?? ""}:${(st.items ?? []).length}` : "";
     const cacheSig = [safeWidth, termRows, this.scope, this.selectedSection, this.selectedIndex, this.offset, this.searchActive, this.searchQuery, this.searchInput.getValue(), editSig, this.pendingReload, this.statusBanner?.text ?? "", this.revision, this.theme?.name ?? this.ui?.theme?.name ?? ""].join("|");
     if (this.cachedKey === cacheSig && this.cachedLines.length > 0) return this.cachedLines;
 
-    const t = defaultThemeAdapter(this.theme ?? this.ui?.theme), innerWidth = Math.max(32, safeWidth - 4), maxBodyLines = Math.max(12, Math.floor(termRows * 0.86) - 4);
+    const t = defaultThemeAdapter(this.theme ?? this.ui?.theme), innerWidth = Math.max(12, safeWidth - 4), maxBodyLines = Math.max(12, Math.floor(termRows * 0.86) - 4);
     const layout = { topBarRow: 1, scopeEndX: 28, splitX: null, leftSectionRows: new Map(), rightItemRows: new Map(), enumOptionRows: new Map(), arrayItemRows: new Map() };
     const scopeLabel = innerWidth >= 60 ? (this.scope === "project" ? "作用域: 项目 (.equaxis/equaxis.json)" : "作用域: 全局 (~/.equaxis/config.json)") : (this.scope === "project" ? "项目" : "全局");
     const scopePill = t.fg(this.scope === "project" ? "accent" : "mdLink", `[${scopeLabel}]`);
@@ -516,7 +516,7 @@ export class SettingsCenterOverlay {
     const defVal = file === "settings" ? undefined : getAtPath(this.equaxisLayers.defaults, dotPath), src = sourceOf(this.equaxisLayers, dotPath, file, this.piSettingsLayers);
     const reloadBadge = meta.hotReload === false ? t.fg("warning", "需按 R 重载") : t.fg("success", "热重载生效");
     const head = fitOverlayWidth(`${t.bold(meta.labelZh ?? meta.key)}  ${t.fg("dim", `${dotPath} · ${file === "settings" ? "settings.json" : "equaxis.json"}`)}  ${reloadBadge}`, width);
-    const descRows = wrapAnsiWidth(meta.descriptionZh ?? meta.description ?? "", Math.max(16, width - 1)).slice(0, 2).map((l) => fitOverlayWidth(t.fg("muted", l), width));
+    const descRows = wrapAnsiWidth(meta.descriptionZh ?? meta.description ?? "", Math.max(8, width - 1)).slice(0, 2).map((l) => fitOverlayWidth(t.fg("muted", l), width));
     while (descRows.length < 2) descRows.push(" ".repeat(width));
     const extra = [`来源:${src}`];
     if (meta.type === "enum" && meta.optionLabels?.[val ?? ""]) extra.push(meta.optionLabels[val ?? ""]);

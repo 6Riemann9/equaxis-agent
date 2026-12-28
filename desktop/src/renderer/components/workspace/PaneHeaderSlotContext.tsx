@@ -5,7 +5,7 @@
  * 独立渲染或 SSR 时无槽位，自动回退为面板内联顶栏。
  */
 
-import React, { createContext, useContext } from "react";
+import { createContext, useContext } from "react";
 
 export const PaneHeaderSlotContext = createContext<HTMLDivElement | null>(null);
 

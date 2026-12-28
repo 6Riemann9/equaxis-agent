@@ -7,7 +7,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadEquaxisConfigLayers } from "../src/equaxis-config.mjs";
 import { checkExtensionContracts, extensionPaths } from "../src/extension-compat.mjs";
-import { runDoctor } from "../src/runtime-doctor.mjs";
+import { runDoctor, runDoctorAsync } from "../src/runtime-doctor.mjs";
+import { KNOWN_SUBCOMMANDS } from "../src/cli-subcommands.mjs";
 import { profileExtensionSelection } from "../src/runtime-profiles.mjs";
 import { runStartupPreflight } from "../src/startup-preflight.mjs";
 
@@ -337,4 +338,57 @@ if (mode === "non_pi_stub") {
 
   const nonPiRes = runStub("non_pi_stub", 0);
   assert.match(nonPiRes.stdout, /"argv":\[/);
+});
+
+test("runDoctorAsync 与同步 runDoctor 探针契约完全一致，且 CLI 入口子命令集合与 KNOWN_SUBCOMMANDS 零漂移", async (t) => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-doctor-async-"));
+  const prevEqxHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(sandbox, ".equaxis-home");
+  t.after(() => {
+    if (prevEqxHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqxHome;
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  });
+
+  const cfg = loadEquaxisConfigLayers(repoRoot, {
+    globalConfigPath: path.join(sandbox, "global.json")
+  }).effective;
+
+  const syncDoc = runDoctor({ projectRoot: repoRoot, cwd: repoRoot, unifiedConfig: cfg });
+  const asyncDoc = await runDoctorAsync({ projectRoot: repoRoot, cwd: repoRoot, unifiedConfig: cfg });
+
+  assert.equal(asyncDoc.ok, syncDoc.ok);
+  assert.deepEqual(
+    asyncDoc.checks.map((c) => ({ id: c.id, ok: c.ok, warning: Boolean(c.warning), detail: c.detail })),
+    syncDoc.checks.map((c) => ({ id: c.id, ok: c.ok, warning: Boolean(c.warning), detail: c.detail }))
+  );
+
+  // 校验 scripts/equaxis.mjs 内联的 KNOWN_SUBCOMMAND_SET 与 cli-subcommands.mjs 的 KNOWN_SUBCOMMANDS 完全一致
+  const entrySrc = fs.readFileSync(path.join(repoRoot, "scripts", "equaxis.mjs"), "utf8");
+  const match = entrySrc.match(/const KNOWN_SUBCOMMAND_SET = new Set\(\[([^\]]+)\]\)/);
+  assert.ok(match, "scripts/equaxis.mjs 应声明 KNOWN_SUBCOMMAND_SET");
+  const inlineList = [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(inlineList, [...KNOWN_SUBCOMMANDS]);
+
+  // 验证 CLI --version 文本与 JSON 路径均与原契约完全一致
+  const env = { ...process.env, EQUAXIS_HOME: path.join(sandbox, ".equaxis-home"), NO_COLOR: "1" };
+  const plainVer = execFileSync(process.execPath, [path.join(repoRoot, "scripts", "equaxis.mjs"), "--no-banner", "--version"], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.match(plainVer, /equaxis v\d+\.\d+\.\d+/);
+  assert.match(plainVer, /node v\d+\.\d+\.\d+/);
+
+  const doctorJson = JSON.parse(
+    execFileSync(process.execPath, [path.join(repoRoot, "scripts", "equaxis.mjs"), "--no-banner", "--doctor", "--json"], {
+      cwd: repoRoot,
+      env,
+      encoding: "utf8",
+      windowsHide: true
+    })
+  );
+  assert.equal(doctorJson.ok, true);
+  assert.ok(Array.isArray(doctorJson.checks) && doctorJson.checks.length >= 10);
 });

@@ -148,6 +148,8 @@ const jumpHighlightField = StateField.define<DecorationSet>({
 export interface EquaxisCodeEditorHandle {
   /** 立即把未防抖落盘的文档文本刷入外部 Draft 存储，返回最新文档全文。 */
   flushDraft: () => string;
+  /** 取消未落盘的防抖回写并抑制卸载时误复活（用于从磁盘重载/显式放弃草稿）。 */
+  discardPendingDraft: () => void;
   /** 获取当前编辑器文档全文。 */
   getDocText: () => string;
   /** 获取当前主光标所在 1-based 行号与列号。 */
@@ -165,19 +167,23 @@ export interface EquaxisCodeEditorProps {
   docKey: string;
   /** 文件相对路径（用于语言探测与回写草稿键） */
   filePath: string;
+  /** 归属工作区路径（用于防止切换工作区卸载时将旧草稿串写至新工作区） */
+  workspaceCwd?: string;
   /** 引用到对话时展示的路径（跨工作区文件优先使用绝对路径） */
   displayPath?: string;
   /** 语言提示（用于引用代码块围栏） */
   lang?: string;
   /** 初始/外部同步文档内容 */
   value: string;
+  /** 显式外部重载世代号（即便磁盘内容与上次同步一致也强制复位 CM6 文档并取消防抖） */
+  syncEpoch?: number;
   brandTheme: BrandThemeId;
   wordWrap: boolean;
   tabSize: 2 | 4;
   readOnly: boolean;
   targetLine?: number | null;
   jumpEpoch?: number;
-  onDraftChange: (filePath: string, nextValue: string) => void;
+  onDraftChange: (filePath: string, nextValue: string, workspaceCwd?: string) => void;
   onDirtyTransition?: () => void;
   onDocMetricsChange?: (metrics: { lineCount: number; charCount: number }) => void;
   onSaveRequest: () => void;
@@ -195,9 +201,11 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
     const {
       docKey,
       filePath,
+      workspaceCwd,
       displayPath,
       lang,
       value,
+      syncEpoch = 0,
       brandTheme,
       wordWrap,
       tabSize,
@@ -218,8 +226,11 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
     const viewRef = useRef<EditorView | null>(null);
     const lastSyncedDocRef = useRef<string>(value);
     const lastDocKeyRef = useRef<string>(docKey);
+    const lastSyncEpochRef = useRef<number>(syncEpoch);
     const activeFilePathRef = useRef<string>(filePath);
+    const activeWorkspaceCwdRef = useRef<string | undefined>(workspaceCwd);
     const activeReadOnlyRef = useRef<boolean>(readOnly);
+    const suppressNextFlushRef = useRef<boolean>(false);
     const pendingSyncTimerRef = useRef<number | null>(null);
     const jumpClearTimerRef = useRef<number | null>(null);
 
@@ -265,6 +276,18 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
       activeDraftCallbackRef.current = onDraftChange;
     }
 
+    const discardPendingDraft = (): void => {
+      if (pendingSyncTimerRef.current !== null) {
+        window.clearTimeout(pendingSyncTimerRef.current);
+        pendingSyncTimerRef.current = null;
+      }
+      suppressNextFlushRef.current = true;
+      const view = viewRef.current;
+      if (view) {
+        lastSyncedDocRef.current = view.state.doc.toString();
+      }
+    };
+
     const flushPendingDraft = (): string => {
       if (pendingSyncTimerRef.current !== null) {
         window.clearTimeout(pendingSyncTimerRef.current);
@@ -273,10 +296,14 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
       const view = viewRef.current;
       if (!view) return lastSyncedDocRef.current;
       const text = view.state.doc.toString();
+      if (suppressNextFlushRef.current) {
+        return text;
+      }
       const boundPath = activeFilePathRef.current;
+      const boundCwd = activeWorkspaceCwdRef.current;
       if (!activeReadOnlyRef.current && boundPath && text !== lastSyncedDocRef.current) {
         lastSyncedDocRef.current = text;
-        activeDraftCallbackRef.current(boundPath, text);
+        activeDraftCallbackRef.current(boundPath, text, boundCwd);
       }
       return text;
     };
@@ -316,6 +343,7 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
 
     useImperativeHandle(ref, () => ({
       flushDraft: flushPendingDraft,
+      discardPendingDraft,
       getDocText: () => viewRef.current?.state.doc.toString() ?? lastSyncedDocRef.current,
       getCursorPosition: () => {
         const view = viewRef.current;
@@ -383,6 +411,7 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
           Boolean(tr.annotation(externalDocSyncAnnotation))
         );
         if (update.docChanged && !isExternalSync && !callbacksRef.current.readOnly) {
+          suppressNextFlushRef.current = false;
           callbacksRef.current.onDirtyTransition?.();
           callbacksRef.current.onDocMetricsChange?.({
             lineCount: update.state.doc.lines,
@@ -391,14 +420,20 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
           if (pendingSyncTimerRef.current !== null) {
             window.clearTimeout(pendingSyncTimerRef.current);
           }
+          const boundDocKey = lastDocKeyRef.current;
+          const boundPath = activeFilePathRef.current;
+          const boundCwd = activeWorkspaceCwdRef.current;
           pendingSyncTimerRef.current = window.setTimeout(() => {
             pendingSyncTimerRef.current = null;
-            if (viewRef.current === update.view) {
+            if (
+              viewRef.current === update.view &&
+              lastDocKeyRef.current === boundDocKey &&
+              !suppressNextFlushRef.current
+            ) {
               const nextText = update.view.state.doc.toString();
-              const boundPath = activeFilePathRef.current;
               if (boundPath && nextText !== lastSyncedDocRef.current) {
                 lastSyncedDocRef.current = nextText;
-                callbacksRef.current.onDraftChange(boundPath, nextText);
+                activeDraftCallbackRef.current(boundPath, nextText, boundCwd);
               }
             }
           }, DRAFT_SYNC_DEBOUNCE_MS);
@@ -444,8 +479,11 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
       viewRef.current = view;
       lastSyncedDocRef.current = value;
       lastDocKeyRef.current = docKey;
+      lastSyncEpochRef.current = syncEpoch;
       activeFilePathRef.current = filePath;
+      activeWorkspaceCwdRef.current = workspaceCwd;
       activeReadOnlyRef.current = readOnly;
+      suppressNextFlushRef.current = false;
       callbacksRef.current.onDocMetricsChange?.({
         lineCount: state.doc.lines,
         charCount: state.doc.length
@@ -475,9 +513,12 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
       if (docKey !== lastDocKeyRef.current) {
         flushPendingDraft();
         lastDocKeyRef.current = docKey;
+        lastSyncEpochRef.current = syncEpoch;
         activeFilePathRef.current = filePath;
+        activeWorkspaceCwdRef.current = workspaceCwd;
         activeReadOnlyRef.current = readOnly;
         activeDraftCallbackRef.current = onDraftChange;
+        suppressNextFlushRef.current = false;
         lastSyncedDocRef.current = value;
         const nextState = EditorState.create({
           doc: value,
@@ -490,8 +531,13 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
         });
         return;
       }
+      const forceSync = syncEpoch !== lastSyncEpochRef.current;
+      if (forceSync) {
+        lastSyncEpochRef.current = syncEpoch;
+        suppressNextFlushRef.current = false;
+      }
       const currentDoc = view.state.doc.toString();
-      if (value !== lastSyncedDocRef.current && value !== currentDoc) {
+      if ((forceSync || value !== lastSyncedDocRef.current) && value !== currentDoc) {
         if (pendingSyncTimerRef.current !== null) {
           window.clearTimeout(pendingSyncTimerRef.current);
           pendingSyncTimerRef.current = null;
@@ -505,9 +551,15 @@ export const EquaxisCodeEditor = React.forwardRef<EquaxisCodeEditorHandle, Equax
           lineCount: view.state.doc.lines,
           charCount: view.state.doc.length
         });
+      } else if (forceSync) {
+        if (pendingSyncTimerRef.current !== null) {
+          window.clearTimeout(pendingSyncTimerRef.current);
+          pendingSyncTimerRef.current = null;
+        }
+        lastSyncedDocRef.current = value;
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [docKey, value]);
+    }, [docKey, value, syncEpoch]);
 
     // 异步懒加载当前文件对应语言包并热注入 Compartment
     useEffect(() => {

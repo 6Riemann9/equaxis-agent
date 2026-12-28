@@ -3,19 +3,19 @@
   "name": "equaxis-celadon",
   "appearance": "light",
   "vars": {
-    "bgBase": "#F2F6F8",
-    "bgSurface": "#E9EFF3",
+    "bgBase": "#F2F7F9",
+    "bgSurface": "#E9EFF2",
     "bgSelected": "#DCE8EF",
-    "textPrimary": "#16222E",
-    "textMuted": "#526375",
-    "textDim": "#798897",
-    "accent": "#2E6485",
-    "brand": "#3E7BA0",
-    "info": "#2E6485",
-    "success": "#1C7A57",
-    "warning": "#9A621C",
-    "error": "#C44536",
-    "lavender": "#6750A6",
+    "textPrimary": "#192026",
+    "textMuted": "#4A5358",
+    "textDim": "#646C71",
+    "accent": "#286383",
+    "brand": "#1D516E",
+    "info": "#286383",
+    "success": "#196144",
+    "warning": "#8E5A14",
+    "error": "#9A2C32",
+    "lavender": "#6D35B8",
     "border": "#9BAAB8",
     "borderMuted": "#C8D3DC"
   },
@@ -78,8 +78,8 @@
     "bashMode": "success"
   },
   "export": {
-    "pageBg": "#F2F6F8",
-    "cardBg": "#E9EFF3",
+    "pageBg": "#F2F7F9",
+    "cardBg": "#E9EFF2",
     "infoBg": "#DCE8EF"
   }
 }

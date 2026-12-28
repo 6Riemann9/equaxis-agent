@@ -290,8 +290,8 @@ export function renderSessionHtml(snapshot, exportedAt = new Date().toISOString(
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Equaxis Session Export - ${escapeHtml(s.name ?? s.id ?? "Session")}</title>
 <style>
-  :root { --bg:#161922; --card:#1f2430; --fg:#e6edf3; --muted:#9aa6b8; --accent:#7dcfb6; --border:#2e3646; }
-  @media (prefers-color-scheme: light) { :root { --bg:#f7f5ef; --card:#ffffff; --fg:#1d242b; --muted:#5c6672; --accent:#1c7a57; --border:#dcd8ce; } }
+  :root { --bg:#181c1c; --card:#212526; --fg:#e3e7e7; --muted:#9ca5a6; --accent:#7bd1be; --border:#2d3334; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f7f5ef; --card:#fcfbf8; --fg:#1f1d19; --muted:#524e48; --accent:#9d4219; --border:#dfd9cc; } }
   body { margin:0; padding:24px; background:var(--bg); color:var(--fg); font:14px/1.6 system-ui,-apple-system,sans-serif; }
   main { max-width:920px; margin:0 auto; }
   .meta,.msg { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:14px; }
@@ -376,8 +376,8 @@ export function renderExportOverlayLines({
   theme
 } = {}) {
   const t = defaultThemeAdapter(theme);
-  const safeWidth = Math.max(44, Math.floor(width));
-  const innerWidth = safeWidth - 4;
+  const safeWidth = Math.max(16, Math.floor(width));
+  const innerWidth = Math.max(1, safeWidth - 4);
   const bodyLines = [
     fitOverlayWidth(
       [

@@ -2,30 +2,38 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { defaultEquaxisHomeDir, resolveReadableSessionsDir } from "./settings/shared.js";
 import {
+  DEFAULT_MAX_FIRST_MESSAGE_LENGTH,
   DEFAULT_MAX_SEARCH_TEXT_LENGTH,
   SESSION_INDEX_SCHEMA_VERSION,
+  clampText,
   extractMatchSnippet,
+  getCachedStatement,
   initializeSessionIndexSchema,
   querySqliteSessionsFts,
   scoreAndRankIndexedRecords,
   type SessionSearchMatchedField
 } from "./session-index-fts.js";
-import { deriveSessionTitleFromMessage, isPlaceholderSessionName, stripEquaxisControlBlocks } from "../shared/session-naming.js";
+import { FILE_READ_CHUNK_BYTES, parsePiSessionFile } from "./session-index-parser.js";
 
-export { DEFAULT_MAX_SEARCH_TEXT_LENGTH, SESSION_INDEX_SCHEMA_VERSION, type SessionSearchMatchedField };
+export {
+  DEFAULT_MAX_SEARCH_TEXT_LENGTH,
+  SESSION_INDEX_SCHEMA_VERSION,
+  parsePiSessionFile,
+  type SessionSearchMatchedField
+};
 
 const execFileAsync = promisify(execFile);
 
-const DEFAULT_MAX_FIRST_MESSAGE_LENGTH = 500;
 const DEFAULT_GIT_BRANCH_TTL_MS = 15_000;
 const GIT_BRANCH_TIMEOUT_MS = 2000;
 const MAX_GIT_BRANCH_CACHE_ENTRIES = 256;
-const FILE_READ_CHUNK_BYTES = 64 * 1024;
+/** 增量单/小批文件同步走主键点查的最大文件数阈值，超过该阈值改为一次全表元数据扫描 */
+const POINT_LOOKUP_META_THRESHOLD = 64;
+const SQLITE_IN_CHUNK_SIZE = 200;
 
 /** SQLite 绑定参数允许的标量类型 */
 export type SqliteParamValue = string | number | bigint | Uint8Array | null;
@@ -186,279 +194,9 @@ export function loadNodeSqliteModule(): NodeSqliteModule | null {
   }
 }
 
-function collapseWhitespace(raw: string): string {
-  return raw.replace(/\s+/g, " ").trim();
-}
-
-function clampText(raw: string, maxLength: number): string {
-  if (maxLength <= 0) return "";
-  if (raw.length <= maxLength) return raw;
-  return raw.slice(0, maxLength);
-}
-
-const MAX_DATE_EPOCH_MS = 8.64e15;
-
-function toValidIsoTimestamp(raw: unknown, fallbackMs: number): string {
-  if (typeof raw === "string" && raw.trim()) {
-    const parsed = Date.parse(raw);
-    if (!Number.isNaN(parsed) && Math.abs(parsed) <= MAX_DATE_EPOCH_MS) return new Date(parsed).toISOString();
-  }
-  return safeIsoFromMs(fallbackMs, Date.now());
-}
-
-function safeIsoFromMs(ms: number, fallbackMs: number): string {
-  const candidate =
-    Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_EPOCH_MS
-      ? ms
-      : Number.isFinite(fallbackMs) && Math.abs(fallbackMs) <= MAX_DATE_EPOCH_MS
-        ? fallbackMs
-        : Date.now();
-  return new Date(candidate).toISOString();
-}
-
 function toEpochMs(iso: string): number {
   const parsed = Date.parse(iso);
   return Number.isNaN(parsed) ? 0 : parsed;
-}
-
-/**
- * 按行同步流式扫描文件，兼容任意大小 .jsonl 且无需一次性将整文件读入单个字符串。
- */
-function forEachLineSync(
-  filePath: string,
-  visitor: (line: string, lineIndex: number) => void
-): void {
-  const fd = fs.openSync(filePath, "r");
-  try {
-    const buffer = Buffer.allocUnsafe(FILE_READ_CHUNK_BYTES);
-    const decoder = new StringDecoder("utf8");
-    let carry = "";
-    let lineIndex = 0;
-
-    while (true) {
-      const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, null);
-      if (bytesRead === 0) break;
-      const chunk = decoder.write(buffer.subarray(0, bytesRead));
-      const combined = carry + chunk;
-      let start = 0;
-      let nlIdx = combined.indexOf("\n", start);
-      while (nlIdx !== -1) {
-        let line = combined.slice(start, nlIdx);
-        if (line.endsWith("\r")) line = line.slice(0, -1);
-        visitor(line, lineIndex);
-        lineIndex += 1;
-        start = nlIdx + 1;
-        nlIdx = combined.indexOf("\n", start);
-      }
-      carry = combined.slice(start);
-    }
-
-    carry += decoder.end();
-    if (carry.length > 0) {
-      const finalLine = carry.endsWith("\r") ? carry.slice(0, -1) : carry;
-      visitor(finalLine, lineIndex);
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function extractMessageText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
-  for (const block of content) {
-    if (
-      block &&
-      typeof block === "object" &&
-      (block as { type?: unknown }).type === "text" &&
-      typeof (block as { text?: unknown }).text === "string"
-    ) {
-      const text = (block as { text: string }).text;
-      if (text) parts.push(text);
-    }
-  }
-  return parts.join(" ");
-}
-
-/**
- * 解析单个 Pi `.jsonl` 会话文件并提取轻量索引记录；对空行、损坏 JSON 行及非法文件保持容错。
- */
-export function parsePiSessionFile(
-  filePath: string,
-  options?: {
-    maxFirstMessageLength?: number;
-    maxSearchTextLength?: number;
-    stats?: fs.Stats;
-  }
-): IndexedSessionRecord | null {
-  const resolvedPath = path.resolve(filePath);
-  const maxFirstMessageLength =
-    options?.maxFirstMessageLength ?? DEFAULT_MAX_FIRST_MESSAGE_LENGTH;
-  const maxSearchTextLength =
-    options?.maxSearchTextLength ?? DEFAULT_MAX_SEARCH_TEXT_LENGTH;
-
-  let stats: fs.Stats;
-  try {
-    const lstat = fs.lstatSync(resolvedPath);
-    if (lstat.isSymbolicLink()) return null;
-    stats = options?.stats ?? fs.statSync(resolvedPath);
-    if (!stats.isFile() || stats.size === 0) return null;
-  } catch {
-    return null;
-  }
-
-  const state: {
-    header: { id: string; cwd: string; timestamp: string } | null;
-    invalidHeader: boolean;
-    sessionInfoName: string | undefined;
-    messageCount: number;
-    firstMessage: string;
-    lastActivityMs: number | undefined;
-    searchChunks: string[];
-    searchChunkChars: number;
-  } = {
-    header: null,
-    invalidHeader: false,
-    sessionInfoName: undefined,
-    messageCount: 0,
-    firstMessage: "",
-    lastActivityMs: undefined,
-    searchChunks: [],
-    searchChunkChars: 0
-  };
-
-  const appendSearchChunk = (raw: string) => {
-    if (state.searchChunkChars >= maxSearchTextLength) return;
-    const cleaned = collapseWhitespace(raw);
-    if (!cleaned) return;
-    const remaining = maxSearchTextLength - state.searchChunkChars;
-    const piece = cleaned.length > remaining ? cleaned.slice(0, remaining) : cleaned;
-    state.searchChunks.push(piece);
-    state.searchChunkChars += piece.length + 1;
-  };
-
-  try {
-    forEachLineSync(resolvedPath, (rawLine, idx) => {
-      if (state.invalidHeader) return;
-      const line = idx === 0 && rawLine.charCodeAt(0) === 0xfeff ? rawLine.slice(1) : rawLine;
-      const trimmed = line.trim();
-      if (!trimmed) return;
-
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(trimmed);
-      } catch {
-        // 损坏或半截写入的 JSON 行直接跳过，保障索引构建不崩
-        return;
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-      const entry = parsed as Record<string, unknown>;
-
-      if (!state.header) {
-        if (
-          entry.type !== "session" ||
-          typeof entry.id !== "string" ||
-          !entry.id.trim()
-        ) {
-          state.invalidHeader = true;
-          return;
-        }
-        state.header = {
-          id: entry.id.trim(),
-          cwd: typeof entry.cwd === "string" ? entry.cwd : "",
-          timestamp: typeof entry.timestamp === "string" ? entry.timestamp : ""
-        };
-        return;
-      }
-
-      if (entry.type === "session_info") {
-        const nextName = typeof entry.name === "string" ? entry.name.trim() : "";
-        state.sessionInfoName = nextName || undefined;
-        return;
-      }
-
-      if (entry.type === "compaction" || entry.type === "branch_summary") {
-        if (typeof entry.summary === "string") {
-          appendSearchChunk(entry.summary);
-        }
-        return;
-      }
-
-      if (entry.type === "custom_message" && entry.display !== false) {
-        const text = extractMessageText(entry.content);
-        if (text) appendSearchChunk(text);
-        return;
-      }
-
-      if (entry.type !== "message") return;
-      state.messageCount += 1;
-
-      const message = entry.message;
-      if (!message || typeof message !== "object" || Array.isArray(message)) return;
-      const msgRec = message as Record<string, unknown>;
-      const role = typeof msgRec.role === "string" ? msgRec.role : "";
-      if (role !== "user" && role !== "assistant") return;
-
-      const msgTs = msgRec.timestamp;
-      if (typeof msgTs === "number" && Number.isFinite(msgTs) && msgTs > 0) {
-        state.lastActivityMs = Math.max(state.lastActivityMs ?? 0, msgTs);
-      } else if (typeof entry.timestamp === "string") {
-        const parsedTs = Date.parse(entry.timestamp);
-        if (!Number.isNaN(parsedTs) && parsedTs > 0) {
-          state.lastActivityMs = Math.max(state.lastActivityMs ?? 0, parsedTs);
-        }
-      }
-
-      const normalized = stripEquaxisControlBlocks(extractMessageText(msgRec.content));
-      if (!normalized) return;
-
-      if (!state.firstMessage && role === "user") {
-        state.firstMessage = clampText(normalized, maxFirstMessageLength);
-      }
-      appendSearchChunk(normalized);
-    });
-  } catch {
-    return null;
-  }
-
-  if (state.invalidHeader || !state.header) return null;
-
-  const createdAt = toValidIsoTimestamp(
-    state.header.timestamp,
-    stats.birthtimeMs > 0 ? stats.birthtimeMs : stats.mtimeMs
-  );
-  const headerMs = Date.parse(state.header.timestamp);
-  const modifiedFallbackMs =
-    typeof state.lastActivityMs === "number" && state.lastActivityMs > 0
-      ? state.lastActivityMs
-      : !Number.isNaN(headerMs)
-        ? headerMs
-        : stats.mtimeMs;
-  const modifiedAt = safeIsoFromMs(modifiedFallbackMs, stats.mtimeMs);
-
-  const explicitName = !isPlaceholderSessionName(state.sessionInfoName, state.header.id) ? state.sessionInfoName : "";
-  const derivedName = explicitName || deriveSessionTitleFromMessage(state.firstMessage) || `Session ${state.header.id.slice(0, 8)}`;
-
-  const searchHeadParts = [derivedName, state.header.cwd, state.header.id].filter(Boolean);
-  const combinedSearch = collapseWhitespace(
-    [...searchHeadParts, ...state.searchChunks].join(" ")
-  );
-  const searchText = clampText(combinedSearch, maxSearchTextLength);
-
-  return {
-    id: state.header.id,
-    path: resolvedPath,
-    cwd: state.header.cwd,
-    name: derivedName,
-    firstMessage: state.firstMessage,
-    messageCount: state.messageCount,
-    createdAt,
-    modifiedAt,
-    fileSizeBytes: stats.size,
-    mtimeMs: stats.mtimeMs,
-    searchText
-  };
 }
 
 /**
@@ -893,12 +631,38 @@ export class SessionIndexStore {
   getByPaths(filePaths: string[]): Map<string, IndexedSessionRecord> {
     this.assertOpen();
     const out = new Map<string, IndexedSessionRecord>();
+    const uniqueKeys: string[] = [];
+    const seen = new Set<string>();
     for (const filePath of filePaths) {
       if (!filePath || !filePath.trim()) continue;
       const key = normalizeIndexPathKey(filePath);
-      if (out.has(key)) continue;
-      const rec = this.getByPath(filePath);
-      if (rec) out.set(key, rec);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      uniqueKeys.push(key);
+    }
+    if (uniqueKeys.length === 0) return out;
+
+    if (this.backend === "sqlite" && this.db && this.stmts) {
+      if (uniqueKeys.length === 1) {
+        const row = this.stmts.getByPathKey.get(uniqueKeys[0]);
+        if (row) out.set(uniqueKeys[0], rowToIndexedRecord(row));
+        return out;
+      }
+      for (let i = 0; i < uniqueKeys.length; i += SQLITE_IN_CHUNK_SIZE) {
+        const chunk = uniqueKeys.slice(i, i + SQLITE_IN_CHUNK_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const sql = `SELECT path_key, id, path, cwd, name, first_message, message_count, created_at, modified_at, file_size_bytes, mtime_ms, search_text FROM session_index WHERE path_key IN (${placeholders})`;
+        const rows = getCachedStatement(this.db, sql).all(...chunk);
+        for (const row of rows) {
+          out.set(String(row.path_key ?? ""), rowToIndexedRecord(row));
+        }
+      }
+      return out;
+    }
+
+    for (const key of uniqueKeys) {
+      const entry = this.jsonEntries.get(key);
+      if (entry) out.set(key, cloneRecord(entry));
     }
     return out;
   }
@@ -980,30 +744,13 @@ export class SessionIndexStore {
     filePaths: string[],
     prunePathKeys: string[],
     removeInvalidTarget: boolean,
-    includeRecords: boolean
+    includeRecords: boolean,
+    preloadedMeta?: Map<string, { mtimeMs: number; fileSizeBytes: number }>
   ): {
     recordsByPathKey: Map<string, IndexedSessionRecord>;
     stats: SessionIndexSyncResult;
   } {
     const recordsByPathKey = new Map<string, IndexedSessionRecord>();
-    const existingMeta = new Map<string, { mtimeMs: number; fileSizeBytes: number }>();
-
-    if (this.backend === "sqlite" && this.stmts) {
-      for (const row of this.stmts.listAllMeta.all()) {
-        existingMeta.set(String(row.path_key ?? ""), {
-          mtimeMs: Number(row.mtime_ms ?? 0),
-          fileSizeBytes: Number(row.file_size_bytes ?? 0)
-        });
-      }
-    } else {
-      for (const [k, rec] of this.jsonEntries.entries()) {
-        existingMeta.set(k, {
-          mtimeMs: rec.mtimeMs,
-          fileSizeBytes: rec.fileSizeBytes
-        });
-      }
-    }
-
     const dedupedPaths = new Map<string, string>();
     for (const rawPath of filePaths) {
       if (!rawPath || !rawPath.trim()) continue;
@@ -1014,8 +761,43 @@ export class SessionIndexStore {
       }
     }
 
+    let existingMeta: Map<string, { mtimeMs: number; fileSizeBytes: number }>;
+    if (preloadedMeta) {
+      existingMeta = preloadedMeta;
+    } else {
+      existingMeta = new Map<string, { mtimeMs: number; fileSizeBytes: number }>();
+      if (this.backend === "sqlite" && this.stmts) {
+        if (prunePathKeys.length === 0 && dedupedPaths.size <= POINT_LOOKUP_META_THRESHOLD) {
+          for (const pathKey of dedupedPaths.keys()) {
+            const row = this.stmts.getMetaByPathKey.get(pathKey);
+            if (row) {
+              existingMeta.set(String(row.path_key ?? pathKey), {
+                mtimeMs: Number(row.mtime_ms ?? 0),
+                fileSizeBytes: Number(row.file_size_bytes ?? 0)
+              });
+            }
+          }
+        } else {
+          for (const row of this.stmts.listAllMeta.all()) {
+            existingMeta.set(String(row.path_key ?? ""), {
+              mtimeMs: Number(row.mtime_ms ?? 0),
+              fileSizeBytes: Number(row.file_size_bytes ?? 0)
+            });
+          }
+        }
+      } else {
+        for (const [k, rec] of this.jsonEntries.entries()) {
+          existingMeta.set(k, {
+            mtimeMs: rec.mtimeMs,
+            fileSizeBytes: rec.fileSizeBytes
+          });
+        }
+      }
+    }
+
     const toUpsert: IndexedSessionRecord[] = [];
     const toDeleteKeys = new Set<string>(prunePathKeys);
+    const sharedReadBuffer = Buffer.allocUnsafe(FILE_READ_CHUNK_BYTES);
     let scanned = 0;
     let parsed = 0;
     let cachedHits = 0;
@@ -1026,13 +808,11 @@ export class SessionIndexStore {
       let stats: fs.Stats | null = null;
       try {
         const lstat = fs.lstatSync(resolvedPath);
-        if (!lstat.isSymbolicLink()) {
-          const st = fs.statSync(resolvedPath);
-          if (st.isFile()) {
-            stats = st;
-          }
+        if (!lstat.isSymbolicLink() && lstat.isFile()) {
+          stats = lstat;
         }
       } catch {
+        // catch-ok: 目标文件已删除或无访问权限时按失效条目处理
         stats = null;
       }
 
@@ -1064,7 +844,9 @@ export class SessionIndexStore {
       const parsedRec = parsePiSessionFile(resolvedPath, {
         maxFirstMessageLength: this.maxFirstMessageLength,
         maxSearchTextLength: this.maxSearchTextLength,
-        stats
+        stats,
+        trustedStat: true,
+        readBuffer: sharedReadBuffer
       });
       if (!parsedRec) {
         if (removeInvalidTarget && existingMeta.has(pathKey)) {
@@ -1076,7 +858,9 @@ export class SessionIndexStore {
 
       parsed += 1;
       toUpsert.push(parsedRec);
-      recordsByPathKey.set(pathKey, parsedRec);
+      if (includeRecords) {
+        recordsByPathKey.set(pathKey, parsedRec);
+      }
       toDeleteKeys.delete(pathKey);
     }
 
@@ -1135,13 +919,17 @@ export class SessionIndexStore {
 
   /**
    * 批量增量同步指定路径列表，并返回规范化 pathKey 到索引记录的映射。
+   * 仅需统计结果时（如后台 Worker 防抖刷新）可传 `{ includeRecords: false }` 跳过命中缓存行的全量读回。
    */
-  syncSessionFiles(filePaths: string[]): {
+  syncSessionFiles(
+    filePaths: string[],
+    options?: { includeRecords?: boolean }
+  ): {
     recordsByPathKey: Map<string, IndexedSessionRecord>;
     stats: SessionIndexSyncResult;
   } {
     this.assertOpen();
-    return this.syncFileListInternal(filePaths, [], true, true);
+    return this.syncFileListInternal(filePaths, [], true, options?.includeRecords !== false);
   }
 
   /**
@@ -1160,10 +948,16 @@ export class SessionIndexStore {
     const seenKeys = new Set(files.map((f) => normalizeIndexPathKey(f)));
 
     const pruneKeys: string[] = [];
+    let preloadedMeta: Map<string, { mtimeMs: number; fileSizeBytes: number }> | undefined;
     if (pruneMissing) {
+      preloadedMeta = new Map();
       if (this.backend === "sqlite" && this.stmts) {
         for (const row of this.stmts.listAllMeta.all()) {
           const pathKey = String(row.path_key ?? "");
+          preloadedMeta.set(pathKey, {
+            mtimeMs: Number(row.mtime_ms ?? 0),
+            fileSizeBytes: Number(row.file_size_bytes ?? 0)
+          });
           const storedPath = String(row.path ?? "");
           if (
             storedPath &&
@@ -1175,6 +969,10 @@ export class SessionIndexStore {
         }
       } else {
         for (const [pathKey, rec] of this.jsonEntries.entries()) {
+          preloadedMeta.set(pathKey, {
+            mtimeMs: rec.mtimeMs,
+            fileSizeBytes: rec.fileSizeBytes
+          });
           if (
             isPathWithinDir(resolvedDir, rec.path, recursive) &&
             !seenKeys.has(pathKey)
@@ -1185,7 +983,7 @@ export class SessionIndexStore {
       }
     }
 
-    return this.syncFileListInternal(files, pruneKeys, true, false).stats;
+    return this.syncFileListInternal(files, pruneKeys, true, false, preloadedMeta).stats;
   }
 
   /**
@@ -1214,27 +1012,36 @@ export class SessionIndexStore {
 
     const seenKeys = new Set(candidateFiles.map((f) => normalizeIndexPathKey(f)));
     const pruneKeys: string[] = [];
+    const preloadedMeta = new Map<string, { mtimeMs: number; fileSizeBytes: number }>();
 
     if (this.backend === "sqlite" && this.stmts) {
       for (const row of this.stmts.listAllMeta.all()) {
         const pathKey = String(row.path_key ?? "");
+        preloadedMeta.set(pathKey, {
+          mtimeMs: Number(row.mtime_ms ?? 0),
+          fileSizeBytes: Number(row.file_size_bytes ?? 0)
+        });
         if (!seenKeys.has(pathKey)) {
           pruneKeys.push(pathKey);
         }
       }
     } else {
-      for (const pathKey of this.jsonEntries.keys()) {
+      for (const [pathKey, rec] of this.jsonEntries.entries()) {
+        preloadedMeta.set(pathKey, {
+          mtimeMs: rec.mtimeMs,
+          fileSizeBytes: rec.fileSizeBytes
+        });
         if (!seenKeys.has(pathKey)) {
           pruneKeys.push(pathKey);
         }
       }
     }
 
-    return this.syncFileListInternal(candidateFiles, pruneKeys, true, false).stats;
+    return this.syncFileListInternal(candidateFiles, pruneKeys, true, false, preloadedMeta).stats;
   }
 
   /**
-   * 列出已索引会话（支持按 cwd 过滤与 limit 截断，按 modifiedAt 倒序返回）。
+   * 列出已索引会话（支持按 cwd、时间区间与 limit 过滤截断，按 modifiedAt 倒序返回）。
    */
   listIndexedSessions(options?: {
     cwd?: string;
@@ -1252,17 +1059,39 @@ export class SessionIndexStore {
         ? Math.floor(options.limit)
         : undefined;
 
-    let items: IndexedSessionRecord[];
-    if (this.backend === "sqlite" && this.stmts) {
-      const rows = cwdKey ? this.stmts.listByCwd.all(cwdKey) : this.stmts.listAll.all();
-      items = rows.map(rowToIndexedRecord);
-    } else {
-      const all = [...this.jsonEntries.values()];
-      const filtered = cwdKey
-        ? all.filter((rec) => rec.cwd && normalizeIndexPathKey(rec.cwd) === cwdKey)
-        : all;
-      items = sortRecordsDesc(filtered).map(cloneRecord);
+    if (this.backend === "sqlite" && this.db && this.stmts) {
+      if (fromMs === undefined && toMs === undefined && limit === undefined) {
+        const rows = cwdKey ? this.stmts.listByCwd.all(cwdKey) : this.stmts.listAll.all();
+        return rows.map(rowToIndexedRecord);
+      }
+      const clauses: string[] = [];
+      const params: SqliteParamValue[] = [];
+      if (cwdKey) {
+        clauses.push("cwd_key = ?");
+        params.push(cwdKey);
+      }
+      if (fromMs !== undefined) {
+        clauses.push("modified_ms >= ?");
+        params.push(fromMs);
+      }
+      if (toMs !== undefined) {
+        clauses.push("modified_ms <= ?");
+        params.push(toMs);
+      }
+      const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const limitClause = limit !== undefined ? "LIMIT ?" : "";
+      if (limit !== undefined) {
+        params.push(limit);
+      }
+      const sql = `SELECT id, path, cwd, name, first_message, message_count, created_at, modified_at, file_size_bytes, mtime_ms, search_text FROM session_index ${whereClause} ORDER BY modified_ms DESC, path ASC ${limitClause}`;
+      return getCachedStatement(this.db, sql).all(...params).map(rowToIndexedRecord);
     }
+
+    const all = [...this.jsonEntries.values()];
+    const filtered = cwdKey
+      ? all.filter((rec) => rec.cwd && normalizeIndexPathKey(rec.cwd) === cwdKey)
+      : all;
+    let items = sortRecordsDesc(filtered).map(cloneRecord);
 
     if (fromMs !== undefined || toMs !== undefined) {
       items = items.filter((rec) => {

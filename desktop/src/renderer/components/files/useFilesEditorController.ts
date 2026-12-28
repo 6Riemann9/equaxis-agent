@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FileTreeNode } from "@shared/protocol";
 import { isHtmlFilePath, joinWorkspaceAbsPath } from "../../lib/chat-file-links";
 import { getDesktopClient } from "../../lib/client";
 import { canOpenInExternalIde, openTargetInExternalIde, useExternalIdes } from "../../lib/external-ide";
 import { useT } from "../../lib/i18n";
 import { inferLanguageFromPath } from "../../lib/shiki";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import { storeEpochs } from "../../store/slices/types";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { usePaneHeaderSlot } from "../workspace/PaneHeaderSlotContext";
@@ -91,6 +92,7 @@ export function useFilesEditorController() {
   const [autoSave, setAutoSave] = useState(initialPrefs.autoSave);
   const [tabSize, setTabSize] = useState<2 | 4>(initialPrefs.tabSize);
   const [collapseEpoch, setCollapseEpoch] = useState(0);
+  const [reloadEpoch, setReloadEpoch] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [justSaved, setJustSaved] = useState(false);
@@ -301,8 +303,12 @@ export function useFilesEditorController() {
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingKeyEvent(e)) return;
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setMenuOpen(false);
+        moreBtnRef.current?.focus({ preventScroll: true });
       }
     };
     const onResize = () => {
@@ -321,21 +327,29 @@ export function useFilesEditorController() {
     };
   }, [menuOpen]);
 
-  const flashJustSaved = (durationMs: number) => {
+  const flashJustSaved = useCallback((durationMs: number) => {
+    if (!mountedRef.current) return;
     setJustSaved(true);
     if (justSavedTimerRef.current !== null) window.clearTimeout(justSavedTimerRef.current);
-    justSavedTimerRef.current = window.setTimeout(() => setJustSaved(false), durationMs);
-  };
+    justSavedTimerRef.current = window.setTimeout(() => {
+      justSavedTimerRef.current = null;
+      if (mountedRef.current) setJustSaved(false);
+    }, durationMs);
+  }, []);
 
-  const runEditorSave = async (targetPath: string, opts?: { force?: boolean; flashMs?: number }) => {
-    cmEditorRef.current?.flushDraft();
-    const ok = await saveFileEditor(targetPath, opts?.force ? { force: true } : undefined);
-    if (ok) {
-      setLocalDirtyPath((cur) => (cur === targetPath ? null : cur));
-      if (opts?.flashMs) flashJustSaved(opts.flashMs);
-    }
-    return ok;
-  };
+  const runEditorSave = useCallback(
+    async (targetPath: string, opts?: { force?: boolean; flashMs?: number }) => {
+      cmEditorRef.current?.flushDraft();
+      const ok = await saveFileEditor(targetPath, opts?.force ? { force: true } : undefined);
+      if (!mountedRef.current) return ok;
+      if (ok) {
+        setLocalDirtyPath((cur) => (cur === targetPath ? null : cur));
+        if (opts?.flashMs) flashJustSaved(opts.flashMs);
+      }
+      return ok;
+    },
+    [flashJustSaved, saveFileEditor]
+  );
 
   // 自动保存防抖（开启 Auto save 且未发生磁盘冲突时生效，避免冲突后每 800ms 死循环重试）
   useEffect(() => {
@@ -343,7 +357,7 @@ export function useFilesEditorController() {
     const targetPath = currentRelPath;
     const timer = window.setTimeout(() => void runEditorSave(targetPath, { flashMs: 1200 }), 800);
     return () => window.clearTimeout(timer);
-  }, [autoSave, currentDraft, currentRelPath, editorSaving, hasConflict, isDirty, isReadOnlyFile, saveFileEditor]);
+  }, [autoSave, currentDraft, currentRelPath, editorSaving, hasConflict, isDirty, isReadOnlyFile, runEditorSave]);
 
   const storeDirtyForCurrent = Boolean(currentRelPath && editorDirty[currentRelPath]);
   const prevStoreDirtyRef = useRef<{ path: string | null; dirty: boolean }>({
@@ -374,11 +388,15 @@ export function useFilesEditorController() {
   const handleReloadFromDisk = async () => {
     if (!currentRelPath) return;
     const targetPath = currentRelPath;
+    cmEditorRef.current?.discardPendingDraft();
     setLocalDirtyPath((cur) => (cur === targetPath ? null : cur));
     await openFileEditor(targetPath, {
       ...(activeEditorAbsPath ? { absPath: activeEditorAbsPath } : {}),
       discardDirty: true
     });
+    if (mountedRef.current) {
+      setReloadEpoch((v) => v + 1);
+    }
   };
 
   const handleForceOverwrite = async () => {
@@ -645,10 +663,10 @@ export function useFilesEditorController() {
   };
 
   return {
-    locale, brandTheme, shortcuts, t, headerSlot, externalIdeSupported, activeIde,
+    locale, brandTheme, shortcuts, cwd, t, headerSlot, externalIdeSupported, activeIde,
     filesRoot, narrow, treeFilter, setTreeFilter, fileTreePos,
     wordWrap, setWordWrap, autoSave, setAutoSave, tabSize, setTabSize,
-    collapseEpoch, setCollapseEpoch, menuOpen, setMenuOpen, menuPos, justSaved,
+    collapseEpoch, setCollapseEpoch, reloadEpoch, menuOpen, setMenuOpen, menuPos, justSaved,
     setLocalDirtyPath, setLiveDocMetrics, setViewModeByPath, browseRoot, setBrowseRoot, setShowAllOverride,
     editorSelection, setEditorSelection, selectionPopoverPos, setSelectionPopoverPos, editorCtxMenu, setEditorCtxMenu,
     menuRef, menuPopoverRef, moreBtnRef, cmEditorRef, previewRef,

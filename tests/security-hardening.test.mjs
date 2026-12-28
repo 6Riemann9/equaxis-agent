@@ -424,6 +424,32 @@ test("killProcessTree validates PID/signal and handles Windows taskkill timeouts
     { target: -6666, sig: "SIGTERM" },
     { target: 6666, sig: "SIGTERM" }
   ]);
+
+  // POSIX detached descendants killed bottom-up before root -pid, skipping ownPgrp group kill
+  const detachedCalls = [];
+  const detachedRes = await killProcessTree(7000, {
+    platform: "linux",
+    signal: "SIGKILL",
+    collectDescendantsImpl: async () => ({
+      ownPgrp: 7002,
+      descendants: [
+        { pid: 7001, pgrp: 7000 },
+        { pid: 7002, pgrp: 7002 },
+        { pid: 7003, pgrp: 7003 }
+      ]
+    }),
+    processKillImpl: (target, sig) => {
+      detachedCalls.push({ target, sig });
+    }
+  });
+  assert.equal(detachedRes.killed, true);
+  assert.deepEqual(detachedCalls, [
+    { target: -7003, sig: "SIGKILL" },
+    { target: 7003, sig: "SIGKILL" },
+    { target: 7002, sig: "SIGKILL" },
+    { target: 7001, sig: "SIGKILL" },
+    { target: -7000, sig: "SIGKILL" }
+  ]);
 });
 
 test("registerChild, spawnTracked, and sweepRegisteredChildren enforce input checks and timeout isolation", async () => {

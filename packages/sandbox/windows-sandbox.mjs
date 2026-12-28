@@ -479,6 +479,7 @@ export async function execInWindowsNativeSandbox(
       kernelIsolated: false,
       networkEnforcedByKernel: false,
       networkIsolationMode: "unrestricted",
+      fallbackReason: null,
       aclCleaned: true
     };
   }
@@ -566,6 +567,13 @@ export async function execInWindowsNativeSandbox(
     }
   }
 
+  const fallbackReason =
+    typeof result?.fallbackReason === "string" && result.fallbackReason.trim()
+      ? result.fallbackReason.trim()
+      : typeof result?.fallback_reason === "string" && result.fallback_reason.trim()
+        ? result.fallback_reason.trim()
+        : null;
+
   return {
     exitCode: typeof result?.exitCode === "number" ? result.exitCode : 1,
     stdout: String(result?.stdout ?? ""),
@@ -578,6 +586,7 @@ export async function execInWindowsNativeSandbox(
     networkEnforcedByKernel,
     networkIsolationMode,
     ...(networkIsolationReason ? { networkIsolationReason } : {}),
+    fallbackReason,
     aclCleaned: Boolean(result?.aclCleaned)
   };
 }

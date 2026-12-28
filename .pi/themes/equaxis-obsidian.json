@@ -3,19 +3,19 @@
   "name": "equaxis-obsidian",
   "appearance": "dark",
   "vars": {
-    "bgSurface": "#1C202C",
-    "bgSelected": "#252B3B",
-    "textPrimary": "#ECE9E2",
-    "textMuted": "#9BA3B4",
-    "textDim": "#666E80",
-    "accent": "#7DCFB6",
-    "brand": "#9CDAC8",
-    "amber": "#E8B878",
-    "sky": "#74B8F0",
-    "coral": "#E87D7B",
-    "violet": "#B3A1EA",
-    "border": "#4A5266",
-    "borderMuted": "#2E3446"
+    "bgSurface": "#181C1C",
+    "bgSelected": "#232A2A",
+    "textPrimary": "#E3E7E7",
+    "textMuted": "#9CA5A6",
+    "textDim": "#737D7E",
+    "accent": "#7BD1BE",
+    "brand": "#93DDCC",
+    "amber": "#EDC277",
+    "sky": "#89BEFF",
+    "coral": "#F99CA1",
+    "violet": "#C49BF8",
+    "border": "#485252",
+    "borderMuted": "#2D3334"
   },
   "colors": {
     "accent": "accent",
@@ -70,14 +70,14 @@
     "thinkingMinimal": "#6E788A",
     "thinkingLow": "#74B8F0",
     "thinkingMedium": "#88B0EA",
-    "thinkingHigh": "#5ED4B0",
-    "thinkingXhigh": "#B3A1EA",
-    "thinkingMax": "#E8B878",
+    "thinkingHigh": "#7BD1BE",
+    "thinkingXhigh": "#C49BF8",
+    "thinkingMax": "#EDC277",
     "bashMode": "accent"
   },
   "export": {
-    "pageBg": "#141720",
-    "cardBg": "#232836",
-    "infoBg": "#1C202C"
+    "pageBg": "#111415",
+    "cardBg": "#212526",
+    "infoBg": "#181C1C"
   }
 }

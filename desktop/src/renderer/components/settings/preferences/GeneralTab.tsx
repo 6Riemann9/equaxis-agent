@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Check, Trash2, Upload, User } from "lucide-react";
 import { compressAvatarFileToDataUrl, isAvatarImageDataUrl } from "../../../lib/avatar";
 import { useT } from "../../../lib/i18n";
+import { sanitizeUserFacingError } from "../../../lib/sanitize-notice";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { UserAvatar } from "../../UserAvatar";
 import { SegmentedControl, SelectControl, SettingRow, SettingSection } from "../SettingsPrimitives";
@@ -17,11 +18,13 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
   const [avatar, setAvatar] = useState(() => toAvatarTextInput(settings.profile.avatar));
   const [globalInstructions, setGlobalInstructions] = useState(settings.profile.globalInstructions);
   const [savedFlag, setSavedFlag] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
   const savingInstrRef = useRef(false);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
     setDisplayName(settings.profile.displayName);
@@ -36,20 +39,36 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
   }, [settings.profile.globalInstructions]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
     };
   }, []);
 
   const flashSaved = () => {
+    if (!mountedRef.current) return;
     setSavedFlag(true);
     if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-    savedTimerRef.current = setTimeout(() => setSavedFlag(false), 1500);
+    savedTimerRef.current = setTimeout(() => {
+      savedTimerRef.current = null;
+      if (mountedRef.current) setSavedFlag(false);
+    }, 1500);
   };
 
-  const commitProfilePatch = async (patch: Partial<typeof settings.profile>) => {
-    await updateSettings({ profile: patch });
-    flashSaved();
+  const commitProfilePatch = async (patch: Partial<typeof settings.profile>): Promise<boolean> => {
+    setProfileError(null);
+    setSavedFlag(false);
+    try {
+      await updateSettings({ profile: patch }, { throwOnError: true });
+      flashSaved();
+      return true;
+    } catch (err) {
+      if (mountedRef.current) {
+        setProfileError(sanitizeUserFacingError(err));
+      }
+      return false;
+    }
   };
 
   const handleSaveInstructions = async () => {
@@ -85,6 +104,15 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
 
   return (
     <div className="space-y-6">
+      {profileError && (
+        <div
+          role="alert"
+          data-testid="general-profile-error"
+          className="rounded-xl border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-4 py-2.5 text-[12px] text-[var(--status-danger)]"
+        >
+          {profileError}
+        </div>
+      )}
       <SettingSection
         title={t("prefs.general.profileSection")}
         action={
@@ -245,7 +273,12 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
           control={
             <SegmentedControl<"zh" | "en">
               value={settings.appearance.locale}
-              onChange={(locale) => void updateSettings({ appearance: { locale } })}
+              onChange={(locale) => {
+                setProfileError(null);
+                void updateSettings({ appearance: { locale } }, { throwOnError: true }).catch((err) => {
+                  if (mountedRef.current) setProfileError(sanitizeUserFacingError(err));
+                });
+              }}
               options={[
                 { value: "zh", label: "简体中文" },
                 { value: "en", label: "English" }

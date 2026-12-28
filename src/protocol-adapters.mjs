@@ -1,9 +1,13 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { killProcessTree } from "#sandbox/process-tree";
 import { resolveProtocolCommand } from "./protocol-transport.mjs";
 import { toolDescriptor, wrapToolExecution } from "./tool-contract.mjs";
+
+const PROBE_TIMEOUT_MS = 10_000;
+const PROBE_MAX_OUTPUT_BYTES = 64 * 1024;
 
 function asArray(value) {
   return Array.isArray(value) ? value.map(String) : [];
@@ -13,76 +17,199 @@ function commandLabel(command, args = []) {
   return [command, ...args].filter(Boolean).join(" ");
 }
 
-function detectLsp(adapter = {}, options = {}) {
+function prepareAdapterProbe(kind, adapter = {}, options = {}, useResolver = true) {
   const command = String(adapter.command ?? "").trim();
   const args = asArray(adapter.args);
-  if (!command) return { kind: "lsp", available: false, status: "skipped", reason: "not configured" };
-  if (command === "node" && args[0] && !fs.existsSync(args[0])) {
-    return { kind: "lsp", available: false, status: "skipped", reason: `entry not found: ${args[0]}`, command: commandLabel(command, args) };
+  if (!command) {
+    return {
+      immediate: { kind, available: false, status: "skipped", reason: "not configured" }
+    };
   }
-  const spawnSyncImpl = options.spawnSyncImpl ?? spawnSync;
-  const probeArgs = command === "node" && args[0] ? [args[0], "--version"] : ["--version"];
+  if (kind === "lsp" && command === "node" && args[0] && !fs.existsSync(args[0])) {
+    return {
+      immediate: {
+        kind,
+        available: false,
+        status: "skipped",
+        reason: `entry not found: ${args[0]}`,
+        command: commandLabel(command, args)
+      }
+    };
+  }
+  const probeArgs =
+    kind === "lsp"
+      ? command === "node" && args[0]
+        ? [args[0], "--version"]
+        : ["--version"]
+      : command.includes("python") || args[0] === "-m"
+        ? ["-c", "import debugpy.adapter; print('debugpy.adapter')"]
+        : ["--version"];
   const baseEnv = options.env ?? process.env;
   // 统一委托 resolveProtocolCommand 解析本地 ts-lsp 入口与 Windows .cmd/.bat shim
-  const invocation =
-    spawnSyncImpl === spawnSync
-      ? resolveProtocolCommand(command, probeArgs, { env: baseEnv })
-      : { command, args: probeArgs, envPatch: {}, windowsVerbatimArguments: false };
-  const probe = spawnSyncImpl(invocation.command, invocation.args, {
-    cwd: options.cwd,
-    env: { ...baseEnv, ...invocation.envPatch },
-    encoding: "utf8",
-    windowsHide: true,
-    ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-    timeout: 10_000
-  });
-  const output = String(probe.stdout ?? probe.stderr ?? probe.error?.message ?? "").trim();
+  const invocation = useResolver
+    ? resolveProtocolCommand(command, probeArgs, { env: baseEnv })
+    : { command, args: probeArgs, envPatch: {}, windowsVerbatimArguments: false };
   return {
-    kind: "lsp",
-    available: probe.status === 0,
-    status: probe.status === 0 ? "available" : "unavailable",
-    reason: probe.status === 0 ? output || "ok" : output || `exit ${probe.status ?? 1}`,
-    command: commandLabel(command, args)
+    immediate: null,
+    label: commandLabel(command, args),
+    invocation,
+    env: { ...baseEnv, ...invocation.envPatch }
   };
 }
 
-function detectDap(adapter = {}, options = {}) {
-  const command = String(adapter.command ?? "").trim();
-  const args = asArray(adapter.args);
-  if (!command) return { kind: "dap", available: false, status: "skipped", reason: "not configured" };
-  const spawnSyncImpl = options.spawnSyncImpl ?? spawnSync;
-  const probeArgs = command.includes("python") || args[0] === "-m"
-    ? ["-c", "import debugpy.adapter; print('debugpy.adapter')"]
-    : ["--version"];
-  const baseEnv = options.env ?? process.env;
-  // 与 detectLsp 对齐：统一委托 resolveProtocolCommand 解析 Windows .cmd/.bat shim
-  const invocation =
-    spawnSyncImpl === spawnSync
-      ? resolveProtocolCommand(command, probeArgs, { env: baseEnv })
-      : { command, args: probeArgs, envPatch: {}, windowsVerbatimArguments: false };
-  const probe = spawnSyncImpl(invocation.command, invocation.args, {
-    cwd: options.cwd,
-    env: { ...baseEnv, ...invocation.envPatch },
-    encoding: "utf8",
-    windowsHide: true,
-    ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-    timeout: 10_000
-  });
-  const output = String(probe.stdout ?? probe.stderr ?? probe.error?.message ?? "").trim();
+function formatAdapterProbeResult(kind, label, probe) {
+  const output =
+    probe.status === null && probe.error?.message
+      ? String(probe.error.message).trim()
+      : String(probe.stdout ?? "").trim() ||
+        String(probe.stderr ?? "").trim() ||
+        String(probe.error?.message ?? "").trim();
   return {
-    kind: "dap",
+    kind,
     available: probe.status === 0,
     status: probe.status === 0 ? "available" : "unavailable",
     reason: probe.status === 0 ? output || "ok" : output || `exit ${probe.status ?? 1}`,
-    command: commandLabel(command, args)
+    command: label
   };
+}
+
+function detectAdapterSync(kind, adapter = {}, options = {}) {
+  const spawnSyncImpl = options.spawnSyncImpl ?? spawnSync;
+  const spec = prepareAdapterProbe(kind, adapter, options, spawnSyncImpl === spawnSync);
+  if (spec.immediate) return spec.immediate;
+  const probe = spawnSyncImpl(spec.invocation.command, spec.invocation.args, {
+    cwd: options.cwd,
+    env: spec.env,
+    encoding: "utf8",
+    windowsHide: true,
+    ...(spec.invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    timeout: PROBE_TIMEOUT_MS
+  });
+  return formatAdapterProbeResult(kind, spec.label, probe);
+}
+
+function runProbeProcessAsync(command, args, { cwd, env, windowsVerbatimArguments, timeoutMs = PROBE_TIMEOUT_MS }) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let terminating = false;
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timer = null;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolve(result);
+    };
+
+    let child;
+    try {
+      child = spawn(command, args, {
+        cwd,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        detached: process.platform !== "win32",
+        ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {})
+      });
+    } catch (error) {
+      finish({ status: null, stdout: null, stderr: null, error });
+      return;
+    }
+
+    timer = setTimeout(() => {
+      if (settled || terminating) return;
+      terminating = true;
+      timer = null;
+      const pid = child.pid;
+      const killPromise = pid
+        ? killProcessTree(pid, { signal: "SIGKILL", timeoutMs: 3000 })
+        : Promise.resolve();
+      void killPromise
+        .catch(() => {
+          // catch-ok: 超时终止探测进程树异常时仍按 ETIMEDOUT 收尾，避免 Promise 悬挂
+        })
+        .finally(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // catch-ok: 兜底清理已退出子进程句柄时忽略异常
+          }
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish({ status: null, stdout: null, stderr: null, error: new Error("ETIMEDOUT") });
+        });
+    }, timeoutMs);
+    timer.unref?.();
+
+    child.stdout?.on("data", (chunk) => {
+      if (stdoutBytes >= PROBE_MAX_OUTPUT_BYTES) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      const take = buf.subarray(0, PROBE_MAX_OUTPUT_BYTES - stdoutBytes);
+      stdoutBytes += take.length;
+      stdoutChunks.push(take);
+    });
+
+    child.stderr?.on("data", (chunk) => {
+      if (stderrBytes >= PROBE_MAX_OUTPUT_BYTES) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      const take = buf.subarray(0, PROBE_MAX_OUTPUT_BYTES - stderrBytes);
+      stderrBytes += take.length;
+      stderrChunks.push(take);
+    });
+
+    child.once("error", (error) => {
+      if (settled || terminating) return;
+      finish({ status: null, stdout: null, stderr: null, error });
+    });
+
+    child.once("close", (code) => {
+      if (settled || terminating) return;
+      const stdout = stdoutChunks.length > 0 ? Buffer.concat(stdoutChunks).toString("utf8") : "";
+      const stderr = stderrChunks.length > 0 ? Buffer.concat(stderrChunks).toString("utf8") : "";
+      finish({ status: code, stdout, stderr, error: null });
+    });
+  });
+}
+
+async function detectAdapterAsync(kind, adapter = {}, options = {}) {
+  const spec = prepareAdapterProbe(kind, adapter, options, true);
+  if (spec.immediate) return spec.immediate;
+  const probe = await runProbeProcessAsync(spec.invocation.command, spec.invocation.args, {
+    cwd: options.cwd,
+    env: spec.env,
+    windowsVerbatimArguments: spec.invocation.windowsVerbatimArguments,
+    timeoutMs: typeof options.timeoutMs === "number" && options.timeoutMs > 0 ? options.timeoutMs : PROBE_TIMEOUT_MS
+  });
+  return formatAdapterProbeResult(kind, spec.label, probe);
 }
 
 export function discoverProtocolAdapters(config = {}, options = {}) {
   return {
-    lsp: detectLsp(config.protocols?.lsp, options),
-    dap: detectDap(config.protocols?.dap, options)
+    lsp: detectAdapterSync("lsp", config.protocols?.lsp, options),
+    dap: detectAdapterSync("dap", config.protocols?.dap, options)
   };
+}
+
+/**
+ * 并发探测 LSP 与 DAP 协议适配器，避免 Doctor 启动路径串行等待两个外部子进程。
+ * 当调用方显式注入同步 `spawnSyncImpl` 桩时，自动回退同步路径保持测试兼容。
+ */
+export async function discoverProtocolAdaptersAsync(config = {}, options = {}) {
+  if (typeof options.spawnSyncImpl === "function") {
+    return discoverProtocolAdapters(config, options);
+  }
+  const [lsp, dap] = await Promise.all([
+    detectAdapterAsync("lsp", config.protocols?.lsp, options),
+    detectAdapterAsync("dap", config.protocols?.dap, options)
+  ]);
+  return { lsp, dap };
 }
 
 export function summarizeProtocolAdapters(discovery) {

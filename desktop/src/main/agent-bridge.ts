@@ -740,6 +740,7 @@ export class AgentBridge {
     const allowedVaultProviders = collectAllowedVaultProviders({
       cwd: params.cwd,
       piAgentHomeDir: this.piAgentHomeDir,
+      settingsFile: this.settingsFile,
       sessionProvider: this.sessionModels.get(params.sessionId)?.provider,
       fallbackProvider: desktopSettings.code.fallbackProvider
     });

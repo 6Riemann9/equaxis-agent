@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { FileArchive, FolderOpen, Globe, Loader2, RefreshCw, Server, Wifi } from "lucide-react";
 import type {
   DiagnosticBundleExportResult,
@@ -74,6 +74,13 @@ export const SystemTab: React.FC = () => {
   const [proxyError, setProxyError] = useState<string | null>(null);
   const [proxySaved, setProxySaved] = useState(false);
   const [networkError, setNetworkError] = useState<string | null>(null);
+  const proxySavedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (proxySavedTimerRef.current) clearTimeout(proxySavedTimerRef.current);
+    };
+  }, []);
 
   const networkProfile = normalizeNetworkProfile(settings.system.networkProfile);
   const networkPolicy = resolveNetworkProfilePolicy(networkProfile);
@@ -97,13 +104,15 @@ export const SystemTab: React.FC = () => {
   ]);
 
   const handleProxyModeChange = async (mode: ProxyMode) => {
+    const prevMode = settings.system.proxyMode;
     setProxyModeDraft(mode);
     setProxyError(null);
     setProxySaved(false);
     if (mode !== "custom") {
       try {
-        await updateSettings({ system: { proxyMode: mode } });
+        await updateSettings({ system: { proxyMode: mode } }, { throwOnError: true });
       } catch (err) {
+        setProxyModeDraft(prevMode);
         setProxyError(err instanceof Error ? err.message : String(err));
       }
     }
@@ -130,7 +139,11 @@ export const SystemTab: React.FC = () => {
         { throwOnError: true }
       );
       setProxySaved(true);
-      setTimeout(() => setProxySaved(false), 2000);
+      if (proxySavedTimerRef.current) clearTimeout(proxySavedTimerRef.current);
+      proxySavedTimerRef.current = setTimeout(() => {
+        proxySavedTimerRef.current = null;
+        setProxySaved(false);
+      }, 2000);
     } catch (err) {
       setProxyError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -491,13 +504,18 @@ export const SystemTab: React.FC = () => {
           }
         />
 
+        {proxyError && (
+          <div
+            role="alert"
+            data-testid="system-proxy-error"
+            className="mx-4 my-2.5 rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger)]/10 px-3 py-2 text-[12px] text-[var(--status-danger)]"
+          >
+            {proxyError}
+          </div>
+        )}
+
         {proxyModeDraft === "custom" && (
           <div className="space-y-3 bg-[var(--bg-canvas)]/40 px-4 py-3.5">
-            {proxyError && (
-              <div className="rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger)]/10 px-3 py-2 text-[12px] text-[var(--status-danger)]">
-                {proxyError}
-              </div>
-            )}
 
             <div className="grid gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">

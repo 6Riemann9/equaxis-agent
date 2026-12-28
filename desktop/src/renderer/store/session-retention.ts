@@ -128,48 +128,62 @@ export function trimSessionMessages(
   }
 
   let toDrop = messages.length - limit;
-  const droppedIndices = new Set<number>();
+  // 快路径：最旧的 toDrop 条消息均无流式或运行中工具时直接 slice，避免分配位图与二次遍历
+  let hasEarlyActive = false;
+  for (let i = 0; i < toDrop; i += 1) {
+    if (isMessageActiveOrStreaming(messages[i])) {
+      hasEarlyActive = true;
+      break;
+    }
+  }
+  if (!hasEarlyActive) {
+    return messages.slice(toDrop);
+  }
+
+  const dropped = new Uint8Array(messages.length);
 
   // 第一轮：按从旧到新顺序优先淘汰非流式消息
   for (let i = 0; i < messages.length && toDrop > 0; i += 1) {
     if (!isMessageActiveOrStreaming(messages[i])) {
-      droppedIndices.add(i);
+      dropped[i] = 1;
       toDrop -= 1;
     }
   }
 
   // 第二轮：若受保护消息本身也超出上限，仍按最旧优先裁齐上限
   for (let i = 0; i < messages.length && toDrop > 0; i += 1) {
-    if (!droppedIndices.has(i)) {
-      droppedIndices.add(i);
+    if (dropped[i] === 0) {
+      dropped[i] = 1;
       toDrop -= 1;
     }
   }
 
-  return messages.filter((_, index) => !droppedIndices.has(index));
+  const kept: ChatMessage[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    if (dropped[i] === 0) kept.push(messages[i]);
+  }
+  return kept;
 }
 
-function selectDroppedCardKeys<T>(
+function buildDroppedCardMask<T>(
   items: readonly T[],
   totalCount: number,
   limit: number,
-  isRunning: (item: T) => boolean,
-  getKey: (item: T, index: number) => string
-): Set<string> {
+  isRunning: (item: T) => boolean
+): Uint8Array {
   let toDrop = totalCount - limit;
-  const dropped = new Set<string>();
+  const dropped = new Uint8Array(totalCount);
 
-  for (let i = 0; i < items.length && toDrop > 0; i += 1) {
+  for (let i = 0; i < totalCount && toDrop > 0; i += 1) {
     if (!isRunning(items[i])) {
-      dropped.add(getKey(items[i], i));
+      dropped[i] = 1;
       toDrop -= 1;
     }
   }
 
-  for (let i = 0; i < items.length && toDrop > 0; i += 1) {
-    const key = getKey(items[i], i);
-    if (!dropped.has(key)) {
-      dropped.add(key);
+  for (let i = 0; i < totalCount && toDrop > 0; i += 1) {
+    if (dropped[i] === 0) {
+      dropped[i] = 1;
       toDrop -= 1;
     }
   }
@@ -200,21 +214,25 @@ export function trimSessionToolCards(
     const cards = items as readonly ToolExecutionCard[];
     if (limit === 0) return [];
     if (cards.length <= limit) return cards as ToolExecutionCard[];
-    const dropped = selectDroppedCardKeys(
+    const dropped = buildDroppedCardMask(
       cards,
       cards.length,
       limit,
-      (card) => card.status === "running",
-      (_, idx) => String(idx)
+      (card) => card.status === "running"
     );
-    return cards.filter((_, idx) => !dropped.has(String(idx)));
+    const kept: ToolExecutionCard[] = [];
+    for (let i = 0; i < cards.length; i += 1) {
+      if (dropped[i] === 0) kept.push(cards[i]);
+    }
+    return kept;
   }
 
   const messages = items;
   let totalCards = 0;
-  for (const msg of messages) {
-    if (msg.tools && msg.tools.length > 0) {
-      totalCards += msg.tools.length;
+  for (let i = 0; i < messages.length; i += 1) {
+    const tools = messages[i].tools;
+    if (tools && tools.length > 0) {
+      totalCards += tools.length;
     }
   }
   if (totalCards <= limit) {
@@ -227,28 +245,44 @@ export function trimSessionToolCards(
     );
   }
 
-  const flatCards: Array<{ msgIndex: number; toolIndex: number; card: ToolExecutionCard }> = [];
+  const flatCards: ToolExecutionCard[] = [];
   for (let msgIndex = 0; msgIndex < messages.length; msgIndex += 1) {
     const tools = messages[msgIndex].tools;
     if (!tools || tools.length === 0) continue;
     for (let toolIndex = 0; toolIndex < tools.length; toolIndex += 1) {
-      flatCards.push({ msgIndex, toolIndex, card: tools[toolIndex] });
+      flatCards.push(tools[toolIndex]);
     }
   }
 
-  const dropped = selectDroppedCardKeys(
+  const dropped = buildDroppedCardMask(
     flatCards,
     totalCards,
     limit,
-    (entry) => entry.card.status === "running",
-    (entry) => `${entry.msgIndex}:${entry.toolIndex}`
+    (card) => card.status === "running"
   );
 
-  return messages.map((msg, msgIndex) => {
+  let flatCursor = 0;
+  return messages.map((msg) => {
     const tools = msg.tools;
     if (!tools || tools.length === 0) return msg;
-    const keptTools = tools.filter((_, toolIndex) => !dropped.has(`${msgIndex}:${toolIndex}`));
-    if (keptTools.length === tools.length) return msg;
+    let droppedAnyInMsg = false;
+    for (let toolIndex = 0; toolIndex < tools.length; toolIndex += 1) {
+      if (dropped[flatCursor + toolIndex] === 1) {
+        droppedAnyInMsg = true;
+        break;
+      }
+    }
+    if (!droppedAnyInMsg) {
+      flatCursor += tools.length;
+      return msg;
+    }
+    const keptTools: ToolExecutionCard[] = [];
+    for (let toolIndex = 0; toolIndex < tools.length; toolIndex += 1) {
+      if (dropped[flatCursor + toolIndex] === 0) {
+        keptTools.push(tools[toolIndex]);
+      }
+    }
+    flatCursor += tools.length;
     return { ...msg, tools: keptTools };
   });
 }
@@ -279,7 +313,7 @@ export function collectStreamingSessionIds(params: {
 
   if (params.messagesBySession) {
     for (const [sessionId, messages] of Object.entries(params.messagesBySession)) {
-      if (!sessionId || !Array.isArray(messages)) continue;
+      if (!sessionId || streaming.has(sessionId) || !Array.isArray(messages)) continue;
       if (messages.some(isMessageActiveOrStreaming)) {
         streaming.add(sessionId);
       }
@@ -398,16 +432,21 @@ export function pruneSessionCaches(
   // 裁剪并重建 messagesBySession
   const nextMessagesBySession: Record<string, ChatMessage[]> = {};
   const keptSessionIds: string[] = [];
+  let messagesChanged = false;
   let changed = evictedSessionIds.length > 0;
 
   for (const sessionId of Object.keys(input.messagesBySession)) {
-    if (evictedSet.has(sessionId)) continue;
+    if (evictedSet.has(sessionId)) {
+      messagesChanged = true;
+      continue;
+    }
     const prevMessages = input.messagesBySession[sessionId];
     const trimmedMessages = trimSessionToolCards(
       trimSessionMessages(prevMessages, maxMessagesPerSession),
       maxToolCardsPerSession
     );
     if (trimmedMessages !== prevMessages) {
+      messagesChanged = true;
       changed = true;
     }
     nextMessagesBySession[sessionId] = trimmedMessages;
@@ -450,7 +489,7 @@ export function pruneSessionCaches(
   }
 
   return {
-    messagesBySession: changed ? nextMessagesBySession : input.messagesBySession,
+    messagesBySession: messagesChanged ? nextMessagesBySession : input.messagesBySession,
     accessOrder: nextAccessOrder,
     evictedSessionIds,
     keptSessionIds,
@@ -477,14 +516,23 @@ export function computeTrimmedWindowMeta(params: {
   const prev = params.prevMeta;
 
   if (params.mode === "append" && prev) {
+    const returnIfUnchanged = (next: SessionMessageWindowMeta): SessionMessageWindowMeta =>
+      prev.windowStart === next.windowStart &&
+      prev.totalMessages === next.totalMessages &&
+      prev.hasMoreBefore === next.hasMoreBefore &&
+      prev.hasMoreAfter === next.hasMoreAfter &&
+      Boolean(prev.loadingOlder) === Boolean(next.loadingOlder)
+        ? prev
+        : next;
+
     if (safeRaw === 0 && safeKept === 0) {
-      return {
+      return returnIfUnchanged({
         windowStart: 0,
         totalMessages: 0,
         hasMoreBefore: false,
         hasMoreAfter: false,
         ...(prev.loadingOlder ? { loadingOlder: true } : {})
-      };
+      });
     }
 
     const droppedFromHead = Math.max(0, safeRaw - safeKept);
@@ -493,24 +541,24 @@ export function computeTrimmedWindowMeta(params: {
       const delta = safeRaw - prevKept;
       const windowStart = Math.max(0, prev.windowStart + droppedFromHead);
       const totalMessages = Math.max(windowStart + safeKept, prev.totalMessages + delta);
-      return {
+      return returnIfUnchanged({
         windowStart,
         totalMessages,
         hasMoreBefore: windowStart > 0,
         hasMoreAfter: windowStart + safeKept < totalMessages,
         ...(prev.loadingOlder ? { loadingOlder: true } : {})
-      };
+      });
     }
 
     const windowStart = Math.max(0, prev.windowStart + droppedFromHead);
     const totalMessages = Math.max(prev.totalMessages, windowStart + safeKept);
-    return {
+    return returnIfUnchanged({
       windowStart,
       totalMessages,
       hasMoreBefore: windowStart > 0,
       hasMoreAfter: true,
       ...(prev.loadingOlder ? { loadingOlder: true } : {})
-    };
+    });
   }
 
   const totalMessages = Math.max(safeKept, safeRaw);

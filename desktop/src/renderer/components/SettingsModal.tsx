@@ -254,10 +254,12 @@ export const SettingsModal: React.FC = () => {
   useEffect(() => {
     if (!open) return;
     const focusSearch = (event: KeyboardEvent) => {
+      if (isImeComposingKeyEvent(event)) return;
       if ((event.target as HTMLElement | null)?.closest?.('[data-shortcut-recorder="true"]')) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
         event.preventDefault();
         event.stopPropagation();
+        searchRef.current?.focus();
         searchRef.current?.select();
       }
     };
@@ -623,6 +625,7 @@ export const SettingsModal: React.FC = () => {
                       <div className="flex items-center gap-1">
                         <input
                           data-testid="settings-add-project-input"
+                          aria-label={t("sx.settings.quickAddPlaceholder")}
                           value={quickAddPath}
                           onChange={(e) => setQuickAddPath(e.target.value)}
                           placeholder={t("sx.settings.quickAddPlaceholder")}

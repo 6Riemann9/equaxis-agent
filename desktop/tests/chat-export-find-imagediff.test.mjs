@@ -339,6 +339,33 @@ test("(b) chat-find 查询、大小写不敏感、高亮分片、循环步进与
     { text: "!", match: false }
   ]);
 
+  // Unicode 大小写折叠展开（如 İ -> i\u0307）与 UTF-16 代理对不得导致下游高亮错位或撕裂字符
+  const turkishSegs = findMod.splitTextByFindQuery("İstanbul foo bar", "foo");
+  assert.deepEqual(turkishSegs, [
+    { text: "İstanbul ", match: false },
+    { text: "foo", match: true },
+    { text: " bar", match: false }
+  ]);
+  const multiTurkish = findMod.splitTextByFindQuery("İİ foo and İ foo!", "FOO");
+  assert.deepEqual(multiTurkish, [
+    { text: "İİ ", match: false },
+    { text: "foo", match: true },
+    { text: " and İ ", match: false },
+    { text: "foo", match: true },
+    { text: "!", match: false }
+  ]);
+  assert.equal(multiTurkish.map((s) => s.text).join(""), "İİ foo and İ foo!");
+  const emojiSegs = findMod.splitTextByFindQuery("😀İstanbul🚀foo🎯", "foo");
+  assert.deepEqual(emojiSegs, [
+    { text: "😀İstanbul🚀", match: false },
+    { text: "foo", match: true },
+    { text: "🎯", match: false }
+  ]);
+  assert.equal(
+    findMod.countCaseInsensitiveMatches("İstanbul foo bar foo", "foo"),
+    2
+  );
+
   assert.equal(findMod.stepFindMatchIndex(0, 4, 1), 1);
   assert.equal(findMod.stepFindMatchIndex(3, 4, 1), 0);
   assert.equal(findMod.stepFindMatchIndex(0, 4, -1), 3);

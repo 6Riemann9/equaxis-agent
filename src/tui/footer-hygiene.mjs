@@ -39,11 +39,11 @@ const CORE_SLASH_INDEX = new Map(CORE_SLASH_COMMAND_ORDER.map((name, idx) => [na
 /** 常用斜杠命令的桌面同源中文说明映射 */
 export const SLASH_ZH_DESC_MAP = Object.freeze({
   config: "设置中心 · 外观/治理/记忆/扩展分层配置",
-  models: "模型与槽位 · 5 大功能槽位与服务商凭据",
+  models: "模型与槽位 · 7 大功能槽位与服务商凭据",
   customize: "扩展与生态 · 插件/技能/连接器/Hooks",
   theme: "外观与主题 · 6 套桌面同源高定皮肤预览",
   tui: "TUI 快捷开关 · 圆角/极简风格与工具卡片",
-  mode: "权限模式 · 6 档安全与审批边界切换",
+  mode: "权限模式 · 7 档安全与审批边界切换",
   swarm: "Swarm 蜂巢 · 多智能体名册与公共消息板",
   memory: "记忆与知识 · 笔记/Wiki/长期记忆检索",
   tasks: "任务清单 · 结构化步骤与依赖进度看板",

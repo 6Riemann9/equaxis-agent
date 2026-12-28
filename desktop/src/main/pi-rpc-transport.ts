@@ -579,16 +579,9 @@ export class ManagedPiRpcClient {
     }
 
     const pid = proc.pid;
-    try {
-      if (proc.stdin && proc.stdin.writable && !proc.stdin.destroyed) {
-        proc.stdin.end?.();
-      }
-    } catch {
-      // catch-ok: 停止 RPC 进程时关闭 stdin 存在并发退出竞态
-    }
-
     let treeKilled = false;
-    // 先按进程树统一清理（Windows taskkill /T /F、POSIX 进程组 -pid），杜绝先单杀父 PID 遗留孙进程 pi-coding-agent
+    // 红线 #16：先按进程树统一清理（Windows taskkill /T /F、POSIX 进程组 -pid），再关闭 stdin，
+    // 杜绝先关闭 stdin 导致父进程先 EOF 退出、遗留孙进程 pi-coding-agent
     if (pid && proc.exitCode == null && proc.signalCode == null) {
       const killResult = await this.killProcessTreeImpl(pid, {
         signal: "SIGKILL",
@@ -596,6 +589,14 @@ export class ManagedPiRpcClient {
         repoRoot: this.repoRoot
       }).catch(() => ({ pid, killed: false, reason: "kill-failed" }));
       treeKilled = Boolean(killResult?.killed);
+    }
+
+    try {
+      if (proc.stdin && proc.stdin.writable && !proc.stdin.destroyed) {
+        proc.stdin.end?.();
+      }
+    } catch {
+      // catch-ok: 停止 RPC 进程时关闭 stdin 存在并发退出竞态
     }
 
     if (!treeKilled && proc.exitCode == null && proc.signalCode == null) {
@@ -614,7 +615,6 @@ export class ManagedPiRpcClient {
           resolve();
         };
         const timer = setTimeout(finish, 400);
-        timer.unref?.();
         if (typeof proc.once === "function") {
           proc.once("exit", finish);
         } else {
@@ -691,14 +691,15 @@ export class ManagedPiRpcClient {
       typeof timeoutMs === "number" && timeoutMs > 0
         ? timeoutMs
         : Math.min(this.requestTimeoutMs, DEFAULT_ABORT_TIMEOUT_MS);
-    const response = await this.send({ type: "abort" }, effectiveTimeout);
+    const response = await this.send({ type: "abort" }, effectiveTimeout, { refTimer: true });
     this.getData(response);
   }
 
   async clearQueue(): Promise<{ steering?: string[]; followUp?: string[] }> {
     const response = await this.send(
       { type: "clear_queue" },
-      Math.min(this.requestTimeoutMs, DEFAULT_CLEAR_QUEUE_TIMEOUT_MS)
+      Math.min(this.requestTimeoutMs, DEFAULT_CLEAR_QUEUE_TIMEOUT_MS),
+      { refTimer: true }
     );
     return this.getData<{ steering?: string[]; followUp?: string[] }>(response) ?? {};
   }
@@ -818,7 +819,8 @@ export class ManagedPiRpcClient {
 
   private send(
     command: Record<string, unknown>,
-    timeoutMsOverride?: number
+    timeoutMsOverride?: number,
+    options?: { refTimer?: boolean }
   ): Promise<RpcResponseEnvelope> {
     const child = this.process;
     const stdin = child?.stdin;
@@ -857,7 +859,9 @@ export class ManagedPiRpcClient {
         const suffix = cleanStderr ? `. Stderr: ${cleanStderr}` : "";
         reject(new Error(`Timeout waiting for response to ${cmdName}${suffix}`));
       }, effectiveTimeoutMs);
-      timer.unref?.();
+      if (!options?.refTimer) {
+        timer.unref?.();
+      }
 
       this.pendingRequests.set(id, {
         command: cmdName,

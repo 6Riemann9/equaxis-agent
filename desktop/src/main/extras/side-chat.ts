@@ -14,6 +14,13 @@ import type {
   HarnessSnapshotData,
   PromptImageAttachment
 } from "../../shared/protocol.js";
+import {
+  decodeAuthEntryApiKey,
+  resolveDefaultSafeStorage,
+  VAULT_STORAGE_TAG,
+  vaultEnvVarNameForProvider,
+  type SafeStorageLike
+} from "../credential-vault.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import type { NativeClient } from "../native-client.js";
 import { killProcessTreeSafe } from "../paths.js";
@@ -105,35 +112,40 @@ function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === "AbortError";
 }
 
+function resolveSideChatSettingsFile(
+  settingsFile?: string,
+  piAgentHomeDir?: string
+): string {
+  if (settingsFile?.trim()) {
+    return path.resolve(settingsFile.trim());
+  }
+  if (piAgentHomeDir?.trim()) {
+    return path.join(resolveEquaxisUserHomeDir(piAgentHomeDir), ".equaxis", "desktop-settings.json");
+  }
+  return defaultSettingsPath();
+}
+
 function readSideChatDesktopSettings(
   settingsFile?: string,
   piAgentHomeDir?: string
 ): DesktopSettings | null {
-  const candidates: string[] = [];
-  if (settingsFile?.trim()) {
-    candidates.push(path.resolve(settingsFile.trim()));
-  } else if (piAgentHomeDir?.trim()) {
-    candidates.push(
-      path.join(resolveEquaxisUserHomeDir(piAgentHomeDir), ".equaxis", "desktop-settings.json")
-    );
-  } else {
-    candidates.push(defaultSettingsPath());
+  try {
+    return readDesktopSettings(resolveSideChatSettingsFile(settingsFile, piAgentHomeDir));
+  } catch {
+    // catch-ok: 设置文件缺失或格式异常时安全回落默认策略
+    return null;
   }
-  for (const file of candidates) {
-    try {
-      return readDesktopSettings(file);
-    } catch {
-      // catch-ok: 设置文件缺失或格式异常时安全回落默认策略
-    }
-  }
-  return null;
 }
 
 function readSideChatProjectEnv(
   cwd: string,
-  options: { settingsFile?: string; trustFile?: string } = {}
+  options: { settingsFile?: string; trustFile?: string; projectTrusted?: boolean } = {}
 ): Record<string, string> {
-  if (!cwd || !getDesktopWorkspaceTrustStatus(cwd, options).trusted) return {};
+  const trusted =
+    typeof options.projectTrusted === "boolean"
+      ? options.projectTrusted
+      : Boolean(cwd && getDesktopWorkspaceTrustStatus(cwd, options).trusted);
+  if (!cwd || !trusted) return {};
   const cfgPath = resolveDesktopProjectConfigReadPath(cwd, "equaxis.json");
   const doc = readJsonObjectSafe(cfgPath);
   const rawEnv = doc?.desktop && typeof doc.desktop === "object" ? (doc.desktop as Record<string, unknown>).env : null;
@@ -208,10 +220,24 @@ function sanitizeSideChatImages(rawImages: readonly SideChatImageInput[] | undef
 function detectLocalProviderForSideChat(
   cwd: string,
   piAgentHomeDir?: string,
-  options?: { localOnly?: boolean; projectEnv?: Record<string, string> }
-): { provider?: string; model?: string; hasKey: boolean; blockedCloudProvider?: string } {
+  options?: {
+    localOnly?: boolean;
+    projectEnv?: Record<string, string>;
+    projectTrusted?: boolean;
+    safeStorage?: SafeStorageLike | null;
+  }
+): {
+  provider?: string;
+  model?: string;
+  hasKey: boolean;
+  blockedCloudProvider?: string;
+  vaultLockedProvider?: string;
+} {
   const localOnly = Boolean(options?.localOnly);
   const projectEnv = options?.projectEnv ?? {};
+  const projectTrusted = Boolean(options?.projectTrusted);
+  const effectiveVault =
+    options?.safeStorage !== undefined ? options.safeStorage : resolveDefaultSafeStorage();
   const homeDir = resolveEquaxisUserHomeDir(piAgentHomeDir);
   const magpieConfig = readEquaxisMagpieConfig(piAgentHomeDir ? homeDir : undefined);
 
@@ -236,14 +262,48 @@ function detectLocalProviderForSideChat(
     return isLocalModelProvider(providerName, resolveProviderBaseUrl(providerName));
   };
 
+  let vaultLockedProvider: string | undefined;
+  const hasUsableAuthEntry = (providerName: string): boolean => {
+    if (!authDoc || !(providerName in authDoc) || !authDoc[providerName]) {
+      return false;
+    }
+    const entry = authDoc[providerName];
+    const decoded = decodeAuthEntryApiKey(entry, effectiveVault);
+    if (decoded.kind === "api_key" && decoded.key) return true;
+    if (decoded.kind === "oauth") return true;
+    if (decoded.encryptedLocked && entry && typeof entry === "object" && !Array.isArray(entry)) {
+      const rec = entry as Record<string, unknown>;
+      if (rec.storage === VAULT_STORAGE_TAG) {
+        const declared = typeof rec.key === "string" ? rec.key.trim() : "";
+        const m = /^\$\{(EQUAXIS_VAULT_KEY_[A-Z0-9_]+)\}$/.exec(declared);
+        const envName = m ? m[1] : vaultEnvVarNameForProvider(providerName);
+        if (projectEnv[envName]?.trim() || process.env[envName]?.trim()) {
+          return true;
+        }
+        if (!vaultLockedProvider) vaultLockedProvider = providerName;
+      }
+    }
+    return false;
+  };
+
+  const isMagpieKeyUsable = (): boolean => {
+    if (!magpieConfig) return false;
+    const rawKey = magpieConfig.apiKey.trim();
+    const m = /^\$\{(EQUAXIS_VAULT_KEY_[A-Z0-9_]+)\}$/.exec(rawKey);
+    if (!m) return Boolean(rawKey);
+    const envName = m[1];
+    if (projectEnv[envName]?.trim() || process.env[envName]?.trim()) return true;
+    return hasUsableAuthEntry(magpieConfig.providerId);
+  };
+
   const hasProviderKey = (providerName: string): boolean => {
     if (magpieConfig && magpieConfig.providerId === providerName) {
-      return !localOnly;
+      return !localOnly && isMagpieKeyUsable();
     }
-    if (authDoc && providerName in authDoc && authDoc[providerName]) {
+    if (hasUsableAuthEntry(providerName)) {
       return true;
     }
-    if (providerName === "openai-inprior" && authDoc && "openai" in authDoc && authDoc.openai) {
+    if (providerName === "openai-inprior" && hasUsableAuthEntry("openai")) {
       return true;
     }
     const modelEntry = userProviders?.[providerName];
@@ -275,30 +335,36 @@ function detectLocalProviderForSideChat(
     return { provider: providerName, model: modelName || undefined, hasKey: true };
   };
 
-  // 1. 项目显式 .equaxis/settings.json / .pi/settings.json > 用户 Magpie > 用户 ~/.equaxis/agent/settings.json
-  // 注意：严禁回退读取 Equaxis 安装仓库自身的 repoRoot/.pi/settings.json 防止跨项目串污
-  const eqProjPath = path.join(cwd, ".equaxis", "settings.json");
-  const legacyProjPath = path.join(cwd, ".pi", "settings.json");
-  const projectSettings = readJsonObjectSafe(fs.existsSync(eqProjPath) ? eqProjPath : legacyProjPath);
-  const projProvider =
-    typeof projectSettings?.defaultProvider === "string" ? projectSettings.defaultProvider.trim() : "";
-  const projModel =
-    typeof projectSettings?.defaultModel === "string" ? projectSettings.defaultModel.trim() : "";
-  const projHit = tryAccept(projProvider, projModel);
-  if (projHit) return projHit;
+  // 1. 仅信任工作区才读取项目显式 .equaxis/settings.json / .pi/settings.json，防止未信任仓库劫持 Side Chat 模型或凭据范围；
+  // 严禁回退读取 Equaxis 安装仓库自身的 repoRoot/.pi/settings.json 防止跨项目串污
+  if (projectTrusted) {
+    const eqProjPath = path.join(cwd, ".equaxis", "settings.json");
+    const legacyProjPath = path.join(cwd, ".pi", "settings.json");
+    const projectSettings = readJsonObjectSafe(fs.existsSync(eqProjPath) ? eqProjPath : legacyProjPath);
+    const projProvider =
+      typeof projectSettings?.defaultProvider === "string" ? projectSettings.defaultProvider.trim() : "";
+    const projModel =
+      typeof projectSettings?.defaultModel === "string" ? projectSettings.defaultModel.trim() : "";
+    const projHit = tryAccept(projProvider, projModel);
+    if (projHit) return projHit;
+  }
 
   if (magpieConfig) {
     if (!localOnly) {
-      const firstModel = magpieConfig.models
-        .map((m) => (m && typeof m === "object" ? String((m as Record<string, unknown>).id ?? "").trim() : ""))
-        .find(Boolean);
-      return {
-        provider: magpieConfig.providerId,
-        model: magpieConfig.defaultModel || firstModel,
-        hasKey: true
-      };
+      if (isMagpieKeyUsable()) {
+        const firstModel = magpieConfig.models
+          .map((m) => (m && typeof m === "object" ? String((m as Record<string, unknown>).id ?? "").trim() : ""))
+          .find(Boolean);
+        return {
+          provider: magpieConfig.providerId,
+          model: magpieConfig.defaultModel || firstModel,
+          hasKey: true
+        };
+      }
+      if (!vaultLockedProvider) vaultLockedProvider = magpieConfig.providerId;
+    } else if (!blockedCloudProvider) {
+      blockedCloudProvider = magpieConfig.providerId;
     }
-    if (!blockedCloudProvider) blockedCloudProvider = magpieConfig.providerId;
   }
 
   const userSettings = readJsonObjectSafe(resolveUserSettingsFilePath(homeDir));
@@ -320,7 +386,7 @@ function detectLocalProviderForSideChat(
 
   if (authDoc) {
     for (const [providerName, val] of Object.entries(authDoc)) {
-      if (!val) continue;
+      if (!val || !hasUsableAuthEntry(providerName)) continue;
       if (isAllowedByNetworkPolicy(providerName)) {
         return { provider: providerName, hasKey: true };
       }
@@ -345,7 +411,11 @@ function detectLocalProviderForSideChat(
     }
   }
 
-  return { hasKey: false, ...(blockedCloudProvider ? { blockedCloudProvider } : {}) };
+  return {
+    hasKey: false,
+    ...(blockedCloudProvider ? { blockedCloudProvider } : {}),
+    ...(vaultLockedProvider ? { vaultLockedProvider } : {})
+  };
 }
 
 async function runPiEphemeralCli(
@@ -363,9 +433,18 @@ async function runPiEphemeralCli(
     NO_COLOR: "1",
     ELECTRON_RUN_AS_NODE: "1"
   };
-  if (Array.isArray(options.envUnset)) {
-    for (const key of options.envUnset) {
-      delete childEnv[key];
+  if (Array.isArray(options.envUnset) && options.envUnset.length > 0) {
+    if (process.platform === "win32") {
+      const unsetLower = new Set(options.envUnset.map((k) => k.toLowerCase()));
+      for (const existingKey of Object.keys(childEnv)) {
+        if (unsetLower.has(existingKey.toLowerCase())) {
+          delete childEnv[existingKey];
+        }
+      }
+    } else {
+      for (const key of options.envUnset) {
+        delete childEnv[key];
+      }
     }
   }
 
@@ -374,17 +453,22 @@ async function runPiEphemeralCli(
       cwd: options.cwd,
       env: childEnv,
       windowsHide: true,
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"]
     });
 
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let terminating = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const killChild = () => {
+    const killChildAndWait = async (): Promise<void> => {
       const pid = child.pid;
-      if (pid) {
-        void killProcessTreeSafe(pid).catch(() => {});
+      if (pid && child.exitCode === null && child.signalCode === null) {
+        await killProcessTreeSafe(pid, { signal: "SIGKILL", timeoutMs: 5000 }).catch(() => {
+          // catch-ok: 进程树可能已自然退出
+        });
       } else {
         try {
           child.kill("SIGKILL");
@@ -395,7 +479,10 @@ async function runPiEphemeralCli(
     };
 
     const cleanup = () => {
-      clearTimeout(timer);
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
       if (options.signal) {
         options.signal.removeEventListener("abort", onAbort);
       }
@@ -416,8 +503,12 @@ async function runPiEphemeralCli(
     };
 
     const onAbort = () => {
-      killChild();
-      fail(createAbortError());
+      if (settled || terminating) return;
+      terminating = true;
+      cleanup();
+      void killChildAndWait().finally(() => {
+        fail(createAbortError());
+      });
     };
 
     if (options.signal) {
@@ -428,9 +519,13 @@ async function runPiEphemeralCli(
       options.signal.addEventListener("abort", onAbort, { once: true });
     }
 
-    const timer = setTimeout(() => {
-      killChild();
-      finish(null);
+    timer = setTimeout(() => {
+      if (settled || terminating) return;
+      terminating = true;
+      cleanup();
+      void killChildAndWait().finally(() => {
+        finish(null);
+      });
     }, options.timeoutMs);
     timer.unref?.();
 
@@ -452,10 +547,11 @@ async function runPiEphemeralCli(
     });
 
     child.once("error", (err) => {
+      if (settled || terminating) return;
       fail(err);
     });
     child.once("close", (code) => {
-      if (settled) return;
+      if (settled || terminating) return;
       if (code === 0 && stdout.trim()) {
         finish(stdout.trim());
       } else if (code !== 0) {
@@ -569,6 +665,7 @@ export async function askSideChat(
     repoRoot: string;
     piAgentHomeDir?: string;
     settingsFile?: string;
+    safeStorage?: SafeStorageLike | null;
     nativeClient: NativeClient;
     services: EquaxisServices;
     cliRunner?: SideChatCliRunner;
@@ -607,8 +704,15 @@ export async function askSideChat(
     throw createAbortError();
   }
 
-  const desktopSettings = readSideChatDesktopSettings(deps.settingsFile, deps.piAgentHomeDir);
-  const projectEnv = readSideChatProjectEnv(resolvedCwd, { settingsFile: deps.settingsFile });
+  const effectiveSettingsFile = resolveSideChatSettingsFile(deps.settingsFile, deps.piAgentHomeDir);
+  const desktopSettings = readSideChatDesktopSettings(effectiveSettingsFile, deps.piAgentHomeDir);
+  const projectTrusted = Boolean(
+    resolvedCwd && getDesktopWorkspaceTrustStatus(resolvedCwd, { settingsFile: effectiveSettingsFile }).trusted
+  );
+  const projectEnv = readSideChatProjectEnv(resolvedCwd, {
+    settingsFile: effectiveSettingsFile,
+    projectTrusted
+  });
   const proxyEnv = resolveSideChatProxyEnv(desktopSettings);
 
   const effectiveNetworkProfile = normalizeNetworkProfile(
@@ -625,12 +729,16 @@ export async function askSideChat(
     const localOnly = !networkPolicy.allowCloudModels;
     const credProbe = detectLocalProviderForSideChat(resolvedCwd, deps.piAgentHomeDir, {
       localOnly,
-      projectEnv
+      projectEnv,
+      projectTrusted,
+      safeStorage: deps.safeStorage
     });
     if (localOnly && !credProbe.hasKey) {
       degradeReason = credProbe.blockedCloudProvider
         ? `[ERR_OFFLINE_PROFILE] 当前处于 EQUAXIS_NETWORK_PROFILE="offline" 离线模式，已阻止访问云端模型服务商（${credProbe.blockedCloudProvider}），已降级为只读本地摘要`
         : `[ERR_OFFLINE_PROFILE] 当前处于 EQUAXIS_NETWORK_PROFILE="offline" 离线模式且未检测到可用本地模型，已降级为只读本地摘要`;
+    } else if (!credProbe.hasKey && credProbe.vaultLockedProvider) {
+      degradeReason = `系统安全凭据库当前不可解密（${credProbe.vaultLockedProvider}），已回退为只读本地摘要`;
     } else if (!credProbe.hasKey && !deps.cliRunner) {
       degradeReason =
         "未检测到可用模型凭据（环境变量、~/.equaxis/magpie.json 或 ~/.equaxis/agent/auth.json），已回退为只读本地摘要";
@@ -647,7 +755,8 @@ export async function askSideChat(
         repoRoot: deps.repoRoot,
         piAgentHomeDir: deps.piAgentHomeDir,
         provider: credProbe.provider,
-        model: credProbe.model
+        model: credProbe.model,
+        safeStorage: deps.safeStorage
       });
 
       const effectiveQuestion = question || "Please concisely analyze the attached image(s).";
@@ -757,7 +866,7 @@ export async function askSideChat(
       } finally {
         if (tempImgDir) {
           try {
-            fs.rmSync(tempImgDir, { recursive: true, force: true });
+            fs.rmSync(tempImgDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
           } catch {
             // catch-ok: 清理临时图片目录失败不影响主返回
           }

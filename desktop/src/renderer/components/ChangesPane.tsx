@@ -24,6 +24,7 @@ import { getDesktopClient } from "../lib/client";
 import { ExternalIdeOpenButton } from "./ui/ExternalIdeOpenButton";
 import { usePaneHeaderSlot } from "./workspace/PaneHeaderSlotContext";
 import { useT } from "../lib/i18n";
+import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { useDesktopStore } from "../store/useDesktopStore";
 import {
   applySessionRewindResultToStore,
@@ -219,8 +220,12 @@ export const ChangesPane: React.FC<{
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingKeyEvent(e)) return;
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setMenuOpen(false);
+        moreBtnRef.current?.focus({ preventScroll: true });
       }
     };
     const onResize = () => {
@@ -685,7 +690,7 @@ export const ChangesPane: React.FC<{
                     onClick={() => setConfirmDiscardPath(file.path)}
                     aria-label={t("diffDiscard")}
                     title={t("diffDiscard")}
-                    className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] group-hover:opacity-100"
+                    className="rounded p-0.5 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                   >
                     <RotateCcw className="h-3 w-3" />
                   </button>

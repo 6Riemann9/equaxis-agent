@@ -28,16 +28,16 @@ export function fitOverlayWidth(text, targetWidth) {
 }
 
 function alignEdgeText(left, right, width) {
-  const safeWidth = Math.max(8, Math.floor(width));
+  const safeWidth = Math.max(4, Math.floor(width));
   if (!right) return fitOverlayWidth(left, safeWidth);
   const lw = visibleTuiWidth(left);
   const rw = visibleTuiWidth(right);
   if (lw + 1 + rw <= safeWidth) {
     return `${left}${" ".repeat(safeWidth - lw - rw)}${right}`;
   }
-  const rightBudget = Math.min(rw, Math.max(6, Math.floor(safeWidth * 0.42)));
+  const rightBudget = Math.min(rw, Math.max(4, Math.floor(safeWidth * 0.42)));
   const fittedRight = truncateAnsiWidth(right, rightBudget);
-  const leftBudget = Math.max(4, safeWidth - visibleTuiWidth(fittedRight) - 1);
+  const leftBudget = Math.max(2, safeWidth - visibleTuiWidth(fittedRight) - 1);
   const fittedLeft = truncateAnsiWidth(left, leftBudget);
   return fitOverlayWidth(`${fittedLeft} ${fittedRight}`, safeWidth);
 }
@@ -57,12 +57,15 @@ export function renderOverlayBox({
   theme
 } = {}) {
   const t = defaultThemeAdapter(theme);
-  const safeWidth = Math.max(36, Math.floor(width));
-  const innerWidth = safeWidth - 4;
+  const safeWidth = Math.max(16, Math.floor(width));
+  const innerWidth = Math.max(1, safeWidth - 4);
   const border = (s) => t.fg("borderMuted", s);
 
   const titleHead = `${border("╭─")} ${t.fg("accent", "◈")} ${t.bold(title)}${subtitle ? ` ${t.fg("muted", subtitle)}` : ""} `;
-  const titleTail = badge ? ` ${badge} ${border("─╮")}` : border("─╮");
+  let titleTail = badge ? ` ${badge} ${border("─╮")}` : border("─╮");
+  if (badge && visibleTuiWidth(titleTail) > Math.floor(safeWidth * 0.5)) {
+    titleTail = border("─╮");
+  }
   const headW = visibleTuiWidth(titleHead);
   const tailW = visibleTuiWidth(titleTail);
 
@@ -70,8 +73,8 @@ export function renderOverlayBox({
   if (headW + tailW + 1 <= safeWidth) {
     topLine = `${titleHead}${border("─".repeat(safeWidth - headW - tailW))}${titleTail}`;
   } else {
-    const cleanHead = truncateAnsiWidth(titleHead, Math.max(12, safeWidth - tailW - 2));
-    const fill = Math.max(1, safeWidth - visibleTuiWidth(cleanHead) - tailW);
+    const cleanHead = truncateAnsiWidth(titleHead, Math.max(4, safeWidth - tailW - 1));
+    const fill = Math.max(0, safeWidth - visibleTuiWidth(cleanHead) - tailW);
     topLine = `${cleanHead}${border("─".repeat(fill))}${titleTail}`;
   }
 
@@ -102,7 +105,7 @@ export function renderTwoPaneLayout({
   theme
 } = {}) {
   const t = defaultThemeAdapter(theme);
-  const safeWidth = Math.max(24, Math.floor(width));
+  const safeWidth = Math.max(8, Math.floor(width));
 
   if (safeWidth < 72 || safeWidth < leftWidth + 32) {
     const out = [];
@@ -145,7 +148,7 @@ export function renderActiveAnchorRow({
   theme
 } = {}) {
   const t = defaultThemeAdapter(theme);
-  const safeWidth = Math.max(12, Math.floor(width));
+  const safeWidth = Math.max(8, Math.floor(width));
   const marker = selected ? t.fg("accent", "▎ ") : "  ";
   const contentWidth = Math.max(4, safeWidth - 2);
   const line = `${marker}${alignEdgeText(text, rightText, contentWidth)}`;
@@ -183,7 +186,7 @@ export function renderSourceBadge(source, theme) {
  */
 export function renderTabStrip({ tabs = [], activeId = "", width = 76, theme } = {}) {
   const t = defaultThemeAdapter(theme);
-  const safeWidth = Math.max(20, Math.floor(width));
+  const safeWidth = Math.max(8, Math.floor(width));
   const parts = tabs.map((tab) => {
     const isActive = tab.id === activeId;
     const countSuffix = typeof tab.count === "number" ? `(${tab.count})` : "";

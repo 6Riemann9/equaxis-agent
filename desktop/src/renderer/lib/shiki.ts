@@ -290,7 +290,167 @@ export async function ensureHighlighterReady(
 }
 
 const MAX_HIGHLIGHT_CACHE = 256;
-const highlightHtmlCache = new Map<string, string>();
+/** 单条可缓存源码最大字符数，避免大文件/长代码段长期占用渲染进程堆内存 */
+export const MAX_HIGHLIGHT_CACHE_ENTRY_CHARS = 16_000;
+/** 高亮缓存总字符预算（约 3 MB UTF-16），防止 256 条大块同时驻留导致堆膨胀 */
+export const MAX_HIGHLIGHT_CACHE_TOTAL_CHARS = 1_500_000;
+/** 触发纯文本回退的单代码块总字符上限（保障 ~800 行正常源码着色，同时将最坏稠密 JS 耗时限制在 <400ms） */
+export const MAX_SHIKI_HIGHLIGHT_CHARS = 32_000;
+/** 触发纯文本回退的单行字符上限（压缩/混淆单行代码会触发 Shiki 正则超时卡死主线程） */
+export const MAX_SHIKI_HIGHLIGHT_LINE_LENGTH = 500;
+/** 超过该长度的稠密长行计入累计字符预算，防止多行折叠压缩代码绕过单行阈值引发多秒主线程阻塞 */
+const LONG_LINE_BUDGET_THRESHOLD = 200;
+const MAX_SHIKI_LONG_LINE_TOTAL_CHARS = 4_000;
+/**
+ * 非字符串/非注释代码结构运算预算：按行累计 `ops * (1 + (unquotedNonWs / 60)^2)`，
+ * 连续平滑拦截各类折行压缩代码、长参数/链式表达式与模板插值攻击，同时对 Tailwind JSX、Markdown 表格与常规源码零误伤。
+ */
+export const MAX_SHIKI_SYNTAX_WORK_BUDGET = 15_000;
+const SYNTAX_WORK_LINE_SCALE = 60;
+
+interface HighlightCacheEntry {
+  html: string;
+  chars: number;
+}
+
+const highlightHtmlCache = new Map<string, HighlightCacheEntry>();
+let highlightHtmlCacheChars = 0;
+
+function isAsciiAlnum(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
+  );
+}
+
+/** 判定高代价代码结构运算符/分隔符（排除 kebab-case 连字符、Markdown 单竖线与小数点） */
+function isCodeStructuralOpCharCode(code: number, prev: number, next: number): boolean {
+  if (
+    code === 59 || code === 44 || code === 40 || code === 41 || // ; , ( )
+    code === 123 || code === 125 || code === 91 || code === 93 || // { } [ ]
+    code === 61 || code === 43 || code === 42 || code === 63 || // = + * ?
+    code === 58 || code === 33 || code === 38 || code === 94 || // : ! & ^
+    code === 37 || code === 126 || code === 47 || code === 60 || code === 62 // % ~ / < >
+  ) {
+    return true;
+  }
+  if (code === 46) {
+    // 成员访问 `.`（排除 `..` 省略号与数字小数点）
+    if (prev === 46 || next === 46) return false;
+    if (prev >= 48 && prev <= 57 && next >= 48 && next <= 57) return false;
+    return (
+      (prev >= 65 && prev <= 90) ||
+      (prev >= 97 && prev <= 122) ||
+      prev === 95 ||
+      prev === 36 ||
+      prev === 41 ||
+      prev === 93
+    );
+  }
+  if (code === 124) {
+    // 仅计入逻辑/按位组合 `||`、`|=`, 不误伤 Markdown 表格 `|`
+    return prev === 124 || next === 124 || next === 61;
+  }
+  if (code === 45) {
+    // 排除 Markdown 分割线 `---` 与 kebab-case 连字符 `text-xs`
+    if (prev === 45 && next === 45) return false;
+    if (isAsciiAlnum(prev) && isAsciiAlnum(next)) return false;
+    return prev === 45 || next === 62 || next === 61 || prev === 32 || next === 32;
+  }
+  return false;
+}
+
+/** 判断代码文本是否超过安全高亮预算（总长、单行超长、累计超长行或平滑语法运算预算超限时跳过正则分词，直接走纯文本安全渲染） */
+export function shouldFallbackToPlainHighlight(code: string): boolean {
+  if (code.length > MAX_SHIKI_HIGHLIGHT_CHARS) return true;
+  if (code.length <= LONG_LINE_BUDGET_THRESHOLD) return false;
+  let lineStart = 0;
+  let longLineTotalChars = 0;
+  let syntaxWorkTotal = 0;
+  while (lineStart < code.length) {
+    const nl = code.indexOf("\n", lineStart);
+    let lineEnd = nl === -1 ? code.length : nl;
+    if (lineEnd > lineStart && code.charCodeAt(lineEnd - 1) === 13) {
+      lineEnd -= 1;
+    }
+    const lineLen = lineEnd - lineStart;
+    if (lineLen > MAX_SHIKI_HIGHLIGHT_LINE_LENGTH) {
+      return true;
+    }
+    if (lineLen > LONG_LINE_BUDGET_THRESHOLD) {
+      longLineTotalChars += lineLen;
+      if (longLineTotalChars > MAX_SHIKI_LONG_LINE_TOTAL_CHARS) {
+        return true;
+      }
+    }
+    if (lineLen > 0) {
+      let quote = 0; // 34=" 39=' 96=`
+      let templateExprDepth = 0;
+      let lineOps = 0;
+      let unquotedNonWs = 0;
+      for (let i = lineStart; i < lineEnd; i += 1) {
+        const ch = code.charCodeAt(i);
+        if (quote !== 0) {
+          if (ch === 92) {
+            i += 1;
+            continue;
+          }
+          if (quote === 96 && ch === 36 && i + 1 < lineEnd && code.charCodeAt(i + 1) === 123) {
+            // 模板字面量内 `${...}` 仍会进入 JS 表达式分词，照实计入预算
+            quote = 0;
+            templateExprDepth += 1;
+            i += 1;
+            continue;
+          }
+          if (ch === quote) quote = 0;
+          continue;
+        }
+        if (ch === 47 && i + 1 < lineEnd && code.charCodeAt(i + 1) === 47) {
+          break;
+        }
+        if (ch === 34 || ch === 39 || ch === 96) {
+          quote = ch;
+          continue;
+        }
+        if (ch === 125 && templateExprDepth > 0) {
+          templateExprDepth -= 1;
+          quote = 96;
+          continue;
+        }
+        if (ch <= 32) continue;
+        unquotedNonWs += 1;
+        const prev = i > lineStart ? code.charCodeAt(i - 1) : 0;
+        const next = i + 1 < lineEnd ? code.charCodeAt(i + 1) : 0;
+        if (isCodeStructuralOpCharCode(ch, prev, next)) {
+          lineOps += 1;
+        }
+      }
+      if (lineOps >= 2) {
+        const lineRatio = unquotedNonWs / SYNTAX_WORK_LINE_SCALE;
+        syntaxWorkTotal += lineOps * (1 + lineRatio * lineRatio);
+        if (syntaxWorkTotal > MAX_SHIKI_SYNTAX_WORK_BUDGET) {
+          return true;
+        }
+      }
+    }
+    if (nl === -1) break;
+    lineStart = nl + 1;
+  }
+  return false;
+}
+
+export function getHighlightCacheStats(): { entries: number; totalChars: number } {
+  return {
+    entries: highlightHtmlCache.size,
+    totalChars: highlightHtmlCacheChars
+  };
+}
+
+export function clearHighlightCache(): void {
+  highlightHtmlCache.clear();
+  highlightHtmlCacheChars = 0;
+}
 
 function buildHighlightCacheKey(
   code: string,
@@ -306,16 +466,32 @@ function getCachedHighlightHtml(key: string): string | null {
   if (cached === undefined) return null;
   highlightHtmlCache.delete(key);
   highlightHtmlCache.set(key, cached);
-  return cached;
+  return cached.html;
 }
 
-function setCachedHighlightHtml(key: string, html: string): void {
-  if (highlightHtmlCache.has(key)) highlightHtmlCache.delete(key);
-  else if (highlightHtmlCache.size >= MAX_HIGHLIGHT_CACHE) {
-    const oldest = highlightHtmlCache.keys().next().value;
-    if (oldest !== undefined) highlightHtmlCache.delete(oldest);
+function setCachedHighlightHtml(key: string, codeLength: number, html: string): void {
+  if (codeLength > MAX_HIGHLIGHT_CACHE_ENTRY_CHARS) return;
+  const entryChars = key.length + html.length;
+  if (entryChars > MAX_HIGHLIGHT_CACHE_TOTAL_CHARS) return;
+
+  const existing = highlightHtmlCache.get(key);
+  if (existing !== undefined) {
+    highlightHtmlCacheChars -= existing.chars;
+    highlightHtmlCache.delete(key);
   }
-  highlightHtmlCache.set(key, html);
+  while (
+    highlightHtmlCache.size >= MAX_HIGHLIGHT_CACHE ||
+    (highlightHtmlCache.size > 0 &&
+      highlightHtmlCacheChars + entryChars > MAX_HIGHLIGHT_CACHE_TOTAL_CHARS)
+  ) {
+    const oldestKey = highlightHtmlCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = highlightHtmlCache.get(oldestKey);
+    if (oldest) highlightHtmlCacheChars -= oldest.chars;
+    highlightHtmlCache.delete(oldestKey);
+  }
+  highlightHtmlCache.set(key, { html, chars: entryChars });
+  highlightHtmlCacheChars += entryChars;
 }
 
 function renderPlainShikiHtml(code: string): string {
@@ -332,6 +508,10 @@ export function highlightCodeToHtmlSync(
   themeMode: "dark" | "light",
   themeOverride?: string
 ): string | null {
+  if (shouldFallbackToPlainHighlight(code)) {
+    return renderPlainShikiHtml(code);
+  }
+
   const key = buildHighlightCacheKey(code, lang, themeMode, themeOverride);
   const cached = getCachedHighlightHtml(key);
   if (cached !== null) return cached;
@@ -339,7 +519,7 @@ export function highlightCodeToHtmlSync(
   const resolved = resolveBundledLang(lang);
   if (!resolved) {
     const plain = renderPlainShikiHtml(code);
-    setCachedHighlightHtml(key, plain);
+    setCachedHighlightHtml(key, code.length, plain);
     return plain;
   }
 
@@ -353,7 +533,7 @@ export function highlightCodeToHtmlSync(
 
   try {
     const rendered = hl.codeToHtml(code, { lang: resolved, theme: targetTheme });
-    setCachedHighlightHtml(key, rendered);
+    setCachedHighlightHtml(key, code.length, rendered);
     return rendered;
   } catch (err) {
     console.warn("[shiki] sync highlight failed:", err instanceof Error ? err.message : String(err));
@@ -438,7 +618,7 @@ export async function highlightCodeToHtml(
   const resolved = resolveBundledLang(lang);
   if (!resolved) {
     const plain = renderPlainShikiHtml(code);
-    setCachedHighlightHtml(key, plain);
+    setCachedHighlightHtml(key, code.length, plain);
     return plain;
   }
 
@@ -449,18 +629,18 @@ export async function highlightCodeToHtml(
     } catch {
       // catch-ok: 语言语法包加载失败时回退纯文本高亮 HTML
       const plain = renderPlainShikiHtml(code);
-      setCachedHighlightHtml(key, plain);
+      setCachedHighlightHtml(key, code.length, plain);
       return plain;
     }
     const themeReady = await ensureThemeLoaded(hl, targetTheme);
     const activeTheme: SupportedShikiTheme = themeReady ? targetTheme : defaultTheme;
     const rendered = hl.codeToHtml(code, { lang: resolved, theme: activeTheme });
-    setCachedHighlightHtml(key, rendered);
+    setCachedHighlightHtml(key, code.length, rendered);
     return rendered;
   } catch {
     // catch-ok: 高亮器异常时降级返回安全转义的纯文本 HTML
     const plain = renderPlainShikiHtml(code);
-    setCachedHighlightHtml(key, plain);
+    setCachedHighlightHtml(key, code.length, plain);
     return plain;
   }
 }
