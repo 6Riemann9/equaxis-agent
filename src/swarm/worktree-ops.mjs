@@ -30,21 +30,40 @@ export async function listSwarmWorktreeChangedFiles({ projectRoot, worktreePath:
   return [...new Set([...committed.split("\0"), ...status.split("\0").map(row => row.slice(3))].filter(Boolean))];
 }
 
-function execGitCount(execImpl, args, cwd) {
+function execGitRevParse(execImpl, ref, cwd) {
   return new Promise((resolve) => {
-    execImpl("git", args, { cwd, windowsHide: true }, (err, stdout) => {
+    execImpl("git", ["rev-parse", "--verify", "--quiet", ref], { cwd, windowsHide: true }, (err, stdout) => {
       if (err) {
-        resolve(0);
+        resolve(null);
         return;
       }
-      resolve(Number.parseInt(String(stdout ?? "").trim(), 10) || 0);
+      const sha = String(stdout ?? "").trim();
+      resolve(/^[0-9a-f]{40,64}$/i.test(sha) ? sha : null);
     });
   });
 }
 
-function execGitBranchDelete(execImpl, branch, cwd) {
+function execGitCountStrict(execImpl, args, cwd) {
   return new Promise((resolve) => {
-    execImpl("git", ["branch", "-D", branch], { cwd, windowsHide: true }, (err) => {
+    execImpl("git", args, { cwd, windowsHide: true }, (err, stdout, stderr) => {
+      if (err) {
+        const detail = String(stderr ?? err?.message ?? err).trim().slice(0, 240);
+        resolve({ ok: false, count: null, error: detail || "git rev-list failed" });
+        return;
+      }
+      const parsed = Number.parseInt(String(stdout ?? "").trim(), 10);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        resolve({ ok: false, count: null, error: `unexpected rev-list output: ${String(stdout ?? "").trim()}` });
+        return;
+      }
+      resolve({ ok: true, count: parsed, error: null });
+    });
+  });
+}
+
+function execGitBranchDelete(execImpl, branch, cwd, { force = true } = {}) {
+  return new Promise((resolve) => {
+    execImpl("git", ["branch", force ? "-D" : "-d", branch], { cwd, windowsHide: true }, (err) => {
       resolve(!err);
     });
   });
@@ -100,6 +119,8 @@ export async function guardWorktreeBeforeKill({
   branch,
   baseBranch = "HEAD",
   force = false,
+  worktreeMerged = false,
+  mergedHeadSha = null,
   execImpl = execFile
 } = {}) {
   if (force === true) {
@@ -122,38 +143,71 @@ export async function guardWorktreeBeforeKill({
       ? worktreePath(resolvedRoot, worktreeId)
       : null;
 
-  if (!resolvedWt || !fs.existsSync(resolvedWt)) {
-    return {
-      allowed: true,
-      dirty: false,
-      hasUnmergedCommits: false,
-      modified: 0,
-      untracked: 0,
-      aheadCommits: 0,
-      files: []
-    };
-  }
+  const wtExists = Boolean(resolvedWt && fs.existsSync(resolvedWt));
+  const dirtyInfo = wtExists
+    ? await inspectWorktreeDirty(resolvedWt, { execImpl })
+    : { isRepo: false, dirty: false, modified: 0, untracked: 0, files: [] };
 
-  const dirtyInfo = await inspectWorktreeDirty(resolvedWt, { execImpl });
   let aheadCommits = 0;
-  if (branch && await isGitRepository(resolvedRoot, { execImpl })) {
-    aheadCommits = await execGitCount(
-      execImpl,
-      ["rev-list", "--count", `${baseBranch}..${branch}`],
-      resolvedRoot
-    );
+  let revListError = null;
+  let currentHeadSha = wtExists ? await execGitRevParse(execImpl, "HEAD", resolvedWt) : null;
+  let branchSha = null;
+  const isRepo = (branch || currentHeadSha) ? await isGitRepository(resolvedRoot, { execImpl }) : false;
+  if (isRepo) {
+    if (branch) {
+      const branchRef = branch.startsWith("refs/") ? branch : `refs/heads/${branch}`;
+      branchSha = await execGitRevParse(execImpl, branchRef, resolvedRoot);
+      if (!currentHeadSha && branchSha) currentHeadSha = branchSha;
+      if (branchSha) {
+        const countRes = await execGitCountStrict(
+          execImpl,
+          ["rev-list", "--count", `${baseBranch}..${branchRef}`],
+          resolvedRoot
+        );
+        if (!countRes.ok) {
+          revListError = countRes.error;
+        } else {
+          aheadCommits = Math.max(aheadCommits, countRes.count);
+        }
+      }
+    }
+    if (currentHeadSha && currentHeadSha !== branchSha) {
+      const countRes = await execGitCountStrict(
+        execImpl,
+        ["rev-list", "--count", `${baseBranch}..${currentHeadSha}`],
+        resolvedRoot
+      );
+      if (!countRes.ok) {
+        revListError = revListError || countRes.error;
+      } else {
+        aheadCommits = Math.max(aheadCommits, countRes.count);
+      }
+    }
   }
 
-  const hasUnmergedCommits = aheadCommits > 0;
+  // 仅当 worktree 已合并且工作区干净且 HEAD（及分支指针）精确匹配合并时刻的 commit SHA 时，才放行 squash/rebase 等非祖先提交
+  const mergedShaMatches = Boolean(
+    worktreeMerged &&
+    !dirtyInfo.dirty &&
+    mergedHeadSha &&
+    currentHeadSha &&
+    currentHeadSha === mergedHeadSha &&
+    (!branchSha || branchSha === mergedHeadSha)
+  );
+  const hasUnmergedCommits = Boolean(revListError) || (aheadCommits > 0 && !mergedShaMatches);
+
   if (dirtyInfo.dirty || hasUnmergedCommits) {
+    const refLabel = branch || currentHeadSha || "HEAD";
     const reasons = [];
     if (dirtyInfo.dirty) {
       reasons.push(
         `uncommitted changes (${dirtyInfo.files.slice(0, 5).join(", ")}${dirtyInfo.files.length > 5 ? ", …" : ""})`
       );
     }
-    if (hasUnmergedCommits) {
-      reasons.push(`${aheadCommits} unmerged commit(s) on branch "${branch}"`);
+    if (revListError) {
+      reasons.push(`failed to verify unmerged commits for "${refLabel}" (${revListError})`);
+    } else if (aheadCommits > 0 && !mergedShaMatches) {
+      reasons.push(`${aheadCommits} unmerged commit(s) on branch "${refLabel}"`);
     }
     return {
       allowed: false,
@@ -173,7 +227,8 @@ export async function guardWorktreeBeforeKill({
     hasUnmergedCommits: false,
     modified: 0,
     untracked: 0,
-    aheadCommits: 0,
+    aheadCommits,
+    mergedShaMatches,
     files: []
   };
 }
@@ -439,7 +494,19 @@ export async function mergeSwarmWorktree({
     commitMessage,
     execImpl
   });
-  return verificationResults ? { ...mergeRes, verificationResults } : mergeRes;
+  let worktreeHeadSha = null;
+  if (mergeRes?.merged) {
+    const runDir = wtPath ? path.resolve(wtPath) : worktreeId ? worktreePath(resolvedRoot, worktreeId) : null;
+    const effectiveExec = execImpl ?? execFile;
+    if (runDir && fs.existsSync(runDir)) {
+      worktreeHeadSha = await execGitRevParse(effectiveExec, "HEAD", runDir);
+    }
+    if (!worktreeHeadSha && branch) {
+      worktreeHeadSha = await execGitRevParse(effectiveExec, `refs/heads/${branch}`, resolvedRoot);
+    }
+  }
+  const enriched = worktreeHeadSha ? { ...mergeRes, worktreeHeadSha } : mergeRes;
+  return verificationResults ? { ...enriched, verificationResults } : enriched;
 }
 
 /**
@@ -506,6 +573,7 @@ export async function cleanupSwarmWorktree({
   worktreeId,
   branch,
   deleteBranch = false,
+  forceDeleteBranch = true,
   execImpl = execFile
 } = {}) {
   const resolvedRoot = path.resolve(projectRoot ?? process.cwd());
@@ -515,7 +583,7 @@ export async function cleanupSwarmWorktree({
   if (deleteBranch && branch) {
     try {
       const safeBranch = validateGitBranchName(branch);
-      await execGitBranchDelete(execImpl, safeBranch, resolvedRoot);
+      await execGitBranchDelete(execImpl, safeBranch, resolvedRoot, { force: forceDeleteBranch });
     } catch {
       // catch-ok: 清理分支失败不阻塞 worktree 回收流程
     }
@@ -532,7 +600,9 @@ export async function assertMemberKillableWorktree(projectRoot, member, { force 
     worktreeId: member.worktreeId,
     worktreePath: member.worktreePath,
     branch: member.worktreeBranch,
-    force: Boolean(force) || Boolean(member.worktreeMerged),
+    force: Boolean(force),
+    worktreeMerged: Boolean(member.worktreeMerged),
+    mergedHeadSha: member.worktreeMergedHeadSha ?? null,
     execImpl
   });
   if (!guard.allowed) {
@@ -542,6 +612,7 @@ export async function assertMemberKillableWorktree(projectRoot, member, { force 
     err.guard = guard;
     throw err;
   }
+  return guard;
 }
 
 /**

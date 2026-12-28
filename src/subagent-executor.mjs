@@ -346,8 +346,23 @@ const PI_TOOL_ALIAS = {
   ls: "ls",
   bash: "bash",
   write: "write",
-  edit: "edit"
+  edit: "edit",
+  web_search: "web_search",
+  web_crawl: "web_crawl",
+  wiki_search: "wiki_search",
+  wiki_graph: "wiki_graph",
+  wiki_ingest: "wiki_ingest",
+  document_inspect: "document_inspect",
+  document_query: "document_query",
+  memory: "memory",
+  cross_project_memory: "cross_project_memory"
 };
+
+function createAbortError(message = "cancelled") {
+  const err = new Error(message);
+  err.code = "ABORT_ERR";
+  return err;
+}
 
   const resolveModelArgs = (task) => {
     const hasModelFlag = baseArgs.includes("--model") || baseArgs.includes("-m");
@@ -429,11 +444,21 @@ const PI_TOOL_ALIAS = {
         a.startsWith("--session-id=")
     );
     const sessionArgs = hasSessionFlag ? [] : ["--no-session"];
-    const hasToolsFlag = baseArgs.includes("--tools") || baseArgs.includes("-t");
-    const mappedTools = Array.isArray(task.allowedTools) && task.allowedTools.length > 0 && !hasToolsFlag
+    const hasToolsFlag = baseArgs.some((a) =>
+      ["--tools", "-t", "--no-tools", "-nt", "--no-builtin-tools", "-nbt"].includes(a) ||
+      a.startsWith("--tools=") ||
+      a.startsWith("-t=")
+    );
+    const hasExplicitAllowlist = Array.isArray(task.allowedTools) && !hasToolsFlag;
+    const mappedTools = hasExplicitAllowlist
       ? [...new Set(task.allowedTools.map((t) => PI_TOOL_ALIAS[String(t).toLowerCase()] ?? "").filter(Boolean))]
       : [];
-    const toolArgs = mappedTools.length > 0 ? ["--tools", mappedTools.join(",")] : [];
+    // Fail-Closed: 显式传入空或全未映射 allowedTools 时强制传 --no-tools，绝不回退为默认全量内置工具
+    const toolArgs = !hasExplicitAllowlist
+      ? []
+      : mappedTools.length > 0
+        ? ["--tools", mappedTools.join(",")]
+        : ["--no-tools"];
     const modelArgs = resolveModelArgs(task);
     const args = [
       piEntry,
@@ -539,7 +564,7 @@ const PI_TOOL_ALIAS = {
             }
           }
         });
-        if (signal?.aborted || sbxOutcome.aborted) throw new Error("cancelled");
+        if (signal?.aborted || sbxOutcome.aborted) throw createAbortError("cancelled");
         if (sbxOutcome.timedOut) {
           const timeoutErr = new Error(
             `subagent timed out${sbxOutcome.timeoutReason ? ` (${sbxOutcome.timeoutReason})` : ""}`
@@ -596,13 +621,24 @@ const PI_TOOL_ALIAS = {
         // POSIX: spawn as process-group leader so killProcessTree's negative
         // pid can reach grandchildren (detached on win32 is unnecessary —
         // taskkill /T handles the tree).
-        options: { cwd: spawnOptions.cwd, env: spawnOptions.env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" },
+        options: {
+          cwd: spawnOptions.cwd,
+          env: spawnOptions.env,
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+          detached: process.platform !== "win32"
+        },
         label: `subagent:${task.id}`,
         spawnImpl
       });
       const streamAcc = createPiJsonStreamAccumulator();
       let stderr = "";
       let settled = false;
+      let childClosed = false;
+      let resolveCloseWaiter = null;
+      const closePromise = new Promise((res) => {
+        resolveCloseWaiter = res;
+      });
       let onAbort = null;
       const done = (error, { kill = true, spill = false } = {}) => {
         if (settled) return;
@@ -616,7 +652,19 @@ const PI_TOOL_ALIAS = {
         // its PID may have been recycled — killing it could hit an unrelated
         // process (Windows taskkill) or process group (POSIX -pid).
         if (kill && child?.pid) {
-          killPromise = killProcessTree(child.pid).catch(() => null);
+          killPromise = (async () => {
+            await killProcessTree(child.pid).catch(() => null);
+            if (!childClosed) {
+              let fallbackTimer = null;
+              await Promise.race([
+                closePromise,
+                new Promise((res) => {
+                  fallbackTimer = setTimeout(res, 2000);
+                })
+              ]);
+              if (fallbackTimer) clearTimeout(fallbackTimer);
+            }
+          })();
         }
         const parsed = streamAcc.finalize();
         if (spill && (parsed.rawStdout || stderr)) {
@@ -658,9 +706,15 @@ const PI_TOOL_ALIAS = {
           stderr = stderr.slice(-MAX_CAPTURED_STREAM_CHARS);
         }
       });
-      child.on("error", (error) => done(error, { spill: true }));
+      child.on("error", (error) => {
+        childClosed = true;
+        resolveCloseWaiter?.();
+        done(error, { spill: true });
+      });
       child.on("close", (code) => {
-        if (signal?.aborted) return done(new Error("cancelled"), { spill: true });
+        childClosed = true;
+        resolveCloseWaiter?.();
+        if (signal?.aborted) return done(createAbortError("cancelled"), { spill: true });
         if (code === 0) return done(undefined, { kill: false });
         const parsed = streamAcc.finalize();
         const artifact = spillFailure(task, { code, stdout: parsed.rawStdout, stderr });
@@ -676,11 +730,11 @@ const PI_TOOL_ALIAS = {
         // If the signal is already aborted, the abort event already fired
         // and addEventListener will never trigger — handle immediately.
         if (signal.aborted) {
-          done(new Error("cancelled"), { spill: true });
+          done(createAbortError("cancelled"), { spill: true });
         } else {
           // 统一经由 done() 触发并记录 killPromise，由 finally 等待进程树彻底退出，避免派生双份未等待的 taskkill
           onAbort = () => {
-            done(new Error("cancelled"), { spill: true });
+            done(createAbortError("cancelled"), { spill: true });
           };
           signal.addEventListener("abort", onAbort, { once: true });
         }
@@ -694,7 +748,12 @@ const PI_TOOL_ALIAS = {
       if (killPromise) await killPromise;
     }
 
-    const worktreeReport = await inspectAndFinalizeWorktree({ worktreeCwd, worktreeId, worktreeBranch });
+    let worktreeReport = null;
+    try {
+      worktreeReport = await inspectAndFinalizeWorktree({ worktreeCwd, worktreeId, worktreeBranch });
+    } catch (wtErr) {
+      if (!runError) throw wtErr;
+    }
     if (runError) {
       if (worktreeReport) {
         Object.assign(runError, {

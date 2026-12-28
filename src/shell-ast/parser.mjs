@@ -11,6 +11,7 @@ import { ShellAstLexer } from "./lexer.mjs";
 import { extractBalancedBracket, scanEmbeddedSubstitutions } from "./substitutions.mjs";
 
 const PS_CONTROL_PAREN_KEYWORDS = new Set(["if", "elseif", "while", "switch", "foreach"]);
+const PS_SCRIPTBLOCK_COMMANDS = new Set(["?", "%", "where", "foreach", "where-object", "foreach-object"]);
 const PS_POSTFIX_BINARY_OP_RE =
   /^[ \t]+(?:-(?:join|split|c?replace|i?replace|c?match|i?match|notmatch|eq|ne|gt|lt|ge|le|in|notin|contains|notcontains|and|or|xor|band|bor|f)\b|[+\-*/%])/i;
 
@@ -361,7 +362,15 @@ export class ShellAstParser extends ShellAstLexer {
         continue;
       }
 
-      if (name && this.input[this.pos] === "{" && isWordBoundaryTerminator(this.peek(1))) {
+      const lowerCmdName = name ? normalizeCommandBasename(name.normalizedText) : "";
+      if (
+        name &&
+        this.input[this.pos] === "{" &&
+        (isWordBoundaryTerminator(this.peek(1)) ||
+          this.dialect === "powershell" ||
+          PS_SCRIPTBLOCK_COMMANDS.has(lowerCmdName))
+      ) {
+        if (PS_SCRIPTBLOCK_COMMANDS.has(lowerCmdName)) this.dialect = "powershell";
         const block = this.parseBraceBlock();
         args.push(this.wrapNodeAsWord(block));
         continue;
@@ -388,7 +397,9 @@ export class ShellAstParser extends ShellAstLexer {
             val =
               this.input[this.pos] === "("
                 ? this.wrapNodeAsWord(this.parseSubshell(stopTokens))
-                : this.parseWord(stopTokens);
+                : this.input[this.pos] === "{"
+                  ? this.wrapNodeAsWord(this.parseBraceBlock())
+                  : this.parseWord(stopTokens);
           }
           assignments.push({
             type: "Assignment",

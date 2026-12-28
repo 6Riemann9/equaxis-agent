@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
@@ -157,17 +158,37 @@ function parseHeaders(text) {
   return headers;
 }
 
+const MAX_HEADER_BYTES = 64 * 1024;
+
 function createFrameParser(onMessage, onError) {
   let buffer = Buffer.alloc(0);
   const parser = (chunk) => {
     if (chunk === undefined || chunk === null) return;
     buffer = Buffer.concat([buffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8")]);
     while (true) {
-      const separator = buffer.indexOf(Buffer.from("\r\n\r\n"));
-      const alternateSeparator = separator === -1 ? buffer.indexOf(Buffer.from("\n\n")) : -1;
-      const headerEnd = separator >= 0 ? separator : alternateSeparator;
-      const delimiterLength = separator >= 0 ? 4 : 2;
-      if (headerEnd === -1) return;
+      const crlfIdx = buffer.indexOf(Buffer.from("\r\n\r\n"));
+      const lfIdx = buffer.indexOf(Buffer.from("\n\n"));
+      let headerEnd = -1;
+      let delimiterLength = 0;
+      if (crlfIdx >= 0 && (lfIdx === -1 || crlfIdx < lfIdx)) {
+        headerEnd = crlfIdx;
+        delimiterLength = 4;
+      } else if (lfIdx >= 0) {
+        headerEnd = lfIdx;
+        delimiterLength = 2;
+      }
+      if (headerEnd === -1) {
+        if (buffer.length > MAX_HEADER_BYTES) {
+          onError(new Error(`protocol frame header exceeds ${MAX_HEADER_BYTES} bytes`));
+          buffer = Buffer.alloc(0);
+        }
+        return;
+      }
+      if (headerEnd > MAX_HEADER_BYTES) {
+        onError(new Error(`protocol frame header exceeds ${MAX_HEADER_BYTES} bytes`));
+        buffer = Buffer.alloc(0);
+        return;
+      }
       const headers = parseHeaders(buffer.subarray(0, headerEnd).toString("utf8"));
       const length = Number(headers.get("content-length"));
       if (!Number.isInteger(length) || length < 0) {
@@ -306,10 +327,62 @@ export function spawnProtocolProcess(command, args = [], options = {}) {
   const close = () => {
     transport.close();
     if (child?.pid) {
-      // Direct kill first (keeps child.killed semantics for callers), then
-      // sweep the whole tree so grandchildren cannot linger.
-      if (!child.killed) child.kill(options.signal ?? "SIGTERM");
-      void killProcessTree(child.pid, { signal: options.signal ?? "SIGKILL" });
+      if (process.platform === "win32") {
+        // Windows 下必须先用 taskkill /T 沿存活的父 PID 清理整棵进程树，再兜底调用 child.kill()，
+        // 避免先杀父进程导致 taskkill /T 丢失父子链而留下孤儿孙进程。
+        let treeKilled = false;
+        try {
+          const tk = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+            timeout: 1500
+          });
+          treeKilled = tk.status === 0;
+        } catch {
+          // catch-ok: taskkill 不可用时继续执行下方 child.kill() 兜底
+        }
+        if (!child.killed) {
+          try {
+            child.kill(options.signal ?? "SIGTERM");
+          } catch {
+            // catch-ok: taskkill 已终止父进程时 child.kill 可能返回 ESRCH/EPERM
+          }
+        }
+        if (treeKilled && !child.killed) {
+          try {
+            Object.defineProperty(child, "killed", { value: true, configurable: true, writable: true });
+          } catch {
+            // catch-ok: 无法覆盖 killed 属性时忽略
+          }
+        }
+      } else {
+        // POSIX: detached 子进程为进程组长；先同步信号整组 -pid（及 killProcessTree），
+        // 再在 finally 中兜底 child.kill()，防止先杀父进程引发子进程脱组逃逸。
+        const signal = options.signal ?? "SIGTERM";
+        let groupSignaled = false;
+        try {
+          process.kill(-child.pid, signal);
+          groupSignaled = true;
+        } catch {
+          // catch-ok: 进程尚未建组或已退出时交由 killProcessTree 与 child.kill 兜底
+        }
+        void killProcessTree(child.pid, { signal: options.signal ?? "SIGKILL" }).finally(() => {
+          if (!child.killed) {
+            try {
+              child.kill(signal);
+            } catch {
+              // catch-ok: 进程组终止后 child.kill 可能返回 ESRCH
+            }
+          }
+        });
+        if (groupSignaled && !child.killed) {
+          try {
+            Object.defineProperty(child, "killed", { value: true, configurable: true, writable: true });
+          } catch {
+            // catch-ok: 无法覆盖 killed 属性时忽略
+          }
+        }
+      }
     }
   };
   return { process: child, transport, close };

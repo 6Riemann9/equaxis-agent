@@ -255,7 +255,7 @@ export function protectedShellWriteTargetLegacy(command, patterns) {
 }
 
 const INLINE_SCRIPT_WRITE_RE =
-  /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|openWrite|writeAllText|writeAllBytes|writeAllLines|appendAllText|unlinkSync|unlink|rmSync|rmdirSync|renameSync|copyFileSync|copyFile|truncateSync|chmodSync|chownSync|mkdirSync|fs\.(?:write|rm|rmdir|rename|truncate|chmod|chown|mkdir)|Deno\.write[A-Za-z]*|Bun\.write|Set-Content|Add-Content|Clear-Content|Out-File|Remove-Item|New-Item|Copy-Item|Move-Item|Rename-Item|Set-Item|write_text|write_bytes|rmtree|makedirs|shutil\.(?:copy|move|rmtree)|os\.(?:remove|unlink|rmdir|rename|chmod))\b|open\s*\([^)]*,\s*["'][waxr+]|(?:>>?|\|&?\s*tee\b)|exec(?:Sync)?\s*\(|spawn(?:Sync)?\s*\(/i;
+  /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|openWrite|writeAllText|writeAllBytes|writeAllLines|appendAllText|unlinkSync|unlink|rmSync|rmdirSync|renameSync|copyFileSync|copyFile|truncateSync|chmodSync|chownSync|mkdirSync|fs\.(?:write|rm|rmdir|rename|truncate|chmod|chown|mkdir)|Deno\.write[A-Za-z]*|Bun\.write|Set-Content|Add-Content|Clear-Content|Out-File|Remove-Item|New-Item|Copy-Item|Move-Item|Rename-Item|Set-Item|write_text|write_bytes|rmtree|makedirs|shutil\.(?:copy|move|rmtree)|os\.(?:remove|unlink|rmdir|rename|chmod)|(?:File|IO)\.(?:write|binwrite|delete|unlink|rename|truncate)|file_put_contents)\b|open\s*\([^)]*,\s*["'][waxr+]|(?:>>?|\|&?\s*tee\b)|exec(?:Sync)?\s*\(|spawn(?:Sync)?\s*\(/i;
 
 /**
  * 细粒度检查 Shell 命令是否触及受保护路径，区分：
@@ -269,8 +269,9 @@ export function inspectProtectedShellTarget(command, patterns, options = {}) {
   }
   const astOpts = options?.dialect ? { dialect: options.dialect } : {};
   const analysis = options?.analysis ?? analyzeShellAst(command, astOpts);
+  const cwd = options?.cwd;
   for (const target of analysis.writeTargetPaths) {
-    const hit = matchesProtectedPath(target, patterns);
+    const hit = cwd ? matchProtectedPathWithRealpath(target, patterns, cwd) : matchesProtectedPath(target, patterns);
     if (hit) return { pattern: hit, kind: "write" };
   }
   for (const interp of analysis.inlineInterpreters) {

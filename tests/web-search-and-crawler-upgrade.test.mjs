@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import toolCatalogExtension from "../.pi/extensions/tool-catalog.ts";
 import { validateToolInput } from "../src/policy/input-validation.mjs";
 import {
+  DEFAULT_MAX_RESPONSE_BYTES,
   assertSafeProxyTargetUrl,
   crawlWeb,
   extractHtmlContent,
@@ -350,3 +353,94 @@ test("crawlWeb batch urls parallel fetch & input validation + tool_search ghost 
   assert.ok(webHit.details.activated.includes("web_crawl"));
   assert.equal(activeTools.includes("web_search"), true);
 });
+
+test("crawlWeb bounds streaming PDF responses & preserves truncated flag; searchWeb isolates .env via options.env.EQUAXIS_HOME", async () => {
+  // 1) Oversize streaming PDF response stops pulling chunks at DEFAULT_MAX_RESPONSE_BYTES and sets responseTruncated=true
+  let chunksPulled = 0;
+  let canceled = false;
+  const chunkSize = 256 * 1024;
+  const pdfHeader = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nstream\nBT (Bounded PDF Stream Text) Tj ET\nendstream\nendobj\n", "latin1");
+  const bigStream = new ReadableStream({
+    pull(controller) {
+      chunksPulled += 1;
+      if (chunksPulled === 1) {
+        controller.enqueue(Buffer.concat([pdfHeader, Buffer.alloc(chunkSize - pdfHeader.length, 0x20)]));
+        return;
+      }
+      if (chunksPulled > 100) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(Buffer.alloc(chunkSize, 0x20));
+    },
+    cancel() {
+      canceled = true;
+    }
+  });
+  const pdfCrawl = await crawlWeb(
+    { url: "https://docs.example/large.pdf", format: "text" },
+    {
+      resolveHost: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: async () =>
+        new Response(bigStream, { status: 200, headers: { "content-type": "application/pdf" } })
+    }
+  );
+  assert.equal(canceled, true, "oversize PDF stream must cancel reader instead of buffering unboundedly");
+  assert.ok(
+    chunksPulled <= Math.ceil(DEFAULT_MAX_RESPONSE_BYTES / chunkSize) + 2,
+    `expected bounded chunk pulls, got ${chunksPulled}`
+  );
+  assert.equal(pdfCrawl.pages[0].textTruncated, true);
+  assert.match(pdfCrawl.pages[0].text, /Bounded PDF Stream Text/);
+
+  // 2) Pre-truncated pinned-fetch PDF response preserves textTruncated=true even when body length <= cap
+  const preTruncatedPdf = await crawlWeb(
+    { url: "https://docs.example/pre-trunc.pdf", format: "text" },
+    {
+      resolveHost: async () => [{ address: "93.184.216.34", family: 4 }],
+      fetchImpl: async () => ({
+        status: 200,
+        ok: true,
+        url: "https://docs.example/pre-trunc.pdf",
+        headers: new Headers({ "content-type": "application/pdf" }),
+        truncated: true,
+        async arrayBuffer() {
+          return pdfHeader.buffer.slice(pdfHeader.byteOffset, pdfHeader.byteOffset + pdfHeader.byteLength);
+        }
+      })
+    }
+  );
+  assert.equal(preTruncatedPdf.pages[0].textTruncated, true);
+
+  // 3) searchWeb honors options.env.EQUAXIS_HOME when reading .env (never leaks host os.homedir())
+  const isoHome = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-search-env-iso-"));
+  try {
+    const agentDir = path.join(isoHome, ".equaxis", "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(path.join(agentDir, ".env"), "TAVILY_API_KEY=tvly-from-isolated-home\n", "utf8");
+    let seenKey = null;
+    const res = await searchWeb(
+      { query: "isolated env test" },
+      {
+        env: { EQUAXIS_HOME: isoHome },
+        resolveHost: async () => [{ address: "93.184.216.34", family: 4 }],
+        fetchImpl: async (u, init) => {
+          if (String(u).includes("api.tavily.com")) {
+            const payload = JSON.parse(String(init?.body ?? "{}"));
+            seenKey = payload.api_key;
+            return new Response(
+              JSON.stringify({ results: [{ title: "Iso Hit", url: "https://iso.example/hit", content: "ok" }] }),
+              { status: 200, headers: { "content-type": "application/json" } }
+            );
+          }
+          return new Response("not found", { status: 404 });
+        }
+      }
+    );
+    assert.equal(res.provider, "tavily");
+    assert.equal(seenKey, "tvly-from-isolated-home");
+  } finally {
+    fs.rmSync(isoHome, { recursive: true, force: true });
+  }
+});
+

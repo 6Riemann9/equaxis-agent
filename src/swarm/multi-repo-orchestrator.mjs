@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { killProcessTree } from "#sandbox/process-tree";
 import { createManagedStreamDecoder, spawnManaged } from "#sandbox/spawn-managed";
 import { diffWorktree, isGitRepository, validateGitBranchName } from "#sandbox/worktree";
 
@@ -17,7 +18,12 @@ function sanitizeId(raw, pattern, label) {
 }
 
 async function runBatch(items, fn, sequential) {
-  if (!sequential) return await Promise.all(items.map(fn));
+  if (!sequential) {
+    const settled = await Promise.allSettled(items.map((item) => Promise.resolve().then(() => fn(item))));
+    const firstRejected = settled.find((r) => r.status === "rejected");
+    if (firstRejected) throw firstRejected.reason;
+    return settled.map((r) => r.value);
+  }
   const out = [];
   for (const item of items) out.push(await fn(item));
   return out;
@@ -97,6 +103,7 @@ function runManagedCommand(spec, { cwd, env = {}, timeoutMs = 120_000, spawnImpl
         env: { ...process.env, ...env, ...parsed.env },
         windowsHide: true,
         shell: false,
+        detached: process.platform !== "win32",
         ...(spawnImpl ? { spawnImpl } : {})
       });
     } catch (err) {
@@ -109,12 +116,15 @@ function runManagedCommand(spec, { cwd, env = {}, timeoutMs = 120_000, spawnImpl
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let timedOut = false;
     let timerId = null;
+    let killFallbackId = null;
 
     const finish = (ok, exitCode, error = null) => {
       if (settled) return;
       settled = true;
       if (timerId !== null) clearTimeout(timerId);
+      if (killFallbackId !== null) clearTimeout(killFallbackId);
       stdout += outDec.end();
       stderr += errDec.end();
       resolve({ ok, exitCode, stdout, stderr, ...(error ? { error } : {}), command: parsed.command, args: parsed.args, cwd: parsed.cwd, durationMs: Date.now() - startedAt });
@@ -122,14 +132,25 @@ function runManagedCommand(spec, { cwd, env = {}, timeoutMs = 120_000, spawnImpl
 
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
       timerId = setTimeout(() => {
-        try { child.kill("SIGTERM"); } catch { /* catch-ok: 超时终止失败时按超时收敛结果 */ }
-        finish(false, 124, `Contract command timed out after ${timeoutMs}ms`);
+        timedOut = true;
+        if (child?.pid) {
+          void killProcessTree(child.pid, { signal: "SIGKILL" }).catch(() => null);
+        } else {
+          try { child.kill("SIGKILL"); } catch { /* catch-ok: 无 pid 子进程兜底强杀 */ }
+        }
+        killFallbackId = setTimeout(() => {
+          finish(false, 124, `Contract command timed out after ${timeoutMs}ms`);
+        }, 1500);
       }, timeoutMs);
     }
     child.stdout?.on("data", (chunk) => { stdout += outDec.write(chunk); });
     child.stderr?.on("data", (chunk) => { stderr += errDec.write(chunk); });
-    child.once("error", (err) => finish(false, 1, err instanceof Error ? err.message : String(err)));
+    child.once("error", (err) => finish(false, timedOut ? 124 : 1, timedOut ? `Contract command timed out after ${timeoutMs}ms` : (err instanceof Error ? err.message : String(err))));
     child.once("close", (code) => {
+      if (timedOut) {
+        finish(false, 124, `Contract command timed out after ${timeoutMs}ms`);
+        return;
+      }
       const exitCode = typeof code === "number" ? code : 1;
       finish(exitCode === 0, exitCode, exitCode === 0 ? null : `Command exited with code ${exitCode}`);
     });
@@ -255,7 +276,7 @@ export async function cleanupMultiRepoWorktrees(target, { deleteBranches = true,
         // catch-ok: git worktree remove 失败时交由目录清理与 prune 兜底回收
       }
       try {
-        if (fs.existsSync(wt.worktreePath)) fs.rmSync(wt.worktreePath, { recursive: true, force: true });
+        if (fs.existsSync(wt.worktreePath)) fs.rmSync(wt.worktreePath, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
         if (!fs.existsSync(wt.worktreePath)) item.worktreeRemoved = true;
       } catch (err) {
         errors.push({ repoId: item.repoId, stage: "rm_dir", error: err instanceof Error ? err.message : String(err) });
@@ -336,10 +357,14 @@ async function runCrossRepoVerification({ wtBundle, runContractChecks, sequentia
     runManagedCommand(spec, { cwd: cmdOpts.cwd ?? planDir, env: { ...envMap, ...(cmdOpts.env ?? {}) }, timeoutMs: cmdOpts.timeoutMs ?? commandTimeoutMs, spawnImpl });
 
   await runBatch(worktrees.filter((wt) => Boolean(wt.contractTestCommand)), async (wt) => {
-    const res = typeof wt.contractTestCommand === "function"
-      ? await wt.contractTestCommand({ repo: wt, worktreePath: wt.worktreePath, allWorktrees: worktrees, byRepo, env: envMap, execCommand })
-      : await execCommand(wt.contractTestCommand, { cwd: wt.worktreePath });
-    checks.push({ repoId: wt.repoId, name: `${wt.repoId}:contract`, ...(typeof res === "object" && res !== null ? res : { ok: Boolean(res), exitCode: res ? 0 : 1 }) });
+    try {
+      const res = typeof wt.contractTestCommand === "function"
+        ? await wt.contractTestCommand({ repo: wt, worktreePath: wt.worktreePath, allWorktrees: worktrees, byRepo, env: envMap, execCommand })
+        : await execCommand(wt.contractTestCommand, { cwd: wt.worktreePath });
+      checks.push({ repoId: wt.repoId, name: `${wt.repoId}:contract`, ...(typeof res === "object" && res !== null ? res : { ok: Boolean(res), exitCode: res ? 0 : 1 }) });
+    } catch (err) {
+      checks.push({ repoId: wt.repoId, name: `${wt.repoId}:contract`, ok: false, exitCode: 1, error: err instanceof Error ? err.message : String(err) });
+    }
   }, sequential);
 
   if (typeof runContractChecks === "function") {

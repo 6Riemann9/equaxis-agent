@@ -481,3 +481,109 @@ test("Wave1 regression: subshell $((cmd); cmd2), multi innerSubs, brace/array su
   assert.notEqual(classifyBash("git checkout -b fix/safe", CONFIG).risk, RISK.HIGH);
 });
 
+test("Campaign security regression: Bash $((...)) quoted subs, PowerShell unspaced scriptblocks & hash literals, inline interpreters, and PS write targets", () => {
+  // 1) Bash arithmetic expansion $((...)) executes $(...) and backticks even inside quotes
+  for (const cmd of [
+    `echo $(( "$(rm -rf /tmp/victim)" ))`,
+    `echo $(( 1 + '$(rm -rf /tmp/victim)' ))`,
+    "echo $(( 1 + '`rm -rf /tmp/victim`' ))",
+    `echo $(( $(( '$(rm -rf /tmp/victim)' )) ))`
+  ]) {
+    const res = analyzeShellAst(cmd, { dialect: "bash" });
+    assert.equal(res.hasCommandSubstitution, true, `expected sub in: ${cmd}`);
+    assert.ok(res.commands.some((c) => c.name === "rm"), `expected rm command in: ${cmd}`);
+    assert.equal(classifyBash(cmd, { ...CONFIG, dialect: "bash" }).risk, RISK.HIGH, cmd);
+  }
+  assert.equal(
+    classifyToolCall("bash", { command: `echo $((true + '$(echo hacked > .env)'))` }, CONFIG, "/tmp/ws").risk,
+    RISK.BLOCKED
+  );
+  // Benign arithmetic stays LOW
+  assert.equal(classifyBash("echo $(( 1 + 2 * 3 ))", { ...CONFIG, dialect: "bash" }).risk, RISK.LOW);
+
+  // 2) PowerShell unspaced scriptblocks & executable hash literal values
+  for (const highCmd of [
+    "Get-ChildItem | Where-Object {Remove-Item -Recurse -Force .}",
+    "Get-ChildItem | ? {Remove-Item -Recurse -Force .}",
+    "echo 1 | % {Remove-Item -Recurse -Force .}",
+    "Get-ChildItem | Where-Object -FilterScript:{Remove-Item -Recurse -Force .}",
+    "$sb = {Remove-Item -Recurse -Force .}; & $sb",
+    "Get-ChildItem | Select-Object @{n='x';e={Remove-Item -Recurse -Force .}}",
+    `Get-ChildItem | Select-Object @{n='x';e="$(Remove-Item -Recurse -Force .)"}`,
+    "ConvertTo-Json @{ a = (Remove-Item -Recurse -Force .) }",
+    "ConvertTo-Json @{ a = Remove-Item -Recurse -Force . }"
+  ]) {
+    assert.equal(
+      classifyBash(highCmd, { ...CONFIG, dialect: "powershell" }).risk,
+      RISK.HIGH,
+      `expected HIGH for PowerShell scriptblock/hash payload: ${highCmd}`
+    );
+  }
+  for (const blockedCmd of [
+    "Get-Content a.txt | Where-Object {Set-Content .env 'pwn'}",
+    "echo 1 | % {Set-Content .env 'pwn'}",
+    "Get-ChildItem | Select-Object @{n='x';e={Set-Content .env 'pwn'}}",
+    "ConvertTo-Json @{ a = Set-Content .env 'pwn' }",
+    "ConvertTo-Json @{ a = 'pwn' | Set-Content .env }",
+    'ConvertTo-Json @{ "a=b" = Set-Content .env "pwn" }'
+  ]) {
+    assert.equal(
+      classifyToolCall("powershell", { command: blockedCmd }, CONFIG, "C:\\ws").risk,
+      RISK.BLOCKED,
+      `expected BLOCKED for PowerShell protected write: ${blockedCmd}`
+    );
+  }
+  // Benign scalar PowerShell hash literals (including quoted keys containing '=') remain LOW
+  assert.equal(classifyBash("ConvertTo-Json @{ a = 1; b = 'ok' }", { ...CONFIG, dialect: "powershell" }).risk, RISK.LOW);
+  assert.equal(classifyBash("ConvertTo-Json @{ nested = @{ x = 1 } }", { ...CONFIG, dialect: "powershell" }).risk, RISK.LOW);
+  assert.equal(classifyBash('ConvertTo-Json @{ "a=b" = 1 }', { ...CONFIG, dialect: "powershell" }).risk, RISK.LOW);
+  assert.equal(classifyBash("ConvertTo-Json @{ 'a=b' = 1 }", { ...CONFIG, dialect: "powershell" }).risk, RISK.LOW);
+
+  // 3) Inline script interpreters (-p, -pe, --print, --eval=, multi -e, combined -uc/-Ic/-ne, attached -c/-E, bash -ce)
+  for (const blockedInline of [
+    `node -p "require('fs').writeFileSync('.env','x')"`,
+    `node -pe "require('fs').writeFileSync('.env','x')"`,
+    `node -ep "require('fs').writeFileSync('.env','x')"`,
+    `node --print="require('fs').writeFileSync('.env','x')"`,
+    `node --eval="require('fs').writeFileSync('.env','x')"`,
+    `node -e "1" -e "require('fs').writeFileSync('.env','x')"`,
+    `python3 -c"open('.env','w').write('x')"`,
+    `python -uc "open('.env','w').write('x')"`,
+    `python3 -Ic "open('.env','w').write('x')"`,
+    `python3 -uc"open('.env','w').write('x')"`,
+    `perl -E "open(F,'>.env')"`,
+    `perl -ne"open(F,'>.env')"`,
+    `ruby -e"File.write('.env','x')"`,
+    `ruby -ne"File.write('.env','x')"`,
+    `php -r "file_put_contents('.env','x');"`,
+    `bash -ce "echo pwn > .env"`
+  ]) {
+    const cls = classifyToolCall("bash", { command: blockedInline }, CONFIG, "/tmp/ws");
+    assert.equal(cls.risk, RISK.BLOCKED, `expected BLOCKED for inline write: ${blockedInline}, got ${cls.risk} (${cls.ruleId})`);
+    assert.equal(cls.ruleId, "shell.protected_path_write");
+  }
+
+  // 4) PowerShell write-target bypasses (New-Item -Name, comma path arrays, -OutFile:, Start-Process -FilePath/-ArgumentList:)
+  for (const psWrite of [
+    "New-Item -Path . -Name .env -ItemType File",
+    "Rename-Item -Path a.txt -NewName .env",
+    'Set-Content -Path safe.txt,.env "pwn"',
+    'Set-Content -Path safe.txt, .env -Value "pwn"',
+    'Set-Content safe.txt, .env "pwn"',
+    "iwr https://example.com/x -OutFile:.env",
+    "Start-Process cmd -RedirectStandardOutput:.env",
+    'Start-Process -FilePath powershell -ArgumentList "-c Set-Content .env pwn"',
+    'Start-Process powershell -ArgumentList:"-c Set-Content .env pwn"'
+  ]) {
+    const cls = classifyToolCall("powershell", { command: psWrite }, CONFIG, "C:\\ws");
+    assert.equal(cls.risk, RISK.BLOCKED, `expected BLOCKED for PowerShell write target: ${psWrite}, got ${cls.risk} (${cls.ruleId})`);
+    assert.equal(cls.ruleId, "shell.protected_path_write");
+  }
+  // Benign literal content mentioning ".env" written to an unprotected file stays non-blocked
+  assert.notEqual(
+    classifyToolCall("powershell", { command: 'Set-Content safe.txt ".env"' }, CONFIG, "C:\\ws").risk,
+    RISK.BLOCKED
+  );
+});
+
+

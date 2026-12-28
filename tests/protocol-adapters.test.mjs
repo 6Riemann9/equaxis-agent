@@ -27,3 +27,30 @@ test("discovers configured adapters without making them mandatory", () => {
   assert.equal(result.dap.available, false);
   assert.equal(calls.length, 2);
 });
+
+test("detectDap resolves real Windows .cmd shims on PATH just like detectLsp", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("Windows .cmd PATHEXT resolution test");
+    return;
+  }
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-dap-shim-"));
+  t.after(() => fs.rmSync(binDir, { recursive: true, force: true }));
+
+  fs.writeFileSync(path.join(binDir, "fake-dap-tool.cmd"), "@echo off\r\necho fake-dap 1.0.0\r\n", "utf8");
+  const env = {
+    ...process.env,
+    PATH: `${binDir};${process.env.PATH ?? ""}`,
+    PATHEXT: ".EXE;.CMD;.BAT;.COM"
+  };
+  const result = discoverProtocolAdapters(
+    { protocols: { lsp: {}, dap: { command: "fake-dap-tool", args: [] } } },
+    { env }
+  );
+  assert.equal(result.dap.available, true, `expected .cmd DAP shim available, got: ${JSON.stringify(result.dap)}`);
+  assert.equal(result.dap.status, "available");
+  assert.match(result.dap.reason, /fake-dap 1\.0\.0/);
+});
+

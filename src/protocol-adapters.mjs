@@ -54,11 +54,18 @@ function detectDap(adapter = {}, options = {}) {
   const probeArgs = command.includes("python") || args[0] === "-m"
     ? ["-c", "import debugpy.adapter; print('debugpy.adapter')"]
     : ["--version"];
-  const probe = spawnSyncImpl(command, probeArgs, {
+  const baseEnv = options.env ?? process.env;
+  // 与 detectLsp 对齐：统一委托 resolveProtocolCommand 解析 Windows .cmd/.bat shim
+  const invocation =
+    spawnSyncImpl === spawnSync
+      ? resolveProtocolCommand(command, probeArgs, { env: baseEnv })
+      : { command, args: probeArgs, envPatch: {}, windowsVerbatimArguments: false };
+  const probe = spawnSyncImpl(invocation.command, invocation.args, {
     cwd: options.cwd,
-    env: options.env ?? process.env,
+    env: { ...baseEnv, ...invocation.envPatch },
     encoding: "utf8",
     windowsHide: true,
+    ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     timeout: 10_000
   });
   const output = String(probe.stdout ?? probe.stderr ?? probe.error?.message ?? "").trim();

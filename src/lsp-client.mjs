@@ -158,22 +158,48 @@ export class LspClient {
   getDiagnostics(pathOrUri) {
     return this.diagnostics.get(canonicalFileUri(pathOrUri)) ?? [];
   }
+
+  dispose(reason = "disposed") {
+    this.closed = true;
+    const closeErr = this.closeError ?? new Error(`LSP client ${reason}`);
+    this.closeError = closeErr;
+    for (const { timer, reject } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(closeErr);
+    }
+    this.pending.clear();
+  }
 }
 
 export function createMemoryLspTransport(server) {
   let onClientMessage = null;
   let onServerMessage = null;
+  const closeHandlers = new Set();
+  let closed = false;
+  const notifyClose = (reason) => {
+    if (closed) return;
+    closed = true;
+    for (const handler of [...closeHandlers]) handler(reason);
+  };
   return {
     client: {
       send(frame) {
+        if (closed) return;
         const body = String(frame).split("\r\n\r\n").slice(1).join("\r\n\r\n");
         onClientMessage?.(JSON.parse(body));
       },
-      onMessage(handler) { onServerMessage = handler; }
+      onMessage(handler) { onServerMessage = handler; },
+      onClose(handler) {
+        if (typeof handler !== "function") return;
+        closeHandlers.add(handler);
+        if (closed) handler();
+      },
+      close(reason) { notifyClose(reason); }
     },
     server: {
       onMessage(handler) { onClientMessage = handler; },
-      send(message) { onServerMessage?.(message); },
+      send(message) { if (!closed) onServerMessage?.(message); },
+      close(reason) { notifyClose(reason); },
       implementation: server
     }
   };

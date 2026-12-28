@@ -225,6 +225,8 @@ function normalizeRunStatus(rawResult, timedOut) {
   return rawResult?.error ? "fail" : "pass";
 }
 
+const VERIFICATION_NODE_KINDS = new Set(["review", "eval", "gate"]);
+
 function computeRecheckNodes(workflow, repairTargetId, failureNodeId) {
   const recheck = new Set([failureNodeId]);
   const forwardReachable = new Set();
@@ -237,21 +239,68 @@ function computeRecheckNodes(workflow, repairTargetId, failureNodeId) {
     }
   };
   collectDown(repairTargetId, forwardReachable);
+  // 凡位于 repairTargetId 下游的全部非 merge/repair 节点（含同级兄弟评估门禁）都依赖旧版上游输出，必须全部重检
+  for (const id of forwardReachable) recheck.add(id);
 
-  if (forwardReachable.has(failureNodeId)) {
-    const canReachFailure = new Set([failureNodeId]);
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const id of forwardReachable) {
-        if (!canReachFailure.has(id) && (workflow.dependents.get(id) ?? []).some((d) => canReachFailure.has(d))) {
-          canReachFailure.add(id);
-          changed = true;
-        }
+  // 对于 kind="repair" 修复节点，修复动作会改写工作区代码：
+  // 同步作废并重检共享上游或汇聚至同一 downstream merge 的全部兄弟验证门禁（review/eval/gate），
+  // 同时跳过早于非验证前置产物的早期评审（如 plan -> review_plan -> implement）。
+  const repairTarget = workflow.nodeMap.get(repairTargetId);
+  if (repairTarget?.kind === "repair") {
+    const collectAncestors = (startId, seen) => {
+      const node = workflow.nodeMap.get(startId);
+      for (const depId of node?.dependsOn ?? []) {
+        if (seen.has(depId)) continue;
+        seen.add(depId);
+        collectAncestors(depId, seen);
+      }
+    };
+    const failureAncestors = new Set();
+    collectAncestors(failureNodeId, failureAncestors);
+
+    const strictlyBeforeProducer = new Set();
+    for (const ancId of failureAncestors) {
+      const anc = workflow.nodeMap.get(ancId);
+      if (anc && !VERIFICATION_NODE_KINDS.has(anc.kind)) {
+        collectAncestors(ancId, strictlyBeforeProducer);
       }
     }
-    for (const id of canReachFailure) recheck.add(id);
+
+    const candidates = new Set();
+    for (const ancId of failureAncestors) {
+      if (strictlyBeforeProducer.has(ancId)) continue;
+      collectDown(ancId, candidates);
+    }
+    const downstreamMerges = new Set();
+    const visitDownAll = (id, visited = new Set()) => {
+      for (const childId of workflow.dependents.get(id) ?? []) {
+        if (visited.has(childId)) continue;
+        visited.add(childId);
+        const child = workflow.nodeMap.get(childId);
+        if (child?.kind === "merge") downstreamMerges.add(childId);
+        visitDownAll(childId, visited);
+      }
+    };
+    visitDownAll(failureNodeId);
+    for (const mergeId of downstreamMerges) {
+      collectAncestors(mergeId, candidates);
+    }
+    for (const candId of candidates) {
+      const cand = workflow.nodeMap.get(candId);
+      if (cand && cand.kind !== "merge" && cand.kind !== "repair" && !VERIFICATION_NODE_KINDS.has(cand.kind)) {
+        collectAncestors(candId, strictlyBeforeProducer);
+      }
+    }
+
+    for (const candId of candidates) {
+      const cand = workflow.nodeMap.get(candId);
+      if (!cand || !VERIFICATION_NODE_KINDS.has(cand.kind)) continue;
+      if (strictlyBeforeProducer.has(candId)) continue;
+      recheck.add(candId);
+      collectDown(candId, recheck);
+    }
   }
+
   collectDown(failureNodeId, recheck);
   return [...recheck];
 }
@@ -304,7 +353,7 @@ export async function executeSwarmWorkflowDag(workflowInput, { runNode, now = ()
     : parseAndValidateWorkflowDag(workflowInput);
 
   const states = new Map(
-    workflow.nodes.map((n) => [n.id, { status: n.kind === "repair" ? "standby" : "pending", attempts: 0, result: null, blockedByRepair: false }])
+    workflow.nodes.map((n) => [n.id, { status: n.kind === "repair" ? "standby" : "pending", attempts: 0, generation: 0, result: null, blockedByRepair: false }])
   );
   let totalCostUsd = 0;
   let repairCycles = 0;
@@ -348,6 +397,7 @@ export async function executeSwarmWorkflowDag(workflowInput, { runNode, now = ()
     st.status = "running";
     st.attempts += 1;
     const attempt = st.attempts;
+    const runGeneration = st.generation;
     const startedAt = now();
     if (node.kind === "merge") mergeExecuted = true;
     emit({ type: "node.start", nodeId: node.id, kind: node.kind, attempt, repairContext: repairCtx });
@@ -381,27 +431,36 @@ export async function executeSwarmWorkflowDag(workflowInput, { runNode, now = ()
         ...(diagnostics !== undefined ? { diagnostics } : {}), ...(repairCtx ? { repairContext: repairCtx } : {}), ...(errorMsg ? { error: errorMsg } : {})
       };
       trace.push(traceEntry);
-      st.result = {
-        nodeId: node.id, kind: node.kind, status, attempt, costUsd, durationMs, output: rawResult?.output ?? null,
-        ...(diagnostics !== undefined ? { diagnostics } : {}), ...(errorMsg ? { error: errorMsg } : {})
-      };
+      const isSuperseded = st.generation !== runGeneration;
+      if (!isSuperseded) {
+        st.result = {
+          nodeId: node.id, kind: node.kind, status, attempt, costUsd, durationMs, output: rawResult?.output ?? null,
+          ...(diagnostics !== undefined ? { diagnostics } : {}), ...(errorMsg ? { error: errorMsg } : {})
+        };
+      }
       emit({ type: "node.complete", ...traceEntry });
 
-      if (timedOut) {
-        st.status = "fail";
-        halt("timeout", errorMsg || `Node "${node.id}" timed out after ${node.timeoutMs}ms`);
-        return;
-      }
       if (node.maxBudgetUsd !== null && costUsd > node.maxBudgetUsd + 1e-9) {
-        st.status = "fail";
+        if (!isSuperseded) st.status = "fail";
         emit({ type: "budget.brake", scope: "node", nodeId: node.id, costUsd, maxBudgetUsd: node.maxBudgetUsd, totalCostUsd });
         halt("budget_exceeded", `Node "${node.id}" exceeded maxBudgetUsd (${costUsd} > ${node.maxBudgetUsd})`);
         return;
       }
       if (overTotalBudget()) {
-        st.status = status === "pass" ? "pass" : "fail";
+        if (!isSuperseded) st.status = status === "pass" ? "pass" : "fail";
         emit({ type: "budget.brake", scope: "workflow", nodeId: node.id, costUsd, totalCostUsd, maxTotalBudgetUsd: workflow.maxTotalBudgetUsd });
         halt("budget_exceeded", `Workflow total cost (${totalCostUsd}) exceeded maxTotalBudgetUsd (${workflow.maxTotalBudgetUsd})`);
+        return;
+      }
+
+      if (isSuperseded) {
+        // 本轮执行已因上游回流修复作废，保留成本/轨迹但不覆盖新代状态或以过时超时中止流水线
+        return;
+      }
+
+      if (timedOut) {
+        st.status = "fail";
+        halt("timeout", errorMsg || `Node "${node.id}" timed out after ${node.timeoutMs}ms`);
         return;
       }
 
@@ -411,6 +470,7 @@ export async function executeSwarmWorkflowDag(workflowInput, { runNode, now = ()
           for (const targetId of repairCtx.recheckNodes) {
             const targetState = states.get(targetId);
             if (!targetState) continue;
+            targetState.generation += 1;
             targetState.status = "pending";
             targetState.blockedByRepair = false;
           }
@@ -440,8 +500,13 @@ export async function executeSwarmWorkflowDag(workflowInput, { runNode, now = ()
 
       repairCycles += 1;
       gateRetryCounts.set(node.id, nodeFailCount);
-      st.blockedByRepair = true;
       const recheckNodes = computeRecheckNodes(workflow, node.onFail.routeTo, node.id);
+      for (const targetId of recheckNodes) {
+        const targetState = states.get(targetId);
+        if (!targetState) continue;
+        targetState.blockedByRepair = true;
+        if (targetId !== node.id) targetState.generation += 1;
+      }
       const payload = {
         failureNodeId: node.id, failureKind: node.kind, diagnostics, attempt: nodeFailCount, totalRepairCycle: repairCycles, recheckNodes
       };

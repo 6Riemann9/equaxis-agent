@@ -2,6 +2,7 @@ import { validatedOwnedPaths } from "./path-ownership.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { withFileLeaseSync } from "#protocol/file-lease";
 import { loadModelCatalog, teammateModelArgs } from "../model-slots.mjs";
 import { readFileStatKey, resolveSwarmDir, sanitizeSwarmId } from "./board-store.mjs";
 
@@ -199,6 +200,7 @@ export function createMemberRecord(fields) {
     worktreePath: fields.worktreePath ?? null,
     worktreeBranch: fields.worktreeBranch ?? null,
     worktreeMerged: Boolean(fields.worktreeMerged),
+    ...(fields.worktreeMergedHeadSha ? { worktreeMergedHeadSha: String(fields.worktreeMergedHeadSha) } : {}),
     taskSummary: fields.taskSummary ?? null,
     waitSince: fields.waitSince ?? null,
     mentionsOnly: fields.mentionsOnly !== false,
@@ -248,14 +250,16 @@ export function createRosterStore({
   const dir = resolveSwarmDir(resolvedRoot, safeSwarmId);
   const rosterFile = path.join(dir, "roster.json");
   const planFile = path.join(dir, "plan.json");
+  const rosterLeaseFile = `${rosterFile}.lock`;
+  const planLeaseFile = `${planFile}.lock`;
   let roster = null;
   let plan = null;
   let rosterStatKey = "";
   let planStatKey = "";
 
-  function load() {
+  function load({ force = false } = {}) {
     const nextRosterKey = readFileStatKey(rosterFile);
-    if (!roster || nextRosterKey !== rosterStatKey) {
+    if (force || !roster || nextRosterKey !== rosterStatKey) {
       const disk = nextRosterKey ? readJsonSafe(rosterFile) : null;
       if (!roster || (disk && typeof disk === "object" && disk.members)) {
         const now = new Date().toISOString();
@@ -300,7 +304,7 @@ export function createRosterStore({
       rosterStatKey = nextRosterKey;
     }
     const nextPlanKey = readFileStatKey(planFile);
-    if (!plan || nextPlanKey !== planStatKey) {
+    if (force || !plan || nextPlanKey !== planStatKey) {
       const diskPlan = nextPlanKey ? readJsonSafe(planFile) : null;
       if (!plan || (diskPlan && typeof diskPlan === "object")) {
         plan = diskPlan && typeof diskPlan === "object"
@@ -319,20 +323,39 @@ export function createRosterStore({
     return { roster, plan };
   }
 
-  function saveRoster() {
-    load();
+  function writeRosterLocked() {
     roster.updatedAt = new Date().toISOString();
     atomicWriteJson(rosterFile, roster);
     rosterStatKey = readFileStatKey(rosterFile);
     return roster;
   }
 
+  function mutateRoster(fn) {
+    return withFileLeaseSync(rosterLeaseFile, () => {
+      load({ force: true });
+      const res = fn(roster);
+      if (res?.skipSave !== true) {
+        writeRosterLocked();
+      }
+      return res && typeof res === "object" && "value" in res ? res.value : res;
+    }, { timeoutMs: 8000 });
+  }
+
+  function saveRoster() {
+    return withFileLeaseSync(rosterLeaseFile, () => {
+      if (!roster) load({ force: true });
+      return writeRosterLocked();
+    }, { timeoutMs: 8000 });
+  }
+
   function savePlan() {
-    load();
-    plan.updatedAt = new Date().toISOString();
-    atomicWriteJson(planFile, plan);
-    planStatKey = readFileStatKey(planFile);
-    return plan;
+    return withFileLeaseSync(planLeaseFile, () => {
+      if (!plan) load({ force: true });
+      plan.updatedAt = new Date().toISOString();
+      atomicWriteJson(planFile, plan);
+      planStatKey = readFileStatKey(planFile);
+      return plan;
+    }, { timeoutMs: 8000 });
   }
 
   function getMember(name) {
@@ -348,44 +371,44 @@ export function createRosterStore({
   }
 
   function upsertMember(member) {
-    load();
-    const prev = roster.members[member.name];
-    if (prev?.state === "killed" && member.state !== "killed" && !member._allowRecreate) {
-      throw new Error(`Worker "${member.name}" is killed and cannot transition to "${member.state}"`);
-    }
-    const { _allowRecreate: _ignored, ...cleanMember } = member;
-    roster.members[cleanMember.name] = { ...cleanMember, updatedAt: new Date().toISOString() };
-    saveRoster();
-    return roster.members[cleanMember.name];
+    return mutateRoster((r) => {
+      const prev = r.members[member.name];
+      if (prev?.state === "killed" && member.state !== "killed" && !member._allowRecreate) {
+        throw new Error(`Worker "${member.name}" is killed and cannot transition to "${member.state}"`);
+      }
+      const { _allowRecreate: _ignored, ...cleanMember } = member;
+      r.members[cleanMember.name] = { ...cleanMember, updatedAt: new Date().toISOString() };
+      return r.members[cleanMember.name];
+    });
   }
 
   function removeMember(name) {
-    load();
     const target = String(name ?? "");
     if (!target || target === "coordinator") {
       throw new Error('Cannot remove "coordinator" from roster');
     }
-    if (!Object.hasOwn(roster.members, target)) return false;
-    delete roster.members[target];
-    saveRoster();
-    return true;
+    return mutateRoster((r) => {
+      if (!Object.hasOwn(r.members, target)) return { skipSave: true, value: false };
+      delete r.members[target];
+      return true;
+    });
   }
 
   function restoreMember(name, previousRecord = null) {
-    load();
     const target = String(name ?? "");
     if (!target || target === "coordinator") {
       throw new Error('Cannot restore "coordinator" in roster');
     }
     if (previousRecord && typeof previousRecord === "object") {
-      roster.members[target] = {
-        ...previousRecord,
-        pendingMentions: Array.isArray(previousRecord.pendingMentions)
-          ? [...previousRecord.pendingMentions]
-          : []
-      };
-      saveRoster();
-      return roster.members[target];
+      return mutateRoster((r) => {
+        r.members[target] = {
+          ...previousRecord,
+          pendingMentions: Array.isArray(previousRecord.pendingMentions)
+            ? [...previousRecord.pendingMentions]
+            : []
+        };
+        return r.members[target];
+      });
     }
     removeMember(target);
     return null;
@@ -393,112 +416,124 @@ export function createRosterStore({
 
   function setMemberState(name, nextState, patch = {}) {
     if (!SWARM_WORKER_STATES.includes(nextState)) throw new Error(`Invalid swarm member state: "${nextState}"`);
-    const existing = getMember(name);
-    if (!existing) throw new Error(`Unknown swarm member: "${name}"`);
-    if (existing.state === "killed" && nextState !== "killed") throw new Error(`Cannot revive or transition killed worker "${name}"`);
-    roster.members[name] = { ...existing, ...patch, state: nextState, updatedAt: new Date().toISOString() };
-    saveRoster();
-    return roster.members[name];
+    return mutateRoster((r) => {
+      const existing = r.members[String(name ?? "")] ?? null;
+      if (!existing) throw new Error(`Unknown swarm member: "${name}"`);
+      if (existing.state === "killed" && nextState !== "killed") throw new Error(`Cannot revive or transition killed worker "${name}"`);
+      r.members[name] = { ...existing, ...patch, state: nextState, updatedAt: new Date().toISOString() };
+      return r.members[name];
+    });
   }
 
   function setCoordinatorContext({ sessionId, sessionFile, model, permissionMode } = {}) {
-    load();
-    const coord = roster.members.coordinator;
-    let dirty = false;
-    if (sessionId && sessionId !== roster.coordinatorSessionId) {
-      roster.coordinatorSessionId = sessionId;
-      coord.sessionId = sessionId;
-      dirty = true;
-    }
-    if (sessionFile && sessionFile !== roster.coordinatorSessionFile) {
-      roster.coordinatorSessionFile = sessionFile;
-      coord.sessionFile = sessionFile;
-      dirty = true;
-    }
-    if (model?.provider && model?.modelId) {
-      coord.model = { provider: model.provider, modelId: model.modelId };
-      coord.modelLabel = `${model.provider}/${model.modelId}`;
-      dirty = true;
-    }
-    if (permissionMode && permissionMode !== coord.permissionMode) {
-      coord.permissionMode = permissionMode;
-      dirty = true;
-    }
-    if (dirty) saveRoster();
-    return coord;
+    return mutateRoster((r) => {
+      const coord = r.members.coordinator;
+      let dirty = false;
+      if (sessionId && sessionId !== r.coordinatorSessionId) {
+        r.coordinatorSessionId = sessionId;
+        coord.sessionId = sessionId;
+        dirty = true;
+      }
+      if (sessionFile && sessionFile !== r.coordinatorSessionFile) {
+        r.coordinatorSessionFile = sessionFile;
+        coord.sessionFile = sessionFile;
+        dirty = true;
+      }
+      if (model?.provider && model?.modelId) {
+        coord.model = { provider: model.provider, modelId: model.modelId };
+        coord.modelLabel = `${model.provider}/${model.modelId}`;
+        dirty = true;
+      }
+      if (permissionMode && permissionMode !== coord.permissionMode) {
+        coord.permissionMode = permissionMode;
+        dirty = true;
+      }
+      return dirty ? coord : { skipSave: true, value: coord };
+    });
   }
 
   function updateTitleAndPlan({ title: nextTitle, plan: nextPlan } = {}) {
-    load();
-    if (typeof nextTitle === "string" && nextTitle.trim()) {
-      roster.title = nextTitle.trim().slice(0, 256);
-      plan.title = roster.title;
-      saveRoster();
-    }
-    if (nextPlan && typeof nextPlan === "object") {
-      if (typeof nextPlan.objective === "string") plan.objective = nextPlan.objective.trim();
-      if (Array.isArray(nextPlan.threads)) plan.threads = normalizePlanThreads(nextPlan.threads);
-      if (typeof nextPlan.title === "string" && nextPlan.title.trim()) {
-        plan.title = nextPlan.title.trim().slice(0, 256);
-        roster.title = plan.title;
-        saveRoster();
-      }
-    }
-    savePlan();
-    return { title: roster.title, plan };
+    return withFileLeaseSync(rosterLeaseFile, () => {
+      return withFileLeaseSync(planLeaseFile, () => {
+        load({ force: true });
+        let rosterDirty = false;
+        if (typeof nextTitle === "string" && nextTitle.trim()) {
+          roster.title = nextTitle.trim().slice(0, 256);
+          plan.title = roster.title;
+          rosterDirty = true;
+        }
+        if (nextPlan && typeof nextPlan === "object") {
+          if (typeof nextPlan.objective === "string") plan.objective = nextPlan.objective.trim();
+          if (Array.isArray(nextPlan.threads)) plan.threads = normalizePlanThreads(nextPlan.threads);
+          if (typeof nextPlan.title === "string" && nextPlan.title.trim()) {
+            plan.title = nextPlan.title.trim().slice(0, 256);
+            roster.title = plan.title;
+            rosterDirty = true;
+          }
+        }
+        if (rosterDirty) writeRosterLocked();
+        plan.updatedAt = new Date().toISOString();
+        atomicWriteJson(planFile, plan);
+        planStatKey = readFileStatKey(planFile);
+        return { title: roster.title, plan };
+      }, { timeoutMs: 8000 });
+    }, { timeoutMs: 8000 });
   }
 
   function addMemberCost(name, deltaUsd) {
-    load();
     const delta = Number(deltaUsd);
-    if (!Number.isFinite(delta) || delta <= 0) {
-      const existing = roster.members[name];
-      return {
-        totalCostUsd: roster.totalCostUsd,
-        maxCostUsd: roster.maxCostUsd,
-        triggered: roster.costBrakeTriggered,
-        workerTriggered: Boolean(existing?.workerCostBrakeTriggered)
-      };
-    }
-    const member = roster.members[name];
-    let workerTriggeredNow = false;
-    if (member) {
-      member.costUsd = Number(((member.costUsd ?? 0) + delta).toFixed(6));
-      member.updatedAt = new Date().toISOString();
-      if (
-        typeof member.workerMaxCostUsd === "number" &&
-        member.workerMaxCostUsd > 0 &&
-        member.costUsd >= member.workerMaxCostUsd &&
-        !member.workerCostBrakeTriggered
-      ) {
-        member.workerCostBrakeTriggered = true;
-        workerTriggeredNow = true;
+    return mutateRoster((r) => {
+      if (!Number.isFinite(delta) || delta <= 0) {
+        const existing = r.members[name];
+        return {
+          skipSave: true,
+          value: {
+            totalCostUsd: r.totalCostUsd,
+            maxCostUsd: r.maxCostUsd,
+            triggered: r.costBrakeTriggered,
+            workerTriggered: Boolean(existing?.workerCostBrakeTriggered)
+          }
+        };
       }
-    }
-    roster.totalCostUsd = Number((roster.totalCostUsd + delta).toFixed(6));
-    if (roster.maxCostUsd && roster.maxCostUsd > 0 && roster.totalCostUsd >= roster.maxCostUsd) {
-      roster.costBrakeTriggered = true;
-      roster.status = "paused";
-    }
-    saveRoster();
-    return {
-      totalCostUsd: roster.totalCostUsd,
-      maxCostUsd: roster.maxCostUsd,
-      triggered: roster.costBrakeTriggered,
-      workerTriggered: workerTriggeredNow,
-      ...(member?.workerMaxCostUsd ? { workerName: name, workerCostUsd: member.costUsd, workerMaxCostUsd: member.workerMaxCostUsd } : {})
-    };
+      const member = r.members[name];
+      let workerTriggeredNow = false;
+      if (member) {
+        member.costUsd = Number(((member.costUsd ?? 0) + delta).toFixed(6));
+        member.updatedAt = new Date().toISOString();
+        if (
+          typeof member.workerMaxCostUsd === "number" &&
+          member.workerMaxCostUsd > 0 &&
+          member.costUsd >= member.workerMaxCostUsd &&
+          !member.workerCostBrakeTriggered
+        ) {
+          member.workerCostBrakeTriggered = true;
+          workerTriggeredNow = true;
+        }
+      }
+      r.totalCostUsd = Number((r.totalCostUsd + delta).toFixed(6));
+      if (r.maxCostUsd && r.maxCostUsd > 0 && r.totalCostUsd >= r.maxCostUsd) {
+        r.costBrakeTriggered = true;
+        r.status = "paused";
+      }
+      return {
+        totalCostUsd: r.totalCostUsd,
+        maxCostUsd: r.maxCostUsd,
+        triggered: r.costBrakeTriggered,
+        workerTriggered: workerTriggeredNow,
+        ...(member?.workerMaxCostUsd ? { workerName: name, workerCostUsd: member.costUsd, workerMaxCostUsd: member.workerMaxCostUsd } : {})
+      };
+    });
   }
 
   function setMaxCostUsd(limitUsd) {
-    load();
-    roster.maxCostUsd = typeof limitUsd === "number" && limitUsd > 0 ? limitUsd : null;
-    if (roster.maxCostUsd && roster.totalCostUsd >= roster.maxCostUsd) {
-      roster.costBrakeTriggered = true;
-      roster.status = "paused";
-    }
-    saveRoster();
-    return roster.maxCostUsd;
+    return mutateRoster((r) => {
+      r.maxCostUsd = typeof limitUsd === "number" && limitUsd > 0 ? limitUsd : null;
+      if (r.maxCostUsd && r.totalCostUsd >= r.maxCostUsd) {
+        r.costBrakeTriggered = true;
+        r.status = "paused";
+      }
+      return r.maxCostUsd;
+    });
   }
 
   function buildOverview({ headSeq = 0, recentBoard = [] } = {}) {
@@ -579,6 +614,7 @@ export function createRosterStore({
     rosterFile,
     planFile,
     load,
+    mutateRoster,
     saveRoster,
     savePlan,
     getRoster: () => load().roster,

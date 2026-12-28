@@ -39,14 +39,29 @@ export function handoffPacketPath(projectRoot, key = "default") {
   return path.join(dir, `${sanitizeKey(key)}.json`);
 }
 
-/** 原子持久化交接包（自动脱敏密钥）。 */
+const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
+const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+/** 原子持久化交接包（自动脱敏密钥，带 Windows 文件锁短暂重试）。 */
 export function saveHandoffPacket(filePath, packet) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   const payload = JSON.stringify(packet, null, 2) + "\n";
   try {
     fs.writeFileSync(tmp, payload, "utf8");
-    fs.renameSync(tmp, filePath);
+    for (let attempt = 1; attempt <= 6; attempt += 1) {
+      try {
+        fs.renameSync(tmp, filePath);
+        return filePath;
+      } catch (err) {
+        if (!WINDOWS_RETRY_CODES.has(err?.code) || attempt === 6) throw err;
+        try {
+          Atomics.wait(SYNC_WAIT_BUF, 0, 0, attempt * 8);
+        } catch {
+          // catch-ok: 环境不支持 Atomics.wait 时直接重试
+        }
+      }
+    }
   } catch (err) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* catch-ok: 清理临时交接文件容错 */ }
     throw err;

@@ -6,6 +6,7 @@ import { createLazyService } from "../lazy-lifecycle.mjs";
 import { listProjectRuntimeCandidateDirs, resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { createBoardStore, listSwarmIds, resolveSwarmDir } from "./board-store.mjs";
 import { createRosterStore } from "./roster-store.mjs";
+import { diffSwarmWorktree, requireWorktreeMember } from "./worktree-ops.mjs";
 
 const MAX_VALID_PID = 2_147_483_647;
 const NETWORK_DISCONNECT_CODES = new Set([
@@ -75,6 +76,25 @@ export function readSwarmBoardFromDisk(projectRoot = process.cwd(), params = {})
     messages: boardRes.messages ?? [],
     headSeq: typeof boardRes.head === "number" ? boardRes.head : 0
   };
+}
+
+/** 只读计算单个 Swarm Worker 隔离 Worktree 的 Diff（不拉起 Hub、不创建瞬态目录） */
+export async function readSwarmWorktreeDiffFromDisk(projectRoot = process.cwd(), params = {}) {
+  const resolvedRoot = path.resolve(projectRoot);
+  const targetId = String(params?.swarmId || "default");
+  const name = String(params?.name ?? "").trim();
+  const rosterFile = path.join(resolveSwarmDir(resolvedRoot, targetId), "roster.json");
+  if (!fs.existsSync(rosterFile)) {
+    throw new Error(`Unknown swarm worker: "${name}"`);
+  }
+  const store = createRosterStore({ projectRoot: resolvedRoot, swarmId: targetId });
+  const member = requireWorktreeMember(store, name);
+  const diff = await diffSwarmWorktree({
+    projectRoot: resolvedRoot,
+    worktreeId: member.worktreeId,
+    worktreePath: member.worktreePath
+  });
+  return { ...diff, swarmId: targetId, workerName: member.name };
 }
 
 function isNetworkDisconnectError(err, signal) {

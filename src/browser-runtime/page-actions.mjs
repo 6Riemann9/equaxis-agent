@@ -258,7 +258,6 @@ export function waitForDevToolsWebSocketUrl(child, timeoutMs) {
     timer = setTimeout(() => {
       finish(new Error(`Timed out waiting for Chromium DevTools endpoint (${timeoutMs}ms)`));
     }, timeoutMs);
-    timer.unref?.();
 
     child.stderr?.on("data", onData);
     child.stdout?.on("data", onData);

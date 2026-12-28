@@ -167,6 +167,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         : [];
     const controlledExts = [...new Set([...defaultHostSecurityExts, ...configuredExts])];
     const defaultEnvAllowlist = [
+      "EQUAXIS_AGENT_DIR",
       "PI_CODING_AGENT_DIR",
       "EQUAXIS_HOME",
       "EQUAXIS_E2E_HOME",
@@ -358,20 +359,22 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     }
   }
 
-  // --- Lifecycle hooks ---
+  function sameFsPath(a: string, b: string): boolean {
+    const normA = path.resolve(a);
+    const normB = path.resolve(b);
+    return process.platform === "win32" ? normA.toLowerCase() === normB.toLowerCase() : normA === normB;
+  }
 
-  pi.on("session_start", (_event, ctx) => {
+  function syncWorkspaceFromContext(ctx: ExtensionContext | null | undefined, { forceReconfigure = false } = {}): void {
+    const rawCwd = ctx?.cwd;
+    if (!rawCwd && !forceReconfigure) return;
     const previousWorkspace = workspaceRoot;
-    services.configure(ctx.cwd);
-    sessionCtx = ctx;
-    const rawSid = ctx?.sessionManager?.getSessionId?.();
-    activeSessionKey =
-      typeof rawSid === "string" && rawSid.trim()
-        ? rawSid.trim()
-        : `session-${++sessionCounter}`;
+    const targetCwd = rawCwd ? path.resolve(rawCwd) : services.paths.workspace;
+    const workspaceChanged = !sameFsPath(previousWorkspace, targetCwd);
+    if (!workspaceChanged && !forceReconfigure) return;
+    services.configure(targetCwd);
     config = services.config.subagents as SubagentEngineConfig | undefined;
     workspaceRoot = services.paths.workspace;
-    const workspaceChanged = path.resolve(previousWorkspace) !== path.resolve(workspaceRoot);
     if (workspaceChanged) {
       stateStore = buildStateStore(workspaceRoot, config);
     }
@@ -384,6 +387,18 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       modelConcurrency: config?.modelConcurrency,
       categoryRoutes: config?.categoryRoutes
     });
+  }
+
+  // --- Lifecycle hooks ---
+
+  pi.on("session_start", (_event, ctx) => {
+    sessionCtx = ctx;
+    const rawSid = ctx?.sessionManager?.getSessionId?.();
+    activeSessionKey =
+      typeof rawSid === "string" && rawSid.trim()
+        ? rawSid.trim()
+        : `session-${++sessionCounter}`;
+    syncWorkspaceFromContext(ctx, { forceReconfigure: true });
   });
 
   pi.on("agent_settled", () => {
@@ -473,6 +488,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       }))
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      if (ctx) syncWorkspaceFromContext(ctx);
       const originSessionKey = resolveSessionKey(ctx ?? sessionCtx);
       const routedNodes = params.nodes.map(applyRoleRouting);
       const spawned = runtime.schedule(routedNodes, { wisdomRoot: workspaceRoot, sessionId: originSessionKey }).map((status) => status!);
@@ -507,6 +523,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       schema: resultSchemaParameter
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      if (ctx) syncWorkspaceFromContext(ctx);
       if (params.id !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(params.id)) {
         throw new Error(`subagent id must be alphanumeric with . _ - (got ${JSON.stringify(params.id)})`);
       }
@@ -514,6 +531,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         prompt: string;
         role?: string;
         allowedTools?: string[];
+        extraExtensions?: string[];
       });
       const originSessionKey = resolveSessionKey(ctx ?? sessionCtx);
       const spawned = runtime.spawn({
@@ -527,6 +545,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         category: params.category,
         workspace: params.workspace,
         ...(routed.allowedTools ? { allowedTools: routed.allowedTools } : {}),
+        ...(routed.extraExtensions ? { extraExtensions: routed.extraExtensions } : {}),
         timeoutMs: params.timeoutMs,
         maxRetries: params.maxRetries,
         traceId: params.traceId,

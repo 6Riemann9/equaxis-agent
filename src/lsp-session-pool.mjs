@@ -121,17 +121,36 @@ function createStdioTransport(serverSpec, { workspaceRoot, language, onClose, sp
     ...(spawnImpl ? { spawnImpl } : {})
   });
 
-  let messageHandler = null, closeHandler = null;
+  const MAX_HEADER_BYTES = 64 * 1024;
+  let messageHandler = null;
+  const closeHandlers = new Set();
   let buffer = Buffer.alloc(0);
   let closed = false;
   const stderrChunks = [];
 
   const pumpFrames = () => {
     while (true) {
-      let headerEnd = buffer.indexOf("\r\n\r\n");
-      let sepLen = 4;
-      if (headerEnd === -1) { headerEnd = buffer.indexOf("\n\n"); sepLen = 2; }
-      if (headerEnd === -1) return;
+      const crlfIdx = buffer.indexOf("\r\n\r\n");
+      const lfIdx = buffer.indexOf("\n\n");
+      let headerEnd = -1;
+      let sepLen = 0;
+      if (crlfIdx !== -1 && (lfIdx === -1 || crlfIdx < lfIdx)) {
+        headerEnd = crlfIdx;
+        sepLen = 4;
+      } else if (lfIdx !== -1) {
+        headerEnd = lfIdx;
+        sepLen = 2;
+      }
+      if (headerEnd === -1) {
+        if (buffer.length > MAX_HEADER_BYTES) {
+          buffer = Buffer.alloc(0);
+        }
+        return;
+      }
+      if (headerEnd > MAX_HEADER_BYTES) {
+        buffer = Buffer.alloc(0);
+        return;
+      }
 
       const match = /content-length:\s*(\d+)/i.exec(buffer.subarray(0, headerEnd).toString("ascii"));
       if (!match) { buffer = buffer.subarray(headerEnd + sepLen); continue; }
@@ -161,7 +180,7 @@ function createStdioTransport(serverSpec, { workspaceRoot, language, onClose, sp
   const handleTerminate = () => {
     if (closed) return;
     closed = true;
-    closeHandler?.();
+    for (const handler of [...closeHandlers]) handler();
     onClose?.({ stderr: stderrChunks.join("") });
   };
   child.once("exit", handleTerminate);
@@ -179,7 +198,11 @@ function createStdioTransport(serverSpec, { workspaceRoot, language, onClose, sp
   return {
     child,
     send: (frame) => { if (!closed && child.stdin && child.stdin.writable) child.stdin.write(frame, "utf8"); },
-    onClose: (handler) => { closeHandler = handler; if (closed) handler(); },
+    onClose: (handler) => {
+      if (typeof handler !== "function") return;
+      closeHandlers.add(handler);
+      if (closed) handler();
+    },
     onMessage: (handler) => { messageHandler = handler; },
     async close() {
       if (closed) return;
@@ -222,8 +245,15 @@ export function createLspSessionPool(options = {}) {
 
   const sessions = new Map();
   const pendingStarts = new Map();
+  const startingTransports = new Set();
   const unavailableCache = new Map();
   let disposed = false;
+
+  const normalizePoolKey = (workspaceRoot, language) => {
+    const resolved = path.resolve(workspaceRoot ?? process.cwd());
+    const rootKey = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    return `${rootKey}::${language}`;
+  };
 
   const reaperTimer = setInterval(() => { void reapIdle(); }, Math.min(Math.max(500, Math.floor(idleTtlMs / 4)), 60_000));
   reaperTimer.unref?.();
@@ -264,12 +294,22 @@ export function createLspSessionPool(options = {}) {
     if (!session) return false;
     sessions.delete(poolKey);
     wakeAllDiagWaiters(session, reason);
+    const shutdownTimeoutMs = Math.min(requestTimeoutMs, 1000);
+    let shutdownTimer = null;
     try {
-      await session.client.request("shutdown", {}).catch(() => null);
+      await Promise.race([
+        session.client.request("shutdown", {}).catch(() => null),
+        new Promise((resolve) => {
+          shutdownTimer = setTimeout(resolve, shutdownTimeoutMs);
+        })
+      ]).finally(() => {
+        if (shutdownTimer) clearTimeout(shutdownTimer);
+      });
       session.client.notify("exit", {});
     } catch {
       // catch-ok: shutdown/exit 为优雅退出尝试，失败后直接由传输层强杀进程树
     }
+    session.client.dispose?.(reason);
     await session.transport.close?.();
     return true;
   }
@@ -284,17 +324,23 @@ export function createLspSessionPool(options = {}) {
     let transport;
     let session = null;
     try {
+      const handleUnexpectedClose = () => {
+        const current = sessions.get(poolKey);
+        if (current?.transport === transport) sessions.delete(poolKey);
+        wakeAllDiagWaiters(session, "closed");
+      };
       transport = transportFactory
         ? await transportFactory({ language, workspaceRoot, poolKey })
-        : createStdioTransport(serverSpec, { workspaceRoot, language, spawnImpl, onClose: () => {
-          const current = sessions.get(poolKey);
-          if (current?.transport === transport) sessions.delete(poolKey);
-          wakeAllDiagWaiters(session, "closed");
-        } });
+        : createStdioTransport(serverSpec, { workspaceRoot, language, spawnImpl, onClose: handleUnexpectedClose });
       if (!transport) {
         markUnavailable(poolKey, language, workspaceRoot, `LSP transport unavailable for ${language}`);
         return null;
       }
+      if (disposed) {
+        await transport.close?.();
+        return null;
+      }
+      startingTransports.add(transport);
 
       const client = new LspClient(transport, { rootPath: workspaceRoot, requestTimeoutMs, name: "equaxis-code-intelligence" });
       session = {
@@ -302,6 +348,9 @@ export function createLspSessionPool(options = {}) {
         documents: new Map(), diagSeqByUri: new Map(), diagWaiters: new Map(),
         lastUsedAt: nowFn(), closedReason: null
       };
+      if (transportFactory) {
+        transport.onClose?.(handleUnexpectedClose);
+      }
 
       const origHandle = client.handleMessage.bind(client);
       client.handleMessage = (message) => {
@@ -323,13 +372,20 @@ export function createLspSessionPool(options = {}) {
         }
       });
 
-      if (disposed) { await transport.close?.(); return null; }
+      if (disposed) {
+        session.client.dispose?.("disposed");
+        await transport.close?.();
+        return null;
+      }
       sessions.set(poolKey, session);
       return session;
     } catch (err) {
+      session?.client?.dispose?.("init_failed");
       await transport?.close?.();
       markUnavailable(poolKey, language, workspaceRoot, `LSP initialization failed (${err instanceof Error ? err.message : String(err)})`);
       return null;
+    } finally {
+      if (transport) startingTransports.delete(transport);
     }
   }
 
@@ -338,7 +394,7 @@ export function createLspSessionPool(options = {}) {
     const langInfo = resolveLspLanguageForFile(filePath);
     if (!langInfo) return null;
     const workspaceRoot = path.resolve(explicitRoot ?? process.cwd());
-    const poolKey = `${workspaceRoot}::${langInfo.language}`;
+    const poolKey = normalizePoolKey(workspaceRoot, langInfo.language);
     if (isUnavailableActive(poolKey)) return null;
 
     const existing = sessions.get(poolKey);
@@ -467,7 +523,6 @@ export function createLspSessionPool(options = {}) {
       if (!set) { set = new Set(); session.diagWaiters.set(uriKey, set); }
       set.add(onUpdate);
       timer = setTimeout(() => done(false), timeoutMs);
-      timer.unref?.();
     });
   }
 
@@ -485,7 +540,7 @@ export function createLspSessionPool(options = {}) {
   function getCachedDiagnostics({ filePath, workspaceRoot } = {}) {
     const langInfo = resolveLspLanguageForFile(filePath);
     if (!langInfo) return [];
-    const session = sessions.get(`${path.resolve(workspaceRoot ?? process.cwd())}::${langInfo.language}`);
+    const session = sessions.get(normalizePoolKey(workspaceRoot ?? process.cwd(), langInfo.language));
     return session ? session.client.getDiagnostics(path.resolve(filePath)) : [];
   }
 
@@ -565,14 +620,21 @@ export function createLspSessionPool(options = {}) {
   async function disposeAll() {
     disposed = true;
     clearInterval(reaperTimer);
-    await Promise.all([...sessions.keys()].map((key) => destroySession(key, "disposeAll")));
+    const activeDisposals = [...sessions.keys()].map((key) => destroySession(key, "disposeAll"));
+    const inFlightCloses = [...startingTransports].map((t) =>
+      Promise.resolve().then(() => t.close?.())
+    );
+    await Promise.allSettled([...activeDisposals, ...inFlightCloses]);
+    if (pendingStarts.size > 0) {
+      await Promise.allSettled([...pendingStarts.values()]);
+    }
   }
 
   return {
     didOpen, didChange, didSave, definition, references, hover, symbols,
     diagnostics, getCachedDiagnostics, pushDocumentUpdateAndCollectDiagnostics,
     pushBatchUpdatesAndCollectDiagnostics, reapIdle, disposeAll,
-    isUnavailable: (workspaceRoot, language) => isUnavailableActive(`${path.resolve(workspaceRoot)}::${language}`),
+    isUnavailable: (workspaceRoot, language) => isUnavailableActive(normalizePoolKey(workspaceRoot, language)),
     listSessions: () => [...sessions.values()].map((s) => ({
       key: s.key, language: s.language, workspaceRoot: s.workspaceRoot,
       openDocuments: s.documents.size, lastUsedAt: s.lastUsedAt

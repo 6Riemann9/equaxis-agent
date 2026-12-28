@@ -184,3 +184,102 @@ process.stdin.on("data", (chunk) => {
   assert.equal(res2.timedOut, true);
   assert.ok(Date.now() - t1 < 2000, `expected prompt wakeup on unexpected exit, took ${Date.now() - t1}ms`);
 });
+
+test("createLspSessionPool: bounded shutdown on wedged server, in-flight disposeAll cleanup, transportFactory eviction, and Windows case key", async (t) => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { createLspSessionPool } = await import("../src/lsp-session-pool.mjs");
+
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-lsp-resilience-"));
+  const filePath = path.join(ws, "main.ts");
+  fs.writeFileSync(filePath, "export const v = 1;\n", "utf8");
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+
+  // 1) Wedged server that never responds to shutdown must NOT hang disposeAll for 10s
+  const wedged = createMemoryLspTransport();
+  wedged.server.onMessage((msg) => {
+    if (msg.method === "initialize") {
+      wedged.server.send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } });
+    }
+    // intentionally ignore shutdown
+  });
+  const poolWedged = createLspSessionPool({
+    transportFactory: async () => wedged.client,
+    requestTimeoutMs: 10_000
+  });
+  await poolWedged.didOpen({ filePath, workspaceRoot: ws });
+  const t0 = Date.now();
+  await poolWedged.disposeAll();
+  assert.ok(Date.now() - t0 < 2000, `wedged shutdown must be bounded <= 1s, took ${Date.now() - t0}ms`);
+
+  // 2) disposeAll called while initialize is in-flight must close the starting transport immediately
+  let inFlightClosed = false;
+  let inFlightTransportCreatedResolve;
+  const inFlightTransportCreated = new Promise((r) => { inFlightTransportCreatedResolve = r; });
+  const poolInFlight = createLspSessionPool({
+    transportFactory: async () => {
+      const mem = createMemoryLspTransport();
+      const origClose = mem.client.close.bind(mem.client);
+      mem.client.close = (reason) => {
+        inFlightClosed = true;
+        origClose(reason);
+      };
+      // intentionally never answer initialize
+      inFlightTransportCreatedResolve();
+      return mem.client;
+    },
+    requestTimeoutMs: 10_000
+  });
+  const openP = poolInFlight.didOpen({ filePath, workspaceRoot: ws });
+  await inFlightTransportCreated;
+  const t1 = Date.now();
+  await poolInFlight.disposeAll();
+  const openRes = await openP;
+  assert.equal(openRes.available, false);
+  assert.equal(inFlightClosed, true, "in-flight starting transport must be closed by disposeAll");
+  assert.ok(Date.now() - t1 < 1500, `disposeAll during in-flight init should settle fast, took ${Date.now() - t1}ms`);
+
+  // 3) transportFactory unexpected close evicts session and wakes pending diagnostics waiter
+  const crashMem = createMemoryLspTransport();
+  crashMem.server.onMessage((msg) => {
+    if (msg.method === "initialize") {
+      crashMem.server.send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } });
+    }
+  });
+  const poolCrash = createLspSessionPool({
+    transportFactory: async () => crashMem.client,
+    requestTimeoutMs: 2000
+  });
+  t.after(() => poolCrash.disposeAll());
+  const t2 = Date.now();
+  const diagP = poolCrash.diagnostics({ filePath, workspaceRoot: ws, waitMs: 5000 });
+  await new Promise((r) => setTimeout(r, 40));
+  crashMem.server.close(new Error("simulated crash"));
+  const diagRes = await diagP;
+  assert.equal(diagRes.timedOut, true);
+  assert.equal(poolCrash.listSessions().length, 0, "crashed transportFactory session must be evicted");
+  assert.ok(Date.now() - t2 < 1500, `diagnostics waiter must wake immediately on transportFactory close, took ${Date.now() - t2}ms`);
+
+  // 4) Windows case-insensitive workspace root reuses a single LSP session
+  if (process.platform === "win32") {
+    let createdCount = 0;
+    const poolCase = createLspSessionPool({
+      transportFactory: async () => {
+        createdCount += 1;
+        const mem = createMemoryLspTransport();
+        mem.server.onMessage((msg) => {
+          if (msg.method === "initialize") mem.server.send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } });
+          if (msg.method === "shutdown") mem.server.send({ jsonrpc: "2.0", id: msg.id, result: null });
+        });
+        return mem.client;
+      },
+      requestTimeoutMs: 1000
+    });
+    t.after(() => poolCase.disposeAll());
+    await poolCase.didOpen({ filePath, workspaceRoot: ws.toUpperCase() });
+    await poolCase.didOpen({ filePath, workspaceRoot: ws.toLowerCase() });
+    assert.equal(createdCount, 1, "Windows drive/path casing differences must share one LSP pool session");
+  }
+});
+
