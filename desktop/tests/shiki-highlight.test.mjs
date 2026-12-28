@@ -222,13 +222,27 @@ test("shiki 对抗多行稠密近阈值 JS（60×1990 / 64×499 / 160×199）杜
   // 反例 C：贴近单行常规阈值（199 字符）的最坏稠密 JS 仍须在 <500ms 内完成，不得卡死数秒
   const denseLine199 = unit.repeat(6).slice(0, 199);
   const nearBoundary = Array(155).fill(denseLine199).join("\n");
+  assert.equal(shouldFallbackToPlainHighlight(nearBoundary), true, "155×199 压缩级稠密 JS 应命中稠密预算快速回退");
   const t2 = performance.now();
   const htmlC = await highlightCodeToHtml(nearBoundary, "js", "dark", "github-dark-default");
   const msC = performance.now() - t2;
   assert.match(htmlC, /^<pre[^>]*class="shiki/);
   assert.ok(msC < 500, `最坏贴边稠密代码主线程耗时不得超 500ms，实测 ${msC.toFixed(1)}ms`);
 
-  // 正常多行代码（含偶发 1 条 320 字符长注释/URL）仍应正常着色
+  // 反例 D：按 99 列折行的稠密 JS 与按 60 列折行的无分号高密表达式同样须快速降级，不阻塞主线程
+  const denseLine99 = unit.repeat(3).slice(0, 99);
+  const wrappedDense99 = Array(310).fill(denseLine99).join("\r\n");
+  assert.equal(shouldFallbackToPlainHighlight(wrappedDense99), true);
+  const noSemiUnit = "const x=a(b(c(d+e*f-g/h,i?j:k),[1,2,3],{p:q,r:s}))";
+  const packedNoSemi = Array(500).fill(noSemiUnit.repeat(2).slice(0, 60)).join("\n");
+  assert.equal(shouldFallbackToPlainHighlight(packedNoSemi), true);
+  const t3 = performance.now();
+  await highlightCodeToHtml(wrappedDense99, "js", "dark", "github-dark-default");
+  await highlightCodeToHtml(packedNoSemi, "js", "dark", "github-dark-default");
+  const msD = performance.now() - t3;
+  assert.ok(msD < 100, `折行稠密/高密表达式回退耗时异常：${msD.toFixed(1)}ms`);
+
+  // 正常多行代码（含偶发 1 条 320 字符长注释/URL 及真实源码文件）仍应正常着色，无视觉退化
   const normalWithOneLongLine = [
     `// reference: https://example.com/${"segment/".repeat(35)}`,
     ...Array.from({ length: 200 }, (_, i) => `export const item_${i} = ${i} * 2;`)
@@ -236,4 +250,12 @@ test("shiki 对抗多行稠密近阈值 JS（60×1990 / 64×499 / 160×199）杜
   assert.equal(shouldFallbackToPlainHighlight(normalWithOneLongLine), false);
   const htmlNorm = await highlightCodeToHtml(normalWithOneLongLine, "js", "dark", "github-dark-default");
   assert.match(htmlNorm, /style="color:/);
+
+  const realShikiSource = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "lib", "shiki.ts"),
+    "utf8"
+  );
+  assert.equal(shouldFallbackToPlainHighlight(realShikiSource), false, "真实 TypeScript 源码文件不得被误判为压缩代码");
+  const htmlReal = await highlightCodeToHtml(realShikiSource, "ts", "dark", "github-dark-default");
+  assert.match(htmlReal, /style="color:/);
 });

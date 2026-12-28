@@ -301,6 +301,16 @@ export const MAX_SHIKI_HIGHLIGHT_LINE_LENGTH = 500;
 /** 超过该长度的稠密长行计入累计字符预算，防止多行折叠压缩代码绕过单行阈值引发多秒主线程阻塞 */
 const LONG_LINE_BUDGET_THRESHOLD = 200;
 const MAX_SHIKI_LONG_LINE_TOTAL_CHARS = 4_000;
+/** 稠密语法行判定阈值与累计字符预算：拦截按 80~199 列折行的压缩/混淆代码，同时保持常规源码完整着色 */
+const DENSE_LINE_MIN_NON_WS_CHARS = 80;
+const DENSE_LONG_LINE_MIN_NON_WS_CHARS = 120;
+export const MAX_SHIKI_DENSE_LINE_TOTAL_CHARS = 10_000;
+/** 全块 ASCII 运算符/分隔符字符预算：拦截按短行折行的高密度表达式/混淆载荷，防止 JS 正则引擎阻塞主线程 */
+export const MAX_SHIKI_SYNTAX_PUNCT_CHARS = 7_000;
+const DENSE_SCAN_MIN_CHARS = Math.min(
+  MAX_SHIKI_DENSE_LINE_TOTAL_CHARS,
+  MAX_SHIKI_SYNTAX_PUNCT_CHARS
+);
 
 interface HighlightCacheEntry {
   html: string;
@@ -310,12 +320,25 @@ interface HighlightCacheEntry {
 const highlightHtmlCache = new Map<string, HighlightCacheEntry>();
 let highlightHtmlCacheChars = 0;
 
-/** 判断代码文本是否超过安全高亮预算（总长、单行超长或累计超长行预算超限时跳过正则分词，直接走纯文本安全渲染） */
+/** 判定 ASCII 运算符/分隔符字符（排除 `_` 与 `$` 标识符字符），用于识别压缩/高密语法块 */
+function isSyntaxPunctCharCode(code: number): boolean {
+  return (
+    (code >= 33 && code <= 47 && code !== 36) ||
+    (code >= 58 && code <= 64) ||
+    (code >= 91 && code <= 96 && code !== 95) ||
+    (code >= 123 && code <= 126)
+  );
+}
+
+/** 判断代码文本是否超过安全高亮预算（总长、单行超长、累计超长行或高密度语法预算超限时跳过正则分词，直接走纯文本安全渲染） */
 export function shouldFallbackToPlainHighlight(code: string): boolean {
   if (code.length > MAX_SHIKI_HIGHLIGHT_CHARS) return true;
   if (code.length <= LONG_LINE_BUDGET_THRESHOLD) return false;
+  const checkDensity = code.length > DENSE_SCAN_MIN_CHARS;
   let lineStart = 0;
   let longLineTotalChars = 0;
+  let denseLineTotalChars = 0;
+  let syntaxPunctTotal = 0;
   while (lineStart < code.length) {
     const nl = code.indexOf("\n", lineStart);
     let lineEnd = nl === -1 ? code.length : nl;
@@ -330,6 +353,32 @@ export function shouldFallbackToPlainHighlight(code: string): boolean {
       longLineTotalChars += lineLen;
       if (longLineTotalChars > MAX_SHIKI_LONG_LINE_TOTAL_CHARS) {
         return true;
+      }
+    }
+    if (checkDensity && lineLen > 0) {
+      let nonWs = 0;
+      let punct = 0;
+      for (let i = lineStart; i < lineEnd; i += 1) {
+        const ch = code.charCodeAt(i);
+        if (ch > 32) {
+          nonWs += 1;
+          if (isSyntaxPunctCharCode(ch)) {
+            punct += 1;
+          }
+        }
+      }
+      syntaxPunctTotal += punct;
+      if (syntaxPunctTotal > MAX_SHIKI_SYNTAX_PUNCT_CHARS) {
+        return true;
+      }
+      if (
+        (nonWs >= DENSE_LINE_MIN_NON_WS_CHARS && punct * 5 >= nonWs) ||
+        (nonWs >= DENSE_LONG_LINE_MIN_NON_WS_CHARS && punct * 8 >= nonWs)
+      ) {
+        denseLineTotalChars += nonWs;
+        if (denseLineTotalChars > MAX_SHIKI_DENSE_LINE_TOTAL_CHARS) {
+          return true;
+        }
       }
     }
     if (nl === -1) break;
