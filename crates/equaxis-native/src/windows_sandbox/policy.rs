@@ -17,26 +17,12 @@ use std::path::{Path, PathBuf};
 const MAX_ACL_WALK_ENTRIES: usize = 32_768;
 const MAX_ACL_WALK_DEPTH: usize = 64;
 
-const SKIP_WALK_DIRS: &[&str] = &[
-    "node_modules",
-    ".git",
-    ".venv",
-    "venv",
-    "__pycache__",
-];
+const SKIP_WALK_DIRS: &[&str] = &["node_modules", ".git", ".venv", "venv", "__pycache__"];
 
 /// 构建/输出目录：即使已存在也必须对目录本身授权（避免 `out/`、`dist/`、`build/` 内新建文件报 EPERM）；
 /// 直接子项不多时一并遍历，大目录则仅授权目录本身以维持 O(1) 延迟。
 const SHALLOW_OUTPUT_DIRS: &[&str] = &[
-    "out",
-    "dist",
-    "build",
-    "target",
-    ".next",
-    ".nuxt",
-    ".cache",
-    "coverage",
-    ".turbo",
+    "out", "dist", "build", "target", ".next", ".nuxt", ".cache", "coverage", ".turbo",
 ];
 const MAX_SHALLOW_OUTPUT_ENTRIES: usize = 64;
 
@@ -98,7 +84,10 @@ fn collect_writable_targets(
                 results.push(path.clone());
                 if SHALLOW_OUTPUT_DIRS.iter().any(|d| *d == name_lower) {
                     let is_small = fs::read_dir(&path)
-                        .map(|it| it.take(MAX_SHALLOW_OUTPUT_ENTRIES + 1).count() <= MAX_SHALLOW_OUTPUT_ENTRIES)
+                        .map(|it| {
+                            it.take(MAX_SHALLOW_OUTPUT_ENTRIES + 1).count()
+                                <= MAX_SHALLOW_OUTPUT_ENTRIES
+                        })
                         .unwrap_or(false);
                     if is_small {
                         queue.push_back((path, depth + 1));
