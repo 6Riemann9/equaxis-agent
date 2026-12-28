@@ -1,9 +1,12 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createDefaultResourceProviderRegistry, ResourceProviderRegistry } from "../src/resource-provider-registry.mjs";
+
+const repoRoot = path.resolve(import.meta.dirname, "..");
 
 function workspace(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-resource-registry-"));
@@ -66,4 +69,58 @@ test("default registry resolves in-memory agent and history providers", async ()
   });
   assert.equal((await registry.read("agent://equaxis/status")).text, "ready");
   assert.equal((await registry.read("history://local/run-1")).text, "completed");
+});
+
+test("AT-CLI-02 回归：内置 equaxis://health 只读提供方返回规范健康 JSON 且 CLI resources read 退出 0", async (t) => {
+  const isoHome = workspace(t);
+  const env = {
+    ...process.env,
+    HOME: isoHome,
+    USERPROFILE: isoHome,
+    EQUAXIS_HOME: isoHome,
+    EQUAXIS_E2E_HOME: isoHome,
+    NO_COLOR: "1"
+  };
+
+  const registry = createDefaultResourceProviderRegistry({ projectRoot: repoRoot, cwd: repoRoot, env });
+  const health = await registry.read("equaxis://health");
+  assert.equal(health.scheme, "equaxis");
+  assert.equal(health.authority, "health");
+  assert.equal(health.metadata.contentType, "application/json");
+  assert.equal(health.metadata.resource, "health");
+  const parsed = JSON.parse(health.text);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.status, "healthy");
+  assert.ok(Array.isArray(parsed.checks) && parsed.checks.length >= 7);
+  assert.equal(parsed.nodeVersion, process.versions.node);
+
+  const versionRes = await registry.read("equaxis://version");
+  assert.equal(JSON.parse(versionRes.text).name, "equaxis");
+
+  await assert.rejects(() => registry.read("equaxis://nonexistent"), /equaxis resource not found/);
+
+  // 真实 CLI 子进程端到端验证（文本 JSON 与 --json 信封模式均须退出 0）
+  const cliPath = path.join(repoRoot, "scripts", "equaxis.mjs");
+  const plainCli = spawnSync(process.execPath, [cliPath, "resources", "read", "equaxis://health"], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.equal(plainCli.status, 0, plainCli.stderr);
+  const plainPayload = JSON.parse(plainCli.stdout);
+  assert.equal(plainPayload.ok, true);
+  assert.equal(plainPayload.status, "healthy");
+
+  const jsonCli = spawnSync(process.execPath, [cliPath, "resources", "read", "equaxis://health", "--json"], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.equal(jsonCli.status, 0, jsonCli.stderr);
+  const envelope = JSON.parse(jsonCli.stdout);
+  assert.equal(envelope.uri, "equaxis://health");
+  assert.equal(envelope.scheme, "equaxis");
+  assert.equal(envelope.data.ok, true);
 });

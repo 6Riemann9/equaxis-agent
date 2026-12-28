@@ -8,6 +8,17 @@ import {
   resolveProjectRuntimeDir
 } from "#protocol/equaxis-paths";
 import { parseResourceUri } from "./resource-uri.mjs";
+import { ownPackageRoot } from "./runtime-root.mjs";
+import { runStartupPreflight } from "./startup-preflight.mjs";
+
+function readEquaxisPackageVersion(packageRoot) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
+    return typeof pkg?.version === "string" && pkg.version.trim() ? pkg.version.trim() : null;
+  } catch {
+    return null;
+  }
+}
 
 function asList(value) {
   return Array.isArray(value) ? value.map(String) : [];
@@ -177,11 +188,85 @@ function resolveManagedArtifactPath(key, projectRoot, artifactRoot, options) {
 
 export function createDefaultResourceProviderRegistry(options = {}) {
   const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
+  const cwd = path.resolve(options.cwd ?? projectRoot);
+  const env = options.env ?? process.env;
+  const packageRoot = ownPackageRoot(import.meta.url);
   const artifactRoot = resolveProjectRuntimeDir(projectRoot, {
     rawDir: options.artifactRoot,
     defaultSubdir: "artifacts"
   });
   const registry = new ResourceProviderRegistry({ trace: options.trace });
+
+  registry.register(
+    "equaxis",
+    {
+      read: async (resource) => {
+        const override = mapLookup(options.equaxisResources, resource.normalized);
+        if (override !== null) return normalizeProviderResult(override);
+        const key = [resource.authority, ...resource.segments].filter(Boolean).join("/").toLowerCase();
+        if (key === "health" || key === "runtime/health") {
+          const preflight = runStartupPreflight({
+            projectRoot,
+            runtimeRoot: options.runtimeRoot,
+            cwd,
+            env
+          });
+          const payload = {
+            ok: preflight.ok,
+            status: preflight.ok ? "healthy" : "degraded",
+            version: readEquaxisPackageVersion(packageRoot),
+            nodeVersion: process.versions.node,
+            runtimeVersion: preflight.extensionContracts?.piVersion ?? null,
+            profile: preflight.unifiedConfig?.runtime?.profile ?? null,
+            projectRoot: preflight.projectRoot,
+            runtimeRoot: preflight.runtimeRoot,
+            checks: preflight.checks.map((check) => ({
+              id: check.id,
+              name: check.name,
+              ok: check.ok,
+              ...(check.warning ? { warning: true } : {}),
+              detail: check.detail,
+              category: check.category
+            })),
+            checkedAt: new Date().toISOString()
+          };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            data: payload,
+            metadata: {
+              contentType: "application/json",
+              resource: "health",
+              ok: payload.ok
+            }
+          };
+        }
+        if (key === "version" || key === "runtime/version") {
+          const preflight = runStartupPreflight({
+            projectRoot,
+            runtimeRoot: options.runtimeRoot,
+            cwd,
+            env
+          });
+          const payload = {
+            name: "equaxis",
+            version: readEquaxisPackageVersion(packageRoot),
+            runtimeVersion: preflight.extensionContracts?.piVersion ?? null,
+            nodeVersion: process.versions.node
+          };
+          return {
+            text: JSON.stringify(payload, null, 2),
+            data: payload,
+            metadata: {
+              contentType: "application/json",
+              resource: "version"
+            }
+          };
+        }
+        throw new Error(`equaxis resource not found: ${resource.normalized}`);
+      }
+    },
+    { authorities: options.equaxisAuthorities ?? [] }
+  );
 
   registry.register(
     "agent",

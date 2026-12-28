@@ -510,7 +510,7 @@ async function handleLocalCommand(args) {
   if (group === "resources") {
     if (command === "read" && payload && !payload.startsWith("-")) {
       const { createDefaultResourceProviderRegistry } = await import("../src/resource-provider-registry.mjs");
-      const result = await createDefaultResourceProviderRegistry({ projectRoot }).read(payload);
+      const result = await createDefaultResourceProviderRegistry({ projectRoot, runtimeRoot: computeRuntimeRoot(), cwd: process.cwd(), env: process.env }).read(payload);
       if (wantsJson) await printJson(result);
       else console.log(result.text);
       return true;

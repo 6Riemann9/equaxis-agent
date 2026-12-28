@@ -19,6 +19,13 @@ test("creates stable URIs with encoded path segments and sorted query keys", () 
     createResourceUri({ scheme: "tool", authority: "mcp", segments: ["eval server", "score"], query: { b: "2", a: "1" } }),
     "tool://mcp/eval%20server/score?a=1&b=2"
   );
+  assert.equal(createResourceUri({ scheme: "equaxis", authority: "health" }), "equaxis://health");
+  const healthUri = parseResourceUri("equaxis://health");
+  assert.equal(healthUri.ok, true);
+  assert.equal(healthUri.scheme, "equaxis");
+  assert.equal(healthUri.authority, "health");
+  assert.deepEqual(healthUri.segments, []);
+  assert.equal(healthUri.normalized, "equaxis://health");
 });
 
 test("rejects unsupported or malformed resource URIs", () => {
