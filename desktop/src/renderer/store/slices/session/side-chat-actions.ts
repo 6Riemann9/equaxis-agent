@@ -9,7 +9,7 @@ export type SideChatMessageWithImages = SideChatMessage & {
 export type AskSideChatFn = (
   question: string,
   images?: PromptImageAttachment[]
-) => Promise<void>;
+) => Promise<boolean | void>;
 
 type SliceSet = Parameters<DesktopSliceCreator<SessionSlice>>[0];
 type SliceGet = Parameters<DesktopSliceCreator<SessionSlice>>[1];
@@ -67,7 +67,7 @@ export function createSideChatActions(set: SliceSet, get: SliceGet): SideChatAct
               ...(img.name ? { name: img.name } : {})
             }))
         : [];
-      if ((!trimmed && normalizedImages.length === 0) || get().sideChatLoading) return;
+      if ((!trimmed && normalizedImages.length === 0) || get().sideChatLoading) return false;
       const {
         cwd,
         activeSessionId,
@@ -150,8 +150,9 @@ export function createSideChatActions(set: SliceSet, get: SliceGet): SideChatAct
           sideChatMessages: [...state.sideChatMessages, replyMsg],
           sideChatLoading: false
         }));
+        return true;
       } catch (err) {
-        if (sideChatEpoch !== requestEpoch) return;
+        if (sideChatEpoch !== requestEpoch) return true;
         const errMsg: SideChatMessage = {
           id: makeLocalId("sc-e"),
           role: "assistant",
@@ -162,6 +163,7 @@ export function createSideChatActions(set: SliceSet, get: SliceGet): SideChatAct
           sideChatMessages: [...state.sideChatMessages, errMsg],
           sideChatLoading: false
         }));
+        return true;
       }
     },
 

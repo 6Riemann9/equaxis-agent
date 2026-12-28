@@ -4,6 +4,7 @@ export const zhCcsComposer = {
   "ccs.composer.compactNoSession": "当前没有活跃会话，无法执行 /compact 压缩上下文。",
   "ccs.composer.compactEmptySession": "当前会话暂无消息记录，无需执行 /compact。",
   "ccs.composer.compactFailed": "上下文压缩失败，已保留 /compact 指令。",
+  "ccs.composer.btwBusy": "侧边便签正在回复上一条提问，已保留 /btw 草稿，请稍后重试。",
   "ccs.composer.sendFailed": "消息发送失败，草稿与附件已保留，请检查后重试。",
   "ccs.composer.dismissNotice": "关闭提示",
   "ccs.composer.dismissError": "关闭错误提示",

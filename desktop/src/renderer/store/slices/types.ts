@@ -514,7 +514,7 @@ export interface SessionSlice {
     cwd?: string;
   }) => Promise<BackgroundApprovalResolveResult | null>;
 
-  askSideChat: (question: string) => Promise<void>;
+  askSideChat: (question: string) => Promise<boolean | void>;
   clearSideChat: () => void;
   openSideChatWithQuote: (quote?: string | null) => void;
   clearSideChatQuote: () => void;

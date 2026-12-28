@@ -45,6 +45,7 @@ export interface ComposerSubmitDeps extends Partial<{ isZh: boolean }> {
   openSwarmPane?: () => void;
   openSideChatWithQuote?: SessionSlice["openSideChatWithQuote"];
   askSideChat?: SessionSlice["askSideChat"];
+  sideChatLoading?: boolean;
   readPermissionNotice?: () => string | null;
   onSessionResolved?: (sessionId: string) => void;
   isTargetAlive?: () => boolean;
@@ -284,6 +285,7 @@ export async function submitComposerFromBox(params: {
       compactSession: liveState.compactSession,
       openSideChatWithQuote: liveState.openSideChatWithQuote,
       askSideChat: liveState.askSideChat,
+      sideChatLoading: liveState.sideChatLoading,
       openSwarmPane: () => {
         if (!bound.isStillActive()) return;
         const st = params.getLiveState();
@@ -457,10 +459,21 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
     }
 
     if (parsed.isBtw && nonInlineAttachments.length === 0 && activeCommentsCount === 0) {
+      if (parsed.btwQuestion && deps.sideChatLoading) {
+        deps.openSideChatWithQuote?.(null);
+        return failAndRestore(t("ccs.composer.btwBusy"), hasInlineTokens);
+      }
       clearOptimistically(hasInlineTokens);
       deps.openSideChatWithQuote?.(null);
       if (parsed.btwQuestion && deps.askSideChat) {
-        await deps.askSideChat(parsed.btwQuestion);
+        try {
+          const accepted = await deps.askSideChat(parsed.btwQuestion);
+          if (accepted === false) {
+            return failAndRestore(t("ccs.composer.btwBusy"), hasInlineTokens);
+          }
+        } catch (err) {
+          return failAndRestore(toErrorMessage(err, t("ccs.composer.sendFailed")), hasInlineTokens);
+        }
       }
       return finishSuccess(hasInlineTokens, true);
     }
