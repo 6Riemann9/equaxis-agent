@@ -105,12 +105,14 @@ export type SecondaryPaneId = Exclude<BuiltinWorkspacePaneId, "chat">;
 /** 跨 Slice 共享的异步请求世代计数器，用于丢弃过期并发响应 */
 export const storeEpochs = {
   workspace: 0,
+  workspaceRefresh: 0,
   gitRefresh: 0,
   fileTreeRefresh: 0,
   fileOpen: 0,
   governanceRefresh: 0,
   sessionSelect: 0,
-  sessionsRefresh: 0
+  sessionsRefresh: 0,
+  sessionsRefreshApplied: 0
 };
 
 /** 生成渲染层本地消息/页签/批注 ID */

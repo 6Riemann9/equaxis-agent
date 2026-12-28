@@ -14,10 +14,11 @@ const LazyChatThreadPane = React.lazy(() =>
 );
 
 const ChatThreadEmptyBody: React.FC<{
+  sessionIdProp?: string;
   targetSessionId: string | null;
   composerMode: "code" | "chat";
   onActivateFullPane: () => void;
-}> = ({ targetSessionId, composerMode, onActivateFullPane }) => {
+}> = ({ sessionIdProp, targetSessionId, composerMode, onActivateFullPane }) => {
   const locale = useDesktopStore((s) => s.locale);
   const transcriptWidth = useDesktopStore((s) => s.settings.code.transcriptWidth);
   const widthClass = getTranscriptWidthClass(transcriptWidth);
@@ -60,7 +61,7 @@ const ChatThreadEmptyBody: React.FC<{
               className="mb-2"
             />
             <ComposerBox
-              sessionId={targetSessionId ?? undefined}
+              sessionId={sessionIdProp}
               mode={composerMode}
               showEnvBar={composerMode !== "chat"}
               onSubmitted={onActivateFullPane}
@@ -130,6 +131,7 @@ export const ChatThreadPaneSlot: React.FC<ChatThreadPaneProps> = (props) => {
 
   return (
     <ChatThreadEmptyBody
+      sessionIdProp={props.sessionId}
       targetSessionId={targetSessionId}
       composerMode={props.composerMode ?? "code"}
       onActivateFullPane={() => setHydrated(true)}

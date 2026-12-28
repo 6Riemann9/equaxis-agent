@@ -266,6 +266,13 @@ export function createSessionCrudActions(deps: {
     extra?: (state: DesktopStoreState) => Partial<DesktopStoreState>,
     sessionMode?: TopNavMode
   ) => {
+    storeEpochs.sessionSelect += 1;
+    // 递增 sessionsRefresh 与 sessionsRefreshApplied，使新建 IPC 之前或期间发出的旧 sessionsList 响应失效，防止抹除刚创建的会话
+    storeEpochs.sessionsRefresh += 1;
+    storeEpochs.sessionsRefreshApplied = Math.max(
+      storeEpochs.sessionsRefreshApplied,
+      storeEpochs.sessionsRefresh
+    );
     if (sessionMode) {
       writeLocalSessionMode(detail.session.id, sessionMode);
     }
@@ -468,6 +475,10 @@ export function createSessionCrudActions(deps: {
       try {
         const sessions = await getDesktopClient().sessionsList();
         if (storeEpochs.sessionsRefresh !== epoch || !Array.isArray(sessions)) return;
+        storeEpochs.sessionsRefreshApplied = Math.max(
+          storeEpochs.sessionsRefreshApplied,
+          epoch
+        );
         set((state) => ({
           sessions: mergeServerSessionsWithLocal(sessions, state)
         }));
@@ -1178,6 +1189,10 @@ export function createSessionCrudActions(deps: {
       }
       // Invalidate list reads started while the deletion was waiting for IPC.
       storeEpochs.sessionsRefresh += 1;
+      storeEpochs.sessionsRefreshApplied = Math.max(
+        storeEpochs.sessionsRefreshApplied,
+        storeEpochs.sessionsRefresh
+      );
       streamBuffer.clearSessionPendingDeltas(sessionId);
       clearSessionTransientActivity(sessionId);
       clearComposerUiState(sessionId);
