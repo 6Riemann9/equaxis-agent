@@ -30,9 +30,13 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   const pending = new Map<string, { queuedAt: number; execStartedAt: number; execStarted: boolean; approvalWaitMs: number; risk: string; reason: string; capability: string; toolName: string; confirmWrite?: () => void }>();
   const loopGuard = createLoopGuardState({ staleEdit: getSharedStaleEditGuard(services.cwd) });
   const permMode = createPermissionModeController();
-  let activeModel = { provider: "unknown", id: "unknown" }, blockedCallsAtTurnStart = 0, agentRunEnded = false, lastFailedTurnEntryId: string | undefined, compactionFailedSinceLastTurn = false, lastUserPrompt = "", turnHasTodoPlan = false, cachedRetiredSkillNames = new Set<string>();
+  let activeModel = { provider: "unknown", id: "unknown" }, blockedCallsAtTurnStart = 0, agentRunActive = false, agentRunEnded = false, toolCallsThisStep = 0, lastFailedTurnEntryId: string | undefined, compactionFailedSinceLastTurn = false, lastUserPrompt = "", turnHasTodoPlan = false, cachedRetiredSkillNames = new Set<string>();
   const runCtl = createHarnessRunController({ services, getState: () => state }), traceRouter = createTurnTraceRouter();
   const { trace, attachSignalWatcher, detachSignalWatcher, resetRun, recordAbortOnce } = runCtl;
+  const resetRunLimits = () => {
+    state.toolCallsThisTurn = 0; state.highRiskCallsThisTurn = 0;
+    state.batchApprovedTurn = false; (state as Record<string, any>).denyRephraseCountThisTurn = 0;
+  };
 
   pi.registerFlag("equaxis-mode", { description: "Equaxis governance mode: enforce, audit, or off", type: "string" });
 
@@ -83,18 +87,18 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     state = restoreHarnessState(ctx, config.mode); statePersist.reset(state);
     const cliMode = pi.getFlag("equaxis-mode");
     if (isHarnessMode(cliMode)) state.mode = cliMode;
-    agentRunEnded = false; lastFailedTurnEntryId = undefined; compactionFailedSinceLastTurn = false; lastUserPrompt = ""; turnHasTodoPlan = false; pending.clear(); traceRouter.clear(); resetRun(); detachSignalWatcher();
+    agentRunActive = false; agentRunEnded = false; toolCallsThisStep = 0; resetRunLimits(); lastFailedTurnEntryId = undefined; compactionFailedSinceLastTurn = false; lastUserPrompt = ""; turnHasTodoPlan = false; pending.clear(); traceRouter.clear(); resetRun(); detachSignalWatcher();
     loopGuard.staleEdit = getSharedStaleEditGuard(services.paths.workspace); resetLoopGuardRun(loopGuard);
     activeModel = currentModelFromContext(ctx); const activePerm = permMode.sync();
     trace(ctx, "session_start", { kind: "lifecycle", spanId: generateSpanId(), reason: event.reason, traceFile, cwd: services.paths.workspace, gitRoot: resolveGitCommonRoot(services.paths.workspace), profile: services.config.runtime.profile, ...(activePerm ? { permissionMode: activePerm } : {}) });
     updateStatus(ctx);
     await hooks.onSessionStart(event, ctx, { harnessMode: state.mode, profile: services.config.runtime.profile, permissionMode: activePerm });
   });
-  pi.on("session_tree", async (_event, ctx) => { state = restoreHarnessState(ctx, config.mode); statePersist.reset(state); agentRunEnded = false; lastFailedTurnEntryId = undefined; compactionFailedSinceLastTurn = false; lastUserPrompt = ""; turnHasTodoPlan = false; traceRouter.clear(); resetLoopGuardRun(loopGuard); trace(ctx, "state_reconstructed", { kind: "lifecycle", source: "session_tree" }); updateStatus(ctx); });
+  pi.on("session_tree", async (_event, ctx) => { state = restoreHarnessState(ctx, config.mode); statePersist.reset(state); agentRunActive = false; agentRunEnded = false; toolCallsThisStep = 0; resetRunLimits(); lastFailedTurnEntryId = undefined; compactionFailedSinceLastTurn = false; lastUserPrompt = ""; turnHasTodoPlan = false; traceRouter.clear(); resetLoopGuardRun(loopGuard); trace(ctx, "state_reconstructed", { kind: "lifecycle", source: "session_tree" }); updateStatus(ctx); });
   pi.on("session_compact_failed", async () => { compactionFailedSinceLastTurn = true; });
   pi.on("message_start", async (event, ctx) => { const msg = event?.message as { role?: string; content?: unknown } | undefined; if (msg?.role === "user") { turnHasTodoPlan = false; const txt = typeof msg.content === "string" ? msg.content : Array.isArray(msg.content) ? msg.content.map((b: { type?: string; text?: string }) => (b?.type === "text" && typeof b.text === "string" ? b.text : "")).filter(Boolean).join("\n") : ""; if (txt.trim()) lastUserPrompt = txt; } traceRouter.handleMessageStart({ message: event?.message, telemetry: services.telemetry, traceFn: trace, ctx }); });
   pi.on("input", async (event, ctx) => { attachSignalWatcher(ctx); if (event.streamingBehavior === "steer") { runCtl.setAbortReason("steer"); recordAbortOnce(ctx, "steer", { inputBehavior: "steer", inputSource: event.source }); } });
-  pi.on("agent_start", async (_event, ctx) => { agentRunEnded = false; lastFailedTurnEntryId = undefined; compactionFailedSinceLastTurn = false; turnHasTodoPlan = false; resetRun(); resetLoopGuardRun(loopGuard); reactivateMissionForRun(state); attachSignalWatcher(ctx); });
+  pi.on("agent_start", async (_event, ctx) => { agentRunActive = true; agentRunEnded = false; toolCallsThisStep = 0; resetRunLimits(); lastFailedTurnEntryId = undefined; compactionFailedSinceLastTurn = false; turnHasTodoPlan = false; resetRun(); resetLoopGuardRun(loopGuard); reactivateMissionForRun(state); attachSignalWatcher(ctx); });
 
   const resolveGovernance = (perm = permMode.sync()) => {
     const constraints = config?.permissionModeConstraints && typeof config.permissionModeConstraints === "object" && !Array.isArray(config.permissionModeConstraints) ? config.permissionModeConstraints : undefined;
@@ -132,11 +136,11 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   pi.on("model_select", async (event) => { activeModel = { provider: event.model.provider, id: event.model.id }; });
 
   pi.on("turn_start", async (event, ctx) => {
-    if (agentRunEnded) { agentRunEnded = false; resetRun(); }
+    if (agentRunEnded) { agentRunEnded = false; agentRunActive = false; resetRun(); }
+    if (!agentRunActive) resetRunLimits();
     compactionFailedSinceLastTurn = false; reactivateMissionForRun(state); attachSignalWatcher(ctx);
-    state.turnCount += 1; state.phase = "planning"; state.toolCallsThisTurn = 0; state.highRiskCallsThisTurn = 0;
+    state.turnCount += 1; state.phase = "planning"; toolCallsThisStep = 0;
     state.failedCallsAtTurnStart = state.failedCalls; blockedCallsAtTurnStart = state.blockedCalls;
-    state.batchApprovedTurn = false; (state as Record<string, any>).denyRephraseCountThisTurn = 0;
     resetLoopGuardTurn(loopGuard, { preserveConsecutiveCalls: true });
     const turnSpan = services.telemetry.startSpan({ name: `turn ${event.turnIndex}`, kind: "INTERNAL", key: "active-turn", sessionId: ctx?.sessionManager?.getSessionId?.(), attributes: { turnIndex: event.turnIndex, provider: activeModel.provider, model: activeModel.id } });
     if (traceRouter.hasPendingRoutes()) traceRouter.stageTurnStart({ ctx, turnIndex: event.turnIndex, turnSpan });
@@ -197,6 +201,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
 
       state.lastRisk = classification.risk;
       const limitReason = checkTurnToolLimits(state, effectiveConfig, classification, { deferHighRiskCount: true });
+      toolCallsThisStep += 1;
       const containsSecret = classification.redactInput === true;
       const redactedInput = compactToolInput(event, containsSecret);
       const turnSpan = services.telemetry.getActiveSpan("active-turn");
@@ -299,7 +304,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const rawErr = (event as { message?: { errorMessage?: unknown } })?.message?.errorMessage;
     const errorMessage = typeof rawErr === "string" && rawErr.trim() ? rawErr.trim().slice(0, 300) : undefined;
     const deltaFailed = state.failedCalls - state.failedCallsAtTurnStart;
-    const outcome = runCtl.resolveTurnEndOutcome({ deltaFailed, deltaBlocked: state.blockedCalls - blockedCallsAtTurnStart, toolCallsThisTurn: state.toolCallsThisTurn, ctx, stopReason, prevOutcome: state.mission.lastOutcome }) as "ok" | "failed" | "blocked" | "aborted";
+    const outcome = runCtl.resolveTurnEndOutcome({ deltaFailed, deltaBlocked: state.blockedCalls - blockedCallsAtTurnStart, toolCallsThisTurn: toolCallsThisStep, ctx, stopReason, prevOutcome: state.mission.lastOutcome }) as "ok" | "failed" | "blocked" | "aborted";
     const errorClass = classifyTurnErrorClass({ errorMessage, stopReason, outcome, deltaFailed });
     const progress = updateTurnProgress(loopGuard, { failedCallsThisTurn: deltaFailed, hadProgress: loopGuard.madeProgressThisTurn, maxConsecutiveFailedTurns: config.limits?.maxConsecutiveFailedTurns ?? 3 });
     if (progress.noProgress) trace(ctx, "turn_no_progress", { kind: "diagnostic", level: "warn", turnIndex: event.turnIndex, consecutiveFailedTurns: progress.consecutiveFailedTurns, ...(activeTurn ? { traceId: activeTurn.traceId, spanId: activeTurn.spanId } : {}) });
@@ -326,14 +331,14 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     trace(ctx, "agent_end", { kind: "lifecycle", ...(willRetry ? { willRetry: true } : {}), evaluation: buildEvalSnapshot(state), mission: state.mission, ...(activePerm ? { permissionMode: activePerm } : {}) });
     if (willRetry) { statePersist.flushIfDirty(state); return; }
     await handlePlanModeAgentEnd({ ctx, activeMode: activePerm, sandboxed: detectCurrentSandbox(), baseConfig: config, setActiveMode: applyActivePermMode, trace, updateStatus, event, userPrompt: lastUserPrompt, hasTodoPlan: turnHasTodoPlan, aborted: endAborted });
-    statePersist.flushIfDirty(state); agentRunEnded = true;
+    statePersist.flushIfDirty(state); agentRunEnded = true; agentRunActive = false;
   });
 
   pi.on("agent_settled", async (event, ctx) => {
     traceRouter.flushPendingTurnStart(trace, services.telemetry);
     const effectiveAborted = resolveEffectiveSettledAborted({ eventAborted: Boolean(event.aborted), compactionFailed: compactionFailedSinceLastTurn, lastFailedTurnEntryId, branch: ctx?.sessionManager?.getBranch?.() });
     if (effectiveAborted && !runCtl.hasRecordedAbort()) recordAbortOnce(ctx, runCtl.getAbortReason() ?? "user_stop", { source: "agent_settled" });
-    settleMissionOnAgentSettled(state, effectiveAborted); statePersist.flushIfDirty(state); agentRunEnded = false; lastFailedTurnEntryId = undefined; compactionFailedSinceLastTurn = false; lastUserPrompt = ""; turnHasTodoPlan = false; resetRun();
+    settleMissionOnAgentSettled(state, effectiveAborted); statePersist.flushIfDirty(state); agentRunEnded = false; agentRunActive = false; toolCallsThisStep = 0; resetRunLimits(); lastFailedTurnEntryId = undefined; compactionFailedSinceLastTurn = false; lastUserPrompt = ""; turnHasTodoPlan = false; resetRun();
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
