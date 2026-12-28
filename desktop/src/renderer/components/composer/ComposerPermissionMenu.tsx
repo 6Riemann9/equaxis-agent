@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EqIcon } from "../EquaxisIcons";
 import {
   AlertTriangle,
@@ -15,6 +15,7 @@ import { PERMISSION_MODES, type PermissionMode, type PermissionModeMeta } from "
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { createTranslator, type Locale, selectByLocale, useT } from "../../lib/i18n";
 import { partitionDesktopPermissionModes } from "../../lib/permission-defaults";
+import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ZenModeConfirmModal } from "../ZenModeConfirmModal";
 
@@ -96,6 +97,13 @@ export const ComposerPermissionMenu: React.FC<{
   const highRiskModes = primary.filter((meta) => meta.unrestricted || meta.id === "zen");
   const advancedOpen = advancedOverride ?? isCurrentAdvanced;
 
+  const closeMenu = useCallback(() => {
+    setAdvancedOverride(null);
+    onClose();
+  }, [onClose]);
+
+  useMenuNavigation(menuRef, open, closeMenu);
+
   useIsomorphicLayoutEffect(() => {
     if (!open) {
       setMenuBounds({});
@@ -135,11 +143,6 @@ export const ComposerPermissionMenu: React.FC<{
 
   if (!open && !zenConfirmOpen) return null;
 
-  const closeMenu = () => {
-    setAdvancedOverride(null);
-    onClose();
-  };
-
   /** 渲染单个权限模式选项按钮 */
   const renderModeOption = (meta: PermissionModeMeta) => {
     const selected = meta.id === permissionMode;
@@ -149,6 +152,8 @@ export const ComposerPermissionMenu: React.FC<{
       <button
         key={meta.id}
         type="button"
+        role="menuitemradio"
+        aria-checked={selected}
         data-testid={`composer-perm-option-${meta.id}`}
         disabled={bypassBlocked}
         onClick={async () => {
@@ -223,6 +228,8 @@ export const ComposerPermissionMenu: React.FC<{
       {open && (
         <div
           ref={menuRef}
+          role="menu"
+          aria-label={t("permissionMode")}
           data-testid="composer-perm-menu"
           className={`eq-modal-enter absolute right-0 z-50 w-[340px] max-w-[calc(100vw-2rem)] max-h-[min(24rem,calc(100vh-8rem))] overflow-y-auto overscroll-contain rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2 ${
             menuBounds.placeBelow ? "top-full mt-2" : "bottom-full mb-2"
@@ -341,7 +348,8 @@ export const ComposerPermissionMenu: React.FC<{
 export const ComposerPermissionButton: React.FC<{
   onToggle: () => void;
   permissionMode?: PermissionMode;
-}> = ({ onToggle, permissionMode: permissionModeProp }) => {
+  isOpen?: boolean;
+}> = ({ onToggle, permissionMode: permissionModeProp, isOpen = false }) => {
   const locale = useDesktopStore((s) => s.locale);
   const storePermissionMode = useDesktopStore((s) => s.permissionMode);
   const permissionMode = permissionModeProp ?? storePermissionMode;
@@ -354,6 +362,8 @@ export const ComposerPermissionButton: React.FC<{
     <button
       type="button"
       data-testid="composer-perm-btn"
+      aria-haspopup="menu"
+      aria-expanded={isOpen}
       onClick={onToggle}
       title={`${t("permissionMode")} (${shortcutHint})`}
       className={`inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-[12px] font-medium transition-colors ${

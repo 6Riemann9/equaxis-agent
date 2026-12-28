@@ -198,6 +198,8 @@ export const ComposerModelMenu: React.FC<{
   return (
     <div
       ref={menuRef}
+      role="dialog"
+      aria-label={t("ccs.composer.manageModels")}
       data-testid="composer-model-menu"
       className={`eq-modal-enter absolute right-0 z-50 flex w-[22rem] max-w-[calc(100vw-2rem)] flex-col overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 ${
         menuBounds.placeBelow ? "top-full mt-10" : "bottom-full mb-2"
@@ -488,7 +490,8 @@ export const ComposerModelMenu: React.FC<{
 export const ComposerModelButton: React.FC<{
   onToggle: () => void;
   sessionId?: string;
-}> = ({ onToggle, sessionId }) => {
+  isOpen?: boolean;
+}> = ({ onToggle, sessionId, isOpen = false }) => {
   const locale = useDesktopStore((s) => s.locale);
   const models = useDesktopStore((s) => s.models);
   const activeModel = useDesktopStore((s) =>
@@ -521,6 +524,8 @@ export const ComposerModelButton: React.FC<{
     <button
       type="button"
       data-testid="composer-model-btn"
+      aria-haspopup="dialog"
+      aria-expanded={isOpen}
       title={activeModel ? activeModel.provider + "/" + activeModel.id : modelShortName}
       onClick={onToggle}
       className="inline-flex h-6 max-w-[260px] items-center gap-1.5 rounded-md px-1.5 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"

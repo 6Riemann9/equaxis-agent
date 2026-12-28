@@ -586,3 +586,17 @@ export function applyComposerClipboardPaste(params: {
   }
   return true;
 }
+
+/** 弹层按 Escape 收起后将焦点归还给有效触发按钮（若缺失则回退至输入框） */
+export function restoreFocusAfterMenuEscape(
+  trigger: HTMLElement | null,
+  container: HTMLElement | null,
+  textarea: HTMLTextAreaElement | null,
+  focusTextarea: () => void
+): void {
+  if (trigger && trigger.isConnected && container?.contains(trigger) && trigger !== textarea) {
+    trigger.focus({ preventScroll: true });
+    return;
+  }
+  focusTextarea();
+}

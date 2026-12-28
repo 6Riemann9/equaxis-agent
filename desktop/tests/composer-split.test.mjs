@@ -536,3 +536,53 @@ test("Bug 9: ComposerBox 次级分屏窗格透传 sessionId 与 permissionMode�
   assert.match(composerSrc, /<ComposerModelButton sessionId=\{targetDraftSessionArg\}/);
   assert.match(composerSrc, /<ComposerPermissionButton permissionMode=\{activePermissionMode\}/);
 });
+
+test("UI-03: ComposerPermissionMenu / ComposerPermissionButton 具备完整键盘导航、role=menu 与 Esc 焦点归还契约", async () => {
+  const mockedPermMod = await loadPermissionMenuWithMockStore();
+  globalThis.__EQUAXIS_PERM_TEST_STATE__ = {
+    locale: "zh",
+    bootstrap: { sandboxed: false },
+    permissionMode: "plan",
+    settings: { shortcuts: { cyclePermissionMode: "Shift+Tab" } },
+    setPermissionMode: async () => {}
+  };
+  try {
+    const closedBtnHtml = renderToStaticMarkup(
+      React.createElement(mockedPermMod.ComposerPermissionButton, {
+        permissionMode: "plan",
+        isOpen: false,
+        onToggle: () => {}
+      })
+    );
+    assert.ok(closedBtnHtml.includes('aria-haspopup="menu"'), "权限按钮必须声明 aria-haspopup=menu");
+    assert.ok(closedBtnHtml.includes('aria-expanded="false"'), "关闭态必须声明 aria-expanded=false");
+
+    const openBtnHtml = renderToStaticMarkup(
+      React.createElement(mockedPermMod.ComposerPermissionButton, {
+        permissionMode: "plan",
+        isOpen: true,
+        onToggle: () => {}
+      })
+    );
+    assert.ok(openBtnHtml.includes('aria-expanded="true"'), "展开态必须声明 aria-expanded=true");
+
+    const menuHtml = renderToStaticMarkup(
+      React.createElement(mockedPermMod.ComposerPermissionMenu, {
+        open: true,
+        permissionMode: "plan",
+        onClose: () => {}
+      })
+    );
+    assert.ok(menuHtml.includes('role="menu"'), "权限弹层必须声明 role=menu");
+    assert.ok(menuHtml.includes('role="menuitemradio"'), "权限选项必须声明 role=menuitemradio");
+    assert.ok(menuHtml.includes('aria-checked="true"'), "当前选中权限必须声明 aria-checked=true");
+  } finally {
+    delete globalThis.__EQUAXIS_PERM_TEST_STATE__;
+  }
+
+  const permMenuSrc = fs.readFileSync(path.join(composerDir, "ComposerPermissionMenu.tsx"), "utf8");
+  assert.match(permMenuSrc, /useMenuNavigation\s*\(\s*menuRef\s*,\s*open\s*,/, "ComposerPermissionMenu 必须接入 useMenuNavigation 管理焦点/方向键/Esc 归还");
+  const composerSrc = fs.readFileSync(composerBoxPath, "utf8");
+  assert.match(composerSrc, /<ComposerPermissionButton permissionMode=\{activePermissionMode\} isOpen=\{openMenu === "perm"\}/);
+  assert.match(composerSrc, /<ComposerModelButton sessionId=\{targetDraftSessionArg\} isOpen=\{openMenu === "model"\}/);
+});
