@@ -59,6 +59,7 @@ export function createBackendSpawnWrapper({
   backend,
   workspace,
   projectRoot,
+  readOnlyPaths = [],
   homeDir,
   image,
   ssh,
@@ -69,12 +70,13 @@ export function createBackendSpawnWrapper({
   spawnImpl = spawn
 }) {
   const tier = BACKEND_TO_TIER[backend] ?? "host";
+  const mergedReadOnlyPaths = [...new Set([projectRoot, ...(Array.isArray(readOnlyPaths) ? readOnlyPaths : [])].filter(Boolean))];
   const spec = createSandboxSpec({
     cwd: workspace,
     projectRoot,
     tier,
     writablePaths: [workspace],
-    readOnlyPaths: [projectRoot],
+    readOnlyPaths: mergedReadOnlyPaths,
     protectedPaths: Array.isArray(protectedPaths) ? protectedPaths : [],
     network: network ?? "allowlist",
     allowedHosts: Array.isArray(allowedHosts) ? allowedHosts : [],

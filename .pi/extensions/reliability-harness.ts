@@ -33,19 +33,14 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   let activeModel = { provider: "unknown", id: "unknown" }, blockedCallsAtTurnStart = 0, agentRunActive = false, agentRunEnded = false, toolCallsThisStep = 0, lastFailedTurnEntryId: string | undefined, compactionFailedSinceLastTurn = false, lastUserPrompt = "", turnHasTodoPlan = false, cachedRetiredSkillNames = new Set<string>();
   const runCtl = createHarnessRunController({ services, getState: () => state }), traceRouter = createTurnTraceRouter();
   const { trace, attachSignalWatcher, detachSignalWatcher, resetRun, recordAbortOnce } = runCtl;
-  const resetRunLimits = () => {
-    state.toolCallsThisTurn = 0; state.highRiskCallsThisTurn = 0;
-    state.batchApprovedTurn = false; (state as Record<string, any>).denyRephraseCountThisTurn = 0;
-  };
+  const resetRunLimits = () => { state.toolCallsThisTurn = 0; state.highRiskCallsThisTurn = 0; state.batchApprovedTurn = false; (state as Record<string, any>).denyRephraseCountThisTurn = 0; };
 
   pi.registerFlag("equaxis-mode", { description: "Equaxis governance mode: enforce, audit, or off", type: "string" });
 
   const updateStatus = (ctx: ExtensionContext) => services.status.set(ctx, STATUS_KEY, `Equaxis ${state.mode}${permMode.get() ? ` (${permMode.get()})` : ""} · ${state.phase}${state.lastRisk === RISK.LOW ? "" : ` · ${state.lastRisk}`} · blocked ${state.blockedCalls}`);
   const statePersist = createStatePersistController({ append: (snap) => pi.appendEntry(STATE_ENTRY, snap) }); statePersist.reset(state);
   const saveState = () => statePersist.maybeSave(state, { force: true });
-  const recordBlockedL1 = (ctx: ExtensionContext, event: { toolCallId: string; toolName: string }, classification: { risk: string; reason: string }, blockReason: string) => {
-    if (!recordL1GateDecision({ projectRoot: services.paths.workspace, traceDir: config.traceDir, toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, reason: `blocked: ${blockReason.slice(0, 200)}`, config, sessionId: ctx?.sessionManager?.getSessionId?.(), decision: "block" })) trace(ctx, "l1_audit_write_failed", { kind: "policy", level: "warn", toolName: event.toolName, toolCallId: event.toolCallId });
-  };
+  const recordBlockedL1 = (ctx: ExtensionContext, event: { toolCallId: string; toolName: string }, classification: { risk: string; reason: string }, blockReason: string) => { if (!recordL1GateDecision({ projectRoot: services.paths.workspace, traceDir: config.traceDir, toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, reason: `blocked: ${blockReason.slice(0, 200)}`, config, sessionId: ctx?.sessionManager?.getSessionId?.(), decision: "block" })) trace(ctx, "l1_audit_write_failed", { kind: "policy", level: "warn", toolName: event.toolName, toolCallId: event.toolCallId }); };
   const blockToolCall = (ctx: ExtensionContext, event: { toolCallId: string; toolName: string }, classification: { risk: string; reason: string }, risk: string, reason: string, extra: Record<string, unknown> = {}) => {
     state.lastRisk = risk; state.blockedCalls += 1; runCtl.markBlock();
     trace(ctx, "tool_blocked", { kind: "policy", level: "warn", status: "blocked", target: event.toolName, toolCallId: event.toolCallId, toolName: event.toolName, risk: state.lastRisk, reason, ...extra });
@@ -122,14 +117,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const promptOpts = (event as { systemPromptOptions?: Record<string, any> }).systemPromptOptions;
     const isOff = !activePerm && state.mode === "off";
     const planMessage = isOff ? null : mergeBudgetMessage(buildPlanModeMessage(activePerm, promptText), evaluateBudgetWatermark({ state, config: gov.effectiveCfg, ctx, effectiveMode: gov.effectiveMode, isZen: gov.isZen }));
-    if (promptOpts && typeof promptOpts === "object") {
-      applyPromptOptions(promptOpts, rawSystemPrompt, !isOff);
-      return planMessage ? { message: planMessage } : undefined;
-    }
-    if (isOff) {
-      const branded = stripPiBranding(rawSystemPrompt);
-      return branded !== rawSystemPrompt ? { systemPrompt: branded } : undefined;
-    }
+    if (promptOpts && typeof promptOpts === "object") { applyPromptOptions(promptOpts, rawSystemPrompt, !isOff); return planMessage ? { message: planMessage } : undefined; }
+    if (isOff) { const branded = stripPiBranding(rawSystemPrompt); return branded !== rawSystemPrompt ? { systemPrompt: branded } : undefined; }
     return { systemPrompt: buildEquaxisSystemPrompt(rawSystemPrompt, { includeControls: true, cwd: services.paths.workspace, maxContextTokens: services.config.skills?.maxContextTokens, excludeSkillNames: cachedRetiredSkillNames }), ...(planMessage ? { message: planMessage } : {}) };
   });
 
@@ -187,10 +176,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
           : { ...classification, risk: desktopEval.risk ?? classification.risk, approval: false };
       }
       const conn = evaluateConnectorPolicy(event.toolName);
-      if (!isZen && conn.matched && conn.policy === "block") return blockToolCall(ctx, event, classification, RISK.BLOCKED, `Connector "${conn.connector}" policy blocked tool`, { connector: conn.connector, connectorPolicy: "block" });
-      if (!isZen && conn.matched && conn.policy === "ask" && classification.risk !== RISK.BLOCKED) {
-        classification = { ...classification, approval: true, reason: `Connector "${conn.connector}" policy requires approval${classification.reason ? `: ${classification.reason}` : ""}` };
-      }
+      if (conn.matched && !isZen && conn.policy === "block") return blockToolCall(ctx, event, classification, RISK.BLOCKED, `Connector "${conn.connector}" policy blocked tool`, { connector: conn.connector, connectorPolicy: "block" });
+      if (conn.matched && !isZen && conn.policy === "ask" && classification.risk !== RISK.BLOCKED) classification = { ...classification, approval: true, reason: `Connector "${conn.connector}" policy requires approval${classification.reason ? `: ${classification.reason}` : ""}` };
 
       try {
         const staleCheck = validateStaleEditAfterPolicy(loopGuard, { toolName: event.toolName, input: event.input, cwd: ctx.cwd, config: effectiveConfig, classification, desktopMode, maxRepairAttemptsPerError: effectiveConfig.limits.maxRepairAttemptsPerError });

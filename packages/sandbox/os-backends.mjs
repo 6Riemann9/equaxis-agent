@@ -566,6 +566,23 @@ export function buildToolSubprocessEnv(baseEnv = process.env, envPolicy = {}, is
   );
 }
 
+function appendNonSystemBinaryMounts(bwrapArgs, binPath) {
+  if (!binPath || !binPath.startsWith("/") || /^\/(?:usr|bin|sbin|lib|lib64)(?:\/|$)/.test(binPath)) {
+    return;
+  }
+  bwrapArgs.push("--ro-bind-try", binPath, binPath);
+  if (process.platform === "linux") {
+    try {
+      const realBin = fs.realpathSync(binPath);
+      if (realBin !== binPath && !/^\/(?:usr|bin|sbin|lib|lib64)(?:\/|$)/.test(realBin)) {
+        bwrapArgs.push("--ro-bind-try", realBin, realBin);
+      }
+    } catch {
+      // catch-ok: 解析二进制真实路径失败时保留原路径挂载
+    }
+  }
+}
+
 /**
  * 构建 Linux Bubblewrap (bwrap) 启动参数（严格按 SandboxSpec 编译读写、保护路径与代理约束）。
  */
@@ -612,27 +629,12 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
   if (spec.network === "none" || useKernelProxyBridge) {
     bwrapArgs.push("--unshare-net");
   }
-  if (
-    useKernelProxyBridge &&
-    bridgeNodeBin &&
-    bridgeNodeBin.startsWith("/") &&
-    !/^\/(?:usr|bin|sbin|lib|lib64)(?:\/|$)/.test(bridgeNodeBin)
-  ) {
-    // 若宿主机 Node 位于 /opt/hostedtoolcache 或 ~/.nvm 等非 /usr 目录，显式只读挂载供内联转发桥执行
-    bwrapArgs.push("--ro-bind-try", bridgeNodeBin, bridgeNodeBin);
-    if (process.platform === "linux") {
-      try {
-        const realNodeBin = fs.realpathSync(bridgeNodeBin);
-        if (
-          realNodeBin !== bridgeNodeBin &&
-          !/^\/(?:usr|bin|sbin|lib|lib64)(?:\/|$)/.test(realNodeBin)
-        ) {
-          bwrapArgs.push("--ro-bind-try", realNodeBin, realNodeBin);
-        }
-      } catch {
-        // catch-ok: 解析 Node 二进制真实路径失败时保留原路径挂载
-      }
-    }
+  // 若宿主机 Node / 可执行命令位于 /opt/hostedtoolcache 或 ~/.nvm 等非 /usr 目录，显式只读挂载
+  if (useKernelProxyBridge && bridgeNodeBin) {
+    appendNonSystemBinaryMounts(bwrapArgs, bridgeNodeBin);
+  }
+  if (typeof command === "string" && command.startsWith("/")) {
+    appendNonSystemBinaryMounts(bwrapArgs, command);
   }
 
   const projectRootPosix = resolvePosix(spec.projectRoot || spec.cwd);

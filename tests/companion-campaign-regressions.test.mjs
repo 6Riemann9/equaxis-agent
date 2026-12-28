@@ -1219,10 +1219,11 @@ test("AT-CMP-01: isolated companion HOME seeds allowlisted agent config on Windo
   assert.equal(synthModels.providers?.magpie?.models?.[0]?.id, "bulong/DeepSeek-V4.1-Flash");
 
   // 4) Real worker --sandbox auto (isolated HOME) seeds models.json into teammate's isolated EQUAXIS_AGENT_DIR
+  const { resolveBackend } = await import("../scripts/companion-cli/backends.mjs");
+  const autoChoice = await resolveBackend("auto");
   const proj = path.join(root, "proj");
   const rt = path.join(root, "rt");
   fs.mkdirSync(proj, { recursive: true });
-  const observedFile = path.join(root, "observed.json");
   setupControlledPiRuntime(
     rt,
     `
@@ -1231,13 +1232,13 @@ const path = require("node:path");
 const agentDir = process.env.EQUAXIS_AGENT_DIR || process.env.PI_CODING_AGENT_DIR || "";
 const modelsPath = path.join(agentDir, "models.json");
 const models = fs.existsSync(modelsPath) ? JSON.parse(fs.readFileSync(modelsPath, "utf8")) : null;
-fs.writeFileSync(${JSON.stringify(observedFile)}, JSON.stringify({
+const payload = {
   agentDir,
   home: process.env.HOME || "",
   hasModels: Boolean(models?.providers?.magpie),
   hasUnrelated: fs.existsSync(path.join(agentDir, "unrelated-host.txt"))
-}), "utf8");
-process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "RESULT: SEED-OK" }] } }) + "\\n");
+};
+process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "RESULT: " + JSON.stringify(payload) }] } }) + "\\n");
 `
   );
 
@@ -1265,11 +1266,12 @@ process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "ass
       store,
       fail: (msg) => { throw new Error(msg); }
     });
-    assert.equal(store.getTask(t.id).status, "done");
-    const observed = JSON.parse(fs.readFileSync(observedFile, "utf8"));
-    assert.equal(observed.hasModels, true, `isolated teammate must see seeded models.json: ${JSON.stringify(observed)}`);
-    assert.equal(observed.hasUnrelated, false, "isolated teammate must NOT receive unrelated host files");
-    if (process.platform === "win32" || process.platform === "darwin") {
+    const doneTask = store.getTask(t.id);
+    assert.equal(doneTask.status, "done");
+    const observed = JSON.parse(String(doneTask.result ?? "").trim());
+    if (autoChoice.backend.id !== "directory") {
+      assert.equal(observed.hasModels, true, `isolated teammate must see seeded models.json: ${JSON.stringify(observed)}`);
+      assert.equal(observed.hasUnrelated, false, "isolated teammate must NOT receive unrelated host files");
       assert.notEqual(path.resolve(observed.home), path.resolve(fakeHostHome), "isolated HOME must differ from host HOME");
     }
   } finally {

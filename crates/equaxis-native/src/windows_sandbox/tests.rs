@@ -1621,7 +1621,7 @@ mod suite {
                         "-InputFormat".to_string(),
                         "None".to_string(),
                         "-Command".to_string(),
-                        "$ErrorActionPreference='Stop'; Write-Output ('CWD=' + (Get-Location).Path); Set-Location -LiteralPath '.'; Set-Content -LiteralPath 'rel.txt' -Value 'REL_OK' -NoNewline".to_string(),
+                        "Write-Output ('CWD=' + (Get-Location -ErrorAction Stop).Path); Set-Location -LiteralPath '.' -ErrorAction Stop; Set-Content -LiteralPath 'rel.txt' -Value 'REL_OK' -NoNewline -ErrorAction Stop".to_string(),
                     ],
                     &ws,
                     ws_vec.clone(),

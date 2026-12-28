@@ -228,8 +228,27 @@ export function seedIsolatedCompanionHome({
   const targetAgentDir = path.join(targetEquaxisDir, "agent");
   fs.mkdirSync(path.join(targetAgentDir, "sessions"), { recursive: true, mode: 0o700 });
 
-  // Linux bwrap 通过只读 bind-mount 直接映射宿主机配置文件，无需落盘复制到隔离 HOME
+  // Linux bwrap 通过只读 bind-mount 直接映射宿主机配置文件；仅在宿主机无 models.json 且存在 magpie.json 时补合成副本
   if (backendId === "bwrap" && platform === "linux") {
+    const srcModels = resolveReadableAgentFilePath("models.json", { env, platform });
+    const hasHostModels = Boolean(fs.lstatSync(srcModels, { throwIfNoEntry: false })?.isFile());
+    const srcMagpie = resolveSourceMagpieConfigPath(env, platform);
+    const dstMagpie = path.join(targetEquaxisDir, "magpie.json");
+    const magpieStat = !hasHostModels && srcMagpie && !sameFsPath(srcMagpie, dstMagpie, platform)
+      ? fs.lstatSync(srcMagpie, { throwIfNoEntry: false })
+      : null;
+    if (magpieStat && !magpieStat.isSymbolicLink() && magpieStat.isFile()) {
+      const magpieRaw = fs.readFileSync(srcMagpie, "utf8");
+      const parsedMagpie = parseMagpieProviderForModelsJson(magpieRaw);
+      if (parsedMagpie) {
+        writePrivateFileAtomic(dstMagpie, magpieRaw);
+        writePrivateFileAtomic(
+          path.join(targetAgentDir, "models.json"),
+          `${JSON.stringify({ providers: { [parsedMagpie.providerId]: parsedMagpie.entry } }, null, 2)}\n`
+        );
+        return { seeded: ["magpie.json"], removed: [], synthesizedMagpie: true };
+      }
+    }
     return { seeded: [], removed: [], synthesizedMagpie: false };
   }
 
@@ -439,6 +458,7 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
               backend: backendId,
               workspace: workspacePath,
               projectRoot,
+              readOnlyPaths: runtimeRoot ? [runtimeRoot] : [],
               homeDir: homePath,
               image: String(flags.image ?? sandboxCfg.container?.image ?? "docker.io/library/node:22-slim"),
               ssh: sshConfig,
