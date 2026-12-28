@@ -391,6 +391,11 @@ test("checkReleaseReadiness: 真实当前仓库全量实测（版本对齐、跨
   assert.equal(defaultReport.distributionHygiene.ok, true);
   assert.equal(defaultReport.distributionHygiene.hasFilesAllowlist, true);
   assert.deepEqual(defaultReport.distributionHygiene.leakedFromPackageFiles, []);
+  assert.deepEqual(defaultReport.distributionHygiene.missingInNpmIgnore, []);
+  assert.equal(
+    defaultReport.warnings.filter((w) => w.code === "NPMIGNORE_DEFENSE_IN_DEPTH").length,
+    0
+  );
   assert.equal(defaultReport.distributionHygiene.publicChannels.npmPublishedVersion, "0.3.6");
   assert.equal(defaultReport.distributionHygiene.publicChannels.githubReleaseTag, "v1.0.0-rc.1");
   assert.equal(defaultReport.distributionHygiene.publicChannels.hasPublicChannelLag, true);

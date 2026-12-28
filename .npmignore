@@ -35,6 +35,14 @@ vendor/agent-memory/.pytest_cache/**
 **/*.log
 *.tgz
 
+# Local experimental / scratch directories (defense-in-depth with package.json#files)
+snake
+snake/
+snake/**
+scratch
+scratch/
+scratch/**
+
 # Historical / non-runtime study docs
 docs/history/
 docs/history/**
