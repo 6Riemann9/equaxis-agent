@@ -283,3 +283,124 @@ test("createLspSessionPool: bounded shutdown on wedged server, in-flight dispose
   }
 });
 
+test("AT-MEM-04: pushDocumentUpdateAndCollectDiagnostics avoids false-clean on unversioned 2-pulse race and ignores stale versioned pulses", async (t) => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { createLspSessionPool } = await import("../src/lsp-session-pool.mjs");
+
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-lsp-mem04-"));
+  const filePath = path.join(ws, "service.ts");
+  fs.writeFileSync(filePath, "export const n: number = 1;\n", "utf8");
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  const uri = pathToFileURL(filePath).href;
+
+  // Case 1: Unversioned 2-pulse race (like typescript-language-server):
+  // didOpen(v1) triggers empty [] pulse at t+15ms right after didChange(v2), followed by [TS2322] at t+105ms.
+  let advertisedVersionSupport = false;
+  const memUnver = createMemoryLspTransport();
+  memUnver.server.onMessage((msg) => {
+    if (msg.method === "initialize") {
+      advertisedVersionSupport = Boolean(msg.params?.capabilities?.textDocument?.publishDiagnostics?.versionSupport);
+      memUnver.server.send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } });
+    } else if (msg.method === "textDocument/definition") {
+      memUnver.server.send({ jsonrpc: "2.0", id: msg.id, result: [] });
+    } else if (msg.method === "textDocument/didChange") {
+      const text = msg.params?.contentChanges?.[0]?.text ?? "";
+      setTimeout(() => {
+        memUnver.server.send({
+          jsonrpc: "2.0",
+          method: "textDocument/publishDiagnostics",
+          params: { uri, diagnostics: [] }
+        });
+      }, 15);
+      if (text.includes("not_a_number")) {
+        setTimeout(() => {
+          memUnver.server.send({
+            jsonrpc: "2.0",
+            method: "textDocument/publishDiagnostics",
+            params: {
+              uri,
+              diagnostics: [{ severity: 1, code: 2322, message: "Type 'string' is not assignable to type 'number'." }]
+            }
+          });
+        }, 105);
+      }
+    } else if (msg.method === "shutdown") {
+      memUnver.server.send({ jsonrpc: "2.0", id: msg.id, result: null });
+    }
+  });
+  const poolUnver = createLspSessionPool({ transportFactory: async () => memUnver.client, requestTimeoutMs: 2000 });
+  t.after(() => poolUnver.disposeAll());
+
+  await poolUnver.definition({ workspaceRoot: ws, filePath, line: 0, character: 13 });
+  assert.equal(advertisedVersionSupport, true, "initialize must advertise publishDiagnostics.versionSupport=true");
+
+  const brokenText = 'export const n: number = "not_a_number";\n';
+  fs.writeFileSync(filePath, brokenText, "utf8");
+  const brokenRes = await poolUnver.pushDocumentUpdateAndCollectDiagnostics({
+    workspaceRoot: ws,
+    filePath,
+    text: brokenText,
+    waitMs: 1200
+  });
+  assert.equal(brokenRes.timedOut, false);
+  assert.equal(brokenRes.diagnostics.length, 1, "must catch delayed semantic TS2322 instead of returning early empty []");
+  assert.equal(brokenRes.diagnostics[0].code, 2322);
+
+  // Clean edit with only empty [] pulse settles cleanly with timedOut=false
+  const cleanText = "export const n: number = 42;\n";
+  fs.writeFileSync(filePath, cleanText, "utf8");
+  const cleanRes = await poolUnver.pushDocumentUpdateAndCollectDiagnostics({
+    workspaceRoot: ws,
+    filePath,
+    text: cleanText,
+    waitMs: 1200
+  });
+  assert.equal(cleanRes.timedOut, false);
+  assert.equal(cleanRes.diagnostics.length, 0);
+
+  // Case 2: Versioned server emits stale v1 [] first, then v2 [TS2322] — stale v1 must be ignored immediately
+  const memVer = createMemoryLspTransport();
+  memVer.server.onMessage((msg) => {
+    if (msg.method === "initialize") {
+      memVer.server.send({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } });
+    } else if (msg.method === "textDocument/didChange") {
+      const ver = msg.params?.textDocument?.version ?? 2;
+      setTimeout(() => {
+        memVer.server.send({
+          jsonrpc: "2.0",
+          method: "textDocument/publishDiagnostics",
+          params: { uri, version: ver - 1, diagnostics: [] }
+        });
+      }, 10);
+      setTimeout(() => {
+        memVer.server.send({
+          jsonrpc: "2.0",
+          method: "textDocument/publishDiagnostics",
+          params: {
+            uri,
+            version: ver,
+            diagnostics: [{ severity: 1, code: 2322, message: "versioned TS2322" }]
+          }
+        });
+      }, 60);
+    } else if (msg.method === "shutdown") {
+      memVer.server.send({ jsonrpc: "2.0", id: msg.id, result: null });
+    }
+  });
+  const poolVer = createLspSessionPool({ transportFactory: async () => memVer.client, requestTimeoutMs: 2000 });
+  t.after(() => poolVer.disposeAll());
+  await poolVer.didOpen({ workspaceRoot: ws, filePath, text: cleanText });
+  const verRes = await poolVer.pushDocumentUpdateAndCollectDiagnostics({
+    workspaceRoot: ws,
+    filePath,
+    text: brokenText,
+    waitMs: 1200
+  });
+  assert.equal(verRes.timedOut, false);
+  assert.equal(verRes.diagnostics.length, 1);
+  assert.equal(verRes.diagnostics[0].message, "versioned TS2322");
+});
+
