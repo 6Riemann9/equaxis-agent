@@ -105,13 +105,50 @@ function unittestPassed(output) {
   return Boolean(status && Number(run[1]) > Number(status[1] ?? 0) + Number(status[2] ?? status[3] ?? 0));
 }
 
+function stripTrailingExitWrapper(text, isPowerShell) {
+  let exitSemi = text.lastIndexOf(";");
+  if (exitSemi < 0) return text;
+  const tail = text.slice(exitSemi + 1).trimStart();
+  const exitMatch = isPowerShell
+    ? /^exit\s+\$(\w+)\s*$/i.exec(tail)
+    : /^exit ["']?\$(\w+)["']?$/.exec(tail);
+  if (!exitMatch) return text;
+  const varName = isPowerShell ? exitMatch[1].toLowerCase() : exitMatch[1];
+  let cursor = exitSemi;
+  while (cursor > 0) {
+    const prevSemi = text.lastIndexOf(";", cursor - 1);
+    if (prevSemi < 0) return text;
+    const body = text.slice(prevSemi + 1, cursor).trimStart();
+    if (isPowerShell) {
+      const assignMatch = /^\$(\w+)\s*=\s*\$(?:\?|LASTEXITCODE)\s*$/i.exec(body);
+      if (assignMatch && assignMatch[1].toLowerCase() === varName) {
+        return text.slice(0, prevSemi);
+      }
+      if (!body.includes("\n") && /^(?:Remove-Item|rm|del|Write-Output|echo)\b/i.test(body)) {
+        cursor = prevSemi;
+        continue;
+      }
+      return text;
+    }
+    const assignMatch = /^(\w+)=\$\?$/.exec(body);
+    if (assignMatch && assignMatch[1] === varName) {
+      return text.slice(0, prevSemi);
+    }
+    if (!body.includes("\n") && /^(?:echo|rm)\s/.test(body)) {
+      cursor = prevSemi;
+      continue;
+    }
+    return text;
+  }
+  return text;
+}
+
 function runnerOf(key) {
-  return key.replace(/^cd [^;&|\r\n]+&&\s*/, "")
+  const base = key.replace(/^cd [^;&|\r\n]+&&\s*/, "")
     .replace(/^(?:(?:env|\w+=[^\s;&|]+|npx|bunx|uv run|poetry run|pnpm exec|yarn exec)\s+)+/, "")
     .replace(/^&\s+/, "")
-    .replace(/^python[\d.]*\s+(?=(?:\.\/)?(?:bin\/test|[\w./-]*runtests\.py)\b)/, "")
-    .replace(/;\s*(\w+)=\$\?;\s*(?:(?:echo|rm)\s+[^\n;]*;\s*)*exit ["']?\$\1["']?$/, "")
-    .replace(/;\s*\$(\w+)\s*=\s*\$(?:\?|LASTEXITCODE)\s*;(?:\s*(?:Remove-Item|rm|del|Write-Output|echo)\b[^\n;]*;)*\s*exit\s+\$\1\s*$/i, "");
+    .replace(/^python[\d.]*\s+(?=(?:\.\/)?(?:bin\/test|[\w./-]*runtests\.py)\b)/, "");
+  return stripTrailingExitWrapper(stripTrailingExitWrapper(base, false), true);
 }
 
 // Compound commands share one exit status. Without per-command results we

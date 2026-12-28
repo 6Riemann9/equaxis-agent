@@ -369,3 +369,42 @@ test("Windows Node 24 invalid dir arg clears after passing node --test, and mkdt
   assert.equal(collectedTmp.records.find((r) => r.id === "td1").changed, false);
   assert.equal(reviewAtSettle(boundary([user, ...fileEdit, ...validPass, ...tmpdirVerify])), undefined);
 });
+
+test("runnerOf strips POSIX and PowerShell trailing exit wrappers linearly without ReDoS", () => {
+  const posixWrapped = collect([
+    user,
+    ...edit,
+    ...shell("px1", 'node --test tests; rc=$?; rm -f tmp; echo ok; exit "$rc"', "# pass 2\n# fail 0")
+  ]);
+  const pxTest = posixWrapped.records.find((r) => r.id === "px1").test;
+  assert.equal(pxTest?.summary, true);
+  assert.equal(pxTest?.incomplete, false);
+  assert.equal(pxTest?.failed, false);
+
+  const psWrapped = collect([
+    user,
+    ...edit,
+    ...shell("ps1", "node --test tests; $rc = $LASTEXITCODE; Remove-Item tmp; exit $rc", "# pass 2\n# fail 0")
+  ]);
+  const psTest = psWrapped.records.find((r) => r.id === "ps1").test;
+  assert.equal(psTest?.summary, true);
+  assert.equal(psTest?.incomplete, false);
+  assert.equal(psTest?.failed, false);
+
+  // 变量名不匹配时不剥离尾部 exit 包装，仍按含 shell 复合符标记 incomplete=true
+  const mismatched = collect([
+    user,
+    ...edit,
+    ...shell("mm1", 'node --test tests; rc=$?; exit "$other"', "# pass 2\n# fail 0")
+  ]);
+  const mmTest = mismatched.records.find((r) => r.id === "mm1").test;
+  assert.equal(mmTest?.incomplete, true);
+  assert.equal(mmTest?.failed, true);
+
+  // CodeQL ReDoS 负载必须在极短时间内线性完成
+  const redosPayload = ";0=$?;rm" + "\t\t;rm".repeat(60);
+  const startedAt = performance.now();
+  collect([user, ...shell("rd1", `node --test tests${redosPayload}`, "# pass 1\n# fail 0")]);
+  const elapsedMs = performance.now() - startedAt;
+  assert.ok(elapsedMs < 100, `ReDoS payload took too long: ${elapsedMs.toFixed(2)}ms`);
+});
