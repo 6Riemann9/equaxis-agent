@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { runEquaxisProductCli } from "../scripts/equaxis-product.mjs";
 import { assertPackFiles, formatProductizationExerciseReport, formatProductizationReport, packFilePaths, runProductizationCommand, runProductizationExercise } from "../src/productization.mjs";
 
 function workspace(t) {
@@ -276,4 +278,106 @@ test("package version 1.5.0 matches desktop and Rust native manifest without set
   assert.equal(rootPkg.scripts?.["equaxis:full"], "node scripts/equaxis.mjs --profile full");
   assert.equal(rootPkg.scripts?.["eval:bench"], "node scripts/eval-benchmark.mjs");
   assert.equal(fs.existsSync(path.join(repoRoot, "scripts", "setup-python.mjs")), false);
+});
+
+test("AT-CLI-08 回归：equaxis-product.mjs --help / -h 与未知参数在真实隔离 git clone 中零副作用且退出 0/1", (t) => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-product-help-git-"));
+  t.after(() => fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }));
+
+  const originBare = path.join(sandbox, "origin.git");
+  const seedDir = path.join(sandbox, "seed");
+  const cloneDir = path.join(sandbox, "clone");
+  const isoHome = path.join(sandbox, "home");
+  fs.mkdirSync(isoHome, { recursive: true });
+
+  const gitEnv = {
+    ...process.env,
+    HOME: isoHome,
+    USERPROFILE: isoHome,
+    EQUAXIS_HOME: isoHome,
+    EQUAXIS_E2E_HOME: isoHome,
+    GIT_AUTHOR_NAME: "Equaxis Test",
+    GIT_AUTHOR_EMAIL: "test@equaxis.local",
+    GIT_COMMITTER_NAME: "Equaxis Test",
+    GIT_COMMITTER_EMAIL: "test@equaxis.local"
+  };
+  const runGit = (args, cwd) => {
+    const res = spawnSync("git", args, { cwd, env: gitEnv, encoding: "utf8", windowsHide: true });
+    assert.equal(res.status, 0, `git ${args.join(" ")} failed: ${res.stderr}`);
+    return res.stdout.trim();
+  };
+
+  runGit(["init", "--bare", originBare], sandbox);
+  runGit(["clone", originBare, seedDir], sandbox);
+  fs.writeFileSync(path.join(seedDir, "package.json"), JSON.stringify({ name: "equaxis-agent", version: "1.0.0" }, null, 2), "utf8");
+  runGit(["add", "package.json"], seedDir);
+  runGit(["commit", "-m", "v1"], seedDir);
+  const v1Commit = runGit(["rev-parse", "HEAD"], seedDir);
+  runGit(["push", "origin", "HEAD"], seedDir);
+
+  // 先在 v1 克隆工作区，再把远端推进到 v2，确保若误执行 git pull 一定会改变 HEAD 与 package.json
+  runGit(["clone", originBare, cloneDir], sandbox);
+  fs.writeFileSync(path.join(seedDir, "package.json"), JSON.stringify({ name: "equaxis-agent", version: "2.0.0" }, null, 2), "utf8");
+  runGit(["add", "package.json"], seedDir);
+  runGit(["commit", "-m", "v2"], seedDir);
+  runGit(["push", "origin", "HEAD"], seedDir);
+
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const scriptPath = path.join(repoRoot, "scripts", "equaxis-product.mjs");
+
+  // 1) 所有子命令的 --help / -h 与顶层 --help / -h / help 均必须退出 0、打印用法到 stdout 且零副作用
+  for (const args of [
+    ["--help"],
+    ["-h"],
+    ["help"],
+    ["help", "update"],
+    ["update", "--help"],
+    ["update", "-h"],
+    ["install", "--help"],
+    ["release", "--help"],
+    ["exercise", "--help"]
+  ]) {
+    const out = [];
+    const err = [];
+    const code = runEquaxisProductCli(args, {
+      projectRoot: cloneDir,
+      cwd: cloneDir,
+      env: gitEnv,
+      stdout: (m) => out.push(m),
+      stderr: (m) => err.push(m)
+    });
+    assert.equal(code, 0, `args=${JSON.stringify(args)} should exit 0, stderr=${err.join("\n")}`);
+    assert.match(out.join("\n"), /Usage: node scripts\/equaxis-product\.mjs/);
+    assert.equal(err.length, 0);
+  }
+
+  // 2) 真实子进程执行 `node scripts/equaxis-product.mjs update --help` 与 `-h` 同样零副作用
+  for (const flag of ["--help", "-h"]) {
+    const sub = spawnSync(process.execPath, [scriptPath, "update", flag], {
+      cwd: cloneDir,
+      env: gitEnv,
+      encoding: "utf8",
+      windowsHide: true
+    });
+    assert.equal(sub.status, 0, sub.stderr);
+    assert.match(sub.stdout, /equaxis-product\.mjs update/);
+  }
+
+  // 3) 未知 flag（如拼错 --dryrun）必须 fail-closed 退出 1 且绝不触发破坏性 git pull
+  const badOut = [];
+  const badErr = [];
+  const badCode = runEquaxisProductCli(["update", "--dryrun"], {
+    projectRoot: cloneDir,
+    cwd: cloneDir,
+    env: gitEnv,
+    stdout: (m) => badOut.push(m),
+    stderr: (m) => badErr.push(m)
+  });
+  assert.equal(badCode, 1);
+  assert.match(badErr.join("\n"), /Unknown option\(s\): --dryrun/);
+
+  // 4) 验证隔离 git clone 的 HEAD、package.json 与工作树完好无损（未被拉进 v2）
+  assert.equal(runGit(["rev-parse", "HEAD"], cloneDir), v1Commit);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(cloneDir, "package.json"), "utf8")).version, "1.0.0");
+  assert.equal(runGit(["status", "--porcelain"], cloneDir), "");
 });
