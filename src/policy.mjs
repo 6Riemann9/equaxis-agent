@@ -64,26 +64,38 @@ export const UNREGISTERED_SHELL_TOOLS = new Set([
   "shell_exec", "bash_exec", "pwsh_exec", "powershell_exec", "win_shell"
 ]);
 
+function pushNormalizedHomeCandidate(list, raw) {
+  if (typeof raw !== "string" || !raw.trim()) return;
+  const trimmed = raw.trim();
+  const pushOne = (candidate) => {
+    const norm = normalizeMsysDrivePath(candidate.replace(/^\\\\\?\\/, "").replaceAll("\\", "/"))
+      .replace(/\/+$/, "")
+      .toLowerCase();
+    if (norm && !list.includes(norm)) list.push(norm);
+  };
+  pushOne(trimmed);
+  try {
+    const real = fs.realpathSync.native(trimmed);
+    if (real) pushOne(real);
+  } catch {
+    // catch-ok: 家目录别名或自定义 agentDir 尚未存在时保留词法归一化路径
+  }
+}
+
 function collectKnownHomeDirs() {
   const rawHomes = [os.homedir(), process.env.HOME, process.env.USERPROFILE];
   const homes = [];
   for (const raw of rawHomes) {
-    if (typeof raw !== "string" || !raw.trim()) continue;
-    const norm = normalizeMsysDrivePath(raw.trim().replace(/^\\\\\?\\/, "").replaceAll("\\", "/"))
-      .replace(/\/+$/, "")
-      .toLowerCase();
-    if (norm && !homes.includes(norm)) homes.push(norm);
+    pushNormalizedHomeCandidate(homes, raw);
   }
   const rawAgentDir =
     (typeof process.env.EQUAXIS_AGENT_DIR === "string" && process.env.EQUAXIS_AGENT_DIR.trim()) ||
     (typeof process.env.PI_CODING_AGENT_DIR === "string" ? process.env.PI_CODING_AGENT_DIR.trim() : "");
-  const agentDir = rawAgentDir
-    ? normalizeMsysDrivePath(rawAgentDir.replace(/^\\\\\?\\/, "").replaceAll("\\", "/"))
-        .replace(/\/+$/, "")
-        .toLowerCase()
-    : "";
+  const agentDirs = [];
+  pushNormalizedHomeCandidate(agentDirs, rawAgentDir);
   homes.sort((a, b) => b.length - a.length);
-  return { homes, agentDir };
+  agentDirs.sort((a, b) => b.length - a.length);
+  return { homes, agentDirs };
 }
 
 function canonicalizeSlashPath(slashPath) {
@@ -116,7 +128,8 @@ function stripShellPathObfuscation(raw) {
     .replace(/['"]+/g, "");
 }
 
-function normalizeSymbolicHome(rawSlash, homes, agentDir) {
+function normalizeSymbolicHome(rawSlash, homes, agentDirs) {
+  const agentList = Array.isArray(agentDirs) ? agentDirs : agentDirs ? [agentDirs] : [];
   let s = rawSlash.trim().replace(/^\\\\\?\\/, "").replaceAll("\\", "/").replace(/\/+/g, "/");
   s = s
     .replace(/^(?:\$\{env:(?:equaxis_agent_dir|pi_coding_agent_dir)\}|\$env:(?:equaxis_agent_dir|pi_coding_agent_dir)|\$\{(?:equaxis_agent_dir|pi_coding_agent_dir)\}|\$(?:equaxis_agent_dir|pi_coding_agent_dir)|%(?:equaxis_agent_dir|pi_coding_agent_dir)%)(?=$|\/)/i, "<home>/.equaxis/agent")
@@ -124,15 +137,17 @@ function normalizeSymbolicHome(rawSlash, homes, agentDir) {
   const hasWinDriveHome =
     process.platform === "win32" ||
     homes.some((h) => /^[a-z]:\//.test(h)) ||
-    /^[a-z]:\//.test(agentDir);
+    agentList.some((d) => /^[a-z]:\//.test(d));
   if (hasWinDriveHome) {
     s = normalizeMsysDrivePath(s, "win32");
   }
   const lower = s.toLowerCase();
   const candidates = lower.includes("..") ? [canonicalizeSlashPath(lower), lower] : [lower];
   for (const cand of candidates) {
-    if (agentDir && (cand === agentDir || cand.startsWith(`${agentDir}/`))) {
-      return `<home>/.equaxis/agent${cand.slice(agentDir.length)}`;
+    for (const agentDir of agentList) {
+      if (cand === agentDir || cand.startsWith(`${agentDir}/`)) {
+        return `<home>/.equaxis/agent${cand.slice(agentDir.length)}`;
+      }
     }
     for (const h of homes) {
       if (cand === h || cand.startsWith(`${h}/`)) {
@@ -219,7 +234,7 @@ function expandEnvRefsForCredentialCheck(text, envMap) {
 export function inspectHostCredentialPath(targetPath, cwd, envMap = null) {
   const candidates = splitCredentialPathCandidates(targetPath);
   if (candidates.length === 0) return null;
-  const { homes, agentDir } = collectKnownHomeDirs();
+  const { homes, agentDirs } = collectKnownHomeDirs();
 
   for (const candidate of candidates) {
     if (candidate.includes("\0")) return { pattern: "null-byte", target: candidate };
@@ -229,7 +244,7 @@ export function inspectHostCredentialPath(targetPath, cwd, envMap = null) {
       if (deobf && deobf !== expanded) variants.push(deobf);
 
       for (const variant of variants) {
-        const symNorm = normalizeSymbolicHome(variant, homes, agentDir);
+        const symNorm = normalizeSymbolicHome(variant, homes, agentDirs);
         const directHit = matchNormalizedCredentialCandidate(symNorm);
         if (directHit) return { pattern: directHit, target: candidate };
 
@@ -237,11 +252,11 @@ export function inspectHostCredentialPath(targetPath, cwd, envMap = null) {
         if (cwd && !hasSymbolicPrefix && !variant.includes("*") && !variant.includes("?")) {
           try {
             const abs = path.resolve(normalizeMsysDrivePath(cwd), normalizeMsysDrivePath(variant));
-            const absHit = matchNormalizedCredentialCandidate(normalizeSymbolicHome(abs, homes, agentDir));
+            const absHit = matchNormalizedCredentialCandidate(normalizeSymbolicHome(abs, homes, agentDirs));
             if (absHit) return { pattern: absHit, target: candidate };
             const real = resolveNearestExistingRealPath(abs, cwd);
             if (real) {
-              const realHit = matchNormalizedCredentialCandidate(normalizeSymbolicHome(real, homes, agentDir));
+              const realHit = matchNormalizedCredentialCandidate(normalizeSymbolicHome(real, homes, agentDirs));
               if (realHit) return { pattern: realHit, target: candidate };
             }
           } catch {

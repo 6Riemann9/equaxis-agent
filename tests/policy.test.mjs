@@ -915,4 +915,36 @@ test("Campaign security regression: grep/rg flag bypasses, sort --out=.env, and 
   }
 });
 
+test("Campaign security regression: aliased/8.3 home realpath still blocks dangling credential links", () => {
+  const ws = makeTempDir("equaxis-sec-homealias-ws-");
+  const realHome = makeTempDir("equaxis-sec-homealias-real-");
+  const aliasRoot = makeTempDir("equaxis-sec-homealias-link-");
+  const homeAlias = path.join(aliasRoot, "home-alias");
+  const prevUserProfile = process.env.USERPROFILE;
+  const prevHome = process.env.HOME;
+
+  try {
+    const linkType = process.platform === "win32" ? "junction" : "dir";
+    fs.mkdirSync(path.join(ws, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(realHome, ".equaxis", "agent"), { recursive: true });
+    fs.symlinkSync(realHome, homeAlias, linkType);
+    fs.symlinkSync(path.join(realHome, ".equaxis", "agent"), path.join(ws, "cred_dir"), linkType);
+
+    process.env.USERPROFILE = homeAlias;
+    process.env.HOME = homeAlias;
+
+    const cls = classifyToolCall("read", { path: "cred_dir/nonexistent-oauth.json" }, CONFIG, ws);
+    assert.equal(cls.risk, RISK.BLOCKED);
+    assert.equal(cls.ruleId, "policy.credential_path_blocked");
+  } finally {
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    fs.rmSync(aliasRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    fs.rmSync(realHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
 
