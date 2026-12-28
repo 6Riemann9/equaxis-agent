@@ -31,7 +31,8 @@ import {
   buildContainerInvocation,
   buildLinuxBwrapInvocation,
   buildMacosSeatbeltInvocation,
-  buildWindowsRestrictedInvocation
+  buildWindowsRestrictedInvocation,
+  createContainerPathMapper
 } from "#sandbox/os-backends";
 import { probeSandboxEnvironments } from "#sandbox/probe";
 import { buildSshInvocation } from "#sandbox/ssh-backend";
@@ -76,6 +77,44 @@ function formatBackendChoice(choice) {
   return b ? `${b.id} (${b.label}, ${b.detail})` : "none";
 }
 
+function normalizeRemotePosixCwd(rawCwd) {
+  const cleaned = String(rawCwd ?? "").trim().replaceAll("\\", "/");
+  if (!cleaned) return null;
+  const normalized = path.posix.normalize(cleaned);
+  return normalized === "/" ? "/" : normalized.replace(/\/+$/, "") || "/";
+}
+
+function resolveProbeTarget({
+  backend,
+  workspace,
+  projectRoot,
+  ssh,
+  platform = process.platform,
+  hostExecPath = process.execPath
+}) {
+  if (backend === "container") {
+    const mapper = createContainerPathMapper({ cwd: workspace, projectRoot }, { platform });
+    return {
+      command: "node",
+      expectedCwd: mapper.toContainerPath(workspace),
+      smokeOutside: mapper.toContainerPath(projectRoot)
+    };
+  }
+  if (backend === "ssh") {
+    const remoteCwd = normalizeRemotePosixCwd(ssh?.remoteCwd);
+    return {
+      command: "node",
+      expectedCwd: remoteCwd,
+      smokeOutside: remoteCwd ? path.posix.dirname(remoteCwd) : "/"
+    };
+  }
+  return {
+    command: hostExecPath,
+    expectedCwd: workspace,
+    smokeOutside: projectRoot
+  };
+}
+
 function createBackendSpawnWrapper({
   backend,
   workspace,
@@ -83,8 +122,17 @@ function createBackendSpawnWrapper({
   homeDir,
   image,
   ssh,
+  envPolicy,
+  platform = process.platform,
+  smokeOutside,
   spawnImpl = spawn
 }) {
+  const resolvedTarget = resolveProbeTarget({ backend, workspace, projectRoot, ssh, platform });
+  const targetOutside = smokeOutside ?? resolvedTarget.smokeOutside;
+  const effectiveEnvPolicy = envPolicy ?? {
+    scrub: true,
+    ...(targetOutside ? { extra: { SMOKE_OUTSIDE: targetOutside } } : {})
+  };
   const spec = createSandboxSpec({
     cwd: workspace,
     projectRoot,
@@ -95,22 +143,22 @@ function createBackendSpawnWrapper({
     containerImage: image,
     homeDir: homeDir ?? undefined,
     ssh: backend === "ssh" && ssh?.host ? ssh : undefined,
-    envPolicy: { scrub: false }
+    envPolicy: effectiveEnvPolicy
   });
   return function wrappedSpawn(command, args, opts = {}) {
     const baseEnv = opts.env ?? process.env;
     if (backend === "directory") return spawnImpl(command, args, opts);
     const inv =
       backend === "bwrap"
-        ? process.platform === "linux"
+        ? platform === "linux"
           ? buildLinuxBwrapInvocation(spec, command, args, { baseEnv })
-          : process.platform === "darwin"
+          : platform === "darwin"
             ? buildMacosSeatbeltInvocation(spec, command, args, { baseEnv })
             : buildWindowsRestrictedInvocation(spec, command, args, { baseEnv })
         : backend === "container"
-          ? buildContainerInvocation(spec, command, args, { baseEnv })
+          ? buildContainerInvocation(spec, command, args, { baseEnv, platform })
           : backend === "ssh"
-            ? buildSshInvocation(spec, command, args, { baseEnv })
+            ? buildSshInvocation(spec, command, args, { baseEnv, platform })
             : { command, args, env: baseEnv };
     return spawnImpl(inv.command, inv.args, { ...opts, env: inv.env });
   };
@@ -162,6 +210,14 @@ async function probe(backendId, { image, ssh }) {
   fs.mkdirSync(workspace, { recursive: true });
   fs.mkdirSync(path.join(homeDir, ".pi", "agent", "sessions"), { recursive: true });
 
+  const target = resolveProbeTarget({
+    backend: backendId,
+    workspace,
+    projectRoot,
+    ssh,
+    platform: process.platform
+  });
+
   // 当在 Windows 上检测 bwrap/os-sandbox 时直接走 executeInSandbox 真 Restricted Token 内核沙箱
   if (backendId === "bwrap" && process.platform === "win32") {
     const spec = createSandboxSpec({
@@ -172,18 +228,27 @@ async function probe(backendId, { image, ssh }) {
       readOnlyPaths: [projectRoot],
       network: "full",
       envPolicy: {
-        scrub: false,
-        extra: { SMOKE_OUTSIDE: projectRoot }
+        scrub: true,
+        extra: { SMOKE_OUTSIDE: target.smokeOutside }
       }
     });
     const res = await executeInSandbox(spec, {
-      command: process.execPath,
+      command: target.command,
       args: ["-e", PROBE],
-      baseEnv: { ...process.env, HOME: homeDir, SMOKE_OUTSIDE: projectRoot }
+      baseEnv: { ...process.env, HOME: homeDir, SMOKE_OUTSIDE: target.smokeOutside }
     });
     const line = res.stdout.split("\n").find((entry) => entry.startsWith("SMOKE "));
     const result = line ? JSON.parse(line.slice(6)) : null;
-    return { root, projectRoot, workspace, code: res.exitCode, stdout: res.stdout, stderr: res.stderr, result };
+    return {
+      root,
+      projectRoot,
+      workspace,
+      expectedCwd: target.expectedCwd,
+      code: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+      result
+    };
   }
 
   const wrapper = createBackendSpawnWrapper({
@@ -193,13 +258,15 @@ async function probe(backendId, { image, ssh }) {
     homeDir,
     image,
     ssh,
+    smokeOutside: target.smokeOutside,
     spawnImpl: spawn
   });
 
-  const run = wrapper(process.execPath, ["-e", PROBE], {
+  const run = wrapper(target.command, ["-e", PROBE], {
     cwd: workspace,
-    env: { ...process.env, HOME: homeDir, SMOKE_OUTSIDE: projectRoot },
-    stdio: ["ignore", "pipe", "pipe"]
+    env: { ...process.env, HOME: homeDir, SMOKE_OUTSIDE: target.smokeOutside },
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true
   });
 
   const collected = await new Promise((resolve) => {
@@ -213,7 +280,7 @@ async function probe(backendId, { image, ssh }) {
 
   const line = collected.stdout.split("\n").find((entry) => entry.startsWith("SMOKE "));
   const result = line ? JSON.parse(line.slice(6)) : null;
-  return { root, projectRoot, workspace, ...collected, result };
+  return { root, projectRoot, workspace, expectedCwd: target.expectedCwd, ...collected, result };
 }
 
 function report(backendId, outcome) {
@@ -223,10 +290,11 @@ function report(backendId, outcome) {
     if (stderr.trim()) console.log(`    stderr: ${stderr.trim().split("\n").slice(0, 3).join("\n    ")}`);
     return false;
   }
-  const cwdOk = result.cwd === outcome.workspace;
+  const expectedCwd = outcome.expectedCwd ?? outcome.workspace;
+  const cwdOk = result.cwd === expectedCwd;
   const insideOk = result.insideWrite === "ok";
   const outsideRefused = result.outsideWrite !== "allowed";
-  console.log(`  cwd=${cwdOk ? "workspace \u2713" : `UNEXPECTED (${result.cwd})`}`);
+  console.log(`  cwd=${cwdOk ? "workspace \u2713" : `UNEXPECTED (${result.cwd}, expected ${expectedCwd})`}`);
   console.log(`  write inside workspace: ${result.insideWrite}`);
   console.log(`  write into the read-only project root: ${result.outsideWrite}`);
   if (backendId === "directory") {
@@ -236,27 +304,48 @@ function report(backendId, outcome) {
   return cwdOk && insideOk && outsideRefused;
 }
 
-const { backends: requested, image, ssh } = parseArgs(process.argv.slice(2));
-const targets = requested ?? BACKEND_ORDER;
-
-const auto = await resolveBackend("auto", { ceiling: "bwrap" });
-console.log(`auto picks: ${formatBackendChoice(auto)}\n`);
-
-let failures = 0;
-for (const backendId of targets) {
-  const entry = await detectBackend(backendId);
-  console.log(`\n== ${backendId} (${entry.label}) ==`);
-  console.log(`   ${entry.available ? "\u2713 available" : "\u2717 unavailable"}: ${entry.detail}`);
-  if (!entry.available || (backendId === "ssh" && !ssh.host)) {
-    const reason = backendId === "ssh" && !ssh.host ? "pass --ssh-host <alias> to smoke test SSH" : entry.detail;
-    console.log(`   skipped — ${reason}`);
-    if (backendId === "directory" || (backendId === "bwrap" && requested?.includes("bwrap"))) failures += 1;
-    continue;
-  }
-  const outcome = await probe(backendId, { image, ssh });
-  if (!report(backendId, outcome)) failures += 1;
-  fs.rmSync(outcome.root, { recursive: true, force: true });
+function isExecutedDirectly() {
+  if (!process.argv[1]) return false;
+  const invoked = path.resolve(process.argv[1]);
+  const self = fileURLToPath(import.meta.url);
+  return process.platform === "win32"
+    ? invoked.toLowerCase() === self.toLowerCase()
+    : invoked === self;
 }
 
-console.log(`\n${failures === 0 ? "PASS" : `FAIL (${failures} backend(s))`} — package root: ${packageRoot}`);
-process.exit(failures === 0 ? 0 : 1);
+export {
+  createBackendSpawnWrapper,
+  parseArgs,
+  report,
+  resolveProbeTarget
+};
+
+if (isExecutedDirectly()) {
+  const { backends: requested, image, ssh } = parseArgs(process.argv.slice(2));
+  const targets = requested ?? BACKEND_ORDER;
+
+  const auto = await resolveBackend("auto", { ceiling: "bwrap" });
+  console.log(`auto picks: ${formatBackendChoice(auto)}\n`);
+
+  let failures = 0;
+  for (const backendId of targets) {
+    const entry = await detectBackend(backendId);
+    console.log(`\n== ${backendId} (${entry.label}) ==`);
+    console.log(`   ${entry.available ? "\u2713 available" : "\u2717 unavailable"}: ${entry.detail}`);
+    if (!entry.available || (backendId === "ssh" && !ssh.host)) {
+      const reason = backendId === "ssh" && !ssh.host ? "pass --ssh-host <alias> to smoke test SSH" : entry.detail;
+      console.log(`   skipped — ${reason}`);
+      if (backendId === "directory" || (backendId === "bwrap" && requested?.includes("bwrap"))) failures += 1;
+      continue;
+    }
+    const outcome = await probe(backendId, { image, ssh });
+    try {
+      if (!report(backendId, outcome)) failures += 1;
+    } finally {
+      fs.rmSync(outcome.root, { recursive: true, force: true });
+    }
+  }
+
+  console.log(`\n${failures === 0 ? "PASS" : `FAIL (${failures} backend(s))`} — package root: ${packageRoot}`);
+  process.exit(failures === 0 ? 0 : 1);
+}
