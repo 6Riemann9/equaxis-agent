@@ -1164,3 +1164,120 @@ if (prompt.includes("SLEEP_FOREVER")) {
   }
 });
 
+test("AT-CMP-01: isolated companion HOME seeds allowlisted agent config on Windows/macOS, synthesizes magpie.json, prunes stale files, and isolates host HOME", async () => {
+  const { seedIsolatedCompanionHome, runWorkerOrServeCommand } = await import("../scripts/companion-cli/worker.mjs");
+  const root = tmpRoot("camp-cmp01-");
+  const fakeHostHome = path.join(root, "host-home");
+  const hostAgentDir = path.join(fakeHostHome, ".equaxis", "agent");
+  const isoHome = path.join(root, "iso-home");
+  fs.mkdirSync(path.join(hostAgentDir, "sessions"), { recursive: true });
+
+  // Populate allowlisted config + unrelated host files that MUST NOT leak
+  fs.writeFileSync(path.join(hostAgentDir, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "k-test" } }), "utf8");
+  fs.writeFileSync(path.join(hostAgentDir, "models.json"), JSON.stringify({ providers: { demo: { baseUrl: "http://127.0.0.1:1/v1", apiKey: "k", api: "openai-completions", models: [{ id: "m1" }] } } }), "utf8");
+  fs.writeFileSync(path.join(hostAgentDir, "settings.json"), JSON.stringify({ theme: "dark" }), "utf8");
+  fs.writeFileSync(path.join(hostAgentDir, "unrelated-host.txt"), "MUST_NOT_COPY", "utf8");
+  fs.writeFileSync(path.join(hostAgentDir, "sessions", "host-sess.jsonl"), "{}\n", "utf8");
+  fs.writeFileSync(path.join(fakeHostHome, "host-private.txt"), "DO_NOT_LEAK", "utf8");
+
+  const hostEnv = { HOME: fakeHostHome, USERPROFILE: fakeHostHome, EQUAXIS_HOME: fakeHostHome };
+
+  // 1) Linux bwrap skips disk seeding (bind-mounts host files read-only)
+  const linuxRes = seedIsolatedCompanionHome({ homePath: isoHome, env: hostEnv, backendId: "bwrap", platform: "linux" });
+  assert.deepEqual(linuxRes.seeded, []);
+  assert.equal(fs.existsSync(path.join(isoHome, ".equaxis", "agent", "models.json")), false);
+
+  // 2) Windows/macOS seeds exact allowlist only, no unrelated files
+  const winRes = seedIsolatedCompanionHome({ homePath: isoHome, env: hostEnv, backendId: "bwrap", platform: "win32" });
+  assert.deepEqual(winRes.seeded.sort(), ["auth.json", "models.json", "settings.json"]);
+  assert.equal(fs.existsSync(path.join(isoHome, ".equaxis", "agent", "auth.json")), true);
+  assert.equal(fs.existsSync(path.join(isoHome, ".equaxis", "agent", "models.json")), true);
+  assert.equal(fs.existsSync(path.join(isoHome, ".equaxis", "agent", "settings.json")), true);
+  assert.equal(fs.existsSync(path.join(isoHome, ".equaxis", "agent", "unrelated-host.txt")), false);
+  assert.equal(fs.existsSync(path.join(isoHome, ".equaxis", "agent", "sessions", "host-sess.jsonl")), false);
+  assert.equal(fs.existsSync(path.join(isoHome, "host-private.txt")), false);
+
+  // 3) Deleting host auth.json & models.json and providing magpie.json only prunes stale files & synthesizes models.json
+  fs.rmSync(path.join(hostAgentDir, "auth.json"));
+  fs.rmSync(path.join(hostAgentDir, "models.json"));
+  fs.writeFileSync(
+    path.join(fakeHostHome, ".equaxis", "magpie.json"),
+    JSON.stringify({
+      defaultProvider: "magpie",
+      baseUrl: "http://127.0.0.1:3425/v1",
+      apiKey: "magpie-local-key",
+      models: [{ id: "bulong/DeepSeek-V4.1-Flash", name: "DeepSeek" }]
+    }),
+    "utf8"
+  );
+  const magpieRes = seedIsolatedCompanionHome({ homePath: isoHome, env: hostEnv, backendId: "bwrap", platform: "darwin" });
+  assert.equal(magpieRes.synthesizedMagpie, true);
+  assert.ok(magpieRes.removed.includes("auth.json"));
+  assert.equal(fs.existsSync(path.join(isoHome, ".equaxis", "agent", "auth.json")), false);
+  const synthModels = JSON.parse(fs.readFileSync(path.join(isoHome, ".equaxis", "agent", "models.json"), "utf8"));
+  assert.equal(synthModels.providers?.magpie?.baseUrl, "http://127.0.0.1:3425/v1");
+  assert.equal(synthModels.providers?.magpie?.models?.[0]?.id, "bulong/DeepSeek-V4.1-Flash");
+
+  // 4) Real worker --sandbox auto (isolated HOME) seeds models.json into teammate's isolated EQUAXIS_AGENT_DIR
+  const proj = path.join(root, "proj");
+  const rt = path.join(root, "rt");
+  fs.mkdirSync(proj, { recursive: true });
+  const observedFile = path.join(root, "observed.json");
+  setupControlledPiRuntime(
+    rt,
+    `
+const fs = require("node:fs");
+const path = require("node:path");
+const agentDir = process.env.EQUAXIS_AGENT_DIR || process.env.PI_CODING_AGENT_DIR || "";
+const modelsPath = path.join(agentDir, "models.json");
+const models = fs.existsSync(modelsPath) ? JSON.parse(fs.readFileSync(modelsPath, "utf8")) : null;
+fs.writeFileSync(${JSON.stringify(observedFile)}, JSON.stringify({
+  agentDir,
+  home: process.env.HOME || "",
+  hasModels: Boolean(models?.providers?.magpie),
+  hasUnrelated: fs.existsSync(path.join(agentDir, "unrelated-host.txt"))
+}), "utf8");
+process.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "RESULT: SEED-OK" }] } }) + "\\n");
+`
+  );
+
+  const prevEnv = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    EQUAXIS_HOME: process.env.EQUAXIS_HOME,
+    EQUAXIS_AGENT_DIR: process.env.EQUAXIS_AGENT_DIR,
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR
+  };
+  process.env.HOME = fakeHostHome;
+  process.env.USERPROFILE = fakeHostHome;
+  process.env.EQUAXIS_HOME = fakeHostHome;
+  delete process.env.EQUAXIS_AGENT_DIR;
+  delete process.env.PI_CODING_AGENT_DIR;
+  try {
+    const store = CompanionStore.open(path.join(root, "companion-store"));
+    store.createTeammate({ name: "scout", persona: "researcher" });
+    const t = store.enqueue("scout", "verify isolated seed");
+    await runWorkerOrServeCommand({
+      command: "worker",
+      flags: { sandbox: "auto", once: true, "no-context": true, poll: "50", concurrency: "1" },
+      projectRoot: proj,
+      runtimeRoot: rt,
+      store,
+      fail: (msg) => { throw new Error(msg); }
+    });
+    assert.equal(store.getTask(t.id).status, "done");
+    const observed = JSON.parse(fs.readFileSync(observedFile, "utf8"));
+    assert.equal(observed.hasModels, true, `isolated teammate must see seeded models.json: ${JSON.stringify(observed)}`);
+    assert.equal(observed.hasUnrelated, false, "isolated teammate must NOT receive unrelated host files");
+    if (process.platform === "win32" || process.platform === "darwin") {
+      assert.notEqual(path.resolve(observed.home), path.resolve(fakeHostHome), "isolated HOME must differ from host HOME");
+    }
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+
