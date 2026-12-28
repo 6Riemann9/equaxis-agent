@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -822,4 +823,128 @@ test("Wave2 CLI regressions: equaxis.mjs stays executable, versions list ignores
   assert.equal(res.status, 0, res.stderr || res.stdout);
   const parsed = JSON.parse(res.stdout);
   assert.ok(Array.isArray(parsed), `expected array from versions list --json, got: ${res.stdout}`);
+});
+
+test("AT-TUI-07 回归：--mode print / --mode=print 转换为 Pi 1.8.0 兼容 --print 且真实 CLI 子进程执行通过", async (t) => {
+  // 1) translateEquaxisPromptArgs 覆盖全部模式转换与透传边界
+  assert.deepEqual(
+    translateEquaxisPromptArgs(["--no-banner", "--mode", "print", "--no-session", "-p", "hi"]),
+    ["--print", "--no-session", "-p", "hi"]
+  );
+  assert.deepEqual(translateEquaxisPromptArgs(["--mode=print", "hello"]), ["--print", "hello"]);
+  assert.deepEqual(
+    translateEquaxisPromptArgs(["--mode", "PRINT", "--prompt", "hello"]),
+    ["--print", "--", "hello"]
+  );
+  assert.deepEqual(translateEquaxisPromptArgs(["--mode", "json", "-p", "hi"]), ["--mode", "json", "-p", "hi"]);
+  assert.deepEqual(translateEquaxisPromptArgs(["--mode=json", "-p", "hi"]), ["--mode", "json", "-p", "hi"]);
+  assert.deepEqual(translateEquaxisPromptArgs(["--mode", "rpc"]), ["--mode", "rpc"]);
+  assert.deepEqual(translateEquaxisPromptArgs(["--mode=rpc"]), ["--mode", "rpc"]);
+  assert.deepEqual(translateEquaxisPromptArgs(["--mode", "interactive"]), []);
+  assert.deepEqual(translateEquaxisPromptArgs(["--mode=interactive"]), []);
+  assert.deepEqual(translateEquaxisPromptArgs(["--", "--mode", "print"]), ["--", "--mode", "print"]);
+  assert.deepEqual(translateEquaxisPromptArgs(["--mode", "bogus"]), ["--mode", "bogus"]);
+
+  // 2) 真实 Pi 1.8.0 CLI 子进程 + 本地回环 OpenAI 兼容 mock 服务端端到端验证 --mode print 与 --mode=print
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      const chunk1 = {
+        id: "chatcmpl-print-test",
+        object: "chat.completion.chunk",
+        created: Math.floor(Date.now() / 1000),
+        model: "mock-print-model",
+        choices: [{ index: 0, delta: { role: "assistant", content: "PRINT_MODE_OK" }, finish_reason: null }]
+      };
+      const chunk2 = {
+        id: "chatcmpl-print-test",
+        object: "chat.completion.chunk",
+        created: Math.floor(Date.now() / 1000),
+        model: "mock-print-model",
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 }
+      };
+      res.write(`data: ${JSON.stringify(chunk1)}\n\n`);
+      res.write(`data: ${JSON.stringify(chunk2)}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const port = server.address().port;
+
+  const sandbox = makeTempDir(t, "equaxis-mode-print-");
+  const isoHome = path.join(sandbox, "home");
+  const agentDir = path.join(isoHome, ".equaxis", "agent");
+  const ws = path.join(sandbox, "ws");
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.mkdirSync(ws, { recursive: true });
+  fs.writeFileSync(
+    path.join(agentDir, "models.json"),
+    JSON.stringify({
+      providers: {
+        "local-mock": {
+          api: "openai-completions",
+          baseUrl: `http://127.0.0.1:${port}/v1`,
+          apiKey: "local-mock-key",
+          models: [{ id: "mock-print-model", name: "Mock Print Model" }]
+        }
+      }
+    }),
+    "utf8"
+  );
+
+  const env = cleanProviderEnv({
+    HOME: isoHome,
+    USERPROFILE: isoHome,
+    EQUAXIS_HOME: isoHome,
+    EQUAXIS_E2E_HOME: isoHome,
+    EQUAXIS_AGENT_DIR: agentDir,
+    PI_CODING_AGENT_DIR: agentDir,
+    NO_COLOR: "1"
+  });
+
+  for (const modeArgs of [
+    ["--mode", "print", "--no-session", "-p", "hi"],
+    ["--mode=print", "--no-session", "hi"]
+  ]) {
+    const run = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [
+          cliPath,
+          "--no-banner",
+          "--offline",
+          "--profile",
+          "raw",
+          "--provider",
+          "local-mock",
+          "--model",
+          "mock-print-model",
+          ...modeArgs
+        ],
+        {
+          cwd: ws,
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true
+        }
+      );
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => {
+        try { child.kill("SIGTERM"); } catch { /* ignore */ }
+        reject(new Error(`timed out running --mode print (${JSON.stringify(modeArgs)})`));
+      }, 30_000);
+      child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+      child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+      child.once("error", (err) => { clearTimeout(timer); reject(err); });
+      child.once("close", (code) => { clearTimeout(timer); resolve({ status: code, stdout, stderr }); });
+    });
+    assert.equal(run.status, 0, `args=${JSON.stringify(modeArgs)} failed: stderr=${run.stderr}`);
+    assert.doesNotMatch(run.stderr, /Invalid mode/i);
+    assert.match(run.stdout, /PRINT_MODE_OK/);
+  }
 });
