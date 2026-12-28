@@ -169,12 +169,16 @@ export function isComposerTargetAlive(
   );
 }
 
-/** 判定异步操作完成后原目标会话是否仍处于当前组件/主窗格焦点上下文 */
+/** 判定异步操作完成后原目标会话是否仍处于当前已挂载组件/主窗格焦点上下文 */
 export function isComposerTargetStillActive(
   state: { activeSessionId: string | null },
   targetSessionId: string | null,
-  currentPropSessionId?: string
+  currentPropSessionId?: string,
+  isMounted = true
 ): boolean {
+  if (!isMounted) {
+    return false;
+  }
   if (currentPropSessionId !== undefined) {
     return currentPropSessionId === targetSessionId;
   }

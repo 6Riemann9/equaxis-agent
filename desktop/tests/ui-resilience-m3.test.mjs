@@ -112,8 +112,8 @@ async function loadUiBundle() {
             'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
             'export { ComposerBox, executeComposerSubmit } from "./src/renderer/components/ComposerBox.tsx";',
             'export { runInlineMessageEditSubmit } from "./src/renderer/store/slices/session-helpers.ts";',
-            'export { submitComposerFromBox, applyComposerAttachmentResult, readSessionAttachments, readSessionDraft } from "./src/renderer/components/composer/composer-submit.ts";',
-            'export { getComposerUiEntry, setComposerAttachmentErrors, setComposerSubmitError, isComposerSubmitting, resetAllComposerUiState } from "./src/renderer/lib/composer-ui-state.ts";',
+            'export { submitComposerFromBox, createBoundComposerSubmitCallbacks, applyComposerAttachmentResult, readSessionAttachments, readSessionDraft } from "./src/renderer/components/composer/composer-submit.ts";',
+            'export { getComposerUiEntry, setComposerAttachmentErrors, setComposerSubmitError, isComposerSubmitting, isComposerTargetStillActive, resetAllComposerUiState } from "./src/renderer/lib/composer-ui-state.ts";',
             'export { readBrowserFilesToAttachments, ingestDroppedDataTransfer, appendFolderAttachments } from "./src/renderer/lib/composer-attachments.ts";',
             'export { ComposerQueueDock } from "./src/renderer/components/composer/ComposerQueueDock.tsx";',
             'export { MidTurnSendModeSetting } from "./src/renderer/components/settings/MidTurnSendModeSetting.tsx";',
@@ -2009,6 +2009,191 @@ test("UX-02 (#244): 慢文件读取/拖放/目录添加完成后切到他会话�
     assert.equal(Object.hasOwn(useDesktopStore.getState().composerAttachmentsBySession, "att-sa"), false);
     assert.equal(useDesktopStore.getState().composerAttachments.length, 0);
     assert.equal(focusCalls, 0);
+  } finally {
+    resetAllComposerUiState();
+    globalThis.window = prevWindow;
+    useDesktopStore.setState({
+      locale: prevState.locale,
+      sessions: prevState.sessions,
+      activeSessionId: prevState.activeSessionId,
+      composerAttachments: prevState.composerAttachments,
+      composerAttachmentsBySession: prevState.composerAttachmentsBySession
+    });
+  }
+});
+
+test("UX-02 (#198): 空↔非空切换或分屏卸载后，滞后附件/提交回调不得跨会话抢焦点或触发菜单/滚动回调，同时保留分屏正常焦点", async () => {
+  const {
+    useDesktopStore,
+    applyComposerAttachmentResult,
+    createBoundComposerSubmitCallbacks,
+    isComposerTargetStillActive,
+    getComposerUiEntry,
+    resetAllComposerUiState
+  } = await loadUiBundle();
+
+  resetAllComposerUiState();
+  const prevState = useDesktopStore.getState();
+  const prevWindow = globalThis.window;
+
+  const pendingRafs = [];
+  globalThis.window = {
+    requestAnimationFrame: (cb) => {
+      pendingRafs.push(cb);
+      return pendingRafs.length;
+    }
+  };
+
+  const sA = {
+    id: "ux02-unmount-a", path: "ux02-a.jsonl", cwd: repoRoot, name: "A",
+    createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+    isRunning: false, messageCount: 1, permissionMode: "default"
+  };
+  const sB = {
+    id: "ux02-unmount-b", path: "ux02-b.jsonl", cwd: repoRoot, name: "B",
+    createdAt: "2026-12-28T00:00:00.000Z", updatedAt: "2026-12-28T00:00:00.000Z",
+    isRunning: false, messageCount: 0, permissionMode: "default"
+  };
+
+  try {
+    useDesktopStore.setState({
+      locale: "zh",
+      sessions: [sA, sB],
+      activeSessionId: sB.id,
+      composerAttachments: [],
+      composerAttachmentsBySession: { [sA.id]: [], [sB.id]: [] }
+    });
+
+    // 1. 复现 #198：A 的 ComposerBox 已卸载（mounted=false），即便遗留冻结的 currentPropSessionId===sA.id，
+    //    滞后附件失败/成功与提交回调均绝不可抢占 B 的焦点或触发 closeMenus/onSubmitted
+    let mountedA = false;
+    let focusCalls = 0;
+    let closeMenusCalls = 0;
+    let submittedCalls = 0;
+    assert.equal(
+      isComposerTargetStillActive(useDesktopStore.getState(), sA.id, sA.id, mountedA),
+      false,
+      "已卸载 ComposerBox 即使 prop 仍冻结为旧会话，也必须判定为非活跃"
+    );
+
+    applyComposerAttachmentResult({
+      res: {
+        added: [{ id: "att-a1", kind: "file", name: "slow-a.txt", mimeType: "text/plain", size: 6, content: "from-a" }],
+        errors: ["slow-drop-err.txt failed"]
+      },
+      originId: sA.id,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => sA.id,
+      isMounted: () => mountedA,
+      focusTextarea: () => {
+        focusCalls += 1;
+      }
+    });
+    while (pendingRafs.length > 0) pendingRafs.shift()();
+    assert.equal(focusCalls, 0, "已卸载 ComposerBox 的延迟附件回调不得抢焦点");
+    assert.equal(useDesktopStore.getState().composerAttachments.length, 0, "B 不得收到 A 的附件");
+    assert.equal(useDesktopStore.getState().composerAttachmentsBySession[sA.id]?.length, 1, "A 仍应保留归属附件");
+    assert.deepEqual(getComposerUiEntry(sA.id).attachmentErrors, ["slow-drop-err.txt failed"]);
+    assert.deepEqual(getComposerUiEntry(sB.id).attachmentErrors, []);
+
+    const boundUnmounted = createBoundComposerSubmitCallbacks({
+      initialSessionId: sA.id,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => sA.id,
+      isMounted: () => mountedA,
+      closeMenus: () => {
+        closeMenusCalls += 1;
+      },
+      onSubmitted: () => {
+        submittedCalls += 1;
+      }
+    });
+    assert.equal(boundUnmounted.isStillActive(), false);
+    boundUnmounted.closeMenus();
+    boundUnmounted.onSubmitted();
+    assert.equal(closeMenusCalls, 0, "已卸载 ComposerBox 不得向新会话泄漏 closeMenus");
+    assert.equal(submittedCalls, 0, "已卸载 ComposerBox 不得向新会话泄漏 onSubmitted");
+
+    // 2. RAF 竞态：排入 requestAnimationFrame 时仍挂载，但 RAF 执行前卸载 -> RAF 必须放弃聚焦
+    let mountedSplit = true;
+    applyComposerAttachmentResult({
+      res: { added: [], errors: [] },
+      originId: sA.id,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => sA.id,
+      isMounted: () => mountedSplit,
+      focusTextarea: () => {
+        focusCalls += 1;
+      }
+    });
+    assert.equal(pendingRafs.length, 1, "存活分屏 ComposerBox 应排入 RAF 聚焦");
+    mountedSplit = false;
+    while (pendingRafs.length > 0) pendingRafs.shift()();
+    assert.equal(focusCalls, 0, "RAF 执行前组件已卸载时不得抢焦点");
+
+    // 3. 合法副分屏非回归：副分屏固定 sessionId=sA 且仍挂载（即便主窗格 activeSessionId=sB），应正常聚焦与回调
+    mountedSplit = true;
+    assert.equal(
+      isComposerTargetStillActive(useDesktopStore.getState(), sA.id, sA.id, mountedSplit),
+      true,
+      "仍挂载的副分屏固定会话应判定为活跃"
+    );
+    applyComposerAttachmentResult({
+      res: { added: [], errors: [] },
+      originId: sA.id,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => sA.id,
+      isMounted: () => mountedSplit,
+      focusTextarea: () => {
+        focusCalls += 1;
+      }
+    });
+    while (pendingRafs.length > 0) pendingRafs.shift()();
+    assert.equal(focusCalls, 1, "存活副分屏自身附件完成后应正常聚焦自身输入框");
+
+    const boundSplit = createBoundComposerSubmitCallbacks({
+      initialSessionId: sA.id,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => sA.id,
+      isMounted: () => mountedSplit,
+      closeMenus: () => {
+        closeMenusCalls += 1;
+      },
+      onSubmitted: () => {
+        submittedCalls += 1;
+      }
+    });
+    assert.equal(boundSplit.isStillActive(), true);
+    boundSplit.closeMenus();
+    boundSplit.onSubmitted();
+    assert.equal(closeMenusCalls, 1);
+    assert.equal(submittedCalls, 1);
+
+    // 4. 静态契约：主窗格 ChatThreadPane / ChatThreadEmptyPane 不得把 targetSessionId 当作固定分屏 prop 传给 ComposerBox
+    const threadPaneSrc = fs.readFileSync(
+      path.join(desktopRoot, "src", "renderer", "components", "ChatThreadPane.tsx"),
+      "utf8"
+    );
+    const emptyPaneSrc = fs.readFileSync(
+      path.join(desktopRoot, "src", "renderer", "components", "chat", "ChatThreadEmptyPane.tsx"),
+      "utf8"
+    );
+    const composerBoxSrc = fs.readFileSync(
+      path.join(desktopRoot, "src", "renderer", "components", "ComposerBox.tsx"),
+      "utf8"
+    );
+    assert.equal(
+      /<ComposerBox[\s\S]*?sessionId=\{targetSessionId\s*\?\?\s*undefined\}/.test(threadPaneSrc),
+      false,
+      "ChatThreadPane 不得将主窗格 targetSessionId 固化为 ComposerBox 的 sessionId prop"
+    );
+    assert.equal(
+      /<ComposerBox[\s\S]*?sessionId=\{targetSessionId\s*\?\?\s*undefined\}/.test(emptyPaneSrc),
+      false,
+      "ChatThreadEmptyPane 不得将主窗格 targetSessionId 固化为 ComposerBox 的 sessionId prop"
+    );
+    assert.match(composerBoxSrc, /isMountedRef\.current\s*=\s*false/, "ComposerBox 卸载清理必须重置 isMountedRef");
+    assert.match(composerBoxSrc, /containerRef\.current\.contains\(/, "ComposerBox 聚焦必须校验 textarea 仍属于当前容器");
   } finally {
     resetAllComposerUiState();
     globalThis.window = prevWindow;

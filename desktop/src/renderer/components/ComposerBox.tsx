@@ -128,6 +128,15 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const effectiveSessionId = sessionIdProp ?? activeSessionId;
   const livePropSessionIdRef = useRef(sessionIdProp);
   livePropSessionIdRef.current = sessionIdProp;
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => { isMountedRef.current = false; };
+  }, []);
+  const focusOwnTextarea = useCallback(() => {
+    const el = textareaRef.current;
+    if (isMountedRef.current && el && (!containerRef.current || containerRef.current.contains(el))) el.focus();
+  }, [textareaRef]);
   const pendingFilePickSessionIdRef = useRef<string | null | undefined>(undefined);
   const composerUiKey = toComposerUiKey(effectiveSessionId);
   const isExternalSession = Boolean(sessionIdProp && sessionIdProp !== activeSessionId);
@@ -243,11 +252,11 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       e.preventDefault();
       e.stopPropagation();
       setOpenMenu(null);
-      window.requestAnimationFrame(() => textareaRef.current?.focus());
+      window.requestAnimationFrame(focusOwnTextarea);
     };
     document.addEventListener("keydown", onEscape);
     return () => document.removeEventListener("keydown", onEscape);
-  }, [openMenu, settingsOpen, commandPaletteOpen, textareaRef]);
+  }, [openMenu, settingsOpen, commandPaletteOpen, focusOwnTextarea]);
 
   // 全局 Ctrl+U / Cmd+U 文件与图片选择快捷键
   useEffect(() => {
@@ -424,21 +433,17 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     setSlashState({ open: true, start, end: next.length, query: "", selectedIdx: 0 });
     setAtState((prev) => ({ ...prev, open: false }));
     window.requestAnimationFrame(() => {
-      el?.focus();
-      el?.setSelectionRange(next.length, next.length);
+      if (!isMountedRef.current || !el || (containerRef.current && !containerRef.current.contains(el))) return;
+      el.focus();
+      el.setSelectionRange(next.length, next.length);
     });
   };
 
-  const applyAttachmentResult = (
-    res: { added: ComposerAttachment[]; errors: string[] },
-    originId: string | null
-  ) =>
+  const applyAttachmentResult = (res: { added: ComposerAttachment[]; errors: string[] }, originId: string | null) =>
     applyComposerAttachmentResult({
-      res,
-      originId,
-      getLiveState: () => useDesktopStore.getState(),
+      res, originId, getLiveState: () => useDesktopStore.getState(),
       getCurrentPropSessionId: () => livePropSessionIdRef.current,
-      focusTextarea: () => textareaRef.current?.focus()
+      isMounted: () => isMountedRef.current, focusTextarea: focusOwnTextarea
     });
 
   const ingestFiles = async (fileList: File[], explicitOriginId?: string | null) => {
@@ -462,27 +467,18 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       locale,
       extractFolderDisplayName
     );
-    if (isComposerTargetStillActive(useDesktopStore.getState(), originId, livePropSessionIdRef.current)) {
+    if (isComposerTargetStillActive(useDesktopStore.getState(), originId, livePropSessionIdRef.current, isMountedRef.current)) {
       setOpenMenu(null);
     }
     applyAttachmentResult(res, originId);
   };
 
-  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) =>
     applyComposerClipboardPaste({
-      clipboardData: e.clipboardData,
-      preventDefault: () => e.preventDefault(),
-      isSupportedImage: isSupportedImageMime,
-      ingestFiles: (files) => {
-        void ingestFiles(files);
-      },
-      el: textareaRef.current ?? e.currentTarget,
-      draft: composerDraft,
-      updateDraft,
-      detectTriggers,
-      suppressQuickTokenRef
+      clipboardData: e.clipboardData, preventDefault: () => e.preventDefault(),
+      isSupportedImage: isSupportedImageMime, ingestFiles: (files) => { void ingestFiles(files); },
+      el: textareaRef.current ?? e.currentTarget, draft: composerDraft, updateDraft, detectTriggers, suppressQuickTokenRef
     });
-  };
 
   const handleSubmit = (forceSteer = false) =>
     submitComposerFromBox({
@@ -490,7 +486,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       fallbackMidTurnSendMode: midTurnSendMode, fallbackMessagesCount: activeMessages.length,
       forceSteer, getLiveState: () => useDesktopStore.getState(),
       getCurrentPropSessionId: () => livePropSessionIdRef.current,
-      closeMenus: closeAllMenus, onSubmitted
+      isMounted: () => isMountedRef.current, closeMenus: closeAllMenus, onSubmitted
     });
 
   const composerIme = useImeSafeEnter<HTMLTextAreaElement>({
@@ -788,7 +784,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       {activeMessages.length === 0 && !isRunning && !composerDraft && !attachments.length && !activeComments.length && (
         <StarterActions mode={mode} onChoose={(text) => {
           updateDraft(text);
-          requestAnimationFrame(() => textareaRef.current?.focus());
+          requestAnimationFrame(focusOwnTextarea);
         }} />
       )}
     </div>

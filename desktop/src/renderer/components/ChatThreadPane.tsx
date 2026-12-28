@@ -793,7 +793,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                 className="mb-2"
               />
               <ComposerBox
-                sessionId={targetSessionId ?? undefined}
+                sessionId={sessionIdProp}
                 mode={composerMode}
                 showEnvBar={composerMode !== "chat"}
                 textareaRef={composerTextareaRef}
@@ -940,7 +940,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
             className="mb-2"
           />
           <ComposerBox
-            sessionId={targetSessionId ?? undefined}
+            sessionId={sessionIdProp}
             mode={composerMode}
             showEnvBar={composerMode !== "chat"}
             textareaRef={composerTextareaRef}

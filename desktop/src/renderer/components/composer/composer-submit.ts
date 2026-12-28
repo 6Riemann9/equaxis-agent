@@ -107,18 +107,24 @@ export function mergeUniqueAttachments(
   return [...prev, ...added.filter((a) => !ids.has(a.id))];
 }
 
-/** 构造绑定初始目标会话的异步提交回调，确保切换或删除会话后不会污染新会话 */
+/** 构造绑定初始目标会话的异步提交回调，确保切换、卸载或删除会话后不会污染新会话 */
 export function createBoundComposerSubmitCallbacks(params: {
   initialSessionId: string | null;
   getLiveState: () => DesktopStoreState;
   getCurrentPropSessionId: () => string | undefined;
+  isMounted?: () => boolean;
   closeMenus: () => void;
   onSubmitted?: () => void;
 }) {
   let originId: string | null = params.initialSessionId;
   const isAlive = () => isComposerTargetAlive(params.getLiveState(), originId);
   const isStillActive = () =>
-    isComposerTargetStillActive(params.getLiveState(), originId, params.getCurrentPropSessionId());
+    isComposerTargetStillActive(
+      params.getLiveState(),
+      originId,
+      params.getCurrentPropSessionId(),
+      params.isMounted ? params.isMounted() : true
+    );
   return {
     isTargetAlive: isAlive,
     onSessionResolved: (resolvedId: string) => {
@@ -184,6 +190,7 @@ export function applyComposerAttachmentResult(params: {
   originId: string | null;
   getLiveState: () => DesktopStoreState;
   getCurrentPropSessionId: () => string | undefined;
+  isMounted?: () => boolean;
   focusTextarea: () => void;
 }) {
   const st = params.getLiveState();
@@ -195,13 +202,20 @@ export function applyComposerAttachmentResult(params: {
     );
   }
   setComposerAttachmentErrors(params.originId, params.res.errors.length > 0 ? params.res.errors : []);
-  if (isComposerTargetStillActive(st, params.originId, params.getCurrentPropSessionId())) {
+  const checkStillActive = () =>
+    isComposerTargetStillActive(
+      params.getLiveState(),
+      params.originId,
+      params.getCurrentPropSessionId(),
+      params.isMounted ? params.isMounted() : true
+    );
+  if (checkStillActive()) {
     const schedule =
       typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
         ? window.requestAnimationFrame.bind(window)
         : (cb: () => void) => setTimeout(cb, 0);
     schedule(() => {
-      if (isComposerTargetStillActive(params.getLiveState(), params.originId, params.getCurrentPropSessionId())) {
+      if (checkStillActive()) {
         params.focusTextarea();
       }
     });
@@ -219,6 +233,7 @@ export async function submitComposerFromBox(params: {
   forceSteer: boolean;
   getLiveState: () => DesktopStoreState;
   getCurrentPropSessionId: () => string | undefined;
+  isMounted?: () => boolean;
   closeMenus: () => void;
   onSubmitted?: () => void;
 }): Promise<void> {
@@ -242,6 +257,7 @@ export async function submitComposerFromBox(params: {
     initialSessionId: snap.liveSessionId,
     getLiveState: params.getLiveState,
     getCurrentPropSessionId: params.getCurrentPropSessionId,
+    isMounted: params.isMounted,
     closeMenus: params.closeMenus,
     onSubmitted: params.onSubmitted
   });
