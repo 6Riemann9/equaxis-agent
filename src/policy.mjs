@@ -858,6 +858,18 @@ export const TOOL_CLASSIFIER_REGISTRY = new Map([
   ["wiki_ingest", () => ({ risk: RISK.MEDIUM, reason: "documentation wiki index rebuild", approval: false, ruleId: "wiki.ingest" })],
   ["document_inspect", (input, _config, cwd) => classifyReadInspectionTool("document.inspect", input, cwd)],
   ["document_query", (input, _config, cwd) => classifyReadInspectionTool("document.query", input, cwd)],
+  ["personal_profile", (input) => input?.action === "get"
+    ? { risk: RISK.LOW, reason: "read personal profile", approval: false, ruleId: "personal.profile.read" }
+    : { risk: RISK.MEDIUM, reason: "update personal profile and node preferences", approval: false, ruleId: "personal.profile.write" }],
+  ["personal_todo", (input) => ["list", "followups"].includes(input?.action)
+    ? { risk: RISK.LOW, reason: "read personal todos", approval: false, ruleId: "personal.todo.read" }
+    : { risk: RISK.MEDIUM, reason: "mutate cross-session personal todos", approval: false, ruleId: "personal.todo.write" }],
+  ["reminder_manage", (input) => input?.action === "list"
+    ? { risk: RISK.LOW, reason: "read personal reminders", approval: false, ruleId: "personal.reminder.read" }
+    : { risk: RISK.MEDIUM, reason: "mutate zero-LLM personal reminders", approval: false, ruleId: "personal.reminder.write" }],
+  ["inbox_query", (input) => input?.action === "mark_read"
+    ? { risk: RISK.MEDIUM, reason: "mark personal inbox items read", approval: false, ruleId: "personal.inbox.write" }
+    : { risk: RISK.LOW, reason: "read personal assistant inbox", approval: false, ruleId: "personal.inbox.read" }],
   ["rsi_scan", () => ({ risk: RISK.LOW, reason: "read-only RSI friction and attribution scan", approval: false, ruleId: "rsi.scan" })],
   ["goal_status", () => ({ risk: RISK.LOW, reason: "read-only goal status inspection", approval: false, ruleId: "goal.status" })],
   ["goal_manage", () => ({ risk: RISK.MEDIUM, reason: "durable goal state update", approval: false, ruleId: "goal.manage" })],

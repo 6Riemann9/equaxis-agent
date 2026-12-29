@@ -79,7 +79,7 @@ import type { SessionMessageWindowMeta } from "../session-retention";
 
 export type ThemeMode = "dark" | "light";
 export type SessionFilter = "active" | "archived";
-export type TaskCenterSection = "sessions" | "scheduled" | "templates";
+export type TaskCenterSection = "sessions" | "personal" | "scheduled" | "templates";
 export type { SessionGroupBy };
 
 export interface NavHistoryEntry {

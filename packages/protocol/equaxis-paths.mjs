@@ -6,6 +6,8 @@ import { assertPathInsideBase, isSameOrInside } from "./path-safety.mjs";
 
 export const EQUAXIS_HOME_DIR_NAME = ".equaxis";
 export const LEGACY_PI_DIR_NAME = ".pi";
+export const PERSONAL_HOME_DIR_NAME = "personal";
+export const PERSONAL_WORKSPACE_DIR_NAME = "workspace";
 
 const WINDOWS_EXTENDED_PREFIX_RE = /^\\\\\?\\/;
 const PORTABLE_ABSOLUTE_RE = /^([A-Za-z]:[\\/]|[\\/]{2})/;
@@ -159,6 +161,64 @@ export function resolveEquaxisHomeDir(
   platform = process.platform
 ) {
   return path.join(resolveUserHomeDir(homeDir, env, platform), EQUAXIS_HOME_DIR_NAME);
+}
+
+/** 返回 Equaxis 个人顶层空间目录（默认 `<home>/.equaxis/personal`）。 */
+export function resolvePersonalHomeDir(
+  homeDir,
+  env = process.env,
+  platform = process.platform
+) {
+  return path.join(resolveEquaxisHomeDir(homeDir, env, platform), PERSONAL_HOME_DIR_NAME);
+}
+
+/** 返回脱离 Git 仓库的个人默认工作目录（默认 `<home>/.equaxis/personal/workspace`）。 */
+export function resolvePersonalWorkspaceDir(
+  homeDir,
+  env = process.env,
+  platform = process.platform
+) {
+  return path.join(resolvePersonalHomeDir(homeDir, env, platform), PERSONAL_WORKSPACE_DIR_NAME);
+}
+
+/**
+ * 解析个人顶层空间下的受控数据路径（阻断路径穿越与符号链接逃逸）。
+ * @param {string} relPath
+ * @param {{ homeDir?: string; env?: NodeJS.ProcessEnv | Record<string, string | undefined>; platform?: string }} [options]
+ * @returns {string}
+ */
+export function resolvePersonalDataPath(
+  relPath,
+  { homeDir, env = process.env, platform = process.platform } = {}
+) {
+  const personalRoot = resolvePersonalHomeDir(homeDir, env, platform);
+  const raw = String(relPath ?? "").trim();
+  if (!raw) {
+    return personalRoot;
+  }
+  return assertPathInsideBase(raw, personalRoot).absPath;
+}
+
+/**
+ * 判断目标目录是否位于 Equaxis 个人顶层空间或其默认工作区内（兼容 Windows 大小写路径）。
+ * @param {string | undefined | null} targetPath
+ * @param {{ homeDir?: string; env?: NodeJS.ProcessEnv | Record<string, string | undefined>; platform?: string }} [options]
+ * @returns {boolean}
+ */
+export function isPersonalWorkspace(
+  targetPath,
+  { homeDir, env = process.env, platform = process.platform } = {}
+) {
+  const raw = typeof targetPath === "string" ? targetPath.trim() : "";
+  if (!raw) return false;
+  const resolved = path.resolve(raw);
+  const personalRoot = resolvePersonalHomeDir(homeDir, env, platform);
+  if (platform === "win32") {
+    const normTarget = resolved.toLowerCase();
+    const normRoot = path.resolve(personalRoot).toLowerCase();
+    return normTarget === normRoot || normTarget.startsWith(`${normRoot}\\`) || normTarget.startsWith(`${normRoot}/`);
+  }
+  return isSameOrInside(personalRoot, resolved);
 }
 
 /** 返回历史遗留 Pi Agent 配置目录（`<home>/.pi/agent`）。 */
@@ -781,7 +841,11 @@ export function ensureGitInfoExcludeRules(
   }
 
   const equaxisHome = resolveEquaxisHomeDir(homeDir, env, platform);
-  if (isSameOrInside(path.join(equaxisHome, "projects"), resolvedProject) || isSameOrInside(path.join(equaxisHome, "scratch-sessions"), resolvedProject)) {
+  if (
+    isSameOrInside(path.join(equaxisHome, "projects"), resolvedProject) ||
+    isSameOrInside(path.join(equaxisHome, "scratch-sessions"), resolvedProject) ||
+    isSameOrInside(path.join(equaxisHome, PERSONAL_HOME_DIR_NAME), resolvedProject)
+  ) {
     return { updated: false, reason: "internal-equaxis-storage" };
   }
 

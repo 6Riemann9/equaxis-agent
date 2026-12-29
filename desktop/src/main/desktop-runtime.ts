@@ -12,6 +12,7 @@ import * as fsReadOps from "./desktop-runtime/fs-read-ops.js";
 import * as marketplaceOps from "./desktop-runtime/marketplace-ops.js";
 import { AgentNotificationDispatcher } from "./desktop-runtime/notification-helpers.js";
 import { createRuntimePaFleetManager } from "./desktop-runtime/pa-ops.js";
+import * as personalOps from "./desktop-runtime/personal-ops.js";
 import * as projectOps from "./desktop-runtime/project-session-handlers.js";
 import { getPendingQueues, savePendingQueue } from "./desktop-runtime/pending-queues.js";
 import { createDesktopRpcHandlers } from "./desktop-runtime/rpc-handlers.js";
@@ -74,6 +75,7 @@ export class DesktopRuntime implements DesktopRpcApi {
   private readonly evalBenchLiveRunner?: EvalBenchLiveRunner;
   private readonly otlpFetchImpl?: typeof fetch;
   private readonly piAgentHomeDir?: string;
+  private readonly personalCtx: personalOps.PersonalOpsContext;
   private readonly agentEventUnsubscribe: () => void;
   private readonly sessionForgottenUnsubscribe: () => void;
   private readonly permissionModeUnsubscribe: () => void;
@@ -175,6 +177,7 @@ export class DesktopRuntime implements DesktopRpcApi {
     this.workspaceAuth.restoreSavedProjectsOnStartup();
     this.workspaceAuth.authorizeWorkspace(this.defaultCwd, { initialWorkspace: true });
     this.workspaceAuth.authorizeDirectoryOnly(this.paths.scratchSessionsDir);
+    this.personalCtx = personalOps.createPersonalOpsContext({ repoRoot: this.repoRoot, options, workspaceAuth: this.workspaceAuth });
     this.workspaceAuth.authorizeCoworkFoldersFromSettings(
       settingsOps.readCurrentSettings(this.paths.settingsFile)
     );
@@ -821,6 +824,12 @@ export class DesktopRuntime implements DesktopRpcApi {
   paRemoteResumeSession = (params: Parameters<DesktopRpcApi["paRemoteResumeSession"]>[0]) => this.paFleetManager.remoteResumeSession(params);
   paRtcSendSignal = (params: Parameters<DesktopRpcApi["paRtcSendSignal"]>[0]) => this.paFleetManager.rtcSendSignal(params);
   paRtcInboundFrame = (params: Parameters<DesktopRpcApi["paRtcInboundFrame"]>[0]) => this.paFleetManager.rtcInboundFrame(params);
+  paPersonalSnapshot = (params?: Parameters<DesktopRpcApi["paPersonalSnapshot"]>[0]) => personalOps.paPersonalSnapshotOperation(this.personalCtx, params);
+  paPersonalProfileUpdate = (params: Parameters<DesktopRpcApi["paPersonalProfileUpdate"]>[0]) => personalOps.paPersonalProfileUpdateOperation(this.personalCtx, params);
+  paPersonalTodoAction = (params: Parameters<DesktopRpcApi["paPersonalTodoAction"]>[0]) => personalOps.paPersonalTodoActionOperation(this.personalCtx, params);
+  paPersonalReminderAction = (params: Parameters<DesktopRpcApi["paPersonalReminderAction"]>[0]) => personalOps.paPersonalReminderActionOperation(this.personalCtx, params);
+  paPersonalInboxAction = (params: Parameters<DesktopRpcApi["paPersonalInboxAction"]>[0]) => personalOps.paPersonalInboxActionOperation(this.personalCtx, params);
+  paPersonalGrantRevoke = (params: Parameters<DesktopRpcApi["paPersonalGrantRevoke"]>[0]) => personalOps.paPersonalGrantRevokeOperation(this.personalCtx, params);
 
   async dispose(): Promise<void> {
     this.benchJobs.dispose();

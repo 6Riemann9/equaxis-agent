@@ -85,6 +85,7 @@
 | 文档 | 内容 |
 |---|---|
 | [planning/ROADMAP_M24_M29.md](planning/ROADMAP_M24_M29.md) | M24–M29 产品路线图与各阶段落地状态 |
+| [planning/PA_EXPANSION_PLAN.md](planning/PA_EXPANSION_PLAN.md) | M30–M33 个人助手（PA）拓展架构、隐私边界与分阶段验收计划 |
 | [planning/M24_RELEASE_CHECK.md](planning/M24_RELEASE_CHECK.md) | M24 本地发布检查、离线换包与回退验证记录 |
 | [history/README.md](history/README.md) | 已归档历史设计稿与旧里程碑索引（不纳入现行文档漂移门禁） |
 

@@ -220,6 +220,12 @@ export function createDesktopRpcHandlers(
     paRemoteDispatchStatus: (params) => runtime.paRemoteDispatchStatus(params),
     paRemoteResumeSession: (params) => runtime.paRemoteResumeSession(params),
     paRtcSendSignal: (params) => runtime.paRtcSendSignal(params),
-    paRtcInboundFrame: (params) => runtime.paRtcInboundFrame(params)
+    paRtcInboundFrame: (params) => runtime.paRtcInboundFrame(params),
+    paPersonalSnapshot: (params) => runtime.paPersonalSnapshot(params),
+    paPersonalProfileUpdate: (params) => runtime.paPersonalProfileUpdate(params),
+    paPersonalTodoAction: (params) => runtime.paPersonalTodoAction(params),
+    paPersonalReminderAction: (params) => runtime.paPersonalReminderAction(params),
+    paPersonalInboxAction: (params) => runtime.paPersonalInboxAction(params),
+    paPersonalGrantRevoke: (params) => runtime.paPersonalGrantRevoke(params)
   };
 }

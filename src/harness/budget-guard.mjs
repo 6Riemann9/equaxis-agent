@@ -52,12 +52,18 @@ export function effectiveSessionCost(ctx, state) {
 }
 
 /**
- * 解析当前生效的会话费用上限（优先会话级 `/equaxis-budget set <usd>` 覆盖）。
+ * 解析当前生效的会话费用上限（优先受控硬上限 `EQUAXIS_MAX_SESSION_COST_USD` 封顶，防止定时任务超支）。
  */
-export function effectiveCostLimit(config, state) {
+export function effectiveCostLimit(config, state, env = process.env) {
+  const rawEnvLimit = Number(env?.EQUAXIS_MAX_SESSION_COST_USD);
+  const envHardLimit = Number.isFinite(rawEnvLimit) && rawEnvLimit > 0 ? rawEnvLimit : 0;
   const override = Number(state?.costLimitOverrideUsd ?? 0);
-  if (Number.isFinite(override) && override > 0) return override;
-  return Number(config?.costBrake?.maxSessionCostUsd ?? 0);
+  const configured = Number(config?.costBrake?.maxSessionCostUsd ?? 0);
+  const baseLimit = Number.isFinite(override) && override > 0 ? override : configured;
+  if (envHardLimit > 0) {
+    return baseLimit > 0 ? Math.min(baseLimit, envHardLimit) : envHardLimit;
+  }
+  return baseLimit;
 }
 
 /**
@@ -160,6 +166,13 @@ export function applyCostBrakeAtTurnEnd({ state, config, ctx, trace, effectiveMo
     state.costBrakeEventEmitted = true;
     triggered = true;
     trace(ctx, "cost_brake_triggered", { costUsd: Number(cost.toFixed(4)), limitUsd: limit, mode: activeMode });
+    if (isEnforce && process.env.EQUAXIS_HARD_ABORT_ON_BUDGET === "1" && typeof ctx?.abort === "function") {
+      try {
+        ctx.abort();
+      } catch {
+        // catch-ok: 无头模式终止回调可能已处于结束态
+      }
+    }
     if (ctx?.hasUI) {
       ctx.ui.notify(
         isEnforce

@@ -2,6 +2,7 @@ import { cleanAnchors } from "./drift.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { MEMORY_LIMITS, isValidMemoryType } from "#protocol/memory-port";
+import { MEMORY_ASSERTION_KINDS } from "#protocol/personal-space";
 
 const ONE_DAY_MS = 86_400_000;
 
@@ -212,7 +213,28 @@ function extractOptionalLineageFields(meta) {
   if (promoted !== undefined) out.promoted = promoted;
   const pinned = parseStrictBoolean(meta?.pinned);
   if (pinned !== undefined) out.pinned = pinned;
+  if (typeof meta?.assertionKind === "string") {
+    const cleanAssertion = meta.assertionKind.trim().toLowerCase();
+    if (MEMORY_ASSERTION_KINDS.includes(cleanAssertion)) {
+      out.assertionKind = cleanAssertion;
+    }
+  }
+  if (typeof meta?.expiresAt === "string" && meta.expiresAt.trim()) {
+    const expMs = Date.parse(meta.expiresAt.trim());
+    if (Number.isFinite(expMs)) {
+      out.expiresAt = new Date(expMs).toISOString();
+    }
+  }
   return out;
+}
+
+/** 判断带 `expiresAt` 的记忆条目在给定时刻是否已过期（`pinned: true` 永不自动过期）。 */
+export function isMemoryExpired(meta, now = Date.now()) {
+  if (!meta || typeof meta !== "object" || meta.pinned === true) return false;
+  if (typeof meta.expiresAt !== "string" || !meta.expiresAt.trim()) return false;
+  const expMs = Date.parse(meta.expiresAt);
+  const nowMs = now instanceof Date ? now.getTime() : Number(now);
+  return Number.isFinite(expMs) && Number.isFinite(nowMs) && nowMs >= expMs;
 }
 
 /**

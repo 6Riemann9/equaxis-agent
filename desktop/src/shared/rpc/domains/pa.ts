@@ -6,6 +6,11 @@ import type {
   PaNodeProject,
   PaPairingTicket,
   PaPendingPairRequest,
+  PaPersonalInboxItem,
+  PaPersonalProfile,
+  PaPersonalReminderItem,
+  PaPersonalSnapshot,
+  PaPersonalTodoItem,
   PaRemoteControlInput,
   PaRemoteControlResult,
   PaRemoteDiffFileResult,
@@ -51,7 +56,13 @@ export const PA_RPC_METHODS = [
   "paRemoteDispatchStatus",
   "paRemoteResumeSession",
   "paRtcSendSignal",
-  "paRtcInboundFrame"
+  "paRtcInboundFrame",
+  "paPersonalSnapshot",
+  "paPersonalProfileUpdate",
+  "paPersonalTodoAction",
+  "paPersonalReminderAction",
+  "paPersonalInboxAction",
+  "paPersonalGrantRevoke"
 ] as const;
 
 /** PA 领域强类型 RPC 参数与返回值契约 */
@@ -283,6 +294,88 @@ export interface PaRpcSchema {
     result: {
       ok: boolean;
       error?: string;
+    };
+  };
+  paPersonalSnapshot: {
+    params?: {
+      includeClosedTodos?: boolean;
+      includeCompletedReminders?: boolean;
+      unreadInboxOnly?: boolean;
+      includeRevokedGrants?: boolean;
+    };
+    result: PaPersonalSnapshot;
+  };
+  paPersonalProfileUpdate: {
+    params: {
+      displayName?: string;
+      preferredAddress?: string;
+      timezone?: string;
+      locale?: string;
+      nodeRole?: "primary" | "executor";
+      memoryVisibility?: "none" | "preferences_only" | "full";
+      quietHours?: { enabled?: boolean; start?: string; end?: string };
+      digestSchedule?: { morning?: string; evening?: string };
+      preferredChannels?: { im?: string; mail?: string };
+    };
+    result: {
+      profile: PaPersonalProfile;
+    };
+  };
+  paPersonalTodoAction: {
+    params: {
+      action: "create" | "update" | "delete";
+      id?: string;
+      title?: string;
+      note?: string;
+      priority?: "low" | "normal" | "high" | "urgent";
+      lifecycle?: "open" | "waiting_for_user" | "waiting_for_condition" | "done" | "cancelled";
+      dueAt?: string | null;
+      followUpAt?: string | null;
+      waitCondition?: string;
+      tags?: string[];
+    };
+    result: {
+      ok: boolean;
+      todo?: PaPersonalTodoItem;
+      deleted?: boolean;
+    };
+  };
+  paPersonalReminderAction: {
+    params: {
+      action: "create" | "snooze" | "ack" | "cancel";
+      id?: string;
+      title?: string;
+      note?: string;
+      schedule?: string;
+      delay?: string;
+      deliveryMode?: "interrupt_now" | "digest_later" | "silent_log";
+    };
+    result: {
+      ok: boolean;
+      reminder: PaPersonalReminderItem;
+    };
+  };
+  paPersonalInboxAction: {
+    params: {
+      action: "mark_read";
+      id?: string;
+      all?: boolean;
+    };
+    result: {
+      ok: boolean;
+      updated: number;
+      items?: PaPersonalInboxItem[];
+    };
+  };
+  paPersonalGrantRevoke: {
+    params: {
+      id?: string;
+      taskId?: string;
+      reason?: string;
+    };
+    result: {
+      ok: boolean;
+      revoked: number;
     };
   };
 }

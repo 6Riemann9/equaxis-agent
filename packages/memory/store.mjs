@@ -420,7 +420,7 @@ export function executeMemoryCommand(
         const collectMissingProvenanceLines = (existingKeys) => {
           if (!provenanceObj) return [];
           const out = [];
-          for (const key of ["sourceSession", "sourceEntryId", "sourceKind"]) {
+          for (const key of ["sourceSession", "sourceEntryId", "sourceKind", "assertionKind", "expiresAt"]) {
             if (existingKeys.has(key.toLowerCase())) continue;
             if (typeof provenanceObj[key] !== "string") continue;
             const formatted = formatYamlScalar(provenanceObj[key]);
@@ -428,6 +428,9 @@ export function executeMemoryCommand(
           }
           if (!existingKeys.has("promoted") && typeof provenanceObj.promoted === "boolean") {
             out.push(`promoted: ${provenanceObj.promoted ? "true" : "false"}`);
+          }
+          if (!existingKeys.has("pinned") && typeof provenanceObj.pinned === "boolean") {
+            out.push(`pinned: ${provenanceObj.pinned ? "true" : "false"}`);
           }
           return out;
         };

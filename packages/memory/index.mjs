@@ -1,5 +1,5 @@
 import { autoAnchor, cleanAnchors, detectMemoryDrift } from "./drift.mjs";
-export { parseFrontmatter } from "./scanner.mjs";
+export { isMemoryExpired, parseFrontmatter } from "./scanner.mjs";
 export { resolveCrossProjectMemoryRoot, resolveMemoryProjectRoot } from "./paths.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -37,7 +37,7 @@ import {
 } from "./dreamer.mjs";
 import { assertMemoryPathInside, projectSlugForRoot, resolveGitCommonRoot, resolveMemoryRoot } from "./paths.mjs";
 import { findRelevantMemories, searchMemories } from "./retriever.mjs";
-import { describeMemoryAge, readMemoryIndex, scanMemoryFiles } from "./scanner.mjs";
+import { describeMemoryAge, isMemoryExpired, readMemoryIndex, scanMemoryFiles } from "./scanner.mjs";
 import { containsSecretText, redactSecretText } from "./secrets.mjs";
 import {
   atomicWriteFile,
@@ -519,12 +519,24 @@ export function createFileMemoryPort(options = {}) {
         : "";
       const anchorCommit=entry.anchorCommit??entry.anchor_commit;
       const anchors=cleanAnchors({...entry,anchorCommit:anchorCommit==="auto"?autoAnchor(cwd):anchorCommit},cwd);
+      const assertionLine =
+        entry.assertionKind === "user_explicit" || entry.assertionKind === "model_inferred"
+          ? [`assertionKind: ${entry.assertionKind}`]
+          : [];
+      const expiresLine =
+        typeof entry.expiresAt === "string" && Number.isFinite(Date.parse(entry.expiresAt))
+          ? [`expiresAt: ${new Date(Date.parse(entry.expiresAt)).toISOString()}`]
+          : [];
+      const pinnedLine = typeof entry.pinned === "boolean" ? [`pinned: ${entry.pinned ? "true" : "false"}`] : [];
       const fileText = [
         "---",
         `name: ${JSON.stringify(title)}`,
         `description: ${JSON.stringify(description)}`,
         `type: ${type}`,
         `updatedAt: ${nowIso}${tagsLine}`,
+        ...assertionLine,
+        ...expiresLine,
+        ...pinnedLine,
         ...(anchors.relatedFiles ? ["relatedFiles: "+JSON.stringify(anchors.relatedFiles)] : []),
         ...(anchors.anchorCommit ? ["anchorCommit: "+anchors.anchorCommit] : []),
         ...(anchors.rationale ? ["rationale: "+JSON.stringify(anchors.rationale)] : []),
@@ -663,8 +675,8 @@ export function createFileMemoryPort(options = {}) {
       const indexHash = indexContent
         ? crypto.createHash("sha256").update(indexContent, "utf8").digest("hex").slice(0, 16)
         : "";
-      // 单次轻量扫盘（不做全仓同步 git diff），仅在 BM25 选出 Top-K 后对命中笔记做按需漂移校验
-      const files = scanSnapshot(nowMs);
+      // 单次轻量扫盘（不做全仓同步 git diff），过滤已过期非 pinned 记忆，仅对 Top-K 做按需漂移校验
+      const files = scanSnapshot(nowMs).filter((f) => !isMemoryExpired(f, nowMs));
 
       if (!shared && !index.exists && files.length === 0) {
         return {

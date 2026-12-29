@@ -1,13 +1,18 @@
-import { CalendarClock, ListChecks, PanelsTopLeft, Workflow } from "lucide-react";
-import type { ReactNode } from "react";
+import { CalendarClock, Home, ListChecks, PanelsTopLeft, Workflow } from "lucide-react";
+import React, { Suspense, type ReactNode } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { SessionActivity } from "./SessionActivity";
 import { WorkflowEditor } from "./WorkflowEditor";
 
+const PersonalHomePanel = React.lazy(() =>
+  import("./PersonalHomePanel").then((m) => ({ default: m.PersonalHomePanel }))
+);
+
 const sections = [
   ["sessions", "vm.center.sessions", PanelsTopLeft],
+  ["personal", "vm.center.personal", Home],
   ["scheduled", "vm.scheduled.title", CalendarClock],
   ["templates", "vm.center.templates", Workflow]
 ] as const;
@@ -108,6 +113,11 @@ export function TaskCenterView({ children }: { children: ReactNode }) {
         </nav>
 
         {section === "sessions" && <SessionActivity />}
+        {section === "personal" && (
+          <Suspense fallback={null}>
+            <PersonalHomePanel />
+          </Suspense>
+        )}
         {/* Keep unsaved schedule and template edits intact across tab changes. */}
         <div hidden={section !== "scheduled"}>{children}</div>
         <div hidden={section !== "templates"}>

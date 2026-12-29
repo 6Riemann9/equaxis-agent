@@ -412,3 +412,15 @@ _Avoid_: 无人值守自动改写系统提示词/安全策略，或缺乏前后�
 `src/document-parser.mjs` 与惰性扩展 `.pi/extensions/document-tools.ts`（`document_inspect` / `document_query`，`defaultActive: false`）提供的纯 Node 文档解析能力：基于内置 `zlib` 安全解压 ZIP 中央目录（含条数与解压体积炸弹防护）解析 XLSX/DOCX/PPTX，同时支持 CSV/TSV/JSON/JSONL/HTML/PDF 文本提取与结构化过滤分组聚合；严格拦截越界路径与 `.env`/私钥等高敏凭证文件，输出保持受间接提示词注入防线守护。
 _Avoid_: 在主运行时引入重型二进制解析器或将外源文档工具列入 `TRUSTED_LOCAL_TOOLS` 免检清单
 
+**Personal Home（个人顶层空间 `~/.equaxis/personal/`）**:
+脱离 Git 项目仓库的跨会话个人管家空间（由 `#protocol/equaxis-paths` 与 `#protocol/personal-space` 定义，主存储归 `src/personal/`），集中存放个人档案与主节点角色（`profile.json`，首版单主节点 `primary` 持唯一写权威，执行节点 `executor` 默认 `memoryVisibility: "none"`）、跨会话稳定个人待办与持续跟进（`todos.json`）、独立零 LLM 提醒（`reminders.json`）、PA 统一收件箱（`inbox.json`）、作用域化常驻授权（`standing-grants.json`）及个人默认工作区（`workspace/`）。
+_Avoid_: 把个人待办绑定到单会话 `sessionId`、把个人状态混入 `fleet_state` 全局广播或向外部业务仓库写入个人瞬态文件
+
+**ReminderDispatcher（独立零 LLM 提醒派发轨）**:
+`src/hub-daemon/reminder-dispatcher.mjs` 实现的独立调度执行轨，与 `AgentTaskQueue`（`schedule-loop.mjs`）共用 `#protocol/schedule-spec` 时间表达式但物理隔离文件锁与执行循环；到期时 0 LLM 调用、0 预算门槛，直接落盘 PA Inbox 并按 `deliveryMode`（`interrupt_now` / `digest_later` / `silent_log`）投递，确保长耗时 Agent 任务或模型故障绝不阻塞准点提醒。
+_Avoid_: 把普通喝水/会议提醒塞进拉起 CLI 子进程的 `AgentTaskQueue` 串行队列
+
+**Standing Grants（作用域化常驻自动化授权）**:
+`src/personal/standing-grants.mjs` 与 `#protocol/personal-space` 定义的最小权限自动化授权记录：首期仅绑定用户显式批准的单条定时任务或 Watcher，限定无通配符的工具白名单、单次与累计 USD 硬预算及有效期，并以任务 `prompt` / 工具集 / 数据源 / `cwd` 的 SHA-256 指纹锁死；任一变更立即失效并要求人工重审，支持桌面端一键吊销。
+_Avoid_: 使用通配符 `*`、脱离具体任务的全局免审规则，或在未验证运行期预算硬熔断前放开长期自动化执行
+

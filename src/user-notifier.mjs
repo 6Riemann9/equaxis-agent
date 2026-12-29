@@ -3,6 +3,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { resolveEquaxisHomeDir, resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
+import { normalizeDeliveryMode } from "#protocol/personal-space";
 import { redactSecretText, containsSecretInValue } from "#protocol/secrets";
 import { withFileLease } from "#protocol/file-lease";
 import { loadEquaxisConfigLayers } from "./equaxis-config.mjs";
@@ -18,8 +19,9 @@ function quiet(window,now) {
 }
 
 export async function notifyUser({projectRoot,home=resolveEquaxisHomeDir(),now=new Date(),localOnly=false,dispatch,ui},input) {
-  if (Object.keys(input).some(k=>!["title","body","urgency","category","dedupKey"].includes(k)) ||
+  if (Object.keys(input).some(k=>!["title","body","urgency","category","dedupKey","deliveryMode"].includes(k)) ||
       !input.title?.trim() || !input.body?.trim()) throw new Error("Only notification text and routing labels are accepted");
+  const deliveryMode = normalizeDeliveryMode(input.deliveryMode, "interrupt_now");
   const settings=read(path.join(home,"desktop-settings.json"),{}).notifications??{};
   // Project channel overrides are never taken from the tool payload or an untrusted checkout.
   const layers=loadEquaxisConfigLayers(projectRoot,{homeDir:path.dirname(home),globalConfigPath:path.join(home,"config.json")});
@@ -52,6 +54,10 @@ export async function notifyUser({projectRoot,home=resolveEquaxisHomeDir(),now=n
     return suppressed;
   });
   if(blocked)return {ok:false,suppressed:blocked};
+  if (deliveryMode === "silent_log" || deliveryMode === "digest_later") {
+    fs.appendFileSync(path.join(dir,"feed.jsonl"),JSON.stringify({at,title,body,deliveryMode})+"\n",{mode:0o600});
+    return {ok:true,route:deliveryMode};
+  }
   if(!localOnly && dispatch) {await dispatch({title,body});return {ok:true,route:"desktop"};}
   fs.appendFileSync(path.join(dir,"feed.jsonl"),JSON.stringify({at,title,body})+"\n",{mode:0o600});
   if (!localOnly && settings.enabled!==false) {

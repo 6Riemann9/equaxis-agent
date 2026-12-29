@@ -33,6 +33,7 @@ const TRUSTED_LOCAL_TOOLS = new Set([
   "todo_write", "task_update", "task_list", "goal_status", "goal_manage",
   "context_pin", "memory", "cross_project_memory", "refine_propose", "rsi_scan", "schedule_manage",
   "notify_user", "ask_user", "advisor_consult", "lsp_probe", "dap_probe",
+  "personal_profile", "personal_todo", "reminder_manage",
   "settings_panel", "skill_search", "skill_list", "skill_learn",
   "subagent_schedule", "subagent_spawn", "subagent_wait", "subagent_list",
   "subagent_cancel", "subagent_message", "subagent_messages", "subagent_check",

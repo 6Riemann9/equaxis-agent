@@ -30,6 +30,7 @@ COPY --chown=root:root packages/protocol ./packages/protocol
 COPY --chown=root:root packages/sandbox ./packages/sandbox
 COPY --chown=root:root src/hub-daemon.mjs ./src/hub-daemon.mjs
 COPY --chown=root:root src/hub-daemon ./src/hub-daemon
+COPY --chown=root:root src/personal ./src/personal
 COPY --chown=root:root src/swarm ./src/swarm
 COPY --chown=root:root src/config ./src/config
 COPY --chown=root:root src/config-sections.mjs ./src/config-sections.mjs

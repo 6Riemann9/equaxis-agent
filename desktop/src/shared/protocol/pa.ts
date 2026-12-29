@@ -471,3 +471,109 @@ export type PaEventPayload =
       type: "state_changed";
       state: PaStateSnapshot;
     };
+
+/** Personal Home 个人身份档案与主节点角色配置（M30） */
+export interface PaPersonalProfile {
+  schemaVersion: number;
+  displayName: string;
+  preferredAddress: string;
+  locale: string;
+  timezone: string;
+  nodeRole: "primary" | "executor";
+  primaryNodeId: string;
+  memoryVisibility: "none" | "preferences_only" | "full";
+  quietHours: {
+    enabled: boolean;
+    start: string;
+    end: string;
+  };
+  digestSchedule: {
+    morning: string;
+    evening: string;
+  };
+  preferredChannels: {
+    im: string;
+    mail: string;
+  };
+  updatedAt: string | null;
+}
+
+/** 跨会话稳定个人待办与持续跟进项 */
+export interface PaPersonalTodoItem {
+  id: string;
+  title: string;
+  note: string;
+  priority: "low" | "normal" | "high" | "urgent";
+  lifecycle: "open" | "waiting_for_user" | "waiting_for_condition" | "done" | "cancelled";
+  dueAt: string | null;
+  followUpAt: string | null;
+  waitCondition: string;
+  tags: string[];
+  sourceRef: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+/** 独立零 LLM 提醒项 */
+export interface PaPersonalReminderItem {
+  id: string;
+  title: string;
+  note: string;
+  schedule: string;
+  oneShot: boolean;
+  dueAt: string;
+  status: "pending" | "fired" | "snoozed" | "acked" | "cancelled";
+  deliveryMode: "interrupt_now" | "digest_later" | "silent_log";
+  fireCount: number;
+  snoozeCount: number;
+  lastFiredAt: string | null;
+  ackedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** PA 统一收件箱条目 */
+export interface PaPersonalInboxItem {
+  id: string;
+  kind: "reminder" | "digest" | "approval" | "watcher" | "capture" | "system";
+  title: string;
+  body: string;
+  deliveryMode: "interrupt_now" | "digest_later" | "silent_log";
+  read: boolean;
+  readAt: string | null;
+  relatedId?: string;
+  sourceRef?: string;
+  createdAt: string;
+}
+
+/** 作用域化常驻授权记录 */
+export interface PaStandingGrantItem {
+  id: string;
+  taskId: string;
+  scope: "scheduled_task" | "watcher";
+  allowedTools: string[];
+  dataSources: string[];
+  maxRunBudgetUsd: number;
+  maxTotalBudgetUsd: number;
+  expiresAt: string;
+  fingerprint: string;
+  approvedBy: string;
+  grantedAt: string;
+  revokedAt: string | null;
+  revokeReason: string | null;
+}
+
+/** `paPersonalSnapshot` 返回的个人管家全量快照 */
+export interface PaPersonalSnapshot {
+  profile: PaPersonalProfile;
+  layout: {
+    personalHome: string;
+    workspaceDir: string;
+    memoryDir: string;
+  };
+  todos: PaPersonalTodoItem[];
+  reminders: PaPersonalReminderItem[];
+  inbox: PaPersonalInboxItem[];
+  standingGrants: PaStandingGrantItem[];
+}
