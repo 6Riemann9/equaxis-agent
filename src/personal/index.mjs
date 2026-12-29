@@ -58,3 +58,14 @@ export {
   setPersonalVaultSecret
 } from "./credential-vault.mjs";
 export { generatePersonalDigest } from "./digest-runner.mjs";
+export {
+  applyFileOrganization,
+  planFileOrganization,
+  resolveOrganizerUndoLogPath,
+  undoFileOrganization
+} from "./file-organizer.mjs";
+export {
+  assertDesktopSenseAuthorized,
+  captureScopedWindowScreenshot,
+  readLocalClipboard
+} from "./desktop-sense.mjs";

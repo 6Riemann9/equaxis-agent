@@ -27,6 +27,8 @@ const DEFAULT_TOOLS = [
   { name:"notes_vault", namespace:"personal", connector:"notes", summary:"[Personal Home] Search, read, and write local Obsidian / Markdown vault notes and daily notes.", keywords:["notes","obsidian","vault","markdown","daily","笔记","日记","知识库","双链"] },
   { name:"watcher_manage", namespace:"personal", connector:"watcher", summary:"[Personal Home] Manage zero-LLM HTTP/RSS/directory change watchers with SSRF protection.", keywords:["watcher","monitor","rss","feed","release","监控","订阅","更新提醒","目录变化"] },
   { name:"personal_digest", namespace:"personal", connector:"personal-assistant", summary:"[Personal Home] Generate structured Morning Briefing or Evening Review across todos, reminders, watchers, and mail.", keywords:["digest","briefing","morning","evening","summary","早报","晨报","晚报","复盘","每日简报"] },
+  { name:"file_organizer", namespace:"personal", connector:"file-organizer", summary:"[Personal Home] Plan, apply, and conflict-safe undo local folder organization with sha256 undo-log.", keywords:["organize","downloads","folder","sort","undo","整理","下载目录","归类","文件整理","回滚"] },
+  { name:"desktop_sense", namespace:"personal", connector:"desktop-sense", summary:"[Personal Home] Opt-in local clipboard read or scoped window screenshot (always asks for explicit approval).", keywords:["clipboard","screenshot","window","screen","剪贴板","截屏","窗口截图","桌面感知"] },
   { name: "code_graph_query", namespace: "code_graph", connector: "code_graph", summary: "Trace symbol callers, callees, importers and impact across files.", keywords: ["impact","dead_code","callers","callees","importers","refactor","truncat","调用链","影响面","跨文件","重构","大文件","截断","死代码"] },
   { name: "code_graph_rebuild", namespace: "code_graph", connector: "code_graph", summary: "Rebuild the project code graph.", keywords: ["reindex","rebuild","重建索引","更新图谱"] },
   { name: "ast_inspect", namespace: "ast", connector: "ast", summary: "Locate JavaScript and TypeScript symbols and references.", keywords: ["symbol","refactor","rename","truncat","重构","定位","符号","跨文件","截断","大文件"] },
@@ -135,6 +137,12 @@ export function scoreScenarioBoost(tool, query, tokens) {
   }
   if (/watcher|rss|monitor|监控|订阅/.test(query)) {
     if (tool.name === "watcher_manage") return 5;
+  }
+  if (/organize|sort|download|整理|归类|文件整理/.test(query)) {
+    if (tool.name === "file_organizer") return 5;
+  }
+  if (/clipboard|screenshot|剪贴板|截屏|截图/.test(query)) {
+    if (tool.name === "desktop_sense") return 5;
   }
   if (/profile|personal|quiet|作息|个人画像|免打扰/.test(query)) {
     if (tool.name === "personal_profile") return 4;

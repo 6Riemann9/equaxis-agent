@@ -31,6 +31,7 @@ const BUILTIN_EXTENSION_NAMES = new Set([
   "memory.ts",
   "personal-assistant.ts",
   "personal-connectors.ts",
+  "desktop-sense.ts",
   "prefix-stability.ts",
   "protocol-tools.ts",
   "provider.ts",
