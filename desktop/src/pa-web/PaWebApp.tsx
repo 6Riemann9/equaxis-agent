@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Menu, PanelLeftOpen, RefreshCw, ServerOff } from "lucide-react";
+import { FolderGit2, Inbox, Menu, MessageSquare, PanelLeftOpen, RefreshCw, ServerOff } from "lucide-react";
 import { EquaxisMark } from "@/components/EquaxisMark";
 import { GlobalTooltipLayer } from "@/components/ui/GlobalTooltipLayer";
 import { RemoteNodeWorkspace } from "@/components/pa/RemoteNodeWorkspace";
@@ -9,7 +9,9 @@ import { useDesktopStore } from "@/store/useDesktopStore";
 import type { BrandThemeId, ThemePreference } from "@shared/protocol";
 import { PaWebAuthView } from "./PaWebAuthView";
 import { syncThemeColorMeta } from "./PaWebAppearanceControls";
+import { PaWebInboxPane } from "./PaWebInboxPane";
 import { PaWebSidebar } from "./PaWebSidebar";
+import { PaPersonalSyncClient, type PaWebPersonalSyncState } from "./pa-personal-sync-client";
 import { PA_WEB_STORAGE_KEYS, PaRelayWebClient, type WebUiSnapshot } from "./pa-relay-client";
 
 function readInitialSidebarCollapsed(): boolean {
@@ -60,6 +62,11 @@ export const PaWebApp: React.FC = () => {
   });
 
   const [uiSnap, setUiSnap] = useState<WebUiSnapshot>(() => client.getUiSnapshot());
+  const [paTab, setPaTab] = useState<"chat" | "inbox" | "workspace">("chat");
+  const [personalClient] = useState<PaPersonalSyncClient>(
+    () => new PaPersonalSyncClient({ sendFrame: (frame) => client.sendPersonalSyncFrame(frame) })
+  );
+  const [personalState, setPersonalState] = useState<PaWebPersonalSyncState>(() => personalClient.getState());
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readInitialSidebarCollapsed);
   const bootStartedRef = useRef(false);
@@ -111,7 +118,15 @@ export const PaWebApp: React.FC = () => {
 
     const unsubUi = client.onUiStateChange((nextSnap) => {
       setUiSnap(nextSnap);
+      if (nextSnap.connStatus === "open") {
+        personalClient.requestSnapshot();
+        personalClient.flushPendingOutbox();
+      }
     });
+    const unsubPersonalFrame = client.onPersonalSyncFrame((frame) => {
+      void personalClient.handleRelayPersonalFrame(frame);
+    });
+    const unsubPersonalState = personalClient.subscribe((next) => setPersonalState(next));
     const unsubPa = client.api.onPaEvent((ev) => {
       useDesktopStore.getState().paHandleEvent(ev);
     });
@@ -134,11 +149,13 @@ export const PaWebApp: React.FC = () => {
 
     return () => {
       unsubUi();
+      unsubPersonalFrame();
+      unsubPersonalState();
       unsubPa();
       bootStartedRef.current = false;
       client.dispose();
     };
-  }, [client]);
+  }, [client, personalClient]);
 
   // 品牌主题变动时同步移动端浏览器状态栏 theme-color
   useEffect(() => {
@@ -233,7 +250,57 @@ export const PaWebApp: React.FC = () => {
       />
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {hasValidNode ? (
+        <nav
+          aria-label={selectByLocale(locale, "PA 主视图切换", "PA primary navigation")}
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/85 px-3 py-1.5"
+        >
+          <div className="flex items-center gap-1">
+            {(
+              [
+                ["chat", selectByLocale(locale, "对话", "Chat"), MessageSquare],
+                ["inbox", selectByLocale(locale, "收件箱", "Inbox"), Inbox],
+                ["workspace", selectByLocale(locale, "工作区", "Workspace"), FolderGit2]
+              ] as const
+            ).map(([tabId, label, Icon]) => (
+              <button
+                key={tabId}
+                type="button"
+                data-testid={`pa-web-tab-${tabId}`}
+                aria-pressed={paTab === tabId}
+                onClick={() => {
+                  setPaTab(tabId);
+                  if (tabId === "workspace" && hasValidNode) paSetFilesOpen(true);
+                  else if (tabId === "chat") {
+                    paSetFilesOpen(false);
+                    paSetDiffOpen(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] aria-pressed:bg-[var(--bg-active)] aria-pressed:text-[var(--text-primary)]"
+              >
+                <Icon aria-hidden className="h-3.5 w-3.5" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+          <span className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+            {nodes.some((n) => n.online)
+              ? selectByLocale(locale, "在线", "Online")
+              : selectByLocale(locale, "离线可用", "Offline ready")}
+          </span>
+        </nav>
+
+        {paTab === "inbox" ? (
+          <PaWebInboxPane
+            locale={locale}
+            nodes={nodes}
+            personalState={personalState}
+            personalClient={personalClient}
+            onJumpToNodeChat={(targetNodeId) => {
+              handleSelectNode(targetNodeId);
+              setPaTab("chat");
+            }}
+          />
+        ) : hasValidNode ? (
           <RemoteNodeWorkspace
             webMode
             onOpenSidebar={() => setMobileSidebarOpen(true)}
