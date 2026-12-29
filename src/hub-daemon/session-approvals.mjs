@@ -9,6 +9,7 @@ import {
   sanitizeIdentifier,
   scrubValueSecrets
 } from "./security-utils.mjs";
+import { markApprovalResolvedExternally } from "./opaque-approval-tokens.mjs";
 
 export function extractBackendPid(backend) {
   if (!backend) return null;
@@ -220,6 +221,16 @@ export async function resolveManagedApprovalInRegistry({
             : entry.isRunning
               ? "running"
               : "idle";
+      }
+      try {
+        markApprovalResolvedExternally({
+          approvalId,
+          sessionId: entry.sessionId,
+          actorId: String(rawParams.clientId ?? "hub"),
+          channel: String(rawParams.clientType ?? "desktop")
+        });
+      } catch {
+        // catch-ok: external opaque token invalidation is best-effort and must not fail Hub approval resolution
       }
       return {
         ok: true,
