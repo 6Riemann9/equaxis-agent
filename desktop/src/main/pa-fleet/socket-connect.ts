@@ -213,7 +213,7 @@ export function openNodeSocketOp(
               deviceId: config.deviceId || config.nodeId,
               capabilities: [
                 ...(protocolMod.PA_NODE_CAPABILITIES ? [...protocolMod.PA_NODE_CAPABILITIES] : []),
-                "personal_sync_v1"
+                "pa_personal_sync_v1"
               ],
               name: config.nodeName,
               platform: process.platform,

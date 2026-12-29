@@ -122,9 +122,7 @@ class PaPersonalStore extends ChangeNotifier {
     if (_disposed || c == null || !hasSyncKey) return;
     if (c.connectionPhase != PaConnectionPhase.open) return;
     final sent = c.sendPersonalSyncFrame({
-      'type': 'personal_sync_subscribe',
-      'scope': 'personal',
-      'keyId': _syncKeyId,
+      'type': 'personal_snapshot_fetch',
     });
     if (sent) {
       _subscribed = true;
@@ -430,23 +428,20 @@ class PaPersonalStore extends ChangeNotifier {
     for (final op in pending) {
       if (!isAllowedPersonalOfflineOpType(op.opType)) continue;
       final envelope = await platform.encryptPersonalEnvelope(
-        payload: {
-          'opId': op.opId,
-          'opType': op.opType,
-          'payload': op.payload,
-          'createdAt': op.createdAt,
-        },
+        payload: op.payload,
         keyB64: _syncKeyB64,
         keyId: _syncKeyId,
         rev: _rev,
       );
       if (envelope == null) return;
       final ok = c.sendPersonalSyncFrame({
-        'type': 'personal_sync_op',
-        'scope': 'personal',
-        'opId': op.opId,
-        'opType': op.opType,
-        'envelope': envelope,
+        'type': 'personal_offline_enqueue',
+        'op': {
+          'opId': op.opId,
+          'opType': op.opType,
+          'createdAt': op.createdAt,
+          'envelope': envelope,
+        },
       });
       if (!ok) return;
     }
@@ -455,13 +450,34 @@ class PaPersonalStore extends ChangeNotifier {
   void _handleSyncFrame(Map<String, dynamic> frame) {
     if (_disposed) return;
     final type = frame['type']?.toString() ?? '';
-    if (type == 'personal_sync_snapshot') {
+    if (type == 'personal_snapshot_data' ||
+        type == 'personal_snapshot_update' ||
+        type == 'personal_sync_snapshot') {
       unawaited(_applyEncryptedSnapshotFrame(frame));
       return;
     }
-    if (type == 'personal_sync_op_ack') {
+    if (type == 'personal_offline_settled') {
+      final rawIds = frame['opIds'];
+      if (rawIds is List) {
+        final idSet = rawIds.map((e) => e.toString()).where((s) => s.isNotEmpty).toSet();
+        final before = _offlineOps.length;
+        _offlineOps.removeWhere((e) => idSet.contains(e.opId));
+        if (_offlineOps.length != before) {
+          unawaited(_persistOutbox());
+          _safeNotify();
+        }
+      }
+      return;
+    }
+    if (type == 'personal_offline_ack_client' || type == 'personal_sync_op_ack') {
+      final ok = frame['ok'] != false;
       final opId = frame['opId']?.toString() ?? '';
-      if (opId.isNotEmpty) {
+      if (!ok) {
+        _lastSyncError = frame['error']?.toString() ?? '个人离线操作被拒绝';
+        _safeNotify();
+        return;
+      }
+      if (opId.isNotEmpty && type == 'personal_sync_op_ack') {
         final before = _offlineOps.length;
         _offlineOps.removeWhere((e) => e.opId == opId);
         if (_offlineOps.length != before) {
@@ -480,6 +496,8 @@ class PaPersonalStore extends ChangeNotifier {
   Future<void> _applyEncryptedSnapshotFrame(Map<String, dynamic> frame) async {
     if (frame['primaryOnline'] is bool) {
       _primaryOnline = frame['primaryOnline'] == true;
+    } else if ((frame['primaryNodeId']?.toString() ?? '').isNotEmpty) {
+      _primaryOnline = true;
     }
     final envRaw = frame['envelope'];
     if (envRaw is! Map) {

@@ -143,7 +143,7 @@ class PaController extends ChangeNotifier {
   bool sendPersonalSyncFrame(Map<String, dynamic> frame) {
     if (_disposed || !isAuthenticated) return false;
     final type = frame['type']?.toString() ?? '';
-    if (!type.startsWith('personal_sync_')) return false;
+    if (!type.startsWith('personal_')) return false;
     if (transport.currentStatus.phase != PaConnectionPhase.open) return false;
     return transport.sendFrame(frame);
   }
