@@ -25,6 +25,7 @@ import {
   signApprovalAction
 } from "./protocol.mjs";
 import { createLocalPairingStore } from "./pairing-store.mjs";
+import { createLocalPersonalSyncHub } from "./personal-sync-hub.mjs";
 import {
   PA_PWA_ASSET_VERSION,
   buildPaManifestJson,
@@ -146,6 +147,7 @@ export async function startLocalPaRelay({
   const socketMeta = new WeakMap(); // ws -> { role, clientId?, nodeId?, deviceId? }
   const offlineQueue = [];
   let initialDevices = [];
+  let initialPersonalSync = null;
 
   const loadPersisted = () => {
     if (!stateFile) return;
@@ -164,6 +166,9 @@ export async function startLocalPaRelay({
       if (Array.isArray(parsed?.devices)) {
         initialDevices = parsed.devices;
       }
+      if (parsed?.personalSync && typeof parsed.personalSync === "object") {
+        initialPersonalSync = parsed.personalSync;
+      }
     } catch (err) {
       if (/** @type {{ code?: string } | null} */ (err)?.code !== "ENOENT") {
         console.error(
@@ -178,6 +183,7 @@ export async function startLocalPaRelay({
   loadPersisted();
 
   let pairingStore;
+  let personalSyncHub;
   const persist = () => {
     if (!stateFile) return true;
     const tmp = `${stateFile}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
@@ -186,7 +192,8 @@ export async function startLocalPaRelay({
       const data = {
         nodes: [...nodes.values()],
         offlineQueue: offlineQueue.slice(0, 100),
-        devices: pairingStore ? pairingStore.exportDevices() : initialDevices
+        devices: pairingStore ? pairingStore.exportDevices() : initialDevices,
+        personalSync: personalSyncHub ? personalSyncHub.exportPersistedState() : initialPersonalSync
       };
       fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
       for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -250,6 +257,19 @@ export async function startLocalPaRelay({
     masterToken: token,
     initialDevices,
     onChanged: persist
+  });
+
+  personalSyncHub = createLocalPersonalSyncHub({
+    initialState: initialPersonalSync,
+    onChanged: persist,
+    sendToNode: (targetNodeId, obj) => {
+      const targetWs = nodeSockets.get(targetNodeId);
+      if (!targetWs || targetWs.readyState !== 1) return false;
+      targetWs.send(JSON.stringify(obj));
+      return true;
+    },
+    getAuthorizedClientSockets: () =>
+      [...clientSockets.values()].map((cws) => ({ ws: cws, meta: socketMeta.get(cws) || {} }))
   });
 
   const registerDeviceSocket = (deviceId, ws) => {
@@ -598,6 +618,10 @@ export async function startLocalPaRelay({
       return;
     }
 
+    if (personalSyncHub.handleNodeFrame(nodeId, ws, frame)) {
+      return;
+    }
+
     if (frame.type === "node_snapshot") {
       record.snapshot = normalizeNodeSnapshot({ ...frame, nodeId });
       broadcastFleet();
@@ -815,6 +839,10 @@ export async function startLocalPaRelay({
       return;
     }
 
+    if (personalSyncHub.handleClientFrame(ws, meta, frame)) {
+      return;
+    }
+
     if (frame.type === "client_cmd") {
       dispatchToNodeOrQueue(
         {
@@ -1026,7 +1054,11 @@ export async function startLocalPaRelay({
       return;
     }
 
-    if (parsedUrl.pathname.startsWith("/api/pair/") || parsedUrl.pathname.startsWith("/api/devices")) {
+    if (
+      parsedUrl.pathname.startsWith("/api/pair/") ||
+      parsedUrl.pathname.startsWith("/api/devices") ||
+      parsedUrl.pathname.startsWith("/api/personal/")
+    ) {
       const cred = extractCredential(parsedUrl, req.headers);
       const auth = pairingStore.authorizeToken(cred);
       if (!auth.ok) {
@@ -1126,13 +1158,42 @@ export async function startLocalPaRelay({
             sendJson(res, revoked.statusCode || 404, revoked);
             return;
           }
-          // 无论落盘成功与否，优先踢断已吊销设备的全部活跃连接
+          // 无论落盘成功与否，优先踢断已吊销设备的全部活跃连接并回收个人同步权限
+          personalSyncHub.revokeDeviceAccess(revoked.deviceId);
           closeRevokedDeviceSockets(revoked.deviceId);
           if (!persist()) {
             sendJson(res, 500, { ok: false, error: "persist_failed" });
             return;
           }
           sendJson(res, 200, revoked);
+        } catch (err) {
+          sendJsonError(res, err);
+        }
+        return;
+      }
+
+      if (parsedUrl.pathname === "/api/personal/access" && req.method === "GET") {
+        if (!canManageFleetDevices(auth)) {
+          sendJson(res, 403, { ok: false, error: "forbidden_node_role" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, ...personalSyncHub.listAccessState() });
+        return;
+      }
+
+      if (parsedUrl.pathname === "/api/personal/access" && req.method === "POST") {
+        if (!canManageFleetDevices(auth)) {
+          sendJson(res, 403, { ok: false, error: "forbidden_node_role" });
+          return;
+        }
+        try {
+          const body = await readJsonBody(req);
+          const result = personalSyncHub.setAccess({
+            deviceId: body.deviceId,
+            level: body.level,
+            primaryNodeId: body.primaryNodeId
+          });
+          sendJson(res, result.ok ? 200 : result.statusCode || 400, result);
         } catch (err) {
           sendJsonError(res, err);
         }

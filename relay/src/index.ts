@@ -37,6 +37,14 @@ import {
   buildPaPwaJs,
   buildPaServiceWorkerJs
 } from "./pwa";
+import {
+  handleCloudPersonalClientFrame,
+  handleCloudPersonalNodeFrame,
+  initCloudPersonalSyncTables,
+  listCloudPersonalAccessState,
+  revokeCloudPersonalAccess,
+  setCloudPersonalAccess
+} from "./personal-sync";
 
 export interface Env {
   FLEET_RELAY: DurableObjectNamespace<FleetRelayDO>;
@@ -266,7 +274,16 @@ export class FleetRelayDO extends DurableObject<Env> {
         }
       }
       initPairingTables(this.ctx.storage.sql);
+      initCloudPersonalSyncTables(this.ctx.storage.sql);
     });
+  }
+
+  private getPersonalSyncCallbacks() {
+    return {
+      sendToNode: (nodeId: string, frame: unknown) => this.sendToNode(nodeId, frame),
+      getClientSockets: () =>
+        this.ctx.getWebSockets("client").map((ws) => ({ ws, tags: this.ctx.getTags(ws) }))
+    };
   }
 
   private isNodeOnline(nodeId: string): boolean {
@@ -613,6 +630,7 @@ export class FleetRelayDO extends DurableObject<Env> {
       if (!requireManager()) return true;
       const res = revokeCloudDevice(this.ctx.storage.sql, String(frame.deviceId ?? ""));
       if (res.ok && res.deviceId) {
+        revokeCloudPersonalAccess(this.ctx.storage.sql, res.deviceId);
         this.closeRevokedSockets(res.deviceId);
         this.broadcastClients(this.buildFleetState());
       }
@@ -769,9 +787,34 @@ export class FleetRelayDO extends DurableObject<Env> {
         if (!revoked.ok || !revoked.deviceId) {
           return jsonNoStore(revoked, revoked.statusCode || 404);
         }
+        revokeCloudPersonalAccess(this.ctx.storage.sql, revoked.deviceId);
         this.closeRevokedSockets(revoked.deviceId);
         this.broadcastClients(this.buildFleetState());
         return jsonNoStore(revoked);
+      } catch (err) {
+        return jsonErrorResponse(err);
+      }
+    }
+
+    if (url.pathname === "/api/personal/access" && request.method === "GET") {
+      if (!canManageFleetDevices(auth)) {
+        return jsonNoStore({ ok: false, error: "forbidden_node_role" }, 403);
+      }
+      return jsonNoStore({ ok: true, ...listCloudPersonalAccessState(this.ctx.storage.sql) });
+    }
+
+    if (url.pathname === "/api/personal/access" && request.method === "POST") {
+      if (!canManageFleetDevices(auth)) {
+        return jsonNoStore({ ok: false, error: "forbidden_node_role" }, 403);
+      }
+      try {
+        const body = await readJsonRequest(request);
+        const result = setCloudPersonalAccess(this.ctx.storage.sql, {
+          deviceId: body.deviceId,
+          level: body.level,
+          primaryNodeId: body.primaryNodeId
+        });
+        return jsonNoStore(result, result.ok ? 200 : result.statusCode);
       } catch (err) {
         return jsonErrorResponse(err);
       }
@@ -930,6 +973,10 @@ export class FleetRelayDO extends DurableObject<Env> {
         return;
       }
 
+      if (handleCloudPersonalNodeFrame(this.ctx.storage.sql, nodeId, ws, frame, this.getPersonalSyncCallbacks())) {
+        return;
+      }
+
       if (frame.type === "node_snapshot") {
         const sanitizedSnapshot = normalizePaNodeSnapshot(frame, nodeId);
         this.ctx.storage.sql.exec(
@@ -1005,6 +1052,10 @@ export class FleetRelayDO extends DurableObject<Env> {
       return;
     }
     const requestClientId = clientTag ? clientTag.slice(7) : "";
+
+    if (handleCloudPersonalClientFrame(this.ctx.storage.sql, ws, tags, frame, this.getPersonalSyncCallbacks())) {
+      return;
+    }
 
     if (frame.type === "client_cmd") {
       const nodeId = String(frame.nodeId ?? "").trim();

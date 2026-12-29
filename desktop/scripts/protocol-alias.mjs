@@ -7,6 +7,7 @@ const DEFAULT_REPO_ROOT = path.resolve(__dirname, "..", "..");
 const PROTOCOL_SUBPATH_FILES = Object.freeze({
   "#protocol": "index.mjs",
   "#protocol/personal-space": "personal-space.mjs",
+  "#protocol/pa-personal-sync": "pa-personal-sync.mjs",
   "#protocol/schedule-spec": "schedule-spec.mjs",
   "#protocol/equaxis-paths": "equaxis-paths.mjs",
   "#protocol/file-lease": "file-lease.mjs",
