@@ -191,7 +191,8 @@ export function resolveToolIconKind(toolName: string): NerdToolIconKind {
     name.includes("write_file") ||
     name.includes("edit_file") ||
     name.includes("patch") ||
-    name.includes("replace")
+    name.includes("replace") ||
+    name === "file_organizer"
   ) {
     return "edit";
   }

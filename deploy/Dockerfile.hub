@@ -17,20 +17,25 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
-# 创建专用非 root 用户与私有状态目录（仅属主可读写）
+# 创建专用非 root 用户与私有状态目录（Hub 状态卷 + 个人主节点卷，仅属主可读写）
 RUN addgroup -S equaxis \
  && adduser -S -G equaxis -h /home/equaxis equaxis \
- && mkdir -p /var/lib/equaxis/hub /home/equaxis \
+ && mkdir -p /var/lib/equaxis/hub /home/equaxis/.equaxis/personal \
  && chown -R equaxis:equaxis /var/lib/equaxis /home/equaxis \
- && chmod 0700 /var/lib/equaxis/hub
+ && chmod 0700 /var/lib/equaxis/hub /home/equaxis/.equaxis/personal
 
 # 仅复制 Hub Daemon 所需的零三方依赖微内核与控制面本地依赖闭包
 COPY --chown=root:root package.json ./package.json
 COPY --chown=root:root packages/protocol ./packages/protocol
 COPY --chown=root:root packages/sandbox ./packages/sandbox
+COPY --chown=root:root packages/memory ./packages/memory
 COPY --chown=root:root src/hub-daemon.mjs ./src/hub-daemon.mjs
 COPY --chown=root:root src/hub-daemon ./src/hub-daemon
 COPY --chown=root:root src/personal ./src/personal
+COPY --chown=root:root src/channels ./src/channels
+COPY --chown=root:root src/connectors ./src/connectors
+COPY --chown=root:root src/policy.mjs ./src/policy.mjs
+COPY --chown=root:root src/policy ./src/policy
 COPY --chown=root:root src/swarm ./src/swarm
 COPY --chown=root:root src/config ./src/config
 COPY --chown=root:root src/config-sections.mjs ./src/config-sections.mjs
@@ -59,7 +64,7 @@ RUN chmod -R a+rX /app
 USER equaxis
 
 EXPOSE 30142
-VOLUME ["/var/lib/equaxis/hub"]
+VOLUME ["/var/lib/equaxis/hub", "/home/equaxis/.equaxis/personal"]
 
 # 使用 Node 内置 fetch 探测公开 /healthz 探针（零额外 curl 依赖，不携带凭据）
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

@@ -25,6 +25,7 @@ services:
       - ALL
     volumes:
       - equaxis-hub-data:/var/lib/equaxis/hub
+      - equaxis-personal-data:/home/equaxis/.equaxis/personal
     command:
       - node
       - scripts/hub-daemon.mjs
@@ -38,4 +39,6 @@ services:
 
 volumes:
   equaxis-hub-data:
+    driver: local
+  equaxis-personal-data:
     driver: local

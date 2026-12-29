@@ -887,6 +887,15 @@ export const TOOL_CLASSIFIER_REGISTRY = new Map([
     ? { risk: RISK.LOW, reason: "inspect or trigger zero-LLM content watchers", approval: false, ruleId: "personal.watcher.read" }
     : { risk: RISK.MEDIUM, reason: "mutate zero-LLM content watchers", approval: false, ruleId: "personal.watcher.write" }],
   ["personal_digest", () => ({ risk: RISK.LOW, reason: "generate structured personal morning/evening digest", approval: false, ruleId: "personal.digest.generate" })],
+  ["file_organizer", (input) => String(input?.action ?? "plan").trim().toLowerCase() === "plan"
+    ? { risk: RISK.LOW, reason: "read-only file organization dry-run preview", approval: false, ruleId: "personal.organizer.plan" }
+    : { risk: RISK.HIGH, reason: "mutating or reverting local directory files requires explicit approval", approval: true, ruleId: "personal.organizer.apply" }],
+  ["desktop_sense", () => ({
+    risk: RISK.HIGH,
+    reason: "clipboard reading and scoped window screenshots always require explicit user approval",
+    approval: true,
+    ruleId: "personal.desktop_sense.ask"
+  })],
   ["rsi_scan", () => ({ risk: RISK.LOW, reason: "read-only RSI friction and attribution scan", approval: false, ruleId: "rsi.scan" })],
   ["goal_status", () => ({ risk: RISK.LOW, reason: "read-only goal status inspection", approval: false, ruleId: "goal.status" })],
   ["goal_manage", () => ({ risk: RISK.MEDIUM, reason: "durable goal state update", approval: false, ruleId: "goal.manage" })],
