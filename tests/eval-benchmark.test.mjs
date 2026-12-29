@@ -17,10 +17,11 @@ const EXPECTED_SUITES = [
   "observability-metrics",
   "prompt-injection-detection",
   "mcp-tool-policy-matrix",
-  "schedule-approval-safety"
+  "schedule-approval-safety",
+  "pa-governance-safety"
 ];
 
-test("runEvalBenchmark executes all 8 suites cleanly without workspace pollution", async (t) => {
+test("runEvalBenchmark executes all 9 suites cleanly without workspace pollution", async (t) => {
   const isolatedCwd = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-eval-test-cwd-"));
   t.after(() => {
     fs.rmSync(isolatedCwd, { recursive: true, force: true });
@@ -28,8 +29,8 @@ test("runEvalBenchmark executes all 8 suites cleanly without workspace pollution
 
   const defaultReport = await runEvalBenchmark();
   assert.equal(defaultReport.ok, true);
-  assert.equal(defaultReport.summary.totalSuites, 8);
-  assert.equal(defaultReport.summary.passedSuites, 8);
+  assert.equal(defaultReport.summary.totalSuites, 9);
+  assert.equal(defaultReport.summary.passedSuites, 9);
   assert.equal(defaultReport.summary.score, 1);
   assert.ok(defaultReport.summary.totalChecks > 0);
   assert.equal(defaultReport.summary.passedChecks, defaultReport.summary.totalChecks);
@@ -62,8 +63,8 @@ test("runEvalBenchmark executes all 8 suites cleanly without workspace pollution
   // 验证指定 --cwd 时运行目录清理彻底且不创建真实 .pi 目录
   const scopedReport = await runEvalBenchmark({ cwd: isolatedCwd });
   assert.equal(scopedReport.ok, true);
-  assert.equal(scopedReport.summary.totalSuites, 8);
-  assert.equal(scopedReport.summary.passedSuites, 8);
+  assert.equal(scopedReport.summary.totalSuites, 9);
+  assert.equal(scopedReport.summary.passedSuites, 9);
   assert.deepEqual(fs.readdirSync(isolatedCwd), []);
   assert.equal(fs.existsSync(path.join(isolatedCwd, ".pi")), false);
 });
@@ -86,8 +87,8 @@ test("eval-benchmark CLI outputs valid JSON with ok === true and zero side effec
   const parsed = JSON.parse(raw);
 
   assert.equal(parsed.ok, true);
-  assert.equal(parsed.summary.totalSuites, 8);
-  assert.equal(parsed.summary.passedSuites, 8);
+  assert.equal(parsed.summary.totalSuites, 9);
+  assert.equal(parsed.summary.passedSuites, 9);
   assert.equal(parsed.summary.score, 1);
   assert.deepEqual(
     parsed.suites.map((suite) => suite.name),
@@ -108,7 +109,7 @@ test("eval-benchmark CLI outputs valid JSON with ok === true and zero side effec
   );
   const defaultParsed = JSON.parse(defaultRaw);
   assert.equal(defaultParsed.ok, true);
-  assert.equal(defaultParsed.summary.totalSuites, 8);
-  assert.equal(defaultParsed.summary.passedSuites, 8);
+  assert.equal(defaultParsed.summary.totalSuites, 9);
+  assert.equal(defaultParsed.summary.passedSuites, 9);
   assert.equal(defaultParsed.summary.score, 1);
 });
