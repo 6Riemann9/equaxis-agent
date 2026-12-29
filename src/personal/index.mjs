@@ -33,3 +33,19 @@ export {
   resolveStandingGrantsPath,
   revokeStandingGrant
 } from "./standing-grants.mjs";
+export {
+  buildFeishuCardPayload,
+  sanitizeEquaxisDeepLink,
+  sendFeishuWebhookNotification,
+  signFeishuWebhook
+} from "./feishu-notify.mjs";
+export {
+  decryptPersonalEnvelope,
+  encryptPersonalPayload,
+  generatePersonalSyncKey
+} from "./sync-crypto.mjs";
+export {
+  applyEncryptedOfflineOps,
+  buildEncryptedPersonalSnapshot,
+  buildPersonalSyncPayload
+} from "./sync-bridge.mjs";
