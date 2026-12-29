@@ -361,10 +361,10 @@ test("readEvalBenchSnapshot 与 DesktopRuntime RPC: 读取 eval-baseline.json �
 
   const snap = await readEvalBenchSnapshot({ repoRoot });
   assert.equal(snap.ok, true);
-  assert.equal(snap.summary.totalSuites, 8);
-  assert.equal(snap.summary.passedSuites, 8);
+  assert.equal(snap.summary.totalSuites, 9);
+  assert.equal(snap.summary.passedSuites, 9);
   assert.equal(snap.summary.score, 1);
-  assert.equal(snap.suites.length, 8);
+  assert.equal(snap.suites.length, 9);
   assert.ok(snap.suites.some((s) => s.suite === "policy-allowlist" && s.precision === 1 && s.recall === 1));
 
   const tempState = fs.mkdtempSync(path.join(cacheDir, "rt-state-"));
@@ -411,8 +411,8 @@ test("readEvalBenchSnapshot 与 DesktopRuntime RPC: 读取 eval-baseline.json �
   const liveSnap = await readEvalBenchSnapshot({ repoRoot, runLive: true, timeoutMs: 60_000 });
   assert.equal(liveSnap.ok, true);
   assert.equal(liveSnap.liveReport?.ok, true);
-  assert.equal(liveSnap.liveReport?.summary?.totalSuites, 8);
-  assert.equal(liveSnap.liveReport?.suites?.length, 8);
+  assert.equal(liveSnap.liveReport?.summary?.totalSuites, 9);
+  assert.equal(liveSnap.liveReport?.suites?.length, 9);
 
   const workbenchHtml = renderToStaticMarkup(
     React.createElement(uiMod.ModelEvalWorkbench, {

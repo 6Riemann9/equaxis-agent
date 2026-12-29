@@ -1,6 +1,7 @@
 import { readSchedules } from "../scheduled-tasks-store.mjs";
 import { startReminderLoop } from "./reminder-dispatcher.mjs";
 import { startScheduleLoop } from "./schedule-loop.mjs";
+import { startWatcherLoop } from "./watcher-pool.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -359,11 +360,12 @@ export async function startHubControlPlane(
 
   let stopSchedules;
   let stopReminders;
+  let stopWatchers;
   const shutdown = async ({ exitProcess = false } = {}) => {
     if (stopPromise) return stopPromise;
     stopPromise = (async () => {
       stopping = true;
-      await Promise.allSettled([stopSchedules?.(), stopReminders?.()]);
+      await Promise.allSettled([stopSchedules?.(), stopReminders?.(), stopWatchers?.()]);
       await swarmRoutes.dispose();
       await sessions.stopAllManagedSessions();
       runtimeState.status = "stopped";
@@ -896,6 +898,7 @@ export async function startHubControlPlane(
   if (handleSignals || launchToken) {
     stopSchedules = startScheduleLoop();
     stopReminders = startReminderLoop();
+    stopWatchers = startWatcherLoop();
   }
   if (handleSignals) {
     process.on("SIGINT", onSignal);

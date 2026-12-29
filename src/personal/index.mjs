@@ -49,3 +49,12 @@ export {
   buildEncryptedPersonalSnapshot,
   buildPersonalSyncPayload
 } from "./sync-bridge.mjs";
+export {
+  deletePersonalVaultSecret,
+  getPersonalVaultSecret,
+  listPersonalVaultSecrets,
+  resolvePersonalVaultKeyPath,
+  resolvePersonalVaultPath,
+  setPersonalVaultSecret
+} from "./credential-vault.mjs";
+export { generatePersonalDigest } from "./digest-runner.mjs";

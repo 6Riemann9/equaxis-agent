@@ -23,6 +23,10 @@ const DEFAULT_TOOLS = [
   { name:"personal_todo", namespace:"personal", connector:"personal-assistant", summary:"[Personal Home] Manage cross-session personal todos and long-lived follow-ups outside Git projects.", keywords:["personal","todo","followup","follow-up","task","待办","跟进","个人事项","个人待办"] },
   { name:"reminder_manage", namespace:"personal", connector:"personal-assistant", summary:"[Personal Home] Create, snooze, ack, or cancel zero-LLM deterministic reminders (in/at/cron/every).", keywords:["reminder","alarm","snooze","timer","提醒","闹钟","喝水","推迟","准点提醒"] },
   { name:"inbox_query", namespace:"personal", connector:"personal-assistant", summary:"[Personal Home] Query or mark read items in the unified Personal Assistant inbox (reminders, digests, alerts).", keywords:["inbox","digest","briefing","alerts","收件箱","简报","早报","晚报","消息汇总"] },
+  { name:"mail_connector", namespace:"personal", connector:"mail", summary:"[Personal Home] Read, search, draft, or (with explicit approval) send email via QQ Mail / IMAP+SMTP.", keywords:["mail","email","qq","imap","smtp","inbox","邮件","邮箱","qq邮箱","发邮件","草稿"] },
+  { name:"notes_vault", namespace:"personal", connector:"notes", summary:"[Personal Home] Search, read, and write local Obsidian / Markdown vault notes and daily notes.", keywords:["notes","obsidian","vault","markdown","daily","笔记","日记","知识库","双链"] },
+  { name:"watcher_manage", namespace:"personal", connector:"watcher", summary:"[Personal Home] Manage zero-LLM HTTP/RSS/directory change watchers with SSRF protection.", keywords:["watcher","monitor","rss","feed","release","监控","订阅","更新提醒","目录变化"] },
+  { name:"personal_digest", namespace:"personal", connector:"personal-assistant", summary:"[Personal Home] Generate structured Morning Briefing or Evening Review across todos, reminders, watchers, and mail.", keywords:["digest","briefing","morning","evening","summary","早报","晨报","晚报","复盘","每日简报"] },
   { name: "code_graph_query", namespace: "code_graph", connector: "code_graph", summary: "Trace symbol callers, callees, importers and impact across files.", keywords: ["impact","dead_code","callers","callees","importers","refactor","truncat","调用链","影响面","跨文件","重构","大文件","截断","死代码"] },
   { name: "code_graph_rebuild", namespace: "code_graph", connector: "code_graph", summary: "Rebuild the project code graph.", keywords: ["reindex","rebuild","重建索引","更新图谱"] },
   { name: "ast_inspect", namespace: "ast", connector: "ast", summary: "Locate JavaScript and TypeScript symbols and references.", keywords: ["symbol","refactor","rename","truncat","重构","定位","符号","跨文件","截断","大文件"] },
@@ -121,7 +125,16 @@ export function scoreScenarioBoost(tool, query, tokens) {
     if (tool.name === "reminder_manage") return 5;
   }
   if (/inbox|digest|brief|收件箱|简报|早报|晚报/.test(query)) {
-    if (tool.name === "inbox_query") return 5;
+    if (tool.name === "inbox_query" || tool.name === "personal_digest") return 5;
+  }
+  if (/mail|email|qq|imap|smtp|邮件|邮箱/.test(query)) {
+    if (tool.name === "mail_connector") return 5;
+  }
+  if (/obsidian|vault|note|笔记|日记/.test(query)) {
+    if (tool.name === "notes_vault") return 5;
+  }
+  if (/watcher|rss|monitor|监控|订阅/.test(query)) {
+    if (tool.name === "watcher_manage") return 5;
   }
   if (/profile|personal|quiet|作息|个人画像|免打扰/.test(query)) {
     if (tool.name === "personal_profile") return 4;

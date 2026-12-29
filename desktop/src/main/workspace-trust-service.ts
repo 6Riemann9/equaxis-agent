@@ -30,6 +30,7 @@ const BUILTIN_EXTENSION_NAMES = new Set([
   "intent-gate.ts",
   "memory.ts",
   "personal-assistant.ts",
+  "personal-connectors.ts",
   "prefix-stability.ts",
   "protocol-tools.ts",
   "provider.ts",

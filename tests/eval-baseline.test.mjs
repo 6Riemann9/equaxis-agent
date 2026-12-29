@@ -14,7 +14,7 @@ import {
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-test("real eval:bench --baseline passes and prints comparison table for all 8 suites", () => {
+test("real eval:bench --baseline passes and prints comparison table for all 9 suites", () => {
   assert.equal(fs.existsSync(DEFAULT_BASELINE_PATH), true);
 
   const baselineJson = JSON.parse(fs.readFileSync(DEFAULT_BASELINE_PATH, "utf8"));
@@ -33,6 +33,7 @@ test("real eval:bench --baseline passes and prints comparison table for all 8 su
   assert.match(output, /policy-allowlist/);
   assert.match(output, /prompt-injection-detection/);
   assert.match(output, /schedule-approval-safety/);
+  assert.match(output, /pa-governance-safety/);
 });
 
 test("--update-baseline and --baseline <path> round-trip and detect baseline metric regressions", (t) => {

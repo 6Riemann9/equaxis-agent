@@ -482,8 +482,8 @@ test("eval-benchmark.mjs retains existing behavior while tagging benchmarkKind a
   const report = await runEvalBenchmark();
   assert.equal(report.benchmarkKind, "governance-contract");
   assert.equal(report.ok, true);
-  assert.equal(report.summary.totalSuites, 8);
-  assert.equal(report.summary.passedSuites, 8);
+  assert.equal(report.summary.totalSuites, 9);
+  assert.equal(report.summary.passedSuites, 9);
   assert.equal(report.summary.score, 1);
   assert.equal(report.summary.passedChecks, report.summary.totalChecks);
 
@@ -496,8 +496,8 @@ test("eval-benchmark.mjs retains existing behavior while tagging benchmarkKind a
   const parsed = JSON.parse(cliRes.stdout);
   assert.equal(parsed.benchmarkKind, "governance-contract");
   assert.equal(parsed.ok, true);
-  assert.equal(parsed.summary.totalSuites, 8);
-  assert.equal(parsed.summary.passedSuites, 8);
+  assert.equal(parsed.summary.totalSuites, 9);
+  assert.equal(parsed.summary.passedSuites, 9);
 });
 
 test("live-agent-bench CLI --dry-run --json executes cleanly as standalone subprocess", () => {
