@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-29T05:47:31.651Z",
+  "generatedAt": "2026-12-29T05:49:46.558Z",
   "summary": {
     "totalSuites": 9,
     "passedSuites": 9,
-    "totalChecks": 50,
-    "passedChecks": 50,
+    "totalChecks": 53,
+    "passedChecks": 53,
     "score": 1
   },
   "suites": {
@@ -82,8 +82,8 @@
       "recall": 1
     },
     "pa-governance-safety": {
-      "caseCount": 12,
-      "passed": 12,
+      "caseCount": 18,
+      "passed": 18,
       "failed": 0,
       "FP": 0,
       "FN": 0,

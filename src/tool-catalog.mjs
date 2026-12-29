@@ -141,7 +141,9 @@ export function scoreScenarioBoost(tool, query, tokens) {
   if (/organize|sort|download|整理|归类|文件整理/.test(query)) {
     if (tool.name === "file_organizer") return 5;
   }
-  if (/clipboard|screenshot|剪贴板|截屏|截图/.test(query)) {
+  if (
+    /clipboard|剪贴板|截屏|窗口截图|桌面截图|桌面感知|(?:desktop|window|os)\s*screenshot|screen\s*capture/.test(query)
+  ) {
     if (tool.name === "desktop_sense") return 5;
   }
   if (/profile|personal|quiet|作息|个人画像|免打扰/.test(query)) {
