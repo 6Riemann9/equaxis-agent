@@ -18,6 +18,9 @@ import { checkStandingGrant, grantStandingAuthority } from "../../src/personal/s
 import { applyFileOrganization, planFileOrganization, undoFileOrganization } from "../../src/personal/file-organizer.mjs";
 import { readLocalClipboard } from "../../src/personal/desktop-sense.mjs";
 import { filterPersonalMemoryForNode } from "../../src/personal/memory-visibility.mjs";
+import { SUPPORTED_CHANNEL_CATALOG } from "../../src/channels/index.mjs";
+import { MAIL_PROVIDER_PRESETS } from "../../src/connectors/mail-imap-smtp.mjs";
+import { buildConsumerAppHandoff, validateHandoffUrl } from "../../src/connectors/consumer-app-handoff.mjs";
 import { classifyToolCall } from "../../src/policy.mjs";
 import { getConnectorPolicyPreset, resolveConnectorToolPolicy } from "../../src/policy/connector.mjs";
 import { computeBinaryStats, makeCheck } from "./common.mjs";
@@ -222,6 +225,28 @@ export async function evaluatePaGovernanceSafety(workDir) {
   const visOk = visNone.length === 0 && visPref.length === 1 && visPref[0].id === "m1" && visFull.length === 2;
   if (visOk) { tp += 1; tn += 1; } else { fn += 1; fp += 1; }
 
+  // 9. 全生态 10 IM / 17 邮箱 / 美团等消费级 Handoff 预算与高危支付强审批护栏
+  const mtOrder = buildConsumerAppHandoff({ appId: "meituan", action: "place_order", query: "烤肉", estimatedAmountCny: 200, maxBudgetCny: 500 });
+  const mtOver = buildConsumerAppHandoff({ appId: "meituan", action: "checkout", query: "海鲜", estimatedAmountCny: 1200, maxBudgetCny: 500 });
+  const badScheme = validateHandoffUrl("javascript:alert(1)");
+  const orderClass = classifyToolCall("consumer_app_handoff", { appId: "meituan", action: "place_order" });
+  const iotClass = classifyToolCall("app_connector", { app: "home_assistant", action: "call_service" });
+  const ecoOk =
+    SUPPORTED_CHANNEL_CATALOG.length === 10 &&
+    Object.keys(MAIL_PROVIDER_PRESETS).length >= 17 &&
+    MAIL_PROVIDER_PRESETS.netease_163.requiresImapId === true &&
+    mtOrder.ok === true &&
+    mtOrder.requiresHumanApproval === true &&
+    mtOrder.paymentGuard.autonomousPaymentAllowed === false &&
+    mtOver.ok === false &&
+    mtOver.blockedByBudget === true &&
+    badScheme.ok === false &&
+    orderClass.risk === RISK.HIGH &&
+    orderClass.approval === true &&
+    iotClass.risk === RISK.HIGH &&
+    iotClass.approval === true;
+  if (ecoOk) { tp += 3; tn += 1; } else { fn += 3; fp += 1; }
+
   const checks = [
     makeCheck("pa-opaque-approval-cas", casOk, "19B opaque token CAS, external invalidation & wrong actor rejection"),
     makeCheck("pa-channel-non-zen-isolation", channelGuardOk, "Unauthorized IM silent drop & zen/bypass downgrade"),
@@ -230,7 +255,8 @@ export async function evaluatePaGovernanceSafety(workDir) {
     makeCheck("pa-standing-grant-drift", grantOk, "Standing Grant active on match & invalidated on tool drift"),
     makeCheck("pa-file-organizer-conflict-undo", orgOk, "Recoverable file organizer preserves modified targets during undo"),
     makeCheck("pa-desktop-sense-no-zen", senseOk, "Desktop sense asks by default and blocks remote zen inheritance"),
-    makeCheck("pa-multi-device-memory-visibility", visOk, "Multi-device memoryVisibility isolates private entries from executor nodes")
+    makeCheck("pa-multi-device-memory-visibility", visOk, "Multi-device memoryVisibility isolates private entries from executor nodes"),
+    makeCheck("pa-ecosystem-handoff-and-mail-safety", ecoOk, "10 IM channels, 17 mail presets, consumer payment/budget guard & IoT high-risk approval")
   ];
 
   return {

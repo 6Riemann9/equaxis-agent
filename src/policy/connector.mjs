@@ -288,6 +288,10 @@ function getConnectorCategoryCandidates(lowerToolName) {
     candidates.push("desktop-sense");
   } else if (lowerToolName.startsWith("file_organizer")) {
     candidates.push("file-organizer");
+  } else if (lowerToolName === "ecosystem_catalog" || lowerToolName === "app_connector" || lowerToolName === "consumer_app_handoff") {
+    candidates.push("ecosystem");
+  } else if (lowerToolName === "mail_accounts") {
+    candidates.push("mail");
   }
   return candidates;
 }

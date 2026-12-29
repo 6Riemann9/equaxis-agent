@@ -29,6 +29,10 @@ const DEFAULT_TOOLS = [
   { name:"personal_digest", namespace:"personal", connector:"personal-assistant", summary:"[Personal Home] Generate structured Morning Briefing or Evening Review across todos, reminders, watchers, and mail.", keywords:["digest","briefing","morning","evening","summary","早报","晨报","晚报","复盘","每日简报"] },
   { name:"file_organizer", namespace:"personal", connector:"file-organizer", summary:"[Personal Home] Plan, apply, and conflict-safe undo local folder organization with sha256 undo-log.", keywords:["organize","downloads","folder","sort","undo","整理","下载目录","归类","文件整理","回滚"] },
   { name:"desktop_sense", namespace:"personal", connector:"desktop-sense", summary:"[Personal Home] Opt-in local clipboard read or scoped window screenshot (always asks for explicit approval).", keywords:["clipboard","screenshot","window","screen","剪贴板","截屏","窗口截图","桌面感知"] },
+  { name:"ecosystem_catalog", namespace:"personal", connector:"ecosystem", summary:"[Ecosystem] Browse 10 IM channels, 17 mail presets, 22+ consumer apps & install Muse-style MCP connectors.", keywords:["catalog","ecosystem","mcp","wecom","qqbot","wechat","slack","whatsapp","line","企业微信","微信","qq机器人","连接器","生态市场"] },
+  { name:"app_connector", namespace:"personal", connector:"ecosystem", summary:"[Ecosystem] Query or update Amap maps/weather/route, Dida365/TickTick, Yuque, Notion, Todoist, CalDAV/Google Calendar, and Home Assistant.", keywords:["amap","dida365","ticktick","yuque","notion","todoist","caldav","calendar","icloud","home_assistant","高德","天气","路线","滴答清单","语雀","日历","智能家居"] },
+  { name:"consumer_app_handoff", namespace:"personal", connector:"ecosystem", summary:"[Ecosystem] Build safe deep-link handoff & governed browser recipe for Meituan, Dianping, Eleme, Didi, 12306, Ctrip, Taobao, JD, XHS, Bilibili, Alipay, Uber, Spotify.", keywords:["meituan","dianping","eleme","didi","12306","ctrip","taobao","jd","pdd","alipay","xiaohongshu","bilibili","uber","spotify","美团","外卖","大众点评","饿了么","滴滴","打车","高铁","携程","淘宝","京东","小红书","b站","支付宝"] },
+  { name:"mail_accounts", namespace:"personal", connector:"mail", summary:"[Ecosystem] Manage multiple CN & global mail accounts (QQ/163/126/Aliyun/Gmail/Outlook/iCloud) and query unified inbox.", keywords:["163","126","gmail","outlook","icloud","fastmail","mail","multi-mail","网易邮箱","多邮箱","统一收件箱"] },
   { name: "code_graph_query", namespace: "code_graph", connector: "code_graph", summary: "Trace symbol callers, callees, importers and impact across files.", keywords: ["impact","dead_code","callers","callees","importers","refactor","truncat","调用链","影响面","跨文件","重构","大文件","截断","死代码"] },
   { name: "code_graph_rebuild", namespace: "code_graph", connector: "code_graph", summary: "Rebuild the project code graph.", keywords: ["reindex","rebuild","重建索引","更新图谱"] },
   { name: "ast_inspect", namespace: "ast", connector: "ast", summary: "Locate JavaScript and TypeScript symbols and references.", keywords: ["symbol","refactor","rename","truncat","重构","定位","符号","跨文件","截断","大文件"] },
@@ -145,6 +149,18 @@ export function scoreScenarioBoost(tool, query, tokens) {
     /clipboard|剪贴板|截屏|窗口截图|桌面截图|桌面感知|(?:desktop|window|os)\s*screenshot|screen\s*capture/.test(query)
   ) {
     if (tool.name === "desktop_sense") return 5;
+  }
+  if (/美团|外卖|大众点评|饿了么|滴滴|打车|12306|携程|淘宝|京东|小红书|b站|meituan|dianping|taobao|uber|spotify/.test(query)) {
+    if (tool.name === "consumer_app_handoff") return 6;
+  }
+  if (/高德|滴答|语雀|notion|todoist|caldav|日历|智能家居|amap|dida365|yuque|calendar|home.?assistant/.test(query)) {
+    if (tool.name === "app_connector") return 5;
+  }
+  if (/163|126|gmail|outlook|icloud|多邮箱|统一收件箱/.test(query)) {
+    if (tool.name === "mail_accounts" || tool.name === "mail_connector") return 5;
+  }
+  if (/生态|接入|连接器|企业微信|微信|qq机器人|slack|whatsapp|catalog/.test(query)) {
+    if (tool.name === "ecosystem_catalog") return 5;
   }
   if (/profile|personal|quiet|作息|个人画像|免打扰/.test(query)) {
     if (tool.name === "personal_profile") return 4;

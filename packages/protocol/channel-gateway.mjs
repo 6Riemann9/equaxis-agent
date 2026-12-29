@@ -6,7 +6,18 @@
  * - 远程 IM 与后台上下文严禁继承 `zen` 或宿主机 `bypass` 免审批模式。
  */
 
-export const CHANNEL_ADAPTER_IDS = Object.freeze(["feishu", "telegram", "dingtalk", "discord"]);
+export const CHANNEL_ADAPTER_IDS = Object.freeze([
+  "feishu",
+  "dingtalk",
+  "wecom",
+  "qqbot",
+  "wechat",
+  "telegram",
+  "discord",
+  "slack",
+  "whatsapp",
+  "line"
+]);
 export const OPAQUE_ACTION_TOKEN_PREFIX = "ap:";
 export const TELEGRAM_CALLBACK_DATA_MAX_BYTES = 64;
 export const DEFAULT_OPAQUE_APPROVAL_TTL_MS = 10 * 60 * 1000;

@@ -896,6 +896,30 @@ export const TOOL_CLASSIFIER_REGISTRY = new Map([
     approval: true,
     ruleId: "personal.desktop_sense.ask"
   })],
+  ["ecosystem_catalog", (input) => String(input?.action ?? "list").trim().toLowerCase() === "install_mcp"
+    ? { risk: RISK.HIGH, reason: "installing an MCP connector modifies ~/.equaxis/mcp.json and requires explicit approval", approval: true, ruleId: "personal.ecosystem.install_mcp" }
+    : { risk: RISK.LOW, reason: "browse supported domestic & global app and MCP catalog", approval: false, ruleId: "personal.ecosystem.list" }],
+  ["app_connector", (input) => {
+    const app = String(input?.app ?? "").trim().toLowerCase();
+    const act = String(input?.action ?? "").trim().toLowerCase();
+    if (app === "home_assistant" && act === "call_service") {
+      return { risk: RISK.HIGH, reason: "controlling physical Home Assistant devices requires explicit approval", approval: true, ruleId: "personal.app.iot_control" };
+    }
+    if (act.startsWith("create") || act.startsWith("append") || act.startsWith("complete") || act.startsWith("close") || act.startsWith("delete")) {
+      return { risk: RISK.MEDIUM, reason: `mutate external personal app (${app}:${act})`, approval: true, ruleId: "personal.app.write" };
+    }
+    return { risk: RISK.LOW, reason: `read-only query to external personal app (${app}:${act})`, approval: false, ruleId: "personal.app.read" };
+  }],
+  ["consumer_app_handoff", (input) => {
+    const act = String(input?.action ?? "search").trim().toLowerCase();
+    if (["checkout", "pay", "place_order", "submit_order", "book", "transfer", "post_comment", "send_dm"].includes(act)) {
+      return { risk: RISK.HIGH, reason: `consumer app transactional/outbound action (${act}) requires mandatory human approval`, approval: true, ruleId: "personal.handoff.transactional" };
+    }
+    return { risk: RISK.LOW, reason: "generate safe consumer app deep-link handoff or read-only browser comparison recipe", approval: false, ruleId: "personal.handoff.search" };
+  }],
+  ["mail_accounts", (input) => ["list", "unified_inbox"].includes(String(input?.action ?? "list").trim().toLowerCase())
+    ? { risk: RISK.LOW, reason: "read bound mail accounts or unified inbox summary", approval: false, ruleId: "personal.mail_accounts.read" }
+    : { risk: RISK.MEDIUM, reason: "modify bound personal mail account configuration", approval: false, ruleId: "personal.mail_accounts.write" }],
   ["rsi_scan", () => ({ risk: RISK.LOW, reason: "read-only RSI friction and attribution scan", approval: false, ruleId: "rsi.scan" })],
   ["goal_status", () => ({ risk: RISK.LOW, reason: "read-only goal status inspection", approval: false, ruleId: "goal.status" })],
   ["goal_manage", () => ({ risk: RISK.MEDIUM, reason: "durable goal state update", approval: false, ruleId: "goal.manage" })],

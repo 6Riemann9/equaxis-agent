@@ -899,6 +899,32 @@
         "systemPromptChars": 0,
         "notes": "可恢复事务本机文件整理器（sha256 undo-log）与默认强审批的受控剪贴板/窗口截屏感知，按需懒加载"
       }
+    },
+    {
+      "id": "ecosystem-apps",
+      "entry": "ecosystem-apps.ts",
+      "contractVersion": 1,
+      "piRange": ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0",
+      "failureMode": "degrade",
+      "services": [
+        "config",
+        "trace"
+      ],
+      "requires": [
+        "core:policy"
+      ],
+      "provides": [
+        "tool:ecosystem_catalog",
+        "tool:app_connector",
+        "tool:consumer_app_handoff",
+        "tool:mail_accounts",
+        "event:session_shutdown"
+      ],
+      "promptImpact": {
+        "tools": 4,
+        "systemPromptChars": 0,
+        "notes": "国内外全生态 10 IM / 17 邮箱 / OpenAPI 应用 / CalDAV / 22+ 消费级 App Handoff 与一键 MCP 目录，按需懒加载"
+      }
     }
   ]
 }

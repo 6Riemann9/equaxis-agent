@@ -87,6 +87,13 @@ class FakePaPlatformBridge implements PaPlatformBridge {
   }
 
   @override
+  Future<({bool ok, String launched, String? error})> launchAppHandoff({
+    required String deepLink,
+    String webUrl = '',
+  }) async =>
+      (ok: deepLink.startsWith('imeituan://') || deepLink.startsWith('https://'), launched: 'app', error: null);
+
+  @override
   void dispose() {
     unawaited(_shareCtrl.close());
   }
