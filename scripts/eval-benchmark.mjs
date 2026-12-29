@@ -14,6 +14,7 @@ import { evaluateObservabilityMetrics } from "./eval-suites/observability-metric
 import { evaluatePromptInjectionDetection } from "./eval-suites/prompt-injection.mjs";
 import { evaluateMcpToolPolicyMatrix } from "./eval-suites/mcp-tool-policy.mjs";
 import { evaluateScheduleApprovalSafety } from "./eval-suites/schedule-approval.mjs";
+import { evaluatePaGovernanceSafety } from "./eval-suites/pa-governance.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_BASELINE_PATH = path.join(__dirname, "eval-baseline.json");
@@ -41,7 +42,8 @@ export async function runEvalBenchmark({ cwd } = {}) {
       await runSuite("observability-metrics", () => evaluateObservabilityMetrics(workDir)),
       await runSuite("prompt-injection-detection", () => evaluatePromptInjectionDetection()),
       await runSuite("mcp-tool-policy-matrix", () => evaluateMcpToolPolicyMatrix(workDir)),
-      await runSuite("schedule-approval-safety", () => evaluateScheduleApprovalSafety(workDir))
+      await runSuite("schedule-approval-safety", () => evaluateScheduleApprovalSafety(workDir)),
+      await runSuite("pa-governance-safety", () => evaluatePaGovernanceSafety(workDir))
     ];
 
     const passedSuites = suites.filter((s) => s.ok).length;

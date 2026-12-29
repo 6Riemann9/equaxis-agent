@@ -25,6 +25,8 @@ export const DESKTOP_IMPORT_REPO_MODULE_ALLOWLIST = new Set([
   "packages/protocol/ssh-core.mjs",
   "packages/protocol/equaxis-paths.mjs",
   "packages/protocol/personal-space.mjs",
+  "packages/protocol/pa-personal-sync.mjs",
+  "packages/protocol/channel-gateway.mjs",
   "packages/protocol/schedule-spec.mjs",
   "packages/memory/index.mjs",
   "packages/observability/index.mjs",

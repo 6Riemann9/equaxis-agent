@@ -5,6 +5,42 @@
 const VALID_CONNECTOR_POLICIES = new Set(["allow", "ask", "block"]);
 
 /**
+ * 个人助手「读写分离」连接器安全预设（OWASP LLM01 纵深防护）：
+ * - 读/检索外部邮件、日历、本地笔记与监控列表默认 `allow`（仍经由提示词注入扫描与隔离边界）；
+ * - 任何外发邮件/消息、删除或修改云端数据一律 `ask` 强制确定性审批；
+ * - 剪贴板/截屏等桌面感知能力默认 `ask`。
+ */
+export const PERSONAL_SAFE_CONNECTOR_POLICY_PRESET = Object.freeze({
+  "mail:list": "allow",
+  "mail:read": "allow",
+  "mail:search": "allow",
+  "mail:draft": "ask",
+  "mail:send": "ask",
+  "mail:delete": "ask",
+  "notes:list": "allow",
+  "notes:read": "allow",
+  "notes:search": "allow",
+  "notes:write": "ask",
+  "calendar:list": "allow",
+  "calendar:read": "allow",
+  "calendar:create": "ask",
+  "calendar:delete": "ask",
+  "watcher:list": "allow",
+  "watcher:check": "allow",
+  "watcher:create": "ask",
+  "im:send_external": "ask",
+  "desktop-sense:clipboard_read": "ask",
+  "desktop-sense:screenshot": "ask"
+});
+
+export function getConnectorPolicyPreset(name) {
+  if (String(name ?? "").trim().toLowerCase() === "personal-safe") {
+    return { ...PERSONAL_SAFE_CONNECTOR_POLICY_PRESET };
+  }
+  return null;
+}
+
+/**
  * 解析工具名称中的连接器 / MCP 目标信息。
  * 支持识别标准工具名、`mcp__<server>__<tool>`、`mcp_<server>_<tool>`、`<server>:<tool>`、`<server>/<tool>`。
  *
@@ -240,6 +276,22 @@ function getConnectorCategoryCandidates(lowerToolName) {
     candidates.push("memory-mcp", "memory");
   } else if (lowerToolName.startsWith("companion_")) {
     candidates.push("companion");
+  } else if (lowerToolName.startsWith("mail_") || lowerToolName === "mail_connector") {
+    candidates.push("mail");
+  } else if (lowerToolName.startsWith("notes_") || lowerToolName === "notes_vault") {
+    candidates.push("notes");
+  } else if (lowerToolName.startsWith("calendar_")) {
+    candidates.push("calendar");
+  } else if (lowerToolName.startsWith("watcher_")) {
+    candidates.push("watcher");
+  } else if (lowerToolName.startsWith("desktop_sense")) {
+    candidates.push("desktop-sense");
+  } else if (lowerToolName.startsWith("file_organizer")) {
+    candidates.push("file-organizer");
+  } else if (lowerToolName === "ecosystem_catalog" || lowerToolName === "app_connector" || lowerToolName === "consumer_app_handoff") {
+    candidates.push("ecosystem");
+  } else if (lowerToolName === "mail_accounts") {
+    candidates.push("mail");
   }
   return candidates;
 }

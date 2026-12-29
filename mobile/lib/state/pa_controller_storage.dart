@@ -154,6 +154,24 @@ extension PaControllerStorage on PaController {
     _showNotice('已引用 $ref 到对话草稿');
   }
 
+  /// 将语音识别结果或 Share Intent 捕获内容追加至当前对话草稿，并同步刷新输入框
+  Future<void> injectTextToDraft(String text, {String? notice}) async {
+    final clean = text.trim();
+    if (_disposed || clean.isEmpty) return;
+    final key = _draftContextKey();
+    final current = _drafts[key] ?? '';
+    final next = current.trim().isEmpty
+        ? clean
+        : (current.endsWith('\n') ? '$current$clean' : '$current\n$clean');
+    await saveDraftForKey(key, next, expectedAuthGen: _authGen);
+    _draftInjectVersion += 1;
+    if (notice != null && notice.trim().isNotEmpty) {
+      _showNotice(notice.trim());
+    } else {
+      _safeNotify();
+    }
+  }
+
   void _restoreFromLocal() {
     _themeMode = store.themeMode;
     final savedRelay = store.relayUrl;

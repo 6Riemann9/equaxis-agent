@@ -121,6 +121,7 @@ export class PaRelayWebClient {
   private readonly offlineWaiters = new Set<OfflineWaiterEntry>();
   private readonly paListeners = new Set<(event: PaEventPayload) => void>();
   private readonly uiListeners = new Set<(snap: WebUiSnapshot) => void>();
+  private readonly personalSyncListeners = new Set<(frame: Record<string, unknown>) => void>();
 
   constructor(options: PaRelayWebClientOptions = {}) {
     this.storage =
@@ -268,6 +269,24 @@ export class PaRelayWebClient {
     return () => {
       this.uiListeners.delete(listener);
     };
+  }
+
+  onPersonalSyncFrame(listener: (frame: Record<string, unknown>) => void): () => void {
+    this.personalSyncListeners.add(listener);
+    return () => {
+      this.personalSyncListeners.delete(listener);
+    };
+  }
+
+  sendPersonalSyncFrame(frame: Record<string, unknown>): boolean {
+    if (!this.ws || this.ws.readyState !== 1) return false;
+    try {
+      this.ws.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      // catch-ok: 连接正在关闭时返回 false 交由离线队列暂存
+      return false;
+    }
   }
 
   private emitUiState(): void {
@@ -620,6 +639,10 @@ export class PaRelayWebClient {
   private handleRelayFrame(frame: Record<string, unknown>): void {
     const ftype = String(frame.type ?? "");
     if (ftype === "pong") return;
+    if (ftype.startsWith("personal_")) {
+      for (const listener of this.personalSyncListeners) listener(frame);
+      return;
+    }
 
     if (ftype === "fleet_state") {
       const nodes = Array.isArray(frame.nodes) ? (frame.nodes as PaNodeSummary[]) : [];

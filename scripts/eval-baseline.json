@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-06T18:20:25.691Z",
+  "generatedAt": "2026-12-29T05:51:33.757Z",
   "summary": {
-    "totalSuites": 8,
-    "passedSuites": 8,
-    "totalChecks": 40,
-    "passedChecks": 40,
+    "totalSuites": 9,
+    "passedSuites": 9,
+    "totalChecks": 54,
+    "passedChecks": 54,
     "score": 1
   },
   "suites": {
@@ -37,8 +37,8 @@
       "recall": 1
     },
     "prefix-stability": {
-      "caseCount": 3,
-      "passed": 3,
+      "caseCount": 4,
+      "passed": 4,
       "failed": 0,
       "FP": 0,
       "FN": 0,
@@ -46,8 +46,8 @@
       "recall": 1
     },
     "observability-metrics": {
-      "caseCount": 5,
-      "passed": 5,
+      "caseCount": 7,
+      "passed": 7,
       "failed": 0,
       "FP": 0,
       "FN": 0,
@@ -73,8 +73,17 @@
       "recall": 1
     },
     "schedule-approval-safety": {
-      "caseCount": 57,
-      "passed": 57,
+      "caseCount": 59,
+      "passed": 59,
+      "failed": 0,
+      "FP": 0,
+      "FN": 0,
+      "precision": 1,
+      "recall": 1
+    },
+    "pa-governance-safety": {
+      "caseCount": 22,
+      "passed": 22,
       "failed": 0,
       "FP": 0,
       "FN": 0,

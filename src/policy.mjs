@@ -870,6 +870,56 @@ export const TOOL_CLASSIFIER_REGISTRY = new Map([
   ["inbox_query", (input) => input?.action === "mark_read"
     ? { risk: RISK.MEDIUM, reason: "mark personal inbox items read", approval: false, ruleId: "personal.inbox.write" }
     : { risk: RISK.LOW, reason: "read personal assistant inbox", approval: false, ruleId: "personal.inbox.read" }],
+  ["mail_connector", (input) => {
+    const act = String(input?.action ?? "list").trim().toLowerCase();
+    if (act === "send" || act === "delete") {
+      return { risk: RISK.HIGH, reason: "outbound email send or remote mailbox deletion requires explicit approval", approval: true, ruleId: "personal.mail.send" };
+    }
+    if (act === "draft") {
+      return { risk: RISK.MEDIUM, reason: "save local email draft", approval: false, ruleId: "personal.mail.draft" };
+    }
+    return { risk: RISK.LOW, reason: "read-only personal mailbox inspection", approval: false, ruleId: "personal.mail.read" };
+  }],
+  ["notes_vault", (input) => ["list", "read", "search"].includes(String(input?.action ?? "list"))
+    ? { risk: RISK.LOW, reason: "read-only local notes vault query", approval: false, ruleId: "personal.notes.read" }
+    : { risk: RISK.MEDIUM, reason: "write note into local notes vault", approval: false, ruleId: "personal.notes.write" }],
+  ["watcher_manage", (input) => ["list", "check_now"].includes(String(input?.action ?? "list"))
+    ? { risk: RISK.LOW, reason: "inspect or trigger zero-LLM content watchers", approval: false, ruleId: "personal.watcher.read" }
+    : { risk: RISK.MEDIUM, reason: "mutate zero-LLM content watchers", approval: false, ruleId: "personal.watcher.write" }],
+  ["personal_digest", () => ({ risk: RISK.LOW, reason: "generate structured personal morning/evening digest", approval: false, ruleId: "personal.digest.generate" })],
+  ["file_organizer", (input) => String(input?.action ?? "plan").trim().toLowerCase() === "plan"
+    ? { risk: RISK.LOW, reason: "read-only file organization dry-run preview", approval: false, ruleId: "personal.organizer.plan" }
+    : { risk: RISK.HIGH, reason: "mutating or reverting local directory files requires explicit approval", approval: true, ruleId: "personal.organizer.apply" }],
+  ["desktop_sense", () => ({
+    risk: RISK.HIGH,
+    reason: "clipboard reading and scoped window screenshots always require explicit user approval",
+    approval: true,
+    ruleId: "personal.desktop_sense.ask"
+  })],
+  ["ecosystem_catalog", (input) => String(input?.action ?? "list").trim().toLowerCase() === "install_mcp"
+    ? { risk: RISK.HIGH, reason: "installing an MCP connector modifies ~/.equaxis/mcp.json and requires explicit approval", approval: true, ruleId: "personal.ecosystem.install_mcp" }
+    : { risk: RISK.LOW, reason: "browse supported domestic & global app and MCP catalog", approval: false, ruleId: "personal.ecosystem.list" }],
+  ["app_connector", (input) => {
+    const app = String(input?.app ?? "").trim().toLowerCase();
+    const act = String(input?.action ?? "").trim().toLowerCase();
+    if (app === "home_assistant" && act === "call_service") {
+      return { risk: RISK.HIGH, reason: "controlling physical Home Assistant devices requires explicit approval", approval: true, ruleId: "personal.app.iot_control" };
+    }
+    if (act.startsWith("create") || act.startsWith("append") || act.startsWith("complete") || act.startsWith("close") || act.startsWith("delete")) {
+      return { risk: RISK.MEDIUM, reason: `mutate external personal app (${app}:${act})`, approval: true, ruleId: "personal.app.write" };
+    }
+    return { risk: RISK.LOW, reason: `read-only query to external personal app (${app}:${act})`, approval: false, ruleId: "personal.app.read" };
+  }],
+  ["consumer_app_handoff", (input) => {
+    const act = String(input?.action ?? "search").trim().toLowerCase();
+    if (["checkout", "pay", "place_order", "submit_order", "book", "transfer", "post_comment", "send_dm"].includes(act)) {
+      return { risk: RISK.HIGH, reason: `consumer app transactional/outbound action (${act}) requires mandatory human approval`, approval: true, ruleId: "personal.handoff.transactional" };
+    }
+    return { risk: RISK.LOW, reason: "generate safe consumer app deep-link handoff or read-only browser comparison recipe", approval: false, ruleId: "personal.handoff.search" };
+  }],
+  ["mail_accounts", (input) => ["list", "unified_inbox"].includes(String(input?.action ?? "list").trim().toLowerCase())
+    ? { risk: RISK.LOW, reason: "read bound mail accounts or unified inbox summary", approval: false, ruleId: "personal.mail_accounts.read" }
+    : { risk: RISK.MEDIUM, reason: "modify bound personal mail account configuration", approval: false, ruleId: "personal.mail_accounts.write" }],
   ["rsi_scan", () => ({ risk: RISK.LOW, reason: "read-only RSI friction and attribution scan", approval: false, ruleId: "rsi.scan" })],
   ["goal_status", () => ({ risk: RISK.LOW, reason: "read-only goal status inspection", approval: false, ruleId: "goal.status" })],
   ["goal_manage", () => ({ risk: RISK.MEDIUM, reason: "durable goal state update", approval: false, ruleId: "goal.manage" })],

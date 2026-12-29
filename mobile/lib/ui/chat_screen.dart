@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 import '../models/pa_protocol.dart';
+import '../platform/pa_platform_bridge.dart';
 import '../state/pa_controller.dart';
 import '../theme/equaxis_theme.dart';
 import '../transport/pa_transport.dart';
@@ -11,8 +12,13 @@ import 'files_screen.dart';
 part 'chat_screen_drawer.dart';
 
 class ChatScreen extends StatefulWidget {
-  const ChatScreen({super.key, required this.controller});
+  const ChatScreen({
+    super.key,
+    required this.controller,
+    this.platformBridge,
+  });
   final PaController controller;
+  final PaPlatformBridge? platformBridge;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -29,6 +35,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   Timer? _draftDebounce;
   bool _followBottom = true;
   bool _sending = false;
+  bool _voiceBusy = false;
   int _lastMsgCount = 0;
   int _lastDraftInjectVersion = 0;
   int _lastAuthGen = 0;
@@ -218,6 +225,28 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       }
     } finally {
       _sending = false;
+    }
+  }
+
+  Future<void> _captureVoiceToPrompt() async {
+    final bridge = widget.platformBridge;
+    if (bridge == null || _voiceBusy) return;
+    setState(() => _voiceBusy = true);
+    try {
+      final res = await bridge.requestVoiceTranscript(prompt: '请说出要发给 Equaxis PA 的指令');
+      if (!mounted) return;
+      if (res.ok && res.transcript.isNotEmpty) {
+        await widget.controller.injectTextToDraft(
+          res.transcript,
+          notice: '语音转写已填入输入框',
+        );
+      } else if (res.error != null && res.error!.isNotEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(res.error!), duration: const Duration(seconds: 2)),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _voiceBusy = false);
     }
   }
 
@@ -1044,6 +1073,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   label: Text(warmText, style: const TextStyle(fontSize: 11.5)),
                   onPressed: c.triggerPrewarm,
                 ),
+                if (widget.platformBridge != null) ...[
+                  const SizedBox(width: 8),
+                  ActionChip(
+                    key: const Key('chat_voice_btn'),
+                    avatar: Icon(
+                      _voiceBusy ? Icons.graphic_eq : Icons.mic_none,
+                      size: 15,
+                    ),
+                    label: Text(
+                      _voiceBusy ? '识别中…' : '语音',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    onPressed: _voiceBusy ? null : _captureVoiceToPrompt,
+                  ),
+                ],
               ],
             ),
           ),

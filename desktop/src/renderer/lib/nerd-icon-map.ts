@@ -180,7 +180,8 @@ export function resolveToolIconKind(toolName: string): NerdToolIconKind {
     name.includes("read_file") ||
     name.includes("view") ||
     name.includes("inspect") ||
-    name.includes("cat")
+    name.includes("cat") ||
+    name === "notes_vault"
   ) {
     return "read";
   }
@@ -190,7 +191,8 @@ export function resolveToolIconKind(toolName: string): NerdToolIconKind {
     name.includes("write_file") ||
     name.includes("edit_file") ||
     name.includes("patch") ||
-    name.includes("replace")
+    name.includes("replace") ||
+    name === "file_organizer"
   ) {
     return "edit";
   }
@@ -204,7 +206,17 @@ export function resolveToolIconKind(toolName: string): NerdToolIconKind {
   ) {
     return "search";
   }
-  if (name.includes("web") || name.includes("fetch") || name.includes("browser") || name.includes("http")) {
+  if (
+    name.includes("web") ||
+    name.includes("fetch") ||
+    name.includes("browser") ||
+    name.includes("http") ||
+    name === "mail_connector" ||
+    name === "watcher_manage" ||
+    name === "app_connector" ||
+    name === "consumer_app_handoff" ||
+    name === "mail_accounts"
+  ) {
     return "web";
   }
   if (name.startsWith("mcp")) {

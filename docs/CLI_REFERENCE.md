@@ -101,7 +101,7 @@ Profiles filter optional extensions (`degrade`). Unless `raw` is chosen, `fatal`
 
 ## 4. Extension Contracts (`.pi/extensions/contracts.json`)
 
-Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0"`, `33` contracted extensions.
+Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0"`, `36` contracted extensions.
 
 | Extension ID | Entry | Failure Mode | Tools | Commands |
 |---|---|---|---|---|
@@ -138,6 +138,9 @@ Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 |
 | `automation-tools` | `automation-tools.ts` | `degrade` | `schedule_manage`, `notify_user` | — |
 | `document-tools` | `document-tools.ts` | `degrade` | `document_inspect`, `document_query` | — |
 | `personal-assistant` | `personal-assistant.ts` | `degrade` | `personal_profile`, `personal_todo`, `reminder_manage`, `inbox_query` | — |
+| `personal-connectors` | `personal-connectors.ts` | `degrade` | `mail_connector`, `notes_vault`, `watcher_manage`, `personal_digest` | — |
+| `desktop-sense` | `desktop-sense.ts` | `degrade` | `file_organizer`, `desktop_sense` | — |
+| `ecosystem-apps` | `ecosystem-apps.ts` | `degrade` | `ecosystem_catalog`, `app_connector`, `consumer_app_handoff`, `mail_accounts` | — |
 
 ---
 

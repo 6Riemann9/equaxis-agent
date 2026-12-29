@@ -41,6 +41,8 @@ class PaController extends ChangeNotifier {
 
   late final StreamSubscription<Map<String, dynamic>> _frameSub;
   late final StreamSubscription<PaTransportStatus> _statusSub;
+  final StreamController<Map<String, dynamic>> _personalSyncFramesCtrl =
+      StreamController<Map<String, dynamic>>.broadcast();
 
   EquaxisThemeMode _themeMode = EquaxisThemeMode.obsidian;
   String _relayUrl = kDefaultPaRelayUrl;
@@ -135,6 +137,16 @@ class PaController extends ChangeNotifier {
   bool get isAuthenticated => _token.isNotEmpty;
   PaConnectionPhase get connectionPhase => transport.currentStatus.phase;
   PaTransportStatus get transportStatus => transport.currentStatus;
+  Stream<Map<String, dynamic>> get personalSyncFrames => _personalSyncFramesCtrl.stream;
+
+  /// 通过已鉴权的独立通道发送个人加密同步帧（严禁混入 fleet_state）
+  bool sendPersonalSyncFrame(Map<String, dynamic> frame) {
+    if (_disposed || !isAuthenticated) return false;
+    final type = frame['type']?.toString() ?? '';
+    if (!type.startsWith('personal_sync_')) return false;
+    if (transport.currentStatus.phase != PaConnectionPhase.open) return false;
+    return transport.sendFrame(frame);
+  }
   int get reconnectAttemptCount => transport.currentStatus.reconnectAttempts;
   bool get isConnectionRevoked => transport.currentStatus.revoked;
   String get transportBadge => 'WSS';
@@ -438,6 +450,7 @@ class PaController extends ChangeNotifier {
     _pendingCmds.clear();
     unawaited(_frameSub.cancel());
     unawaited(_statusSub.cancel());
+    unawaited(_personalSyncFramesCtrl.close());
     _streamSeqGuard.reset();
     transport.dispose();
     super.dispose();

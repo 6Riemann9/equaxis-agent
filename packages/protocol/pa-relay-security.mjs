@@ -23,7 +23,8 @@ export const PA_RELAY_CAPABILITIES = Object.freeze([
   "pair_code_v1",
   "device_token_v1",
   "device_revoke_v1",
-  "rtc_signal_v1"
+  "rtc_signal_v1",
+  "pa_personal_sync_v1"
 ]);
 
 /** 中继 HTTP 响应统一安全头 */
