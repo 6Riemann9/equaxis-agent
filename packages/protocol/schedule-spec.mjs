@@ -1,4 +1,103 @@
 export const EVERY_INTERVAL_RE = /^every\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$/i;
+export const ONE_SHOT_AT_RE =
+  /^at\s+(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})$/i;
+export const ONE_SHOT_IN_RE =
+  /^in\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/i;
+
+const MAX_RELATIVE_DELAY_MS = 365 * 86_400_000;
+
+/**
+ * 解析 `in <N>s|m|h|d` 相对延迟表达式为毫秒数；不匹配、非正整数或超过 365 天时返回 null。
+ */
+export function parseRelativeDelayMs(schedule) {
+    const match = ONE_SHOT_IN_RE.exec(String(schedule ?? "").trim());
+    if (!match)
+        return null;
+    const amount = Number(match[1]);
+    if (!Number.isSafeInteger(amount) || amount <= 0)
+        return null;
+    const unit = match[2].toLowerCase();
+    let ms;
+    if (unit.startsWith("d"))
+        ms = amount * 86_400_000;
+    else if (unit.startsWith("h"))
+        ms = amount * 3_600_000;
+    else if (unit.startsWith("m"))
+        ms = amount * 60_000;
+    else
+        ms = amount * 1000;
+    if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_RELATIVE_DELAY_MS)
+        return null;
+    return ms;
+}
+
+/**
+ * 解析 `at <ISO-8601>` 一次性绝对时间表达式（必须携带 `Z` 或 `±HH:MM` 时区后缀，严校验日历合法性，拒绝 `2026-02-30` 等溢出日期）。
+ */
+export function parseOneShotAtMs(schedule) {
+    const match = ONE_SHOT_AT_RE.exec(String(schedule ?? "").trim());
+    if (!match)
+        return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] !== undefined ? Number(match[6]) : 0;
+    const millis = match[7] !== undefined ? Number(match[7].padEnd(3, "0")) : 0;
+    const tz = match[8].toUpperCase();
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+        return null;
+    }
+    let offsetMinutes = 0;
+    if (tz !== "Z") {
+        const sign = tz[0] === "-" ? -1 : 1;
+        const tzHour = Number(tz.slice(1, 3));
+        const tzMin = Number(tz.slice(4, 6));
+        if (tzHour > 14 || tzMin > 59 || (tzHour === 14 && tzMin > 0)) {
+            return null;
+        }
+        offsetMinutes = sign * (tzHour * 60 + tzMin);
+    }
+    // 校验本地日历年月日合法性（避免 2 月 30 日静默进位到 3 月）
+    const checkDate = new Date(Date.UTC(year, month - 1, day, hour, minute, second, millis));
+    if (
+        checkDate.getUTCFullYear() !== year ||
+        checkDate.getUTCMonth() !== month - 1 ||
+        checkDate.getUTCDate() !== day ||
+        checkDate.getUTCHours() !== hour ||
+        checkDate.getUTCMinutes() !== minute ||
+        checkDate.getUTCSeconds() !== second
+    ) {
+        return null;
+    }
+    const utcMs = checkDate.getTime() - offsetMinutes * 60_000;
+    return Number.isFinite(utcMs) ? utcMs : null;
+}
+
+/** 判断表达式是否为一次性调度（`at <ISO>` 或 `in <N>...`）。 */
+export function isOneShotSchedule(schedule) {
+    return parseOneShotAtMs(schedule) !== null || parseRelativeDelayMs(schedule) !== null;
+}
+
+/**
+ * 将一次性时间表达式归一化为绝对 `at <ISO-UTC>` 字符串（便于持久化后不随重启漂移）。
+ * 传入非一次性或非法表达式时返回 null。
+ */
+export function normalizeOneShotSchedule(schedule, now = new Date()) {
+    const atMs = parseOneShotAtMs(schedule);
+    if (atMs !== null) {
+        return `at ${new Date(atMs).toISOString()}`;
+    }
+    const delayMs = parseRelativeDelayMs(schedule);
+    if (delayMs !== null) {
+        const baseMs = now instanceof Date ? now.getTime() : Date.parse(String(now));
+        if (!Number.isFinite(baseMs))
+            return null;
+        return `at ${new Date(baseMs + delayMs).toISOString()}`;
+    }
+    return null;
+}
 /**
  * 解析 `every <N>s|m|h` 间隔表达式为毫秒数；不匹配或非正整数时返回 null。
  */
@@ -97,25 +196,32 @@ export function parseCronExpression(expr) {
     };
 }
 /**
- * 校验定时任务表达式（支持标准 5 段式 Cron 或 `every <N>s|m|h` 间隔）。
+ * 校验定时任务表达式（支持标准 5 段式 Cron、`every <N>s|m|h` 间隔，及可选的一次性 `at <ISO>` / `in <N>s|m|h|d`）。
  */
-export function isValidScheduleExpression(expr) {
+export function isValidScheduleExpression(expr, { allowOneShot = true } = {}) {
     const trimmed = String(expr ?? "").trim();
     if (!trimmed)
         return false;
-    return parseEveryIntervalMs(trimmed) !== null || parseCronExpression(trimmed) !== null;
+    if (parseEveryIntervalMs(trimmed) !== null || parseCronExpression(trimmed) !== null) {
+        return true;
+    }
+    if (allowOneShot && isOneShotSchedule(trimmed)) {
+        return true;
+    }
+    return false;
 }
-export function validateScheduleExpression(expr) {
+export function validateScheduleExpression(expr, { allowOneShot = true } = {}) {
     const trimmed = String(expr ?? "").trim();
     if (!trimmed) {
         return { ok: false, error: "Schedule expression cannot be empty" };
     }
-    if (isValidScheduleExpression(trimmed)) {
+    if (isValidScheduleExpression(trimmed, { allowOneShot })) {
         return { ok: true };
     }
+    const oneShotHint = allowOneShot ? ', or one-shot ("at 2026-12-29T15:00:00+08:00" / "in 15m")' : "";
     return {
         ok: false,
-        error: `Invalid schedule "${trimmed}": expected a 5-field cron expression (e.g. "0 9 * * 1-5") or interval (e.g. "every 30m")`
+        error: `Invalid schedule "${trimmed}": expected a 5-field cron expression (e.g. "0 9 * * 1-5"), interval (e.g. "every 30m")${oneShotHint}`
     };
 }
 function cronMatchesDay(cron, date) {
@@ -146,9 +252,19 @@ function isSameLocalMinute(left, right) {
         left.getMinutes() === right.getMinutes());
 }
 /**
- * 判断定时任务在当前时刻是否到期（支持 5 段 Cron 与 `every <N>s|m|h`）。
+ * 判断定时任务在当前时刻是否到期（支持 5 段 Cron、`every <N>s|m|h` 与已归一化的 `at <ISO>` 一次性调度）。
+ * 注意：相对延迟 `in <N>...` 必须在创建落盘前经 `normalizeOneShotSchedule` 固化为 `at <ISO>`，直接传入时返回 false 以防漂移。
  */
 export function isScheduleDue(schedule, now = new Date(), lastRunAt) {
+    const atMs = parseOneShotAtMs(schedule);
+    if (atMs !== null) {
+        if (lastRunAt && Number.isFinite(Date.parse(lastRunAt)))
+            return false;
+        return now.getTime() >= atMs;
+    }
+    if (parseRelativeDelayMs(schedule) !== null) {
+        return false;
+    }
     const intervalMs = parseEveryIntervalMs(schedule);
     if (intervalMs !== null) {
         if (!lastRunAt)
@@ -178,6 +294,18 @@ export function isScheduleDue(schedule, now = new Date(), lastRunAt) {
  * 计算定时任务下一次预计触发时间的 ISO 字符串。
  */
 export function computeNextRunAt(schedule, now = new Date(), lastRunAt) {
+    const atMs = parseOneShotAtMs(schedule);
+    if (atMs !== null) {
+        if (lastRunAt && Number.isFinite(Date.parse(lastRunAt)))
+            return null;
+        return new Date(atMs).toISOString();
+    }
+    const delayMs = parseRelativeDelayMs(schedule);
+    if (delayMs !== null) {
+        if (lastRunAt && Number.isFinite(Date.parse(lastRunAt)))
+            return null;
+        return new Date(now.getTime() + delayMs).toISOString();
+    }
     const intervalMs = parseEveryIntervalMs(schedule);
     if (intervalMs !== null) {
         const baseMs = lastRunAt && Number.isFinite(Date.parse(lastRunAt))
