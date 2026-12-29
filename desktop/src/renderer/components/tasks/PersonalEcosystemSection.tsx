@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { getDesktopClient } from "../../lib/client";
 import { useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import { EquaxisSelect } from "../ui/EquaxisSelect";
 
 const CARD_CLS =
   "rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3";
@@ -286,22 +287,21 @@ export function PersonalEcosystemSection({ onChanged }: { onChanged?: () => void
             <span>{t("vm.personal.eco.channelsTitle")}</span>
           </h3>
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label={t("vm.personal.eco.channelsTitle")}
+            <EquaxisSelect
+              ariaLabel={t("vm.personal.eco.channelsTitle")}
+              size="sm"
+              className="flex-1"
               value={selectedChannel}
-              onChange={(e) => {
+              options={(overview?.channels ?? []).map((c) => ({
+                value: c.id,
+                label: `${c.name} (${c.transport})${c.enabled ? " · ON" : ""}`
+              }))}
+              onChange={(nextId) => {
                 setPairCode(null);
-                if (overview) syncChannelForm(overview, e.target.value);
-                else setSelectedChannel(e.target.value);
+                if (overview) syncChannelForm(overview, nextId);
+                else setSelectedChannel(nextId);
               }}
-              className={`${INPUT_CLS} flex-1`}
-            >
-              {(overview?.channels ?? []).map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} ({c.transport}){c.enabled ? " · ON" : ""}
-                </option>
-              ))}
-            </select>
+            />
             <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
               <input type="checkbox" checked={channelEnabled} onChange={(e) => setChannelEnabled(e.target.checked)} />
               <span>{t("vm.personal.eco.channelEnable")}</span>
@@ -382,18 +382,18 @@ export function PersonalEcosystemSection({ onChanged }: { onChanged?: () => void
             <span>{t("vm.personal.eco.mailTitle")}</span>
           </h3>
           <div className="space-y-2">
-            <select
-              aria-label={t("vm.personal.eco.mailTitle")}
+            <EquaxisSelect
+              ariaLabel={t("vm.personal.eco.mailTitle")}
+              size="sm"
+              className="w-full"
+              searchable
               value={mailProvider}
-              onChange={(e) => setMailProvider(e.target.value)}
-              className={`${INPUT_CLS} w-full`}
-            >
-              {(overview?.mailPresets ?? []).map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label} ({p.transport})
-                </option>
-              ))}
-            </select>
+              options={(overview?.mailPresets ?? []).map((p) => ({
+                value: p.id,
+                label: `${p.label} (${p.transport})`
+              }))}
+              onChange={(nextProvider) => setMailProvider(nextProvider)}
+            />
             <input
               type="email"
               value={mailEmail}
@@ -461,17 +461,19 @@ export function PersonalEcosystemSection({ onChanged }: { onChanged?: () => void
             </div>
           </div>
           <div className="flex flex-wrap gap-2">
-            <select
-              aria-label={t("vm.personal.eco.watchersTitle")}
+            <EquaxisSelect
+              ariaLabel={t("vm.personal.eco.watchersTitle")}
+              size="sm"
+              className="w-32"
               value={watcherKind}
-              onChange={(e) => setWatcherKind(e.target.value)}
-              className={`${INPUT_CLS} w-28`}
-            >
-              <option value="rss">RSS</option>
-              <option value="http_json">HTTP JSON</option>
-              <option value="http_text">HTTP Text</option>
-              <option value="directory">Directory</option>
-            </select>
+              options={[
+                { value: "rss", label: "RSS" },
+                { value: "http_json", label: "HTTP JSON" },
+                { value: "http_text", label: "HTTP Text" },
+                { value: "directory", label: "Directory" }
+              ]}
+              onChange={(nextKind) => setWatcherKind(nextKind)}
+            />
             <input
               type="text"
               value={watcherName}
