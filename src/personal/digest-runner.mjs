@@ -1,3 +1,4 @@
+import { resolveEquaxisHomeDir, resolvePersonalWorkspaceDir } from "#protocol/equaxis-paths";
 import { readPersonalProfile } from "./profile-store.mjs";
 import { listPersonalTodos } from "./todo-store.mjs";
 import { listReminders } from "./reminder-store.mjs";
@@ -6,12 +7,9 @@ import { checkStandingGrant } from "./standing-grants.mjs";
 import { listWatchers } from "../hub-daemon/watcher-pool.mjs";
 import { notifyUser } from "../user-notifier.mjs";
 
-function formatDayKey(date) {
+function formatDayKey(date, timezone) {
   const d = date instanceof Date ? date : new Date(date);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+  return getLocalClockInTimezone(d, timezone).dayKey;
 }
 
 /**
@@ -59,7 +57,7 @@ export async function generatePersonalDigest(
 
   const nowMs = nowDate.getTime();
   const horizonMs = nowMs + 24 * 60 * 60 * 1000;
-  const dayKey = formatDayKey(nowDate);
+  const dayKey = formatDayKey(nowDate, profile.timezone);
 
   const openTodos = todos.filter((t) => t.lifecycle === "open" || t.lifecycle === "waiting_for_user" || t.lifecycle === "waiting_for_condition");
   const doneToday = todos.filter((t) => t.lifecycle === "done" && typeof t.completedAt === "string" && t.completedAt.startsWith(dayKey));
@@ -147,16 +145,18 @@ export async function generatePersonalDigest(
   if (deliver) {
     notification = await notifyUser(
       {
+        projectRoot: resolvePersonalWorkspaceDir(homeDir),
+        home: resolveEquaxisHomeDir(homeDir),
+        now: nowDate,
+        ...notifyOptions
+      },
+      {
         title,
         body: markdown.slice(0, 1600),
         urgency: "normal",
         category: "digest",
         deliveryMode: notifyOptions.deliveryMode ?? "digest_later",
         dedupKey
-      },
-      {
-        homeDir,
-        ...notifyOptions
       }
     );
   }
@@ -177,5 +177,154 @@ export async function generatePersonalDigest(
     inboxItem: inboxRes.item,
     deduplicated: inboxRes.deduplicated,
     notification
+  };
+}
+
+const DEFAULT_DIGEST_POLL_MS = 60_000;
+const DIGEST_FIRE_WINDOW_MINUTES = 15;
+
+function parseHhMmToMinutes(hhmm) {
+  const m = String(hhmm ?? "").trim().match(/^([01]\d|2[0-3]):([0-5]\d)$/);
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+function getLocalClockInTimezone(nowDate, timezone) {
+  const tz = typeof timezone === "string" && timezone.trim() ? timezone.trim() : "UTC";
+  let parts;
+  try {
+    parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    }).formatToParts(nowDate);
+  } catch {
+    // catch-ok: invalid timezone falls back safely to UTC
+    parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "UTC",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    }).formatToParts(nowDate);
+  }
+  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  const hour = Number(map.hour === "24" ? 0 : map.hour);
+  const minute = Number(map.minute);
+  return {
+    dayKey: `${map.year}-${map.month}-${map.day}`,
+    minutesOfDay: hour * 60 + minute
+  };
+}
+
+/**
+ * 单次定时简报巡检：仅在主节点且命中 `profile.digestSchedule.morning / evening` 窗口时生成一次，
+ * 依托 `inbox-store` `dedupKey = digest:<kind>:<dayKey>` 保证重启或重入零重复投递、零 LLM 成本。
+ */
+export async function runScheduledDigestTick({
+  homeDir,
+  env = process.env,
+  platform = process.platform,
+  now = new Date(),
+  deliver = true,
+  windowMinutes = DIGEST_FIRE_WINDOW_MINUTES,
+  onDigestGenerated,
+  notifyOptions = {}
+} = {}) {
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const profile = readPersonalProfile({ homeDir, env, platform });
+  if (profile.nodeRole !== "primary") {
+    return { ok: true, skipped: "not_primary_node", generated: [] };
+  }
+  const clock = getLocalClockInTimezone(nowDate, profile.timezone);
+  const scheduleTargets = [
+    { kind: "morning", hhmm: profile.digestSchedule?.morning ?? "08:30" },
+    { kind: "evening", hhmm: profile.digestSchedule?.evening ?? "21:30" }
+  ];
+  const existingInbox = listInboxItems({ homeDir, env, platform }, { kind: "digest", limit: 40 });
+  const existingKeys = new Set(existingInbox.map((i) => String(i?.dedupKey ?? "")));
+
+  const generated = [];
+  for (const target of scheduleTargets) {
+    const targetMin = parseHhMmToMinutes(target.hhmm);
+    if (targetMin === null) continue;
+    const diff = clock.minutesOfDay - targetMin;
+    if (diff < 0 || diff >= windowMinutes) continue;
+    const dedupKey = `digest:${target.kind}:${clock.dayKey}`;
+    if (existingKeys.has(dedupKey)) continue;
+
+    const digest = await generatePersonalDigest({
+      homeDir,
+      kind: target.kind,
+      now: nowDate,
+      deliver,
+      notifyOptions
+    });
+    if (digest.ok && !digest.deduplicated) {
+      existingKeys.add(dedupKey);
+      generated.push(digest);
+      if (typeof onDigestGenerated === "function") {
+        try {
+          await onDigestGenerated(digest);
+        } catch {
+          // catch-ok: IM broadcast error must not break digest loop
+        }
+      }
+    }
+  }
+
+  return { ok: true, dayKey: clock.dayKey, generated };
+}
+
+/**
+ * 启动 Hub Daemon 内置早晚简报自动轮询器（与 Reminder / Watcher / Agent Task 队列隔离）。
+ */
+export function startDigestLoop({
+  homeDir,
+  env = process.env,
+  platform = process.platform,
+  intervalMs = DEFAULT_DIGEST_POLL_MS,
+  deliver = true,
+  nowImpl = () => new Date(),
+  onDigestGenerated,
+  notifyOptions = {}
+} = {}) {
+  const safeInterval = Number.isFinite(intervalMs) && intervalMs >= 500 ? Math.floor(intervalMs) : DEFAULT_DIGEST_POLL_MS;
+  let running = null;
+  let stopped = false;
+
+  const tick = () => {
+    if (stopped || running) return;
+    running = runScheduledDigestTick({
+      homeDir,
+      env,
+      platform,
+      now: nowImpl(),
+      deliver,
+      onDigestGenerated,
+      notifyOptions
+    })
+      .catch((err) => {
+        console.warn("[Equaxis Digest] loop tick failed:", err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        running = null;
+      });
+  };
+
+  const timer = setInterval(tick, safeInterval);
+  timer.unref?.();
+  tick();
+
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    await running;
   };
 }

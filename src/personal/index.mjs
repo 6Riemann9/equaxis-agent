@@ -57,7 +57,11 @@ export {
   resolvePersonalVaultPath,
   setPersonalVaultSecret
 } from "./credential-vault.mjs";
-export { generatePersonalDigest } from "./digest-runner.mjs";
+export {
+  generatePersonalDigest,
+  runScheduledDigestTick,
+  startDigestLoop
+} from "./digest-runner.mjs";
 export {
   applyFileOrganization,
   planFileOrganization,
@@ -69,7 +73,10 @@ export {
   captureScopedWindowScreenshot,
   readLocalClipboard
 } from "./desktop-sense.mjs";
-export { filterPersonalMemoryForNode } from "./memory-visibility.mjs";
+export {
+  filterPersonalMemoryForNode,
+  readFilteredPersonalMemory
+} from "./memory-visibility.mjs";
 export {
   PRIMARY_BACKUP_FORMAT,
   PRIMARY_BACKUP_VERSION,
