@@ -1,8 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { resolveEquaxisHomeDir } from "#protocol/equaxis-paths";
-import { validateScheduleExpression, parseEveryIntervalMs, computeNextRunAt } from "#protocol/schedule-spec";
+import { resolveEquaxisHomeDir, resolvePersonalWorkspaceDir } from "#protocol/equaxis-paths";
+import {
+  validateScheduleExpression,
+  parseEveryIntervalMs,
+  parseRelativeDelayMs,
+  isOneShotSchedule,
+  normalizeOneShotSchedule,
+  computeNextRunAt
+} from "#protocol/schedule-spec";
 import { containsSecretInValue } from "#protocol/secrets";
 import { withFileLease } from "#protocol/file-lease";
 import { goalStatePath, loadGoalState, saveGoalState, shouldRunGoal, spendGoalTokens, openGates } from "./goal-state.mjs";
@@ -35,8 +42,16 @@ export function validateAgentSchedule(input) {
   if (containsSecretInValue(input)) throw new Error("Credentials cannot be stored in a schedule");
   const {schedule,maxBudgetUsd:single,maxTotalBudgetUsd:total} = input;
   if (![input.name,input.prompt,schedule].every(v=>typeof v==="string" && v.trim())) throw new Error("Name, prompt and schedule required");
-  if (!validateScheduleExpression(schedule).ok || (parseEveryIntervalMs(schedule) ?? 60000)<60000) {
+  if (!validateScheduleExpression(schedule, { allowOneShot: true }).ok) {
+    throw new Error("Expected cron, interval of at least one minute, or one-shot schedule");
+  }
+  const everyMs = parseEveryIntervalMs(schedule);
+  if (everyMs !== null && everyMs < 60000) {
     throw new Error("Expected cron or an interval of at least one minute");
+  }
+  const relMs = parseRelativeDelayMs(schedule);
+  if (relMs !== null && relMs < 60000) {
+    throw new Error("One-shot relative schedule must be at least one minute");
   }
   if (!Number.isFinite(single) || single<=0 || !Number.isFinite(total) || total<single) {
     throw new Error("Positive per-run and cumulative USD limits required");
@@ -55,7 +70,9 @@ function canonicalPath(p, { lowercaseWin32 = false } = {}) {
 }
 
 export async function manageSchedule({projectRoot,home=resolveEquaxisHomeDir(),approved=false},input) {
-  const cwd=canonicalPath(projectRoot);
+  const scope = input?.scope === "personal" ? "personal" : "project";
+  const effectiveRoot = projectRoot || (scope === "personal" ? resolvePersonalWorkspaceDir(path.dirname(home)) : process.cwd());
+  const cwd=canonicalPath(effectiveRoot);
   const cwdKey=canonicalPath(cwd,{lowercaseWin32:true});
   const owned=t=>typeof t.cwd==="string" && canonicalPath(t.cwd,{lowercaseWin32:true})===cwdKey;
   if (input.action==="list") return readSchedules(home).tasks.filter(owned).map(({prompt,...task})=>task);
@@ -63,11 +80,16 @@ export async function manageSchedule({projectRoot,home=resolveEquaxisHomeDir(),a
   return editSchedules(home,tasks=>{
     if (input.action==="create") {
       validateAgentSchedule(input);
-      const {name,prompt,schedule,maxBudgetUsd,maxTotalBudgetUsd,goalId}=input;
-      const task={id:"sched-"+randomUUID(),cwd,source:"desktop",createdBy:"agent",enabled:true,
-        name,prompt,schedule,maxBudgetUsd,maxTotalBudgetUsd,goalId,totalCostUsd:0,runCount:0,
-        enforceIsolatedWorktree:!!input.enforceIsolatedWorktree,
-        isolatedWorktree:!!(input.enforceIsolatedWorktree||input.isolatedWorktree),nextRunAt:computeNextRunAt(schedule)};
+      const {name,prompt,schedule:rawSchedule,maxBudgetUsd,maxTotalBudgetUsd,goalId}=input;
+      const schedule = isOneShotSchedule(rawSchedule)
+        ? (normalizeOneShotSchedule(rawSchedule) ?? rawSchedule)
+        : rawSchedule;
+      const enforceIsolated = scope === "personal" ? false : !!input.enforceIsolatedWorktree;
+      const isolated = scope === "personal" ? false : !!(enforceIsolated || input.isolatedWorktree);
+      const task={id:"sched-"+randomUUID(),cwd,scope,source:"desktop",createdBy:"agent",enabled:true,
+        name,prompt,schedule,oneShot:isOneShotSchedule(schedule),maxBudgetUsd,maxTotalBudgetUsd,goalId,
+        totalCostUsd:0,runCount:0,enforceIsolatedWorktree:enforceIsolated,isolatedWorktree:isolated,
+        nextRunAt:computeNextRunAt(schedule)};
       tasks.push(task);
       return task;
     }

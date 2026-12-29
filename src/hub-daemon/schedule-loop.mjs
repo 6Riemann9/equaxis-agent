@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { acquireFileLease } from "#protocol/file-lease";
 import { resolveEquaxisHomeDir } from "#protocol/equaxis-paths";
-import { computeNextRunAt, isScheduleDue } from "#protocol/schedule-spec";
+import { computeNextRunAt, isOneShotSchedule, isScheduleDue } from "#protocol/schedule-spec";
 import { redactSecretText } from "#protocol/secrets";
 import { killProcessTree } from "#sandbox/process-tree";
 import { spawnManaged } from "#sandbox/spawn-managed";
@@ -36,8 +37,15 @@ function resolveWorktreeBranchName(task) {
 }
 
 export async function prepareScheduleWorktree(task, options = {}) {
+  if (task?.scope === "personal" && !task?.enforceIsolatedWorktree) {
+    fs.mkdirSync(task.cwd, { recursive: true });
+    return { cwd: task.cwd, branch: null };
+  }
   const branch = resolveWorktreeBranchName(task);
-  if (!branch) return { cwd: task.cwd, branch: null };
+  if (!branch) {
+    if (task?.cwd) fs.mkdirSync(task.cwd, { recursive: true });
+    return { cwd: task.cwd, branch: null };
+  }
   const persistent = isPersistentWorktreeTask(task);
   const cwd = await createWorktree(task.cwd, branch, {
     ...options,
@@ -47,20 +55,29 @@ export async function prepareScheduleWorktree(task, options = {}) {
   return { cwd, branch };
 }
 
-async function runScheduledCliProcess({ cli, cwd, prompt, signal, timeoutMs }) {
+export async function runScheduledCliProcess({ cli, cwd, prompt, signal, timeoutMs, maxBudgetUsd }) {
   if (signal?.aborted) {
     throw new Error("Scheduled task aborted");
   }
+  const effectiveLimit = Number(maxBudgetUsd);
+  const hasHardBudget = Number.isFinite(effectiveLimit) && effectiveLimit > 0;
+  const childEnv = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: "1",
+    EQUAXIS_DESKTOP_PERMISSION_MODE: "dontAsk",
+    ...(hasHardBudget
+      ? {
+          EQUAXIS_MAX_SESSION_COST_USD: String(effectiveLimit),
+          EQUAXIS_HARD_ABORT_ON_BUDGET: "1"
+        }
+      : {})
+  };
   const child = spawnManaged(
     process.execPath,
     [cli, "--no-banner", "--no-session", "--mode", "json", "--print"],
     {
       cwd,
-      env: {
-        ...process.env,
-        ELECTRON_RUN_AS_NODE: "1",
-        EQUAXIS_DESKTOP_PERMISSION_MODE: "dontAsk"
-      },
+      env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       detached: process.platform !== "win32",
@@ -76,9 +93,12 @@ async function runScheduledCliProcess({ cli, cwd, prompt, signal, timeoutMs }) {
     return killPromise;
   };
   try {
-    const stdout = await new Promise((resolve, reject) => {
+    const outcome = await new Promise((resolve, reject) => {
       const chunks = [];
       let totalBytes = 0;
+      let lineCarry = "";
+      let observedCostUsd = 0;
+      let budgetAborted = false;
       let settled = false;
       const done = (err, output) => {
         if (settled) return;
@@ -87,6 +107,27 @@ async function runScheduledCliProcess({ cli, cwd, prompt, signal, timeoutMs }) {
         if (signal) signal.removeEventListener("abort", onAbort);
         if (err) reject(err);
         else resolve(output);
+      };
+      const inspectStreamLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{")) return;
+        let parsed = null;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          // catch-ok: 忽略非 JSON 日志行
+          return;
+        }
+        if (parsed?.type === "message_end" && parsed.message?.role === "assistant") {
+          const deltaCost = Number(parsed.message?.usage?.cost?.total ?? 0);
+          if (Number.isFinite(deltaCost) && deltaCost > 0) {
+            observedCostUsd += deltaCost;
+            if (hasHardBudget && observedCostUsd > effectiveLimit + 1e-9 && !budgetAborted) {
+              budgetAborted = true;
+              void triggerKill();
+            }
+          }
+        }
       };
       const onAbort = () => {
         void triggerKill();
@@ -113,17 +154,29 @@ async function runScheduledCliProcess({ cli, cwd, prompt, signal, timeoutMs }) {
           return;
         }
         chunks.push(buf);
+        if (hasHardBudget) {
+          lineCarry += buf.toString("utf8");
+          const lines = lineCarry.split(/\r?\n/);
+          lineCarry = lines.pop() ?? "";
+          for (const line of lines) inspectStreamLine(line);
+        }
       });
       child.stderr?.on("data", () => {
         // Drain stderr so the child cannot deadlock on a full pipe.
       });
       child.once("error", (err) => done(err));
       child.once("close", (code, exitSignal) => {
+        if (hasHardBudget && lineCarry.trim()) inspectStreamLine(lineCarry);
+        const rawStdout = Buffer.concat(chunks).toString("utf8");
+        if (budgetAborted) {
+          done(null, { stdout: rawStdout, budgetAborted: true, observedCostUsd });
+          return;
+        }
         if (code !== 0) {
           done(new Error(`Scheduled CLI exited with code ${code ?? "null"}${exitSignal ? ` (${exitSignal})` : ""}`));
           return;
         }
-        done(null, Buffer.concat(chunks).toString("utf8"));
+        done(null, { stdout: rawStdout, budgetAborted: false, observedCostUsd });
       });
       // Pi waits for EOF in non-interactive mode. Stdin also keeps task text out of process listings.
       child.stdin?.on("error", () => {
@@ -131,7 +184,7 @@ async function runScheduledCliProcess({ cli, cwd, prompt, signal, timeoutMs }) {
       });
       child.stdin?.end(prompt);
     });
-    return stdout;
+    return outcome;
   } finally {
     if (killPromise) {
       await killPromise;
@@ -141,46 +194,54 @@ async function runScheduledCliProcess({ cli, cwd, prompt, signal, timeoutMs }) {
   }
 }
 
-async function runTask(task, { signal }) {
+async function runTask(task, { signal, cliOverride } = {}) {
   const persistent = isPersistentWorktreeTask(task);
   let cwd = task.cwd;
   let branch = null;
   try {
     ({ cwd, branch } = await prepareScheduleWorktree(task));
-    const cli = fileURLToPath(new URL("../../scripts/equaxis.mjs", import.meta.url));
+    const cli = cliOverride ?? fileURLToPath(new URL("../../scripts/equaxis.mjs", import.meta.url));
     const timeoutMs = Number(task.timeoutMs) > 0 ? Math.min(Number(task.timeoutMs), 900_000) : 300_000;
-    const stdout = await runScheduledCliProcess({
+    const { stdout, budgetAborted, observedCostUsd } = await runScheduledCliProcess({
       cli,
       cwd,
       prompt: task.effectivePrompt ?? task.prompt,
       signal,
-      timeoutMs
+      timeoutMs,
+      maxBudgetUsd: task.maxBudgetUsd
     });
     const messages = stdout
       .split(/\r?\n/)
       .filter((line) => line.startsWith("{"))
       .map((line) => {
-        try { return JSON.parse(line); } catch { return null; }
+        try { return JSON.parse(line); } catch {
+          // catch-ok: 忽略非 JSON 输出行
+          return null;
+        }
       })
       .filter((e) => e && e.type === "message_end" && e.message?.role === "assistant")
       .map((e) => e.message);
-    if (!messages.length || ["error", "aborted"].includes(messages.at(-1).stopReason)) {
+    if (!budgetAborted && (!messages.length || ["error", "aborted"].includes(messages.at(-1).stopReason))) {
       throw new Error("Scheduled model turn failed");
     }
     const sum = (pick) => messages.reduce((total, m) => total + Number(pick(m.usage ?? {}) ?? 0), 0);
-    const lastReply = (messages.at(-1).content ?? [])
+    const parsedCostUsd = sum((u) => u.cost?.total);
+    const costUsd = Math.max(parsedCostUsd, Number(observedCostUsd ?? 0));
+    const lastMsg = messages.at(-1) ?? {};
+    const lastReply = (lastMsg.content ?? [])
       .filter((c) => c.type === "text")
       .map((c) => c.text)
       .join("")
       .trim();
     return {
-      costUsd: sum((u) => u.cost?.total),
+      costUsd,
+      budgetAborted,
       inputTokens: sum((u) => u.input),
       outputTokens: sum((u) => u.output),
       replyHash: createHash("sha256").update(lastReply).digest("hex"),
       summary: lastReply.slice(0, 1500),
-      model: messages.at(-1).model,
-      provider: messages.at(-1).provider,
+      model: lastMsg.model,
+      provider: lastMsg.provider,
       lastWorktreeBranch: branch
     };
   } finally {
@@ -253,18 +314,23 @@ export async function runScheduleTick({
         const maxTotalBudgetUsd = Number(task.maxTotalBudgetUsd ?? 0);
         const totalBudgetExhausted =
           Number.isFinite(maxTotalBudgetUsd) && maxTotalBudgetUsd > 0 && nextTotalCostUsd >= maxTotalBudgetUsd;
-        // 修复致命 Bug：仅当达到累计预算/配额/目标终结时才永久停用；单次触发 maxBudgetUsd 但仍有累计预算时不误永久停用多轮任务
-        const singleRunOverLimit = Number.isFinite(before.limit) && before.limit > 0 && costUsd > before.limit;
-        const pauseReason = after.pauseReason ?? (totalBudgetExhausted ? "budget_exhausted" : undefined);
+        // 修复致命 Bug：仅当达到累计预算/配额/目标终结或一次性任务完成时才停用；单次触发 maxBudgetUsd 但仍有累计预算时不误永久停用多轮任务
+        const singleRunOverLimit =
+          Boolean(result.budgetAborted) ||
+          (Number.isFinite(before.limit) && before.limit > 0 && costUsd > before.limit);
+        const oneShotCompleted = isOneShotSchedule(task.schedule) || task.oneShot === true;
+        const pauseReason =
+          after.pauseReason ??
+          (totalBudgetExhausted ? "budget_exhausted" : oneShotCompleted ? "completed_once" : undefined);
         const shouldDisable = Boolean(pauseReason && pauseReason !== "gate_open");
 
         const nextRunCount = (task.runCount ?? 0) + 1;
-        const nextStatus = singleRunOverLimit ? "error" : "ok";
+        const nextStatus = result.budgetAborted ? "budget_aborted" : singleRunOverLimit ? "error" : "ok";
         await update(task.id, {
           runCount: nextRunCount,
           lastCostUsd: costUsd,
           totalCostUsd: nextTotalCostUsd,
-          nextRunAt: computeNextRunAt(task.schedule, finishedAt, finishedAt.toISOString()),
+          nextRunAt: oneShotCompleted ? null : computeNextRunAt(task.schedule, finishedAt, finishedAt.toISOString()),
           lastStatus: nextStatus,
           lastWorktreeBranch: result.lastWorktreeBranch,
           ...(pauseReason ? { pauseReason, ...(shouldDisable ? { enabled: false } : {}) } : {})
