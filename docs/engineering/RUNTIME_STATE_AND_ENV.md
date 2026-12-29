@@ -26,6 +26,7 @@ Equaxis 把所有运行态与用户级数据收敛到用户主目录 `~/.equaxis
 | `~/.equaxis/session-index.sqlite` | M14 SQLite FTS5 `trigram` 全文会话索引（受限时降级 `.json`） | Desktop `SessionIndexStore` + `worker_threads` | 单例 Worker 建库 + `500ms` 防抖 `fs.watch`，单条上限 `64 KB` |
 | `~/.equaxis/hub/{hub.pid,hub.lock,hub.state.json,hub.token,hub.log}` | Hub Daemon 进程状态、排他锁、64 位 hex Token 与轮转日志（`1 MiB × 3`） | `src/hub-daemon/` | `hub.lock` `wx` 原子锁 + 僵死 PID 回收；`hub.token` `0o600` / Windows `icacls`；日志写前脱敏，遇 `EBUSY` 退回原地截断 |
 | `~/.equaxis/pa-node.json` & `pa-desktop.json` | PA 远控节点中继凭据、配对设备与桌面自连开关 | `src/pa-relay/config.mjs` / `desktop/src/main/pa-fleet/` | 原子写盘；设置页必须把“配置存在”与“真实在线”拆开显示 |
+| `~/.equaxis/personal/{profile.json,todos.json,reminders.json,inbox.json,standing-grants.json,memory/,workspace/}` | Personal Home 个人身份、主节点角色、跨会话待办、独立零 LLM 提醒、PA 收件箱、常驻授权与非 Git 个人工作区 | `src/personal/` / `src/hub-daemon/reminder-dispatcher.mjs` | `file-lease` 跨进程锁 + `0o600` 原子写盘；首版单主节点写权威，禁止混入 `fleet_state` 全局广播 |
 
 ### 2. 项目隔离目录（`~/.equaxis/projects/<repo-slug>-<hash12>/`）
 
@@ -89,6 +90,7 @@ Equaxis 把所有运行态与用户级数据收敛到用户主目录 `~/.equaxis
 - `EQUAXIS_PI_RPC_READY_TIMEOUT_MS` / `EQUAXIS_PI_RPC_REQUEST_TIMEOUT_MS`：Pi RPC 冷启动握手与单次请求超时覆写。
 - `EQUAXIS_LLM_TTFT_TIMEOUT_MS` / `EQUAXIS_STREAM_IDLE_TIMEOUT_MS` / `EQUAXIS_PROMPT_DEDUP_MS`：流式首字超时、空闲假死超时与重复提交去重窗口。
 - `EQUAXIS_REPAIR_REVIEW`：设为 `0` 关闭常规修复后的额外独立审查模型调用（保留本地测试核验）。
+- `EQUAXIS_MAX_SESSION_COST_USD` / `EQUAXIS_HARD_ABORT_ON_BUDGET`：定时任务向子进程透传的会话单次预算硬封顶（不可被会话级 override 调高绕过）与触发预算熔断时立即 `ctx.abort()` 开关。
 - `EQUAXIS_NETWORK_PROFILE` / `EQUAXIS_SIDECHAT_OFFLINE`：离线模式与旁路侧聊降级控制。
 
 ### 3. 沙箱、Shell 与安全

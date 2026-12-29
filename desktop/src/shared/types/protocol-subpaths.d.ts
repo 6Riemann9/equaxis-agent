@@ -577,6 +577,12 @@ declare module "#protocol/equaxis-paths" {
   export function resolveExplicitAgentDir(env?: NodeJS.ProcessEnv, homeDir?: string, platform?: string): string;
   export function resolveEquaxisHomeDir(homeDir?: string, env?: NodeJS.ProcessEnv, platform?: string): string;
   export function resolveEquaxisAgentDir(homeDir?: string, env?: NodeJS.ProcessEnv, platform?: string): string;
+  export function resolvePersonalHomeDir(homeDir?: string, env?: NodeJS.ProcessEnv, platform?: string): string;
+  export function resolvePersonalWorkspaceDir(homeDir?: string, env?: NodeJS.ProcessEnv, platform?: string): string;
+  export function isPersonalWorkspace(
+    targetPath: string | undefined | null,
+    options?: { homeDir?: string; env?: NodeJS.ProcessEnv; platform?: string }
+  ): boolean;
 }
 declare module "#sandbox/spawn-managed" {
   export function spawnManaged(
