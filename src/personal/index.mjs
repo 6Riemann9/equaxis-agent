@@ -47,7 +47,9 @@ export {
 export {
   applyEncryptedOfflineOps,
   buildEncryptedPersonalSnapshot,
-  buildPersonalSyncPayload
+  buildPersonalSyncPayload,
+  getOrCreatePersonalSyncKey,
+  getPersonalSyncKeyMeta
 } from "./sync-bridge.mjs";
 export {
   deletePersonalVaultSecret,
@@ -83,3 +85,4 @@ export {
   exportEncryptedPrimaryBackup,
   restoreEncryptedPrimaryBackup
 } from "./primary-backup.mjs";
+export { createPrimaryPersonalSyncController } from "./sync-controller.mjs";

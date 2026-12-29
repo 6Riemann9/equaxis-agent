@@ -7,7 +7,8 @@ import { validatePersonalOfflineOp } from "#protocol/pa-personal-sync";
 import { appendInboxItem, listInboxItems, markInboxRead } from "./inbox-store.mjs";
 import { readPersonalProfile } from "./profile-store.mjs";
 import { ackReminder, createReminder, listReminders, snoozeReminder } from "./reminder-store.mjs";
-import { decryptPersonalEnvelope, encryptPersonalPayload } from "./sync-crypto.mjs";
+import { getPersonalVaultSecret, setPersonalVaultSecret } from "./credential-vault.mjs";
+import { decryptPersonalEnvelope, encryptPersonalPayload, generatePersonalSyncKey } from "./sync-crypto.mjs";
 import { createPersonalTodo, deletePersonalTodo, listPersonalTodos, updatePersonalTodo } from "./todo-store.mjs";
 
 const MAX_APPLIED_OP_IDS = 1000;
@@ -157,4 +158,39 @@ export async function applyEncryptedOfflineOps(
   }
 
   return { appliedOpIds, skippedOpIds, rejected };
+}
+
+const VAULT_SYNC_KEY_B64 = "personal.syncKeyB64";
+const VAULT_SYNC_KEY_ID = "personal.syncKeyId";
+
+/** 读取已存个人加密同步密钥的非敏感元信息（不回显密文）。 */
+export function getPersonalSyncKeyMeta({ homeDir, env = process.env } = {}) {
+  const keyId = getPersonalVaultSecret(VAULT_SYNC_KEY_ID, { homeDir, env });
+  const hasKey = Boolean(keyId && getPersonalVaultSecret(VAULT_SYNC_KEY_B64, { homeDir, env }));
+  return { hasKey, keyId: hasKey ? keyId : "" };
+}
+
+/**
+ * 在主节点加密 Vault 中获取或生成 32 字节个人 E2E 同步密钥（`rotate: true` 时强制轮换）。
+ */
+export function getOrCreatePersonalSyncKey({ homeDir, env = process.env, rotate = false } = {}) {
+  if (!rotate) {
+    const existingKey = getPersonalVaultSecret(VAULT_SYNC_KEY_B64, { homeDir, env });
+    const existingId = getPersonalVaultSecret(VAULT_SYNC_KEY_ID, { homeDir, env });
+    if (existingKey && existingId) {
+      return { keyB64: existingKey, keyId: existingId, created: false };
+    }
+  }
+  const fresh = generatePersonalSyncKey();
+  setPersonalVaultSecret(VAULT_SYNC_KEY_B64, fresh.keyB64, {
+    homeDir,
+    env,
+    metadata: { purpose: "personal_e2e_sync", keyId: fresh.keyId }
+  });
+  setPersonalVaultSecret(VAULT_SYNC_KEY_ID, fresh.keyId, {
+    homeDir,
+    env,
+    metadata: { purpose: "personal_e2e_sync_id" }
+  });
+  return { keyB64: fresh.keyB64, keyId: fresh.keyId, created: true };
 }

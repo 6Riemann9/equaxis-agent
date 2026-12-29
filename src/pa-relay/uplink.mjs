@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { assertPathInsideBase, isSameOrInside } from "#protocol/path-safety";
+import { PA_PERSONAL_SYNC_CAPABILITY } from "#protocol/pa-personal-sync";
+import { createPrimaryPersonalSyncController } from "../personal/sync-controller.mjs";
 import {
   NON_SECRET_TOKEN_COUNT_KEY_RE,
   SENSITIVE_KEY_RE,
@@ -44,7 +46,8 @@ const UPLINK_CAPABILITIES = Object.freeze([
   "dispatch_ack_v1",
   "turn_bound_v1",
   "dispatch_dedup_v1",
-  "pair_v1"
+  "pair_v1",
+  PA_PERSONAL_SYNC_CAPABILITY
 ]);
 const ALL_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const DEFAULT_REASONING_LEVELS = ["off", "minimal", "low", "medium", "high"];
@@ -518,6 +521,9 @@ export function createNodeUplink({
   coalesceMs = DEFAULT_COALESCE_MS,
   snapshotIntervalMs = 5000,
   eventPollMs = 200,
+  personalHomeDir,
+  personalSyncEnabled = true,
+  personalSyncIntervalMs = 5000,
   wsFactory = (url) => new globalThis.WebSocket(url),
   onLog = () => {}
 }) {
@@ -1156,7 +1162,18 @@ export function createNodeUplink({
     if (snapshotTimer) { clearInterval(snapshotTimer); snapshotTimer = null; }
     if (eventTimer) { clearInterval(eventTimer); eventTimer = null; }
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    personalSync?.stop?.();
   };
+
+  const personalSync = personalSyncEnabled
+    ? createPrimaryPersonalSyncController({
+        homeDir: personalHomeDir,
+        env: activeEnv(),
+        sendFrame: (frame) => sendFrame(frame),
+        intervalMs: personalSyncIntervalMs,
+        onLog
+      })
+    : null;
 
   const scheduleReconnect = () => {
     if (stopped || reconnectTimer) return;
@@ -1230,6 +1247,7 @@ export function createNodeUplink({
             })
           );
           void fetchAndPushSnapshot(true);
+          personalSync?.start();
           if (eventTimer) clearInterval(eventTimer);
           eventTimer = setInterval(() => void pollHubEvents(), eventPollMs);
         });
@@ -1244,6 +1262,8 @@ export function createNodeUplink({
       if (!frame) return;
       if (frame.type === "cmd_dispatch") {
         void handleCommand(frame);
+      } else if (personalSync?.handleFrame(frame)) {
+        // handled by primary personal E2E sync controller
       } else if (frame.type === "ping") {
         sendFrame({ type: "pong", ts: frame.ts ?? Date.now() });
       }
@@ -1295,6 +1315,8 @@ export function createNodeUplink({
     start,
     stop,
     isConnected: () => connected,
-    pushSnapshotNow: () => fetchAndPushSnapshot(true)
+    pushSnapshotNow: () => fetchAndPushSnapshot(true),
+    pushPersonalSnapshotNow: () => personalSync ? personalSync.pushNow(true) : Promise.resolve(false),
+    getPersonalSyncStatus: () => personalSync ? personalSync.getStatus() : { active: false, keyId: "", lastRev: 0, lastSyncedAt: null, lastError: null }
   };
 }
