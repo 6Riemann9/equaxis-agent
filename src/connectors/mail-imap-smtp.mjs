@@ -10,39 +10,295 @@ import { atomicWriteText } from "../hub-daemon/security-utils.mjs";
 import { getPersonalVaultSecret } from "../personal/credential-vault.mjs";
 
 export const MAIL_PROVIDER_PRESETS = Object.freeze({
+  // --- 国内主流邮箱 ---
   qq: Object.freeze({
     provider: "qq",
+    label: "QQ 邮箱",
+    region: "cn",
     imapHost: "imap.qq.com",
     imapPort: 993,
     smtpHost: "smtp.qq.com",
     smtpPort: 465,
     tls: true,
+    authType: "password",
+    requiresImapId: false,
     vaultSecretName: "mail.qq.authCode"
+  }),
+  foxmail: Object.freeze({
+    provider: "foxmail",
+    label: "Foxmail 邮箱",
+    region: "cn",
+    imapHost: "imap.qq.com",
+    imapPort: 993,
+    smtpHost: "smtp.qq.com",
+    smtpPort: 465,
+    tls: true,
+    authType: "password",
+    requiresImapId: false,
+    vaultSecretName: "mail.foxmail.authCode"
+  }),
+  exmail_qq: Object.freeze({
+    provider: "exmail_qq",
+    label: "腾讯企业邮",
+    region: "cn",
+    imapHost: "imap.exmail.qq.com",
+    imapPort: 993,
+    smtpHost: "smtp.exmail.qq.com",
+    smtpPort: 465,
+    tls: true,
+    authType: "password",
+    requiresImapId: false,
+    vaultSecretName: "mail.exmail_qq.authCode"
+  }),
+  netease_163: Object.freeze({
+    provider: "netease_163",
+    label: "网易 163 邮箱",
+    region: "cn",
+    imapHost: "imap.163.com",
+    imapPort: 993,
+    smtpHost: "smtp.163.com",
+    smtpPort: 465,
+    tls: true,
+    authType: "password",
+    requiresImapId: true,
+    vaultSecretName: "mail.netease_163.authCode"
+  }),
+  netease_126: Object.freeze({
+    provider: "netease_126",
+    label: "网易 126 邮箱",
+    region: "cn",
+    imapHost: "imap.126.com",
+    imapPort: 993,
+    smtpHost: "smtp.126.com",
+    smtpPort: 465,
+    tls: true,
+    authType: "password",
+    requiresImapId: true,
+    vaultSecretName: "mail.netease_126.authCode"
+  }),
+  netease_yeah: Object.freeze({
+    provider: "netease_yeah",
+    label: "网易 yeah.net 邮箱",
+    region: "cn",
+    imapHost: "imap.yeah.net",
+    imapPort: 993,
+    smtpHost: "smtp.yeah.net",
+    smtpPort: 465,
+    tls: true,
+    authType: "password",
+    requiresImapId: true,
+    vaultSecretName: "mail.netease_yeah.authCode"
+  }),
+  aliyun: Object.freeze({
+    provider: "aliyun",
+    label: "阿里云个人邮箱",
+    region: "cn",
+    imapHost: "imap.aliyun.com",
+    imapPort: 993,
+    smtpHost: "smtp.aliyun.com",
+    smtpPort: 465,
+    tls: true,
+    authType: "password",
+    requiresImapId: false,
+    vaultSecretName: "mail.aliyun.authCode"
+  }),
+  alimail: Object.freeze({
+    provider: "alimail",
+    label: "阿里企业邮箱",
+    region: "cn",
+    imapHost: "imap.qiye.aliyun.com",
+    imapPort: 993,
+    smtpHost: "smtp.qiye.aliyun.com",
+    smtpPort: 465,
+    tls: true,
+    authType: "password",
+    requiresImapId: false,
+    vaultSecretName: "mail.alimail.authCode"
+  }),
+  feishu_mail: Object.freeze({
+    provider: "feishu_mail",
+    label: "飞书邮箱",
+    region: "cn",
+    imapHost: "imap.feishu.cn",
+    imapPort: 993,
+    smtpHost: "smtp.feishu.cn",
+    smtpPort: 465,
+    tls: true,
+    authType: "password",
+    requiresImapId: false,
+    vaultSecretName: "mail.feishu_mail.authCode"
+  }),
+  sina: Object.freeze({
+    provider: "sina",
+    label: "新浪邮箱",
+    region: "cn",
+    imapHost: "imap.sina.com",
+    imapPort: 993,
+    smtpHost: "smtp.sina.com",
+    smtpPort: 465,
+    tls: true,
+    authType: "password",
+    requiresImapId: false,
+    vaultSecretName: "mail.sina.authCode"
+  }),
+  // --- 海外主流邮箱 ---
+  gmail: Object.freeze({
+    provider: "gmail",
+    label: "Google Gmail",
+    region: "global",
+    imapHost: "imap.gmail.com",
+    imapPort: 993,
+    smtpHost: "smtp.gmail.com",
+    smtpPort: 465,
+    tls: true,
+    authType: "xoauth2",
+    requiresImapId: false,
+    supportsRestApi: true,
+    vaultSecretName: "mail.gmail.accessToken"
+  }),
+  outlook: Object.freeze({
+    provider: "outlook",
+    label: "Outlook / Microsoft 365",
+    region: "global",
+    imapHost: "outlook.office365.com",
+    imapPort: 993,
+    smtpHost: "smtp.office365.com",
+    smtpPort: 587,
+    tls: true,
+    startTls: true,
+    authType: "xoauth2",
+    requiresImapId: false,
+    supportsRestApi: true,
+    vaultSecretName: "mail.outlook.accessToken"
+  }),
+  icloud: Object.freeze({
+    provider: "icloud",
+    label: "Apple iCloud Mail",
+    region: "global",
+    imapHost: "imap.mail.me.com",
+    imapPort: 993,
+    smtpHost: "smtp.mail.me.com",
+    smtpPort: 587,
+    tls: true,
+    startTls: true,
+    authType: "password",
+    requiresImapId: false,
+    vaultSecretName: "mail.icloud.appPassword"
+  }),
+  fastmail: Object.freeze({
+    provider: "fastmail",
+    label: "Fastmail",
+    region: "global",
+    imapHost: "imap.fastmail.com",
+    imapPort: 993,
+    smtpHost: "smtp.fastmail.com",
+    smtpPort: 465,
+    tls: true,
+    authType: "password",
+    requiresImapId: false,
+    vaultSecretName: "mail.fastmail.appPassword"
+  }),
+  yahoo: Object.freeze({
+    provider: "yahoo",
+    label: "Yahoo Mail",
+    region: "global",
+    imapHost: "imap.mail.yahoo.com",
+    imapPort: 993,
+    smtpHost: "smtp.mail.yahoo.com",
+    smtpPort: 465,
+    tls: true,
+    authType: "password",
+    requiresImapId: false,
+    vaultSecretName: "mail.yahoo.appPassword"
+  }),
+  zoho: Object.freeze({
+    provider: "zoho",
+    label: "Zoho Mail",
+    region: "global",
+    imapHost: "imap.zoho.com",
+    imapPort: 993,
+    smtpHost: "smtp.zoho.com",
+    smtpPort: 465,
+    tls: true,
+    authType: "password",
+    requiresImapId: false,
+    vaultSecretName: "mail.zoho.appPassword"
+  }),
+  proton_bridge: Object.freeze({
+    provider: "proton_bridge",
+    label: "Proton Mail Bridge (Local)",
+    region: "global",
+    imapHost: "127.0.0.1",
+    imapPort: 1143,
+    smtpHost: "127.0.0.1",
+    smtpPort: 1025,
+    tls: false,
+    authType: "password",
+    requiresImapId: false,
+    vaultSecretName: "mail.proton_bridge.password"
   })
 });
+
+const EMAIL_DOMAIN_PRESET_MAP = Object.freeze({
+  "qq.com": "qq",
+  "vip.qq.com": "qq",
+  "foxmail.com": "foxmail",
+  "163.com": "netease_163",
+  "vip.163.com": "netease_163",
+  "126.com": "netease_126",
+  "yeah.net": "netease_yeah",
+  "aliyun.com": "aliyun",
+  "sina.com": "sina",
+  "sina.cn": "sina",
+  "gmail.com": "gmail",
+  "googlemail.com": "gmail",
+  "outlook.com": "outlook",
+  "hotmail.com": "outlook",
+  "live.com": "outlook",
+  "icloud.com": "icloud",
+  "me.com": "icloud",
+  "mac.com": "icloud",
+  "fastmail.com": "fastmail",
+  "yahoo.com": "yahoo",
+  "zoho.com": "zoho"
+});
+
+/** 按邮箱域名自动推断国内外邮箱服务商预设。 */
+export function detectMailProviderFromEmail(email) {
+  const domain = String(email ?? "").trim().toLowerCase().split("@")[1] ?? "";
+  return EMAIL_DOMAIN_PRESET_MAP[domain] ?? "custom";
+}
+
+/** 构造 RFC 7628 XOAUTH2 SASL 认证串（Base64）。 */
+export function buildXoauth2SaslToken(email, accessToken) {
+  return Buffer.from(`user=${email}\x01auth=Bearer ${accessToken}\x01\x01`, "utf8").toString("base64");
+}
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 const MAX_BODY_CHARS = 32_000;
 
 export function resolveMailAccountConfig(raw = {}, { homeDir } = {}) {
-  const presetName = String(raw.provider ?? "qq").trim().toLowerCase();
-  const preset = MAIL_PROVIDER_PRESETS[presetName] ?? null;
   const email = String(raw.email ?? raw.user ?? "").trim();
   if (!email || /[\r\n\0]/.test(email)) {
     throw new Error("Valid mail account email is required");
   }
+  const inferred = detectMailProviderFromEmail(email);
+  const presetName = String(raw.provider ?? (inferred !== "custom" ? inferred : "qq")).trim().toLowerCase();
+  const preset = MAIL_PROVIDER_PRESETS[presetName] ?? null;
   const secretVaultName = String(raw.secretVaultName ?? preset?.vaultSecretName ?? `mail.${presetName}.authCode`).trim();
   const password =
     typeof raw.password === "string" && raw.password.trim()
       ? raw.password.trim()
       : getPersonalVaultSecret(secretVaultName, { homeDir });
   if (!password) {
-    throw new Error(`Mail auth code missing in Personal Credential Vault (key: ${secretVaultName})`);
+    throw new Error(`Mail credential missing in Personal Credential Vault (key: ${secretVaultName})`);
   }
   return {
     provider: preset?.provider ?? presetName,
     email,
     password,
+    authType: String(raw.authType ?? preset?.authType ?? "password").trim().toLowerCase(),
+    requiresImapId: raw.requiresImapId !== undefined ? Boolean(raw.requiresImapId) : Boolean(preset?.requiresImapId),
     imapHost: String(raw.imapHost ?? preset?.imapHost ?? "").trim(),
     imapPort: Number(raw.imapPort ?? preset?.imapPort ?? 993),
     smtpHost: String(raw.smtpHost ?? preset?.smtpHost ?? "").trim(),
@@ -250,7 +506,15 @@ async function runImapSession(cfg, fn) {
     if (!greeting.startsWith("* ")) {
       throw new Error(`Unexpected IMAP greeting: ${greeting.slice(0, 80)}`);
     }
-    await sendCmd(`LOGIN ${escapeImapQuoted(cfg.email)} ${escapeImapQuoted(cfg.password)}`);
+    if (cfg.authType === "xoauth2") {
+      await sendCmd(`AUTHENTICATE XOAUTH2 ${buildXoauth2SaslToken(cfg.email, cfg.password)}`);
+    } else {
+      await sendCmd(`LOGIN ${escapeImapQuoted(cfg.email)} ${escapeImapQuoted(cfg.password)}`);
+    }
+    // 网易 163 / 126 / yeah.net 强制要求 RFC 2971 IMAP ID 握手，否则 SELECT 直接报错 Unsafe Login
+    if (cfg.requiresImapId) {
+      await sendCmd('ID ("name" "Equaxis" "version" "1.5.0" "vendor" "Equaxis-PA")');
+    }
     const result = await fn({ sendCmd });
     try {
       await sendCmd("LOGOUT");
@@ -447,9 +711,13 @@ export async function sendMailMessage(accountRaw, { to, subject, body, homeDir }
   try {
     await expectCmd(null, [220]);
     await expectCmd("EHLO equaxis.local", [250]);
-    await expectCmd("AUTH LOGIN", [334]);
-    await expectCmd(Buffer.from(cfg.email, "utf8").toString("base64"), [334]);
-    await expectCmd(Buffer.from(cfg.password, "utf8").toString("base64"), [235]);
+    if (cfg.authType === "xoauth2") {
+      await expectCmd(`AUTH XOAUTH2 ${buildXoauth2SaslToken(cfg.email, cfg.password)}`, [235]);
+    } else {
+      await expectCmd("AUTH LOGIN", [334]);
+      await expectCmd(Buffer.from(cfg.email, "utf8").toString("base64"), [334]);
+      await expectCmd(Buffer.from(cfg.password, "utf8").toString("base64"), [235]);
+    }
     await expectCmd(`MAIL FROM:<${cfg.email}>`, [250]);
     await expectCmd(`RCPT TO:<${safeTo}>`, [250, 251]);
     await expectCmd("DATA", [354]);
