@@ -69,3 +69,10 @@ export {
   captureScopedWindowScreenshot,
   readLocalClipboard
 } from "./desktop-sense.mjs";
+export { filterPersonalMemoryForNode } from "./memory-visibility.mjs";
+export {
+  PRIMARY_BACKUP_FORMAT,
+  PRIMARY_BACKUP_VERSION,
+  exportEncryptedPrimaryBackup,
+  restoreEncryptedPrimaryBackup
+} from "./primary-backup.mjs";

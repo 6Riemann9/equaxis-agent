@@ -214,8 +214,11 @@ test("DingTalk Stream & Discord Gateway v10 loopback adapters route inbound mess
         })
       })
     );
-    await waitFor(() => resolved.some((r) => r.channel === "dingtalk" && r.approvalId === "apr_dt_1"));
-    assert.ok(dtAcks.some((a) => a.headers?.messageId === "dt_h_1"));
+    await waitFor(
+      () =>
+        resolved.some((r) => r.channel === "dingtalk" && r.approvalId === "apr_dt_1") &&
+        dtAcks.some((a) => a.headers?.messageId === "dt_h_1")
+    );
 
     // Discord Gateway v10 approval card + INTERACTION_CREATE callback
     const dcCard = await bridge.broadcastApprovalCard({
@@ -240,8 +243,11 @@ test("DingTalk Stream & Discord Gateway v10 loopback adapters route inbound mess
         }
       })
     );
-    await waitFor(() => resolved.some((r) => r.channel === "discord" && r.approvalId === "apr_dc_1" && r.decision === "deny"));
-    assert.ok(httpCalls.some((c) => c.url?.includes("/interactions/inter_1/inter_tok_1/callback")));
+    await waitFor(
+      () =>
+        resolved.some((r) => r.channel === "discord" && r.approvalId === "apr_dc_1" && r.decision === "deny") &&
+        httpCalls.some((c) => c.url?.includes("/interactions/inter_1/inter_tok_1/callback"))
+    );
   } finally {
     await dt.stop();
     await dc.stop();

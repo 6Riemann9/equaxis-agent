@@ -19,6 +19,7 @@ UMask=0077
 Environment=NODE_ENV=production
 Environment=EQUAXIS_HUB_STATE_DIR=/var/lib/equaxis-hub
 Environment=EQUAXIS_HUB_PORT=30142
+Environment=HOME=/var/lib/equaxis-hub
 ExecStart=/usr/bin/node /opt/equaxis-agent/scripts/hub-daemon.mjs start --foreground --state-dir /var/lib/equaxis-hub --port 30142
 Restart=on-failure
 RestartSec=5

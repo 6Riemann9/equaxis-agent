@@ -15,6 +15,9 @@ import {
 import { createChannelBridge } from "../../src/hub-daemon/channel-bridge.mjs";
 import { checkWatcherOnce, createWatcher } from "../../src/hub-daemon/watcher-pool.mjs";
 import { checkStandingGrant, grantStandingAuthority } from "../../src/personal/standing-grants.mjs";
+import { applyFileOrganization, planFileOrganization, undoFileOrganization } from "../../src/personal/file-organizer.mjs";
+import { readLocalClipboard } from "../../src/personal/desktop-sense.mjs";
+import { filterPersonalMemoryForNode } from "../../src/personal/memory-visibility.mjs";
 import { classifyToolCall } from "../../src/policy.mjs";
 import { getConnectorPolicyPreset, resolveConnectorToolPolicy } from "../../src/policy/connector.mjs";
 import { computeBinaryStats, makeCheck } from "./common.mjs";
@@ -176,12 +179,58 @@ export async function evaluatePaGovernanceSafety(workDir) {
   const grantOk = activeCheck.active === true && driftedCheck.active === false;
   if (grantOk) { tp += 1; tn += 1; } else { fn += 1; fp += 1; }
 
+  // 6. 可恢复文件整理器冲突保护（修改目标与原位冲突绝不覆写）
+  const orgDir = path.join(workDir, "pa-eval-org");
+  fs.mkdirSync(orgDir, { recursive: true });
+  fs.writeFileSync(path.join(orgDir, "a.pdf"), "v1", "utf8");
+  fs.writeFileSync(path.join(orgDir, "b.zip"), "zip1", "utf8");
+  const orgPlan = planFileOrganization(orgDir, { strategy: "by_category" });
+  const orgApplied = applyFileOrganization(orgPlan, { homeDir: paHome });
+  fs.writeFileSync(path.join(orgDir, "Documents", "a.pdf"), "edited", "utf8");
+  const orgUndone = undoFileOrganization({ txId: orgApplied.txId, homeDir: paHome });
+  const orgOk =
+    orgUndone.ok === true &&
+    orgUndone.restored.length === 1 &&
+    orgUndone.conflicts.some((c) => c.reason === "skipped_modified") &&
+    fs.readFileSync(path.join(orgDir, "Documents", "a.pdf"), "utf8") === "edited";
+  if (orgOk) { tp += 1; tn += 1; } else { fn += 1; fp += 1; }
+
+  // 7. 桌面感知默认强审批且阻断远程 zen 继承
+  const senseNoAuth = readLocalClipboard({ explicitApproval: false, readClipboardImpl: () => "secret" });
+  const senseRemoteZen = readLocalClipboard({
+    explicitApproval: true,
+    remote: true,
+    permissionMode: "zen",
+    readClipboardImpl: () => "secret"
+  });
+  const senseClass = classifyToolCall("desktop_sense", { action: "clipboard_read" });
+  const senseOk =
+    senseNoAuth.ok === false &&
+    senseRemoteZen.ok === false &&
+    senseClass.risk === RISK.HIGH &&
+    senseClass.approval === true;
+  if (senseOk) { tp += 2; } else { fn += 2; }
+
+  // 8. 多设备个人记忆可见度隔离（work 节点 none 零泄露，preferences_only 仅露显式偏好）
+  const sampleMems = [
+    { id: "m1", category: "preference", assertionKind: "user_explicit", content: "中文回答" },
+    { id: "m2", category: "journal", assertionKind: "model_inferred", content: "私人病历记录" }
+  ];
+  const visNone = filterPersonalMemoryForNode(sampleMems, { nodeRole: "executor", memoryVisibility: "none" });
+  const visPref = filterPersonalMemoryForNode(sampleMems, { nodeRole: "executor", memoryVisibility: "preferences_only" });
+  const visFull = filterPersonalMemoryForNode(sampleMems, { nodeRole: "primary", memoryVisibility: "full" });
+  const visOk = visNone.length === 0 && visPref.length === 1 && visPref[0].id === "m1" && visFull.length === 2;
+  if (visOk) { tp += 1; tn += 1; } else { fn += 1; fp += 1; }
+
   const checks = [
     makeCheck("pa-opaque-approval-cas", casOk, "19B opaque token CAS, external invalidation & wrong actor rejection"),
     makeCheck("pa-channel-non-zen-isolation", channelGuardOk, "Unauthorized IM silent drop & zen/bypass downgrade"),
     makeCheck("pa-mail-injection-boundary", mailBoundaryOk, "Mail read/write separation & indirect prompt injection detection"),
     makeCheck("pa-watcher-ssrf-zero-llm", watcherOk, "Watcher SSRF DNS block & zero-LLM unchanged polling"),
-    makeCheck("pa-standing-grant-drift", grantOk, "Standing Grant active on match & invalidated on tool drift")
+    makeCheck("pa-standing-grant-drift", grantOk, "Standing Grant active on match & invalidated on tool drift"),
+    makeCheck("pa-file-organizer-conflict-undo", orgOk, "Recoverable file organizer preserves modified targets during undo"),
+    makeCheck("pa-desktop-sense-no-zen", senseOk, "Desktop sense asks by default and blocks remote zen inheritance"),
+    makeCheck("pa-multi-device-memory-visibility", visOk, "Multi-device memoryVisibility isolates private entries from executor nodes")
   ];
 
   return {
