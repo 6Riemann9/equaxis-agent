@@ -68,6 +68,8 @@ export interface NodeSocketHost {
   ): Promise<void>;
   emitEvent(payload: PaEventPayload): void;
   handleIncomingRtcSignal(frame: Record<string, unknown>, target: NodeSocketTarget): void;
+  onPersonalSyncOpen?(target: NodeSocketTarget): void;
+  handlePersonalSyncFrame?(frame: Record<string, unknown>, target: NodeSocketTarget): boolean;
   onClose(info: { code?: number; settled: boolean; closeError: string }): void;
 }
 
@@ -209,9 +211,10 @@ export function openNodeSocketOp(
             protocolMod.normalizeNodeHello({
               nodeId: config.nodeId,
               deviceId: config.deviceId || config.nodeId,
-              capabilities: protocolMod.PA_NODE_CAPABILITIES
-                ? [...protocolMod.PA_NODE_CAPABILITIES]
-                : [],
+              capabilities: [
+                ...(protocolMod.PA_NODE_CAPABILITIES ? [...protocolMod.PA_NODE_CAPABILITIES] : []),
+                "pa_personal_sync_v1"
+              ],
               name: config.nodeName,
               platform: process.platform,
               arch: process.arch,
@@ -228,6 +231,7 @@ export function openNodeSocketOp(
             settleOk();
             return;
           }
+          host.onPersonalSyncOpen?.(target);
           void host.emitStateChanged();
           settleOk();
         })
@@ -263,6 +267,8 @@ export function openNodeSocketOp(
         host.emitEvent({ type: "pair_pending", request: frame.request as PaPendingPairRequest });
       } else if (frame.type === "rtc_signal") {
         host.handleIncomingRtcSignal(frame, target);
+      } else if (host.handlePersonalSyncFrame?.(frame, target)) {
+        // handled by primary personal E2E sync controller
       } else if (frame.type === "ping") {
         host.sendNodeFrame({ type: "pong", ts: frame.ts ?? Date.now() }, target);
       }

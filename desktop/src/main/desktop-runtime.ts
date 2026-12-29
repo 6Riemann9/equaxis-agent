@@ -830,6 +830,7 @@ export class DesktopRuntime implements DesktopRpcApi {
   paPersonalReminderAction = (params: Parameters<DesktopRpcApi["paPersonalReminderAction"]>[0]) => personalOps.paPersonalReminderActionOperation(this.personalCtx, params);
   paPersonalInboxAction = (params: Parameters<DesktopRpcApi["paPersonalInboxAction"]>[0]) => personalOps.paPersonalInboxActionOperation(this.personalCtx, params);
   paPersonalGrantRevoke = (params: Parameters<DesktopRpcApi["paPersonalGrantRevoke"]>[0]) => personalOps.paPersonalGrantRevokeOperation(this.personalCtx, params);
+  paPersonalEcosystemAction = (params: Parameters<DesktopRpcApi["paPersonalEcosystemAction"]>[0]) => personalOps.paPersonalEcosystemActionOperation(this.personalCtx, params);
 
   async dispose(): Promise<void> {
     this.benchJobs.dispose();

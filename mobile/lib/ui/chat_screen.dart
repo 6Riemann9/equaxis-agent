@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
+import '../models/pa_handoff_parser.dart';
 import '../models/pa_protocol.dart';
 import '../platform/pa_platform_bridge.dart';
 import '../state/pa_controller.dart';
@@ -709,8 +710,48 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
             const SizedBox(height: 6),
             Text('正在生成响应…', style: TextStyle(fontSize: 12.5, color: p.textMuted)),
           ],
+          ..._buildHandoffActions(m, p),
         ],
       ),
+    );
+  }
+
+  List<Widget> _buildHandoffActions(PaChatMessage m, EquaxisPalette p) {
+    final bridge = widget.platformBridge;
+    if (bridge == null) return const [];
+    final combined = [m.text, ...m.tools.map((t) => t.output)].join('\n');
+    final links = extractAppHandoffLinks(combined);
+    if (links.isEmpty) return const [];
+    return [
+      const SizedBox(height: 8),
+      Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        children: [
+          for (final link in links)
+            OutlinedButton.icon(
+              key: Key('pa_chat_handoff_${link.scheme}'),
+              style: OutlinedButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                side: BorderSide(color: p.accent.withValues(alpha: 0.45)),
+              ),
+              onPressed: () => unawaited(_triggerAppHandoff(bridge, link)),
+              icon: Icon(Icons.open_in_new, size: 14, color: p.accent),
+              label: Text(link.label, style: TextStyle(fontSize: 12, color: p.accent)),
+            ),
+        ],
+      ),
+    ];
+  }
+
+  Future<void> _triggerAppHandoff(PaPlatformBridge bridge, PaAppHandoffLink link) async {
+    final res = await bridge.launchAppHandoff(deepLink: link.deepLink, webUrl: link.webUrl);
+    if (!mounted) return;
+    final msg = res.ok
+        ? (res.launched == 'web' ? '未检测到原生 App，已回退打开网页版：${link.label}' : '已唤起 ${link.label}')
+        : '无法打开 ${link.label}：${res.error ?? '未安装或协议受限'}';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
     );
   }
 

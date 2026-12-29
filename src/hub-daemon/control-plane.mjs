@@ -1,4 +1,10 @@
 import { readSchedules } from "../scheduled-tasks-store.mjs";
+import { startDigestLoop } from "../personal/digest-runner.mjs";
+import {
+  PERSONAL_GET_ROUTES,
+  PERSONAL_POST_ROUTES,
+  createHubChannelRuntime
+} from "./channel-runtime.mjs";
 import { startReminderLoop } from "./reminder-dispatcher.mjs";
 import { startScheduleLoop } from "./schedule-loop.mjs";
 import { startWatcherLoop } from "./watcher-pool.mjs";
@@ -99,6 +105,8 @@ const KNOWN_ROUTES = new Set([
   "/schedules",
   "/warm-pool/status",
   "/warm-pool/prewarm",
+  ...PERSONAL_GET_ROUTES,
+  ...PERSONAL_POST_ROUTES,
   ...ALL_SWARM_ROUTES
 ]);
 
@@ -121,6 +129,9 @@ export async function startHubControlPlane(
     platform,
     spawnImpl,
     sessionBackendFactory,
+    personalHomeDir,
+    channelAdapterFactories,
+    enablePersonalLoops = false,
     isSandboxed,
     storage,
     getOwnedServer,
@@ -192,6 +203,7 @@ export async function startHubControlPlane(
       ? rawMaxSyncBundleBytes
       : DEFAULT_MAX_SYNC_BUNDLE_BYTES;
   let swarmRoutes = null;
+  let channelRuntime = null;
   const sessions = createManagedSessionRegistry({
     platform,
     cliPathOverride,
@@ -203,7 +215,10 @@ export async function startHubControlPlane(
     storage,
     token,
     subscriberLock,
-    onSessionEvent: (ev) => swarmRoutes?.onSessionEvent(ev),
+    onSessionEvent: (ev) => {
+      swarmRoutes?.onSessionEvent(ev);
+      channelRuntime?.onSessionEvent(ev);
+    },
     onSessionExit: (sessionId, info) => swarmRoutes?.onSessionExit(sessionId, info)
   });
   swarmRoutes = createSwarmRoutes({
@@ -211,6 +226,13 @@ export async function startHubControlPlane(
     eventBuffer,
     stateDir: path.dirname(files.pidFile),
     token
+  });
+  channelRuntime = createHubChannelRuntime({
+    homeDir: personalHomeDir,
+    sessions,
+    storage,
+    token,
+    adapterFactories: channelAdapterFactories
   });
 
   const persistState = () => {
@@ -361,11 +383,18 @@ export async function startHubControlPlane(
   let stopSchedules;
   let stopReminders;
   let stopWatchers;
+  let stopDigests;
   const shutdown = async ({ exitProcess = false } = {}) => {
     if (stopPromise) return stopPromise;
     stopPromise = (async () => {
       stopping = true;
-      await Promise.allSettled([stopSchedules?.(), stopReminders?.(), stopWatchers?.()]);
+      await Promise.allSettled([
+        stopSchedules?.(),
+        stopReminders?.(),
+        stopWatchers?.(),
+        stopDigests?.(),
+        channelRuntime?.stop?.()
+      ]);
       await swarmRoutes.dispose();
       await sessions.stopAllManagedSessions();
       runtimeState.status = "stopped";
@@ -503,7 +532,8 @@ export async function startHubControlPlane(
         return;
       }
 
-      if (!KNOWN_ROUTES.has(pathname)) {
+      const isPersonalWebhookRoute = pathname.startsWith("/personal/channels/webhook/");
+      if (!KNOWN_ROUTES.has(pathname) && !isPersonalWebhookRoute) {
         sendJsonResponse(res, 404, { ok: false, error: "Not Found" });
         return;
       }
@@ -654,6 +684,15 @@ export async function startHubControlPlane(
         return;
       }
 
+      if (PERSONAL_GET_ROUTES.has(pathname)) {
+        if (method !== "GET") {
+          sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+          return;
+        }
+        sendJsonResponse(res, 200, await channelRuntime.handleGet(pathname, parsedUrl));
+        return;
+      }
+
       if (SWARM_GET_ROUTES.has(pathname)) {
         if (method === "GET") {
           sendJsonResponse(res, 200, await swarmRoutes.handleGet(pathname, parsedUrl));
@@ -777,6 +816,11 @@ export async function startHubControlPlane(
         return;
       }
 
+      if (PERSONAL_POST_ROUTES.has(pathname) || isPersonalWebhookRoute) {
+        sendJsonResponse(res, 200, await channelRuntime.handlePost(pathname, body));
+        return;
+      }
+
       if (SWARM_POST_ROUTES.has(pathname)) {
         const reqTraceContext = extractRequestTraceContext(req.headers, body);
         const payload = reqTraceContext ? { ...body, traceContext: reqTraceContext } : body;
@@ -895,10 +939,18 @@ export async function startHubControlPlane(
     token
   );
 
-  if (handleSignals || launchToken) {
-    stopSchedules = startScheduleLoop();
-    stopReminders = startReminderLoop();
-    stopWatchers = startWatcherLoop();
+  if (handleSignals || launchToken || enablePersonalLoops) {
+    if (handleSignals || launchToken) {
+      stopSchedules = startScheduleLoop();
+    }
+    stopReminders = startReminderLoop({ homeDir: personalHomeDir });
+    stopWatchers = startWatcherLoop({ homeDir: personalHomeDir });
+    stopDigests = startDigestLoop({
+      homeDir: personalHomeDir,
+      deliver: true,
+      onDigestGenerated: (digest) => channelRuntime.broadcastDigest(digest)
+    });
+    await channelRuntime.start();
   }
   if (handleSignals) {
     process.on("SIGINT", onSignal);
@@ -934,6 +986,7 @@ export async function startHubControlPlane(
     getSyncBundle: () => readHubSyncBundle(syncBundleFile),
     putSyncBundle: (b) => writeHubSyncBundle(syncBundleFile, b, { maxBytes: maxSyncBundleBytes, storage, token }),
     swarm: swarmRoutes.dispatch,
+    personalChannels: channelRuntime,
     getPort: () => boundPort
   });
 

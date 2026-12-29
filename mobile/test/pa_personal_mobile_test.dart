@@ -14,6 +14,8 @@ class FakePaPlatformBridge implements PaPlatformBridge {
   final _shareCtrl = StreamController<PaSharedPayload>.broadcast();
   final List<({String id, String title, String body, int triggerAtMs})> scheduledAlarms = [];
   final List<String> cancelledAlarms = [];
+  final List<({String deepLink, String webUrl})> launchedHandoffs = [];
+  bool nextAlarmExact = true;
   PaSharedPayload? initialShare;
   PaVoiceInputResult nextVoiceResult = const PaVoiceInputResult(
     ok: true,
@@ -33,7 +35,7 @@ class FakePaPlatformBridge implements PaPlatformBridge {
     required int triggerAtMs,
   }) async {
     scheduledAlarms.add((id: id, title: title, body: body, triggerAtMs: triggerAtMs));
-    return const PaAlarmResult(ok: true, exact: true);
+    return PaAlarmResult(ok: true, exact: nextAlarmExact);
   }
 
   @override
@@ -61,7 +63,7 @@ class FakePaPlatformBridge implements PaPlatformBridge {
   }) async {
     return {
       'version': 1,
-      'alg': 'aes-256-gcm',
+      'alg': 'AES-256-GCM',
       'keyId': keyId,
       'ivB64': base64Encode(List<int>.filled(12, 1)),
       'tagB64': base64Encode(List<int>.filled(16, 2)),
@@ -90,8 +92,14 @@ class FakePaPlatformBridge implements PaPlatformBridge {
   Future<({bool ok, String launched, String? error})> launchAppHandoff({
     required String deepLink,
     String webUrl = '',
-  }) async =>
-      (ok: deepLink.startsWith('imeituan://') || deepLink.startsWith('https://'), launched: 'app', error: null);
+  }) async {
+    launchedHandoffs.add((deepLink: deepLink, webUrl: webUrl));
+    return (
+      ok: deepLink.startsWith('imeituan://') || deepLink.startsWith('amapuri://') || deepLink.startsWith('https://'),
+      launched: 'app',
+      error: null
+    );
+  }
 
   @override
   void dispose() {
@@ -190,26 +198,36 @@ void main() {
     transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.open));
     await Future<void>.delayed(Duration.zero);
 
-    // 必须发送 personal_sync_subscribe 和加密后的 personal_sync_op
+    // 必须发送 canonical Relay 帧 personal_snapshot_fetch 与 personal_offline_enqueue
     expect(
-      transport.sentFrames.any((f) => f['type'] == 'personal_sync_subscribe'),
+      transport.sentFrames.any((f) => f['type'] == 'personal_snapshot_fetch'),
       isTrue,
     );
     final opFrame = transport.sentFrames.firstWhere(
-      (f) => f['type'] == 'personal_sync_op',
+      (f) => f['type'] == 'personal_offline_enqueue',
     );
-    expect(opFrame['opType'], 'todo_create');
-    expect(opFrame['envelope'], isA<Map>());
+    final opBody = opFrame['op'] as Map<String, dynamic>;
+    expect(opBody['opType'], 'todo_create');
+    expect(opBody['envelope'], isA<Map>());
 
-    // 收到 op_ack 后清理离线队列
+    // 收到 Relay 入队 ack 后保留离线项直到主节点落盘返回 personal_offline_settled
     transport.emitFrame({
-      'type': 'personal_sync_op_ack',
-      'opId': opFrame['opId'],
+      'type': 'personal_offline_ack_client',
+      'opId': opBody['opId'],
+      'ok': true,
+    });
+    await Future<void>.delayed(Duration.zero);
+    expect(personalStore.offlineOps.length, 1);
+
+    transport.emitFrame({
+      'type': 'personal_offline_settled',
+      'opIds': [opBody['opId']],
+      'remaining': 0,
     });
     await Future<void>.delayed(Duration.zero);
     expect(personalStore.offlineOps, isEmpty);
 
-    // 收到加密快照后更新缓存并自动为未来提醒挂载本地闹钟
+    // 收到主节点推送的 personal_snapshot_update 后更新缓存并自动为未来提醒挂载本地闹钟
     final futureFire = DateTime.now().add(const Duration(hours: 2)).toUtc().toIso8601String();
     final snapshotPayload = {
       'todos': [
@@ -246,8 +264,8 @@ void main() {
       rev: 5,
     );
     transport.emitFrame({
-      'type': 'personal_sync_snapshot',
-      'primaryOnline': true,
+      'type': 'personal_snapshot_update',
+      'primaryNodeId': 'node-primary-pc',
       'envelope': env,
     });
     await Future<void>.delayed(const Duration(milliseconds: 20));
@@ -344,5 +362,60 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('pa_ws_open_files_btn')), findsOneWidget);
     expect(find.byKey(const Key('pa_ws_open_diff_btn')), findsOneWidget);
+  });
+
+  testWidgets('M35-4 手机端收件箱渲染消费级 App Handoff 按钮、拉起原生白名单协议并展示精确闹钟权限引导', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final kv = MemoryKvBackend();
+    final localStore = PaLocalStore(kv);
+    await localStore.saveRelayUrl('https://relay.local');
+    await localStore.saveToken('eqdv_handoff_ui');
+
+    final transport = FakePaTransportClient();
+    final ctrl = PaController(store: localStore, transport: transport);
+    final bridge = FakePaPlatformBridge()..nextAlarmExact = false;
+    final personalStore = PaPersonalStore(kv: kv, platform: bridge, controller: ctrl);
+    addTearDown(() {
+      personalStore.dispose();
+      ctrl.dispose();
+      bridge.dispose();
+    });
+
+    await personalStore.addReminder(
+      title: '提醒点外卖',
+      fireAt: DateTime.now().add(const Duration(minutes: 30)),
+    );
+    await personalStore.addLocalNote(
+      '美团搜索附近咖啡',
+      body: '已为你准备好安全唤起链接：imeituan://www.meituan.com/search?q=coffee',
+    );
+
+    await tester.pumpWidget(
+      EquaxisMobileApp(
+        controller: ctrl,
+        platformBridge: bridge,
+        personalStore: personalStore,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('pa_nav_inbox')));
+    await tester.pumpAndSettle();
+
+    // 展示 Android 非精确闹钟降级提示
+    expect(find.byKey(const Key('pa_inbox_exact_alarm_hint')), findsOneWidget);
+
+    // 点击美团 Handoff 按钮真实触发 PaPlatformBridge.launchAppHandoff
+    final handoffBtn = find.byKey(const Key('pa_inbox_handoff_imeituan'));
+    expect(handoffBtn, findsOneWidget);
+    await tester.ensureVisible(handoffBtn);
+    await tester.tap(handoffBtn);
+    await tester.pumpAndSettle();
+
+    expect(bridge.launchedHandoffs.length, 1);
+    expect(bridge.launchedHandoffs.first.deepLink, contains('imeituan://www.meituan.com/search'));
   });
 }

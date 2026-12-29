@@ -390,7 +390,7 @@ extension PaControllerTransport on PaController {
   void _handleFrame(Map<String, dynamic> frame) {
     if (_disposed || !isAuthenticated) return;
     final type = frame['type']?.toString() ?? '';
-    if (type.startsWith('personal_sync_')) {
+    if (type.startsWith('personal_')) {
       if (!_personalSyncFramesCtrl.isClosed) {
         _personalSyncFramesCtrl.add(frame);
       }

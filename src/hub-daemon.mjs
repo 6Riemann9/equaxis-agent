@@ -157,6 +157,9 @@ export function createHubDaemonManager(options = {}) {
   const spawnImpl = options.spawnImpl ?? spawn;
   const sessionBackendFactory =
     typeof options.sessionBackendFactory === "function" ? options.sessionBackendFactory : null;
+  const personalHomeDir = options.personalHomeDir;
+  const channelAdapterFactories = options.channelAdapterFactories;
+  const enablePersonalLoops = options.enablePersonalLoops === true;
   const cliPathOverride = options.cliPath ? path.resolve(String(options.cliPath)) : undefined;
   const isSandboxed = () =>
     options.sandboxed === true || detectContainerEnvironment({ platform });
@@ -204,6 +207,9 @@ export function createHubDaemonManager(options = {}) {
         platform,
         spawnImpl,
         sessionBackendFactory,
+        personalHomeDir,
+        channelAdapterFactories,
+        enablePersonalLoops,
         isSandboxed,
         storage,
         getOwnedServer,

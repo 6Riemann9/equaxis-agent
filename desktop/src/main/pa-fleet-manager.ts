@@ -118,6 +118,12 @@ export class PaFleetManager {
   private nodeWs: WebSocket | null = null;
   private clientWs: WebSocket | null = null;
   private nodeConnected = false;
+  private personalSyncCtrl: {
+    start(): boolean;
+    stop(): void;
+    handleFrame(frame: Record<string, unknown>): boolean;
+    pushNow(force?: boolean): Promise<boolean>;
+  } | null = null;
   private nodeConnecting = false;
   private nodeStopped = true;
   private nodeLastError: string | null = null;
@@ -851,7 +857,12 @@ export class PaFleetManager {
             relayEpoch: target.epoch,
             nodeId: target.nodeId
           }),
+        onPersonalSyncOpen: (target) => {
+          void this.startPersonalSyncController(target);
+        },
+        handlePersonalSyncFrame: (frame) => Boolean(this.personalSyncCtrl?.handleFrame(frame)),
         onClose: ({ code, settled, closeError }) => {
+          this.personalSyncCtrl?.stop();
           this.nodeConnected = false;
           this.nodeConnecting = false;
           this.clearNodeTimers();
@@ -1373,9 +1384,38 @@ export class PaFleetManager {
     await executeNodeDownlinkCommand(this.createDownlinkContext(bound), frame);
   }
 
+  private async startPersonalSyncController(target: NodeSocketTarget): Promise<void> {
+    this.personalSyncCtrl?.stop();
+    try {
+      const mod = await importRepoModule<{
+        createPrimaryPersonalSyncController: (opts: {
+          homeDir?: string;
+          sendFrame: (frame: Record<string, unknown>) => boolean;
+          intervalMs?: number;
+        }) => {
+          start(): boolean;
+          stop(): void;
+          handleFrame(frame: Record<string, unknown>): boolean;
+          pushNow(force?: boolean): Promise<boolean>;
+        };
+      }>("src/personal/index.mjs", this.repoRoot);
+      if (!this.isBoundNodeAlive(target)) return;
+      this.personalSyncCtrl = mod.createPrimaryPersonalSyncController({
+        homeDir: this.paHomeDir,
+        sendFrame: (frame) => this.sendNodeFrame(frame, target),
+        intervalMs: Math.max(2000, this.snapshotIntervalMs)
+      });
+      this.personalSyncCtrl.start();
+    } catch (err) {
+      console.warn("[pa-fleet] personal sync controller init skipped:", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.personalSyncCtrl?.stop();
+    this.personalSyncCtrl = null;
     for (const ac of [...this.pairClaimControllers]) {
       ac.abort();
     }

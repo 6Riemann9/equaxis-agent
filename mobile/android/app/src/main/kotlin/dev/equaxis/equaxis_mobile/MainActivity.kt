@@ -226,7 +226,7 @@ class MainActivity : FlutterActivity() {
             result.success(
                 mapOf(
                     "version" to 1,
-                    "alg" to "aes-256-gcm",
+                    "alg" to "AES-256-GCM",
                     "keyId" to keyId,
                     "ivB64" to Base64.encodeToString(iv, Base64.NO_WRAP),
                     "tagB64" to Base64.encodeToString(tag, Base64.NO_WRAP),

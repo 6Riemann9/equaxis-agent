@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:material_ui/material_ui.dart';
+import '../models/pa_handoff_parser.dart';
 import '../models/pa_personal_models.dart';
 import '../state/pa_controller.dart';
 import '../state/pa_personal_store.dart';
@@ -244,6 +245,14 @@ class _PaInboxTabState extends State<PaInboxTab> {
                       Text(
                         store.lastSyncError,
                         style: TextStyle(fontSize: 11.5, color: p.danger),
+                      ),
+                    ],
+                    if (reminders.any((r) => r.alarmScheduled && !r.alarmExact)) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        '提示：当前部分本地提醒因 Android 精确闹钟权限未开启处于省电近似触发模式，可在系统「闹钟和提醒」权限中为 Equaxis 授权以获得 Doze 下准点唤醒。',
+                        key: const Key('pa_inbox_exact_alarm_hint'),
+                        style: TextStyle(fontSize: 11, color: p.warn),
                       ),
                     ],
                   ],
@@ -590,6 +599,20 @@ class _PaInboxTabState extends State<PaInboxTab> {
     );
   }
 
+  Future<void> _launchHandoff(PaAppHandoffLink link) async {
+    final res = await widget.personalStore.platform.launchAppHandoff(
+      deepLink: link.deepLink,
+      webUrl: link.webUrl,
+    );
+    if (!mounted) return;
+    final msg = res.ok
+        ? (res.launched == 'web' ? '已回退打开网页版：${link.label}' : '已唤起 ${link.label}')
+        : '无法打开 ${link.label}：${res.error ?? '未安装或协议受限'}';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
+    );
+  }
+
   Widget _buildInboxRow(PaPersonalInboxItem item, EquaxisPalette p) {
     final store = widget.personalStore;
     final sourceLabel = switch (item.source) {
@@ -599,6 +622,7 @@ class _PaInboxTabState extends State<PaInboxTab> {
       _ => '本地捕获',
     };
     final sendPayload = item.body.isNotEmpty ? '${item.title}\n${item.body}' : item.title;
+    final handoffLinks = extractAppHandoffLinks(sendPayload);
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -649,6 +673,18 @@ class _PaInboxTabState extends State<PaInboxTab> {
           Wrap(
             spacing: 6,
             children: [
+              for (final link in handoffLinks)
+                OutlinedButton.icon(
+                  key: Key('pa_inbox_handoff_${link.scheme}'),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    side: BorderSide(color: p.accent.withValues(alpha: 0.45)),
+                  ),
+                  onPressed: () => unawaited(_launchHandoff(link)),
+                  icon: Icon(Icons.open_in_new, size: 13, color: p.accent),
+                  label: Text(link.label, style: TextStyle(fontSize: 11.5, color: p.accent)),
+                ),
               TextButton(
                 style: TextButton.styleFrom(
                   visualDensity: VisualDensity.compact,
