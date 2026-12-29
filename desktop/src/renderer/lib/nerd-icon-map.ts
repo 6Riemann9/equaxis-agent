@@ -180,7 +180,8 @@ export function resolveToolIconKind(toolName: string): NerdToolIconKind {
     name.includes("read_file") ||
     name.includes("view") ||
     name.includes("inspect") ||
-    name.includes("cat")
+    name.includes("cat") ||
+    name === "notes_vault"
   ) {
     return "read";
   }
@@ -204,7 +205,14 @@ export function resolveToolIconKind(toolName: string): NerdToolIconKind {
   ) {
     return "search";
   }
-  if (name.includes("web") || name.includes("fetch") || name.includes("browser") || name.includes("http")) {
+  if (
+    name.includes("web") ||
+    name.includes("fetch") ||
+    name.includes("browser") ||
+    name.includes("http") ||
+    name === "mail_connector" ||
+    name === "watcher_manage"
+  ) {
     return "web";
   }
   if (name.startsWith("mcp")) {

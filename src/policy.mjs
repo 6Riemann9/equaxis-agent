@@ -870,6 +870,23 @@ export const TOOL_CLASSIFIER_REGISTRY = new Map([
   ["inbox_query", (input) => input?.action === "mark_read"
     ? { risk: RISK.MEDIUM, reason: "mark personal inbox items read", approval: false, ruleId: "personal.inbox.write" }
     : { risk: RISK.LOW, reason: "read personal assistant inbox", approval: false, ruleId: "personal.inbox.read" }],
+  ["mail_connector", (input) => {
+    const act = String(input?.action ?? "list").trim().toLowerCase();
+    if (act === "send" || act === "delete") {
+      return { risk: RISK.HIGH, reason: "outbound email send or remote mailbox deletion requires explicit approval", approval: true, ruleId: "personal.mail.send" };
+    }
+    if (act === "draft") {
+      return { risk: RISK.MEDIUM, reason: "save local email draft", approval: false, ruleId: "personal.mail.draft" };
+    }
+    return { risk: RISK.LOW, reason: "read-only personal mailbox inspection", approval: false, ruleId: "personal.mail.read" };
+  }],
+  ["notes_vault", (input) => ["list", "read", "search"].includes(String(input?.action ?? "list"))
+    ? { risk: RISK.LOW, reason: "read-only local notes vault query", approval: false, ruleId: "personal.notes.read" }
+    : { risk: RISK.MEDIUM, reason: "write note into local notes vault", approval: false, ruleId: "personal.notes.write" }],
+  ["watcher_manage", (input) => ["list", "check_now"].includes(String(input?.action ?? "list"))
+    ? { risk: RISK.LOW, reason: "inspect or trigger zero-LLM content watchers", approval: false, ruleId: "personal.watcher.read" }
+    : { risk: RISK.MEDIUM, reason: "mutate zero-LLM content watchers", approval: false, ruleId: "personal.watcher.write" }],
+  ["personal_digest", () => ({ risk: RISK.LOW, reason: "generate structured personal morning/evening digest", approval: false, ruleId: "personal.digest.generate" })],
   ["rsi_scan", () => ({ risk: RISK.LOW, reason: "read-only RSI friction and attribution scan", approval: false, ruleId: "rsi.scan" })],
   ["goal_status", () => ({ risk: RISK.LOW, reason: "read-only goal status inspection", approval: false, ruleId: "goal.status" })],
   ["goal_manage", () => ({ risk: RISK.MEDIUM, reason: "durable goal state update", approval: false, ruleId: "goal.manage" })],

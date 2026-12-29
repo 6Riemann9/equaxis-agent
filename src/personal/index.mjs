@@ -57,3 +57,4 @@ export {
   resolvePersonalVaultPath,
   setPersonalVaultSecret
 } from "./credential-vault.mjs";
+export { generatePersonalDigest } from "./digest-runner.mjs";

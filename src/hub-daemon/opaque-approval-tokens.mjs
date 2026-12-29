@@ -15,8 +15,8 @@ import { atomicWriteText } from "./security-utils.mjs";
 const RETAIN_EXPIRED_MS = 24 * 60 * 60 * 1000;
 const MAX_STORED_TOKENS = 1000;
 
-export function resolveOpaqueApprovalTokensPath({ homeDir } = {}) {
-  return path.join(resolveEquaxisHomeDir({ homeDir }), "hub", "approval-tokens.json");
+export function resolveOpaqueApprovalTokensPath({ homeDir, env = process.env, platform = process.platform } = {}) {
+  return path.join(resolveEquaxisHomeDir(homeDir, env, platform), "hub", "approval-tokens.json");
 }
 
 function sha256Hex(raw) {
