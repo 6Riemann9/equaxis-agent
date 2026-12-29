@@ -74,6 +74,7 @@ class PaLocalStore {
   static const _kUnsentArchive = 'eq.pa.unsentArchive';
 
   final PaKvBackend _kv;
+  PaKvBackend get kv => _kv;
 
   static Future<PaLocalStore> createFromPrefs() async {
     final prefs = await SharedPreferences.getInstance();

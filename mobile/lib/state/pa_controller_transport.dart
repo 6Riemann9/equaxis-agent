@@ -390,6 +390,12 @@ extension PaControllerTransport on PaController {
   void _handleFrame(Map<String, dynamic> frame) {
     if (_disposed || !isAuthenticated) return;
     final type = frame['type']?.toString() ?? '';
+    if (type.startsWith('personal_sync_')) {
+      if (!_personalSyncFramesCtrl.isClosed) {
+        _personalSyncFramesCtrl.add(frame);
+      }
+      return;
+    }
     if (type == 'fleet_state') {
       final prevOnline = _fleet.nodes.where((n) => n.online).map((n) => n.nodeId).toSet();
       _isSyncing = false;
