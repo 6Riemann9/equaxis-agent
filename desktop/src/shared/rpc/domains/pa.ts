@@ -62,7 +62,8 @@ export const PA_RPC_METHODS = [
   "paPersonalTodoAction",
   "paPersonalReminderAction",
   "paPersonalInboxAction",
-  "paPersonalGrantRevoke"
+  "paPersonalGrantRevoke",
+  "paPersonalEcosystemAction"
 ] as const;
 
 /** PA 领域强类型 RPC 参数与返回值契约 */
@@ -377,5 +378,49 @@ export interface PaRpcSchema {
       ok: boolean;
       revoked: number;
     };
+  };
+  paPersonalEcosystemAction: {
+    params: {
+      action:
+        | "overview"
+        | "sync_key_reveal"
+        | "channel_save"
+        | "channel_pair_create"
+        | "channel_binding_revoke"
+        | "mail_account_save"
+        | "mail_account_delete"
+        | "watcher_create"
+        | "watcher_delete"
+        | "digest_run"
+        | "backup_export"
+        | "backup_restore";
+      rotate?: boolean;
+      channel?: string;
+      enabled?: boolean;
+      config?: Record<string, unknown>;
+      secrets?: Record<string, string>;
+      senderId?: string;
+      id?: string;
+      label?: string;
+      provider?: string;
+      email?: string;
+      transport?: string;
+      authType?: string;
+      imapHost?: string;
+      imapPort?: number;
+      smtpHost?: string;
+      smtpPort?: number;
+      secret?: string;
+      name?: string;
+      kind?: string;
+      target?: string;
+      intervalMs?: number;
+      deliver?: boolean;
+      passphrase?: string;
+      includeVault?: boolean;
+      bundle?: Record<string, unknown>;
+      overwrite?: boolean;
+    };
+    result: Record<string, unknown>;
   };
 }

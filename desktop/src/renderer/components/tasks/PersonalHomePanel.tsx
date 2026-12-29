@@ -5,6 +5,7 @@ import { getDesktopClient } from "../../lib/client";
 import { useT } from "../../lib/i18n";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import { PersonalEcosystemSection } from "./PersonalEcosystemSection";
 
 const CARD_CLS =
   "rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3";
@@ -25,6 +26,7 @@ export function PersonalHomePanel() {
   const [snapshot, setSnapshot] = useState<PaPersonalSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [subTab, setSubTab] = useState<"overview" | "ecosystem">("overview");
   const [todoTitle, setTodoTitle] = useState("");
   const [remTitle, setRemTitle] = useState("");
   const [remWhen, setRemWhen] = useState("in 15m");
@@ -122,8 +124,27 @@ export function PersonalHomePanel() {
             {error}
           </div>
         )}
+        <div className="flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2.5">
+          <button
+            type="button"
+            className={subTab === "overview" ? BTN_PRIMARY_CLS : BTN_SECONDARY_CLS}
+            onClick={() => setSubTab("overview")}
+          >
+            {t("vm.personal.tabOverview")}
+          </button>
+          <button
+            type="button"
+            className={subTab === "ecosystem" ? BTN_PRIMARY_CLS : BTN_SECONDARY_CLS}
+            onClick={() => setSubTab("ecosystem")}
+          >
+            {t("vm.personal.tabEcosystem")}
+          </button>
+        </div>
       </section>
 
+      {subTab === "ecosystem" ? (
+        <PersonalEcosystemSection onChanged={() => void refresh()} />
+      ) : (
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <section className={CARD_CLS}>
           <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">{t("vm.personal.todosTitle")}</h3>
@@ -360,6 +381,7 @@ export function PersonalHomePanel() {
           </div>
         </section>
       </div>
+      )}
     </div>
   );
 }

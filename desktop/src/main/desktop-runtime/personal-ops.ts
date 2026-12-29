@@ -69,6 +69,10 @@ interface PersonalRepoModule {
     opts: { homeDir?: string },
     input: { id?: string; taskId?: string; reason?: string }
   ) => Promise<{ revoked: number }>;
+  executePersonalEcosystemAction: (
+    opts: { homeDir?: string },
+    params: Record<string, unknown>
+  ) => Promise<Record<string, unknown>>;
 }
 
 export interface PersonalOpsContext {
@@ -186,4 +190,14 @@ export async function paPersonalGrantRevokeOperation(
   const opts = ctx.homeDir ? { homeDir: ctx.homeDir } : {};
   const res = await mod.revokeStandingGrant(opts, params ?? {});
   return { ok: true, revoked: res.revoked };
+}
+
+/** 统一调度 M32–M34 生态配置操作（E2E 同步密钥、IM 渠道绑定、多邮箱、Watcher、早晚简报与主节点加密备份迁移）。 */
+export async function paPersonalEcosystemActionOperation(
+  ctx: PersonalOpsContext,
+  params: Parameters<DesktopRpcApi["paPersonalEcosystemAction"]>[0]
+): Promise<Record<string, unknown>> {
+  const mod = await loadPersonalModule(ctx.repoRoot);
+  const opts = ctx.homeDir ? { homeDir: ctx.homeDir } : {};
+  return await mod.executePersonalEcosystemAction(opts, params ?? {});
 }

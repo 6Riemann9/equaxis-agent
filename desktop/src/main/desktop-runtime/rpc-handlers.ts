@@ -226,6 +226,7 @@ export function createDesktopRpcHandlers(
     paPersonalTodoAction: (params) => runtime.paPersonalTodoAction(params),
     paPersonalReminderAction: (params) => runtime.paPersonalReminderAction(params),
     paPersonalInboxAction: (params) => runtime.paPersonalInboxAction(params),
-    paPersonalGrantRevoke: (params) => runtime.paPersonalGrantRevoke(params)
+    paPersonalGrantRevoke: (params) => runtime.paPersonalGrantRevoke(params),
+    paPersonalEcosystemAction: (params) => runtime.paPersonalEcosystemAction(params)
   };
 }
