@@ -55,7 +55,8 @@ export const DESKTOP_IMPORT_REPO_MODULE_ALLOWLIST = new Set([
   "src/pa-relay/config.mjs",
   "src/pa-relay/protocol.mjs",
   "src/pa-relay/session-store.mjs",
-  "src/pa-relay/local-relay.mjs"
+  "src/pa-relay/local-relay.mjs",
+  "src/personal/index.mjs"
 ]);
 
 function walkFiles(dir, { exts = /\.(mjs|js|cjs)$/, excludeDirs = new Set() } = {}) {
