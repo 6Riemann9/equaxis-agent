@@ -67,6 +67,7 @@ class MainActivity : FlutterActivity() {
             "startVoiceInput" -> handleStartVoiceInput(call, result)
             "encryptPersonalEnvelope" -> handleEncryptEnvelope(call, result)
             "decryptPersonalEnvelope" -> handleDecryptEnvelope(call, result)
+            "launchAppHandoff" -> handleLaunchAppHandoff(call, result)
             else -> result.notImplemented()
         }
     }
@@ -272,6 +273,41 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun handleLaunchAppHandoff(call: MethodCall, result: MethodChannel.Result) {
+        val deepLink = call.argument<String>("deepLink")?.trim().orEmpty()
+        val webUrl = call.argument<String>("webUrl")?.trim().orEmpty()
+        val parsedDeep = Uri.parse(deepLink)
+        val deepScheme = parsedDeep.scheme?.lowercase().orEmpty()
+        if (deepLink.isEmpty() || !ALLOWED_HANDOFF_SCHEMES.contains(deepScheme)) {
+            result.success(mapOf("ok" to false, "error" to "disallowed_handoff_scheme"))
+            return
+        }
+        try {
+            val deepIntent = Intent(Intent.ACTION_VIEW, parsedDeep).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(deepIntent)
+            result.success(mapOf("ok" to true, "launched" to "app", "uri" to deepLink))
+            return
+        } catch (_: Exception) {
+            // App 未安装时安全回退至 HTTPS 网页链接（拒绝非 https 回退）
+        }
+        if (webUrl.startsWith("https://", ignoreCase = true)) {
+            try {
+                val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse(webUrl)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(webIntent)
+                result.success(mapOf("ok" to true, "launched" to "web", "uri" to webUrl))
+                return
+            } catch (err: Exception) {
+                result.success(mapOf("ok" to false, "error" to (err.message ?: "handoff_launch_failed")))
+                return
+            }
+        }
+        result.success(mapOf("ok" to false, "error" to "app_not_installed"))
+    }
+
     private fun extractIncomingPayload(incoming: Intent?): Map<String, Any>? {
         if (incoming == null) return null
         val action = incoming.action ?: return null
@@ -312,5 +348,11 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL_NAME = "dev.equaxis.pa/platform"
         private const val REQ_VOICE_INPUT = 4107
+        private val ALLOWED_HANDOFF_SCHEMES = setOf(
+            "imeituan", "dianping", "eleme", "androidamap", "iosamap", "baidumap",
+            "diditaxi", "taobao", "openapp.jdmobile", "pinduoduo", "ctrip",
+            "xhsdiscover", "bilibili", "orpheus", "weread", "alipays", "weixin",
+            "feishu", "dingtalk", "uber", "spotify", "https"
+        )
     }
 }

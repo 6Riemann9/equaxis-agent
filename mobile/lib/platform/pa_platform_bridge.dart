@@ -116,6 +116,11 @@ abstract class PaPlatformBridge {
     required String keyB64,
   });
 
+  Future<({bool ok, String launched, String? error})> launchAppHandoff({
+    required String deepLink,
+    String webUrl = '',
+  });
+
   void dispose();
 }
 
@@ -267,6 +272,31 @@ class MethodChannelPaPlatformBridge implements PaPlatformBridge {
   }
 
   @override
+  Future<({bool ok, String launched, String? error})> launchAppHandoff({
+    required String deepLink,
+    String webUrl = '',
+  }) async {
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>('launchAppHandoff', {
+        'deepLink': deepLink,
+        'webUrl': webUrl,
+      });
+      if (res == null) {
+        return (ok: false, launched: '', error: 'empty_platform_reply');
+      }
+      return (
+        ok: res['ok'] == true,
+        launched: res['launched']?.toString() ?? '',
+        error: res['error']?.toString(),
+      );
+    } on MissingPluginException {
+      return (ok: false, launched: '', error: 'platform_unsupported');
+    } catch (err) {
+      return (ok: false, launched: '', error: err.toString());
+    }
+  }
+
+  @override
   void dispose() {
     _disposed = true;
     _channel.setMethodCallHandler(null);
@@ -320,6 +350,13 @@ class NoopPaPlatformBridge implements PaPlatformBridge {
     required String keyB64,
   }) async =>
       null;
+
+  @override
+  Future<({bool ok, String launched, String? error})> launchAppHandoff({
+    required String deepLink,
+    String webUrl = '',
+  }) async =>
+      (ok: false, launched: '', error: 'noop_platform');
 
   @override
   void dispose() {
