@@ -1,6 +1,9 @@
+import { resolvePersonalWorkspaceDir } from "#protocol/equaxis-paths";
 import type * as P from "../../shared/protocol.js";
 import type { DesktopRpcApi } from "../../shared/rpc/registry.js";
 import { importRepoModule } from "../paths.js";
+import { resolveRuntimePaHomeDir } from "./pa-ops.js";
+import type { DesktopRuntimeOptions } from "./types.js";
 import type { WorkspaceAuthManager } from "./workspace-auth.js";
 
 interface PersonalRepoModule {
@@ -72,6 +75,17 @@ export interface PersonalOpsContext {
   readonly repoRoot: string;
   readonly homeDir?: string;
   readonly workspaceAuth: WorkspaceAuthManager;
+}
+
+/** 构建 Personal Home 运行上下文并预授权默认非 Git 个人工作区目录。 */
+export function createPersonalOpsContext(input: {
+  repoRoot: string;
+  options: DesktopRuntimeOptions;
+  workspaceAuth: WorkspaceAuthManager;
+}): PersonalOpsContext {
+  const homeDir = resolveRuntimePaHomeDir(input.options);
+  input.workspaceAuth.authorizeDirectoryOnly(resolvePersonalWorkspaceDir(homeDir));
+  return { repoRoot: input.repoRoot, homeDir, workspaceAuth: input.workspaceAuth };
 }
 
 async function loadPersonalModule(repoRoot: string): Promise<PersonalRepoModule> {
